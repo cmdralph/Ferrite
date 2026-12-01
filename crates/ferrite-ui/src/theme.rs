@@ -1,0 +1,99 @@
+//! The chrome's dark theme: colors and metrics in one place.
+
+use gpui::{Hsla, Pixels, Rgba, px, rgb};
+
+fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+fn ca(hex: u32, alpha: f32) -> Hsla {
+    let mut color: Rgba = rgb(hex);
+    color.a = alpha;
+    color.into()
+}
+
+/// Colors of the dark chrome theme.
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    pub tab_strip_bg: Hsla,
+    pub tab_active_bg: Hsla,
+    pub tab_hover_bg: Hsla,
+    pub toolbar_bg: Hsla,
+    pub border: Hsla,
+    pub border_subtle: Hsla,
+    pub field_bg: Hsla,
+    pub field_hover_bg: Hsla,
+    pub focus_ring: Hsla,
+    pub text: Hsla,
+    pub text_muted: Hsla,
+    pub text_disabled: Hsla,
+    pub button_hover_bg: Hsla,
+    pub button_active_bg: Hsla,
+    pub accent: Hsla,
+    pub progress: Hsla,
+    pub secure: Hsla,
+    pub insecure: Hsla,
+    pub internal: Hsla,
+    pub content_bg: Hsla,
+}
+
+impl Theme {
+    pub fn dark() -> Self {
+        Self {
+            tab_strip_bg: c(0x1c1e22),
+            tab_active_bg: c(0x2a2d34),
+            tab_hover_bg: c(0x24272d),
+            toolbar_bg: c(0x2a2d34),
+            border: c(0x15171a),
+            border_subtle: c(0x393d46),
+            field_bg: c(0x1d1f24),
+            field_hover_bg: c(0x202329),
+            focus_ring: c(0x4c8df0),
+            text: c(0xdde1e7),
+            text_muted: c(0x9ba2ae),
+            text_disabled: c(0x5d636e),
+            button_hover_bg: ca(0xffffff, 0.07),
+            button_active_bg: ca(0xffffff, 0.12),
+            accent: c(0x4c8df0),
+            progress: c(0x5ea2ff),
+            secure: c(0x7ec88f),
+            insecure: c(0xe3ac5e),
+            internal: c(0x8ea6c8),
+            content_bg: c(0xffffff),
+        }
+    }
+}
+
+/// Layout metrics (logical px).
+pub mod metrics {
+    use super::*;
+
+    pub fn tab_strip_height() -> Pixels {
+        px(40.)
+    }
+    pub fn tab_height() -> Pixels {
+        px(32.)
+    }
+    pub fn tab_max_width() -> Pixels {
+        px(240.)
+    }
+    pub fn tab_min_width() -> Pixels {
+        px(120.)
+    }
+    pub fn toolbar_height() -> Pixels {
+        px(44.)
+    }
+    pub fn nav_button_size() -> Pixels {
+        px(30.)
+    }
+    pub fn address_bar_height() -> Pixels {
+        px(30.)
+    }
+    pub fn progress_height() -> Pixels {
+        px(2.)
+    }
+    /// Room left of the tabs for the macOS window buttons.
+    pub fn traffic_light_padding() -> Pixels {
+        px(78.)
+    }
+}

@@ -17,13 +17,30 @@ default = ["macos-runtime-shaders"]
 # full Xcode `metal` compiler (Command Line Tools only). Turn off for release
 # builds made on machines with Xcode installed.
 macos-runtime-shaders = ["gpui_platform/runtime_shaders"]
+# `--capture <out.png>`: render the window offscreen with GPUI's
+# `Window::render_to_image` (a GPUI test-support API) and write a PNG. Used to
+# verify GPUI rendering automatically.
+gpui-capture = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
 
 [dependencies]
+ferrite-compositor = { workspace = true, features = ["gpui"] }
+ferrite-paint.workspace = true
+ferrite-ui.workspace = true
 gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
+image = { workspace = true, optional = true }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+ferrite-gfx.workspace = true
+
+# Exercises GpuiTextSystem against the real platform text system. It needs the
+# main thread (macOS creates its platform there), so it has its own `main`.
+[[test]]
+name = "gpui_text_system"
+harness = false
 
 [lints]
 workspace = true
