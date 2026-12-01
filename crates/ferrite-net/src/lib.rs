@@ -1,1 +1,102 @@
-//! `ferrite-net` (scaffold; implemented in its milestone, see PROGRESS.md).
+//! `ferrite-net`: Ferrite's networking stack.
+//!
+//! The crate owns a shared multi-threaded tokio runtime and exposes a
+//! channel-based interface so that the (non-async) engine threads can issue
+//! fetches and receive streamed responses:
+//!
+//! ```no_run
+//! use ferrite_net::{FetchEvent, NetConfig, NetService, Request};
+//!
+//! let net = NetService::new(NetConfig::default())?;
+//! let request = Request::parse("https://example.com/")?;
+//! let handle = net.fetch(request);
+//! while let Ok(event) = handle.receiver().recv() {
+//!     match event {
+//!         FetchEvent::Head(head) => println!("{} {}", head.status, head.url),
+//!         FetchEvent::Data(bytes) => println!("{} bytes", bytes.len()),
+//!         FetchEvent::Done(result) => {
+//!             println!("done: {:?}", result.map(|s| s.decoded_body_size));
+//!             break;
+//!         }
+//!     }
+//! }
+//! # Ok::<(), ferrite_net::NetError>(())
+//! ```
+//!
+//! What is implemented, with the governing specifications:
+//!
+//! - HTTP/1.1 and HTTP/2 (ALPN `h2`, `http/1.1`) over TCP and TLS
+//!   (rustls + webpki roots), with a per-host connection pool, Happy Eyeballs
+//!   (RFC 8305) connection racing and per-phase timing for devtools.
+//! - The WHATWG Fetch request pipeline subset a browser engine needs:
+//!   default headers (§4.1 "fetch", §4.6), redirects (§4.5 "HTTP-redirect
+//!   fetch"), referrer computation (W3C Referrer Policy §8.3), `Origin`
+//!   (§3.2) and Fetch Metadata (`Sec-Fetch-*`) headers, cache modes (§4.6).
+//! - Content codings: gzip (multi-member), deflate (zlib-wrapped with a raw
+//!   deflate fallback), brotli, and stacked codings, decoded in a streaming
+//!   fashion with an output cap.
+//! - Cookies per RFC 6265bis (draft 22): parsing, storage model, retrieval,
+//!   SameSite, prefixes, eviction, and third-party blocking.
+//! - The Public Suffix List algorithm (<https://publicsuffix.org/list/>) and
+//!   HTML "site" computation.
+//! - An in-memory HTTP cache (RFC 9111 subset) partitioned by top-level site.
+//! - `data:` (Fetch §6), `file:`, `about:blank` and app-registered schemes
+//!   (`ferrite:`).
+//! - A request interception hook (content blocker) and an observer hook
+//!   (devtools network panel).
+//!
+//! Not implemented (documented degradations): CORS response checks (the
+//! engine performs them on the returned headers), HTTP authentication
+//! prompts, proxies, HSTS, HTTP/3, `stale-while-revalidate`, and partial
+//! content caching.
+
+mod cache;
+mod clock;
+mod cookies;
+mod data_url;
+mod date;
+mod decode;
+mod error;
+mod fetch;
+mod file;
+mod handle;
+mod hooks;
+mod mime;
+mod pool;
+mod psl;
+mod referrer;
+mod request;
+mod response;
+mod service;
+mod site;
+mod tls;
+mod util;
+mod x509;
+
+pub use cache::{CacheStats, HttpCache};
+pub use clock::{Clock, ManualClock, SystemClock};
+pub use cookies::{Cookie, CookieJar, SameSite};
+pub use data_url::{DataUrl, forgiving_base64_decode, process_data_url};
+pub use date::{format_http_date, parse_cookie_date, parse_http_date};
+pub use error::{NetError, TimeoutPhase};
+pub use handle::{Canceller, FetchEvent, FetchEventSink, FetchHandle};
+pub use hooks::{
+    InterceptDecision, NetObserver, RequestFinishedEvent, RequestInfo, RequestInterceptor,
+    RequestRedirectedEvent, RequestStartedEvent, SchemeHandler,
+};
+pub use mime::MimeType;
+pub use psl::{PublicSuffixList, Section, SuffixMatch};
+pub use request::{
+    CacheMode, CredentialsMode, Destination, RedirectMode, Referrer, ReferrerPolicy, Request,
+};
+pub use response::{
+    CertificateInfo, FetchSummary, HttpVersion, RequestId, Response, ResponseHead, SecurityInfo,
+    Span, Timing,
+};
+pub use service::{NetConfig, NetService};
+pub use site::{Site, is_potentially_trustworthy};
+
+/// Re-exported dependency types that appear in the public API.
+pub use bytes::Bytes;
+pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+pub use url::{Origin, Url};
