@@ -12,3 +12,13 @@ pub mod parser;
 pub mod serialize;
 pub mod tokenizer;
 pub mod tree_builder;
+
+pub use parser::{ParseOptions, Parser, ParserStatus, parse_document, parse_fragment};
+pub use serialize::{
+    SerializeOptions, serialize_children, serialize_children_with, serialize_node,
+    serialize_node_with,
+};
+pub use tree_builder::{
+    InsertionMode, MAX_ACTIVE_FORMATTING_ELEMENTS, MAX_TREE_DEPTH, ProcessResult, TokenizerControl,
+    TreeBuilder,
+};
