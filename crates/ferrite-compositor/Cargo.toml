@@ -1,0 +1,25 @@
+[package]
+name = "ferrite-compositor"
+description = "Turns display lists into pixels: GPUI backend (default) and tiny-skia software backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["gpui"]
+# The GPUI backend (custom GPUI Element) and the GPUI text adapter. Engine
+# crates and tests build without it.
+gpui = ["dep:gpui"]
+
+[dependencies]
+ferrite-gfx.workspace = true
+ferrite-paint.workspace = true
+tiny-skia.workspace = true
+image.workspace = true
+tracing.workspace = true
+gpui = { workspace = true, optional = true }
+
+[lints]
+workspace = true

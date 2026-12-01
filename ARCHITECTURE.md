@@ -1,0 +1,263 @@
+# Ferrite architecture
+
+Ferrite is a desktop web browser with its own engine, written in Rust. The UI
+and platform layer is GPUI (Zed's GPU UI framework). Everything that touches
+web content is ours: HTML parsing, the DOM, CSS, layout, painting, the
+script bindings, and the display list. Infrastructure crates are pinned
+exactly (see `PROGRESS.md` § Pinned versions).
+
+Rules that shape every crate:
+
+- **No browser engine dependencies.** No Chromium, CEF, WebKit, Gecko, Servo,
+  system webview, Servo component crates (`html5ever`, `cssparser`,
+  `selectors`, `stylo`, `webrender`), or third-party page-layout engines.
+  GPUI uses taffy for its own chrome layout, never for page content.
+- **Engine code never touches GPUI types.** This is enforced by the crate
+  graph: no engine crate depends on `gpui`.
+- **The web is hostile.** Malformed input degrades gracefully and never
+  panics. No `unwrap`/`expect` outside tests. Recursion and allocation are
+  bounded, and unsupported features are logged to `ferrite://compat`.
+
+---
+
+## 1. GPUI distribution (decision record)
+
+| Option | Status (2026-12-01) | Verdict |
+|---|---|---|
+| crates.io `gpui` 0.2.2 | Published Oct 2025. Single crate, from before the platform split. 14 months behind upstream. | Rejected: stale, and its API differs from today's. |
+| crates.io `gpui-ce` 0.3.0 | Community fork. | Rejected: it is a separate package family, and its maintenance is uncertain. |
+| **Upstream Zed, git, pinned** | `zed-industries/zed` at tag **v1.30.2** (stable), commit **`610ea4b8de1c6e887f03563f067278002f41256e`** (2026-11-25). Zed pins toolchain 1.98.1 for this tag. | **Chosen.** |
+
+Why upstream:
+
+- It is the API Zed itself ships: `gpui`, plus `gpui_platform` for platform
+  selection, plus the `gpui_macos`, `gpui_windows` and `gpui_linux` crates.
+- The Windows DirectX backend is maintained because Zed ships on Windows.
+- A stable release tag is a known-good point.
+- Exactly one GPUI package family is in the dependency graph:
+  `gpui`/`gpui_*` from one git revision.
+
+Consequences and caveats, all handled in the workspace:
+
+- **Patches.** Patches in a git dependency's workspace are *not* applied to
+  consumers, so we mirror Zed's `[patch.crates-io]` entries that affect
+  GPUI's graph (`async-task`, `calloop`, `khronos-egl`) at the same
+  revisions.
+- **macOS shaders.** By default GPUI precompiles Metal shaders with
+  `xcrun metal`, which needs full Xcode. Our `ferrite` crate enables
+  `gpui_platform/runtime_shaders` by default (`macos-runtime-shaders`
+  feature), so Command Line Tools are enough.
+- **macOS text.** `gpui_platform/font-kit` must be enabled or GPUI renders no
+  text on macOS.
+- **Windows release builds.** These compile HLSL with `fxc.exe` from the
+  Windows SDK, so build release on Windows itself. Debug builds and
+  `cargo check` skip shader compilation. Cross-builds can set
+  `GPUI_SHADERS_BYTES`.
+- **Bumping GPUI.** Bump the pin deliberately: change the rev in one place
+  (`[workspace.dependencies]`), re-sync the mirrored patches, and run the full
+  test suite plus the GPUI-vs-software comparison.
+
+## 2. Crates
+
+```
+ferrite (bin) ─┬─ ferrite-ui ──────────┬─ ferrite-compositor[gpui] ─┬─ ferrite-paint ── ferrite-gfx
+               │   (GPUI chrome)       │                            └─ tiny-skia
+               ├─ ferrite-engine ──────┼─ ferrite-script (boa) ─┐
+               │   (Page/Tab, threads) ├─ ferrite-layout ───────┼─ ferrite-css ── ferrite-dom
+               │                       ├─ ferrite-paint         │
+               │                       ├─ ferrite-html ─────────┴─ ferrite-dom
+               │                       └─ ferrite-net (hyper, rustls, tokio)
+               ├─ ferrite-config · ferrite-store (SQLite) · ferrite-blocker (adblock)
+               └─ gpui, gpui_platform
+tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
+```
+
+| Crate | Responsibility |
+|---|---|
+| `ferrite` | Binary. Creates the GPUI platform, shares its text system with the engine, opens windows, and wires channels. CLI: headless `--screenshot`. |
+| `ferrite-gfx` | Shared vocabulary with no dependencies: geometry (`Rect`, `Transform2D`, `CornerRadii`), `Color`, the font interfaces (`TextMeasurer`, `GlyphRasterizer`, `FontId`, `GlyphId`), and the deterministic Ahem-style test font. Added so layout, paint and the compositors share types without depending on each other. |
+| `ferrite-net` | HTTP/1.1 + HTTP/2 (hyper + h2, ALPN), TLS (rustls + webpki-roots), connection pooling, redirects (Fetch §4.4), decompression (gzip/deflate/br), cookies (RFC 6265bis), HTTP cache (RFC 9111 subset), `data:`/`file:`/`ferrite:` schemes, and a request interception hook for the blocker. It owns the shared tokio runtime. |
+| `ferrite-html` | Tokenizer (§13.2.5) and tree builder (§13.2.6: every insertion mode, adoption agency, foster parenting, templates, foreign content), fragment parsing (§13.4), encoding sniffing (§13.2.3), and the serializer (§13.3). |
+| `ferrite-dom` | Arena DOM. `Document` owns `Vec<Node>`; links are `NodeId`s. Interned `Atom` names. Dirty bits (`NodeFlags`). Mutation and traversal. Events arrive in M4. |
+| `ferrite-css` | Tokenizer and parser (CSS Syntax 3), selectors (Selectors 4, right-to-left matching, ancestor bloom filter), cascade (Cascade 5, including `@layer`), computed values, the UA stylesheet, media queries, custom properties, `calc()`, and style invalidation. |
+| `ferrite-layout` | Box tree generation and formatting contexts: block, inline, float, positioned, flex, grid and table. Line breaking (UAX #14 via `unicode-linebreak` plus our CSS Text rules), bidi (UAX #9 via `unicode-bidi`), and replaced elements. Incremental relayout. Text goes through `TextMeasurer`. |
+| `ferrite-paint` | Display-list vocabulary plus the builder: walks the fragment tree in CSS 2.1 Appendix E order, emitting stacking contexts, clips, scroll frames and items. |
+| `ferrite-compositor` | The `Compositor` trait (primitive backend interface), the shared `Driver` (culling, native-vs-fallback decision, layer cache), the software backend (tiny-skia), and the GPUI backend (feature `gpui`: a custom `Element` plus the GPUI text adapter). |
+| `ferrite-script` | `ScriptEngine` trait, the Boa backend, DOM/Web API bindings, and the event loop. |
+| `ferrite-engine` | `Page`/`Tab`: document lifecycle, navigation, session history, frames, resource loading, scheduling, and the engine thread. |
+| `ferrite-ui` | All chrome in GPUI. Every user operation is a GPUI action. |
+| `ferrite-config`, `ferrite-store`, `ferrite-blocker` | TOML config with hot reload; SQLite storage (history, bookmarks, sessions, site settings, workspaces); EasyList/EasyPrivacy through Brave's `adblock`. |
+
+## 3. Threading model and the message boundary
+
+```
+ ┌──────────── UI thread (GPUI owns it) ────────────┐      ┌──── engine thread, one per tab ────┐
+ │ windows, chrome, input, compositor driver,       │ cmd  │ DOM · style · layout · paint · JS │
+ │ GPUI backend, layer cache, scroll offsets        │─────▶│ event loop (tasks/microtasks/     │
+ │                                                  │◀─────│ timers/rAF)                        │
+ └──────────────────────────────────────────────────┘ evt  └──────────────┬────────────────────┘
+        ▲ fallback-layer rasterization on GPUI background executor        │ fetch requests
+        │                                                                 ▼
+        │                                              ┌──── network: shared tokio runtime ──┐
+        └──────────────────────────────────────────────│ hyper/h2, TLS, cookies, cache,      │
+                                                       │ blocker hook                        │
+                                                       └─────────────────────────────────────┘
+```
+
+- **UI → engine.** `EngineCommand`: navigate, reload, input events in CSS px,
+  resize, scroll-settled, focus, find, devtools requests, rendering
+  opportunities driven by GPUI frame callbacks.
+- **Engine → UI.** `EngineEvent`: `Frame { display_list: Arc<DisplayList>,
+  damage, epoch }`, title, URL, load progress, security state,
+  history-state, cursor, a crash report, and devtools data.
+- **Plain data.** Every message is serde-serializable. Fonts appear only as
+  `FontId`s, and images travel in the display list's image table. Moving a
+  tab into its own process later swaps the channel for IPC (and the image
+  table for shared memory) with no engine rewrite.
+- **The UI thread never blocks on an engine.** Engine→UI messages go over an
+  async channel polled by a GPUI foreground task. UI→engine messages go over
+  a channel that the engine's event loop waits on with a timeout until its
+  next timer.
+- **Crashes.** Each engine thread runs under `catch_unwind`. A panic becomes
+  `EngineEvent::Crashed` and the UI shows a "tab crashed" page. Hangs are
+  detected through heartbeat timeouts. Boa runtime limits bound runaway
+  scripts. True preemption arrives with process isolation.
+- **Text across threads.** The `ferrite` binary creates the GPUI platform
+  itself (`gpui_platform::current_platform`). It takes
+  `Platform::text_system()`, which is the same `Arc<dyn PlatformTextSystem>`
+  that GPUI's `App` wraps and that is `Send + Sync`, wraps it in
+  `GpuiTextMeasurer` / `GpuiGlyphRasterizer`, and hands those to engine
+  threads as `Arc<dyn TextMeasurer>`. Engine code sees only our trait. The
+  `FontId`/`GlyphId` values it produces are the ones the window paints with
+  (`Window::paint_glyph`), so no translation table is needed.
+
+## 4. Data flow
+
+```
+bytes ─▶ ferrite-net (decompress) ─▶ encoding sniff (BOM → transport → <meta> prescan → default)
+      ─▶ UTF-8 ─▶ input stream preprocessing (CRLF) ─▶ tokenizer ─▶ tree builder ─▶ DOM
+      ─▶ style: match (bloom-filtered, right-to-left) → cascade (origin, layer, specificity, order)
+                → computed values (per element, shared via Arc)
+      ─▶ box tree (display types, anonymous boxes, ::before/::after)
+      ─▶ layout: formatting contexts → fragment tree (positions, sizes, line boxes, glyph runs)
+      ─▶ paint: stacking-context tree (Appendix E order) → DisplayList (flat push/pop items)
+      ─▶ channel ─▶ UI thread ─▶ Driver ─▶ Compositor backend (GPUI | software) ─▶ screen / PNG
+```
+
+## 5. Display list and compositor
+
+The display list (`ferrite-paint::display_list`) is flat, balanced and
+serializable. It holds leaf items (rect, border, linear/radial/conic
+gradient, box shadow, glyph run, image) and structural pairs
+(clip, stacking context, scroll frame). Each item reports conservative
+`paint_bounds`. `DisplayList::diff_bounds` computes item-level damage.
+
+The `Compositor` trait is the primitive backend interface. A backend declares
+`Capabilities`. The shared `Driver` walks the list and, for every leaf item
+and structural range, either calls the backend natively or rasterizes the
+range with the software backend (`FallbackRasterizer`) into a `RasterLayer`.
+It then draws that layer with `draw_layer`. Layers are cached by content
+hash plus scale, evicted after 120 idle frames or when over a 256 MB cap, so
+unchanged fallback content is never re-rasterized. A future GPU backend
+implements the same trait with every capability set.
+
+### GPUI-native vs. software-fallback split
+
+| Feature | GPUI backend | How |
+|---|---|---|
+| Solid rects, circular radii | native | `paint_quad` |
+| Uniform solid border (one color, width and style) | native | `paint_quad` with border |
+| Per-side widths/colors, no radius | native | four `paint_quad` edge strips (mitred corners via `paint_path`) |
+| Dashed/dotted/double/groove/ridge/inset/outset borders | fallback | software layer |
+| 2-stop linear gradient | native | GPUI `linear_gradient` background |
+| Multi-stop linear, radial, conic | fallback | software layer |
+| Outer and inset box shadows with blur | native | `paint_drop_shadows`, `paint_inset_shadows` (spread by inflating bounds) |
+| Glyph runs | native | `paint_glyph`; color glyphs via `paint_emoji` |
+| Images | native | `paint_image` with `RenderImage` (BGRA), cached per `ImageKey` |
+| Rectangular clips, scroll frames | native | `with_content_mask` plus an offset |
+| Rounded clips | fallback | software layer clipped by a mask |
+| Translation, axis-aligned scale | native | offset and scale folded into geometry |
+| Rotation, skew | fallback | layer rasterized in parent space |
+| Group opacity, blend modes, filters | fallback | layer, unless the group is a single leaf (opacity folded into its color) |
+| `<canvas>` | layer | canvas backing store is a tiny-skia pixmap drawn as an image |
+
+The **software backend** (`tiny-skia`) implements everything. It is used
+for fallback layers, for headless `--screenshot`, and for every reftest, so
+tests are deterministic and GPU-independent. Text in software layers comes
+from `GlyphRasterizer`: GPUI's rasterizer in the app, and the Ahem box font
+in tests.
+
+**Cross-backend check.** `Window::render_to_image()` (GPUI `test-support`
+feature, behind our `gpui-capture` feature) renders the GPUI scene
+offscreen. The `--compare-backends` CLI mode renders the same display list
+through both backends and diffs the images.
+
+## 6. Incremental update strategy
+
+Every layer keeps dirty state, so work is proportional to what changed:
+
+1. **DOM.** Each node carries `NodeFlags`: `STYLE_DIRTY`,
+   `DESCENDANT_STYLE_DIRTY`, `CHILDREN_DIRTY`, `LAYOUT_DIRTY`,
+   `DESCENDANT_LAYOUT_DIRTY`, `PAINT_DIRTY` and `CONTENT_DIRTY`. Mutations
+   set the bit on the node and the matching `DESCENDANT_*` marker up the
+   ancestor chain, stopping early when an ancestor is already marked.
+   `Document::generation` is a cheap "anything changed" counter.
+2. **Style invalidation.** Stylesheets are compiled into invalidation maps
+   keyed by id, class, attribute name and tag. An attribute, class or id
+   change marks only the elements whose matching could change: self,
+   descendants for descendant combinators, and siblings for `+`/`~`.
+   Restyle walks only the `DESCENDANT_STYLE_DIRTY` paths. Computed styles
+   are `Arc`-shared, and inherited-only changes short-circuit.
+3. **Box tree.** Only subtrees under `CHILDREN_DIRTY` nodes, or nodes whose
+   `display` changed, are rebuilt.
+4. **Layout.** Each box caches its last input (containing-block size,
+   available space) and output fragment. A clean box with identical input
+   reuses its fragment. Dirtiness propagates to the nearest layout boundary
+   (absolutely positioned, fixed-size, or a containing block whose size
+   cannot change).
+5. **Paint.** Display items are built per stacking context and reused when
+   that context's subtree is clean. The new list is diffed against the
+   previous one to produce damage rectangles sent with the frame.
+6. **Compositor.** The damage rectangles invalidate cached fallback layers
+   and scroll layers. Scrolling only changes the driver's scroll offsets;
+   the display list and layers stay.
+
+## 7. Text
+
+- Layout calls `TextMeasurer::shape(text, font, size)` per bidi run and font
+  run. Line breaking, `white-space` processing, bidi reordering, justification
+  and inline layout are ours. GPUI does the shaping and font fallback
+  (CoreText, DirectWrite, cosmic-text).
+- `@font-face` fonts are installed from bytes with
+  `TextMeasurer::register_font_data`, which maps to GPUI `add_fonts`
+  (Milestone 10; WOFF2 decoding is ours).
+- **Tests** use `ferrite_gfx::test_font::AhemFont`: 1em advance per
+  character, 0.8em ascent, 0.2em descent, and box glyphs. This matches WPT's
+  Ahem conventions, so layout tests are exact and portable.
+
+## 8. Testing
+
+- `ferrite-html`: html5lib tokenizer tests (`tests/data/html5lib-tests/tokenizer`)
+  and tree-construction tests. Those now live in WPT
+  `html/syntax/parsing/resources/*.dat` and are vendored into
+  `tests/data/html5lib-tests/tree-construction`. They run under
+  `cargo test` with scripting both on and off, and report a pass rate.
+- **Reftests** (`tests/`): an HTML test and its reference are each rendered
+  through the full pipeline into the software compositor with the Ahem font,
+  then compared with a per-channel tolerance and a max-differing-pixels
+  threshold.
+- **WPT subset** (`tests/data/wpt`): css/CSS2, css-flexbox, css-grid, dom,
+  html/syntax. Pass rates are tracked in `TESTING.md` and must never
+  silently regress (the runner compares against a checked-in baseline).
+- **Fuzzing** (`fuzz/`): `cargo-fuzz` targets for the HTML tokenizer and tree
+  builder, the CSS parser, and the URL parser.
+
+## 9. Planned seams
+
+- **Out-of-process tabs.** The message boundary is already plain data;
+  replace the channels with IPC.
+- **GPU backend.** Implement `Compositor` with every capability set.
+- **Custom JS engine.** Implement `ScriptEngine`. Bindings target our trait,
+  never Boa directly.
+- **Accessibility.** Boxes keep their `NodeId` and computed role inputs, so
+  an AccessKit tree can be derived from the box tree.

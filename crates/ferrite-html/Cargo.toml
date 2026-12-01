@@ -1,0 +1,20 @@
+[package]
+name = "ferrite-html"
+description = "WHATWG HTML tokenizer, tree builder, encoding sniffing and serializer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ferrite-dom.workspace = true
+encoding_rs.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

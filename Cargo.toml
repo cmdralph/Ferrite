@@ -1,0 +1,142 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ferrite",
+    "crates/ferrite-gfx",
+    "crates/ferrite-net",
+    "crates/ferrite-html",
+    "crates/ferrite-dom",
+    "crates/ferrite-css",
+    "crates/ferrite-layout",
+    "crates/ferrite-paint",
+    "crates/ferrite-compositor",
+    "crates/ferrite-script",
+    "crates/ferrite-engine",
+    "crates/ferrite-ui",
+    "crates/ferrite-config",
+    "crates/ferrite-store",
+    "crates/ferrite-blocker",
+    "tests",
+]
+default-members = ["crates/ferrite"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/ferrite"
+publish = false
+
+[workspace.dependencies]
+# --- our crates -------------------------------------------------------------
+ferrite-gfx = { path = "crates/ferrite-gfx" }
+ferrite-net = { path = "crates/ferrite-net" }
+ferrite-html = { path = "crates/ferrite-html" }
+ferrite-dom = { path = "crates/ferrite-dom" }
+ferrite-css = { path = "crates/ferrite-css" }
+ferrite-layout = { path = "crates/ferrite-layout" }
+ferrite-paint = { path = "crates/ferrite-paint" }
+ferrite-compositor = { path = "crates/ferrite-compositor", default-features = false }
+ferrite-script = { path = "crates/ferrite-script" }
+ferrite-engine = { path = "crates/ferrite-engine" }
+ferrite-ui = { path = "crates/ferrite-ui" }
+ferrite-config = { path = "crates/ferrite-config" }
+ferrite-store = { path = "crates/ferrite-store" }
+ferrite-blocker = { path = "crates/ferrite-blocker" }
+
+# --- UI / windowing / GPU / text: GPUI, upstream Zed pinned to the v1.30.2 stable tag.
+# See ARCHITECTURE.md §"GPUI distribution" for why this and not crates.io `gpui` 0.2.2.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "610ea4b8de1c6e887f03563f067278002f41256e" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "610ea4b8de1c6e887f03563f067278002f41256e" }
+
+# --- software rasterization ---------------------------------------------------
+tiny-skia = "=0.12.0"
+
+# --- text helpers --------------------------------------------------------------
+unicode-bidi = "=0.3.18"
+unicode-linebreak = "=0.1.5"
+unicode-segmentation = "=1.13.3"
+
+# --- networking ----------------------------------------------------------------
+hyper = { version = "=1.13.0", features = ["client", "http1", "http2"] }
+hyper-util = { version = "=0.1.21", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+http = "=1.6.0"
+http-body-util = "=0.1.5"
+bytes = "=1.12.2"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "=1.0.12"
+h2 = "=0.4.21"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs"] }
+url = "=2.5.9"
+encoding_rs = "=0.8.44"
+flate2 = "=1.1.11"
+brotli = "=9.1.3"
+
+# --- images ----------------------------------------------------------------------
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+# --- JavaScript --------------------------------------------------------------------
+boa_engine = "=0.22.0"
+boa_gc = "=0.22.0"
+
+# --- utilities -------------------------------------------------------------------
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+toml = "=1.2.3"
+notify = "=9.0.0"
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+directories = "=6.0.0"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
+anyhow = "=1.0.105"
+thiserror = "=2.0.21"
+smallvec = { version = "=1.16.6", features = ["union", "const_generics"] }
+bumpalo = "=3.20.4"
+rayon = "=1.12.0"
+futures = "=0.3.34"
+
+# --- ad blocking -------------------------------------------------------------------
+adblock = { version = "=0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+# GPUI's upstream workspace carries these [patch.crates-io] entries; patches in a
+# git dependency's workspace are not applied to consumers, so mirror the ones
+# that affect the GPUI dependency graph (same revisions as Zed v1.30.2).
+[patch.crates-io]
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
+
+[profile.dev]
+incremental = true
+codegen-units = 16
+debug = "limited"
+
+[profile.dev.package."*"]
+# Dependencies (GPUI, tiny-skia, boa) are much faster with optimizations; our
+# own crates stay at opt-level 0 for fast iteration.
+opt-level = 2
+debug = false
+
+[profile.test]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+debug = false
+panic = "unwind"

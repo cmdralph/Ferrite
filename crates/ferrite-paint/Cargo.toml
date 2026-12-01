@@ -1,0 +1,16 @@
+[package]
+name = "ferrite-paint"
+description = "Builds GPUI-independent display lists from the layout tree"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ferrite-gfx.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "ferrite"
+description = "Ferrite web browser: GPUI application, windows and wiring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ferrite"
+path = "src/main.rs"
+
+[features]
+default = ["macos-runtime-shaders"]
+# Compile GPUI's Metal shaders at runtime so building on macOS does not need the
+# full Xcode `metal` compiler (Command Line Tools only). Turn off for release
+# builds made on machines with Xcode installed.
+macos-runtime-shaders = ["gpui_platform/runtime_shaders"]
+
+[dependencies]
+gpui.workspace = true
+gpui_platform = { workspace = true, features = ["font-kit"] }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
