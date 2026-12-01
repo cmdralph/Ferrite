@@ -46,6 +46,15 @@ pub enum Token {
     /// consumers that need per-character behaviour split the string. May
     /// contain U+0000 (the tree builder handles NULs per insertion mode).
     Characters(String),
+    /// A processing instruction token (`<?target data?>`), WHATWG HTML
+    /// §13.2.5.72–§13.2.5.76. `target` is never empty and is never an ASCII
+    /// case-insensitive match for "xml" or "xml-stylesheet" (those become
+    /// bogus comments). The tree builder inserts a `ProcessingInstruction`
+    /// node wherever it would insert a comment.
+    ProcessingInstruction {
+        target: String,
+        data: String,
+    },
     Eof,
 }
 
