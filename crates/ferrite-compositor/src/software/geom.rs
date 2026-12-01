@@ -199,8 +199,9 @@ pub(crate) fn sanitize_radii(r: &CornerRadii) -> CornerRadii {
 }
 
 /// Used radii for a box of `size`: sanitized, then proportionally reduced so
-/// adjacent curves never overlap (CSS Backgrounds 3 §4.5 "Overlapping Curves":
-/// `f = min(Lᵢ/Sᵢ)`, all radii × `f` when `f < 1`).
+/// adjacent curves never overlap (CSS Backgrounds 3 §4.5 "Overlapping Curves",
+/// §5.5 in the 2014 CR numbering: `f = min(Lᵢ/Sᵢ)`, all radii × `f` when
+/// `f < 1`).
 pub(crate) fn used_radii(r: &CornerRadii, size: Size) -> CornerRadii {
     let r = sanitize_radii(r);
     if r.is_zero() {
@@ -383,39 +384,32 @@ pub(crate) fn safe_device_path(path: Path, visible: &IRect) -> Option<Path> {
     const MAX_POINTS: usize = 1 << 16;
     let mut total = 0usize;
     let push_curve = |cur: &mut Vec<(f32, f32)>, total: &mut usize, pts: &[(f32, f32)]| {
-        // Flatten a Bézier of degree pts.len()-1 by uniform subdivision.
-        let p0 = pts[0];
-        let pn = pts[pts.len() - 1];
+        // Flatten a quadratic / cubic Bézier by uniform subdivision (the
+        // control polygon length bounds the curve length).
         let mut extent: f32 = 0.0;
         for w in pts.windows(2) {
             extent += ((w[1].0 - w[0].0).abs() + (w[1].1 - w[0].1).abs()).min(1e9);
         }
         let n = ((extent / 4.0).sqrt().ceil() as usize).clamp(1, 512);
-        let _ = p0;
         for i in 1..=n {
             let t = i as f32 / n as f32;
-            let p = match pts.len() {
-                3 => {
-                    let u = 1.0 - t;
-                    (
-                        u * u * pts[0].0 + 2.0 * u * t * pts[1].0 + t * t * pts[2].0,
-                        u * u * pts[0].1 + 2.0 * u * t * pts[1].1 + t * t * pts[2].1,
-                    )
-                }
-                4 => {
-                    let u = 1.0 - t;
-                    (
-                        u * u * u * pts[0].0
-                            + 3.0 * u * u * t * pts[1].0
-                            + 3.0 * u * t * t * pts[2].0
-                            + t * t * t * pts[3].0,
-                        u * u * u * pts[0].1
-                            + 3.0 * u * u * t * pts[1].1
-                            + 3.0 * u * t * t * pts[2].1
-                            + t * t * t * pts[3].1,
-                    )
-                }
-                _ => pn,
+            let u = 1.0 - t;
+            let p = match *pts {
+                [a, b, c] => (
+                    u * u * a.0 + 2.0 * u * t * b.0 + t * t * c.0,
+                    u * u * a.1 + 2.0 * u * t * b.1 + t * t * c.1,
+                ),
+                [a, b, c, d] => (
+                    u * u * u * a.0
+                        + 3.0 * u * u * t * b.0
+                        + 3.0 * u * t * t * c.0
+                        + t * t * t * d.0,
+                    u * u * u * a.1
+                        + 3.0 * u * u * t * b.1
+                        + 3.0 * u * t * t * c.1
+                        + t * t * t * d.1,
+                ),
+                _ => return,
             };
             if *total < MAX_POINTS {
                 cur.push(p);

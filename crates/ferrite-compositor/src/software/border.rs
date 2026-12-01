@@ -1,4 +1,5 @@
-//! Border geometry (CSS Backgrounds 3 §3 "Borders" and §4 "Rounded Corners").
+//! Border geometry (CSS Backgrounds 3 §3 "Borders" and §4 "Rounded Corners";
+//! §4 and §5 in the 2014 CR numbering).
 //!
 //! The border area is the ring between the border edge (outer rounded rect)
 //! and the padding edge (inner rounded rect, radii = outer radii − widths,

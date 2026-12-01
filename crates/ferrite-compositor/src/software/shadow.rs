@@ -1,5 +1,5 @@
 //! Box shadows (CSS Backgrounds 3 §6.1 "Drop Shadows: the box-shadow
-//! property").
+//! property"; §7.1 in the 2014 CR numbering).
 //!
 //! - §6.1.1 Shadow shape: the border box (outer) or padding box (inset),
 //!   offset, outset (inset: inset) by the spread distance, with corner radii
