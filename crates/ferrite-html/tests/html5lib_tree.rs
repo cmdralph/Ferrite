@@ -23,13 +23,16 @@ use ferrite_dom::dump::html5lib_tree;
 use ferrite_dom::{Atom, Document, Namespace, QualName};
 use ferrite_html::{ParseOptions, parse_document, parse_fragment};
 
-/// Minimum number of passing tests (out of 1,870).
+/// Minimum number of passing tests (out of 1,973 `#data` blocks).
 ///
 /// This branch only has the placeholder tokenizer (it turns the whole input
 /// into one character token), so end-to-end results are meaningless until
 /// it is merged with the real tokenizer. The floor is therefore 0; the
 /// integrator raises it to the achieved total after the merge so the pass
-/// count can never silently regress.
+/// count can never silently regress. (Pre-merge check against the
+/// in-progress real tokenizer: 1,967 pass, fed whole or one character at a
+/// time; the 6 failures are the `scripted_*.dat` tests, which need script
+/// execution.)
 const PASS_FLOOR: usize = 0;
 
 /// Failures printed when `FERRITE_HTML5LIB_VERBOSE` is unset.
@@ -260,9 +263,11 @@ fn html5lib_tree_construction() {
 #[test]
 fn dat_parser_splits_sections() {
     let cases = parse_dat(
-        "#data\n<p>a\n\nb\n#errors\n(1,1): x\n#document\n| <html>\n|   \"a\n\nb\"\n\n#data\n\n#errors\n#document-fragment\nsvg path\n#script-off\n#document\n",
+        "#data\n<p>a\n\nb\n#errors\n(1,1): x\n#document\n| <html>\n|   \"a\n\nb\"\n\n#data\n\n#errors\n#document-fragment\nsvg path\n#script-off\n#document\n\n#description\nwhy\n#data\nx\n#errors\n#document\n| \"x\"\n",
     );
-    assert_eq!(cases.len(), 2);
+    assert_eq!(cases.len(), 3);
+    assert_eq!(cases[2].data, "x");
+    assert_eq!(cases[2].expected, "| \"x\"\n");
     assert_eq!(cases[0].data, "<p>a\n\nb");
     assert_eq!(cases[0].expected, "| <html>\n|   \"a\n\nb\"\n");
     assert_eq!(cases[1].data, "");

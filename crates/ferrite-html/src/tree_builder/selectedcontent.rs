@@ -20,8 +20,13 @@
 //! those steps would update and performs one update per `select` when
 //! parsing stops; the final tree is the same, and the cost stays linear in
 //! the number of updated selects instead of quadratic in their options.
-//! Once scripts can run during parsing (Milestone 4) these steps move to the
-//! DOM layer and run eagerly.
+//! The selectedness checks of the option children parsed steps (needed only
+//! until a select is due for an update) share a work budget; past it an
+//! option is assumed selected, which can at most add an update in a
+//! pathological fragment parse. Once scripts can run during parsing
+//! (Milestone 4) these steps move to the DOM layer and run eagerly.
+
+use std::collections::HashSet;
 
 use ferrite_dom::{Document, Namespace, NodeId, atoms};
 
@@ -90,11 +95,13 @@ fn next_in(doc: &Document, root: NodeId, node: NodeId, skip_children: bool) -> O
     }
 }
 
-/// "Get the list of options" for a select (§4.10.7).
-fn list_of_options(doc: &Document, select: NodeId) -> Vec<NodeId> {
+/// "Get the list of options" for a select (§4.10.7). `visited` is increased
+/// by the number of nodes examined.
+fn list_of_options(doc: &Document, select: NodeId, visited: &mut usize) -> Vec<NodeId> {
     let mut options = Vec::new();
     let mut node = doc.first_child(select);
     while let Some(n) = node {
+        *visited = visited.saturating_add(1);
         if is_html_named(doc, n, "option") {
             options.push(n);
         }
@@ -143,8 +150,8 @@ fn option_disabled(doc: &Document, option: NodeId) -> bool {
 
 /// The option a single-selection `select` has selected after the
 /// selectedness setting algorithm, for a parser-built tree.
-fn selected_option(doc: &Document, select: NodeId) -> Option<NodeId> {
-    let options = list_of_options(doc, select);
+fn selected_option(doc: &Document, select: NodeId, visited: &mut usize) -> Option<NodeId> {
+    let options = list_of_options(doc, select, visited);
     if let Some(&last) = options
         .iter()
         .rev()
@@ -182,7 +189,7 @@ fn update_selectedcontents(doc: &mut Document, select: NodeId) {
     if targets.is_empty() {
         return;
     }
-    let option = selected_option(doc, select);
+    let option = selected_option(doc, select, &mut 0);
     for sc in targets {
         while let Some(c) = doc.first_child(sc) {
             doc.detach(c);
@@ -224,15 +231,30 @@ impl TreeBuilder {
     /// effect on the tree (§4.10.10 "The option HTML element children parsed
     /// steps").
     pub(super) fn finish_parsing_children(&mut self, doc: &mut Document, el: NodeId) {
-        if self.selects_with_selectedcontent.is_empty() || !is_html_named(doc, el, "option") {
+        let sc = &self.selectedcontent;
+        if sc.selects.is_empty() || !is_html_named(doc, el, "option") {
             return;
         }
         let Some(select) = nearest_ancestor_select(doc, el) else {
             return;
         };
-        if self.selects_with_selectedcontent.contains(&select)
-            && selected_option(doc, select) == Some(el)
-        {
+        // A select that is already due for an update needs no further
+        // events: the final update sees the final state.
+        if !sc.selects.contains(&select) || sc.dirty_set.contains(&select) {
+            return;
+        }
+        // "If select is null or option's selectedness is false, return."
+        // Computing selectedness walks the select's options; past the work
+        // budget, assume it may be selected (the final update then decides).
+        let selected = if sc.budget == 0 {
+            true
+        } else {
+            let mut visited = 0;
+            let selected = selected_option(doc, select, &mut visited) == Some(el);
+            self.selectedcontent.budget = self.selectedcontent.budget.saturating_sub(visited);
+            selected
+        };
+        if selected {
             self.mark_select_dirty(select);
         }
     }
@@ -245,32 +267,57 @@ impl TreeBuilder {
             let Some(select) = select else {
                 return;
             };
-            if !self.selects_with_selectedcontent.contains(&select) {
-                self.selects_with_selectedcontent.push(select);
-            }
+            self.selectedcontent.selects.insert(select);
             if !disabled && !has_multiple(doc, select) && doc.is_connected(el) {
                 self.mark_select_dirty(select);
             }
-        } else if !self.selects_with_selectedcontent.is_empty() {
+        } else if !self.selectedcontent.selects.is_empty() {
             let Some(select) = nearest_ancestor_select(doc, el) else {
                 return;
             };
-            if self.selects_with_selectedcontent.contains(&select) && doc.is_connected(el) {
+            if self.selectedcontent.selects.contains(&select) && doc.is_connected(el) {
                 self.mark_select_dirty(select);
             }
         }
     }
 
     fn mark_select_dirty(&mut self, select: NodeId) {
-        if !self.dirty_selects.contains(&select) {
-            self.dirty_selects.push(select);
+        if self.selectedcontent.dirty_set.insert(select) {
+            self.selectedcontent.dirty.push(select);
         }
     }
 
     /// Perform the recorded `selectedcontent` updates (when parsing stops).
     pub(super) fn flush_selectedcontent_updates(&mut self, doc: &mut Document) {
-        for select in std::mem::take(&mut self.dirty_selects) {
+        self.selectedcontent.dirty_set.clear();
+        for select in std::mem::take(&mut self.selectedcontent.dirty) {
             update_selectedcontents(doc, select);
+        }
+    }
+}
+
+/// Parser-side state for the `selectedcontent` steps.
+#[derive(Debug)]
+pub(super) struct SelectedContentState {
+    /// `select` elements that have (or had) a parser-inserted
+    /// `selectedcontent` descendant.
+    selects: HashSet<NodeId>,
+    /// `select`s whose `selectedcontent` descendants are updated when parsing
+    /// stops, in the order they became due.
+    dirty: Vec<NodeId>,
+    dirty_set: HashSet<NodeId>,
+    /// Remaining node visits for selectedness checks (bounds the work for
+    /// hostile selects with huge option lists).
+    budget: usize,
+}
+
+impl Default for SelectedContentState {
+    fn default() -> Self {
+        Self {
+            selects: HashSet::new(),
+            dirty: Vec::new(),
+            dirty_set: HashSet::new(),
+            budget: 1 << 20,
         }
     }
 }

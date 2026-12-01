@@ -61,14 +61,18 @@ use crate::tokenizer::{Doctype, ParseError, State, Tag, Token, Tokenizer};
 /// constraints" (§13.2.6). Blink and WebKit cap the parser's DOM depth at
 /// 512; we use the same number. When the stack is full, a new element is
 /// still created and inserted at the appropriate place, but it is not pushed
-/// onto the stack (it stays empty, and its would-be content goes to the
-/// current node instead); start tags whose handling depends on the new
-/// element becoming the current node (tables and their parts, `template`,
-/// `frameset`) are ignored. Elements parsed in the "text" insertion mode
-/// (`script`, `style`, `title`, `textarea`, …) may exceed the limit by one,
-/// because that mode pops them again at their end tag. This bounds both the
-/// DOM depth produced by the parser (so recursive consumers downstream cannot
-/// overflow their stack) and the cost of the stack's linear scope scans.
+/// onto the stack: it stays empty, its would-be content goes to the current
+/// node instead, and a formatting element is then not added to the list of
+/// active formatting elements (nor is a marker for `applet`, `marquee`,
+/// `object`). Start tags whose handling switches the insertion mode on the
+/// assumption that the new element is the current node (`table`, `caption`,
+/// `colgroup`, `col`, `tbody`, `thead`, `tfoot`, `tr`, `td`, `th`,
+/// `template`) are ignored instead. Elements parsed in the "text" insertion
+/// mode (`script`, `style`, `title`, `textarea`, …) may exceed the limit by
+/// one, because that mode pops them again at their end tag. This bounds both
+/// the DOM depth produced by the parser (so recursive consumers downstream
+/// cannot overflow their stack) and the cost of the stack's linear scope
+/// scans.
 pub const MAX_TREE_DEPTH: usize = 512;
 
 /// Maximum number of elements in the list of active formatting elements
@@ -239,9 +243,9 @@ pub struct TreeBuilder {
     template_modes: Vec<InsertionMode>,
     /// Stack of open elements; index 0 is the topmost (the `html` element).
     open: Vec<NodeId>,
-    /// Number of HTML `template` elements on `open` (for "there is a template
-    /// element on the stack of open elements" without a linear scan).
-    templates_open: usize,
+    /// Occurrences of a few HTML element names on `open` (see
+    /// `stack::TRACKED`), so common scope checks need no linear scan.
+    open_counts: [u32; stack::TRACKED_COUNT],
     /// List of active formatting elements (§13.2.4.3).
     active: Vec<FormattingEntry>,
     head: Option<NodeId>,
@@ -270,12 +274,9 @@ pub struct TreeBuilder {
     errors: Vec<ParseError>,
     /// Tokenizer position when the current token was processed.
     position: (u32, u32),
-    /// `select` elements that have (or had) a parser-inserted
-    /// `selectedcontent` descendant (see `selectedcontent.rs`).
-    selects_with_selectedcontent: Vec<NodeId>,
-    /// `select` elements whose `selectedcontent` descendants must be updated
-    /// when parsing stops.
-    dirty_selects: Vec<NodeId>,
+    /// State of the `option`/`selectedcontent` element steps (see
+    /// `selectedcontent.rs`).
+    selectedcontent: selectedcontent::SelectedContentState,
 }
 
 impl TreeBuilder {
@@ -287,7 +288,7 @@ impl TreeBuilder {
             original_mode: InsertionMode::Initial,
             template_modes: Vec::new(),
             open: Vec::with_capacity(32),
-            templates_open: 0,
+            open_counts: [0; stack::TRACKED_COUNT],
             active: Vec::new(),
             head: None,
             form: None,
@@ -303,8 +304,7 @@ impl TreeBuilder {
             stopped: false,
             errors: Vec::new(),
             position: (1, 1),
-            selects_with_selectedcontent: Vec::new(),
-            dirty_selects: Vec::new(),
+            selectedcontent: selectedcontent::SelectedContentState::default(),
         }
     }
 
@@ -315,13 +315,19 @@ impl TreeBuilder {
     /// [`TreeBuilder::fragment`]), sets the tokenizer state the context
     /// requires, the stack of template insertion modes, the insertion mode
     /// and the form element pointer. The document's quirks mode is used as
-    /// is (the fragment's nodes live in `doc`).
+    /// is (the fragment's nodes live in `doc`). A `context` id that does not
+    /// belong to `doc` is replaced by a new detached `body` element.
     pub fn new_fragment(
         doc: &mut Document,
         context: NodeId,
         scripting: bool,
         ctl: &mut impl TokenizerControl,
     ) -> Self {
+        let context = if doc.get(context).is_some() {
+            context
+        } else {
+            doc.create_element(ferrite_dom::QualName::html(atoms::BODY), Vec::new())
+        };
         let mut tb = Self::new(scripting);
         tb.context = Some(context);
         let (ctx_html, ctx_local) = match doc.element(context) {
@@ -427,6 +433,9 @@ impl TreeBuilder {
         }
         self.position = ctl.position();
         let token = match token {
+            // An empty run is not a character token at all; it must not
+            // consume the pending "ignore a leading LF".
+            Tok::Characters(text) if text.is_empty() => return ProcessResult::Continue,
             Tok::Characters(text) => {
                 let text = if std::mem::take(&mut self.ignore_lf) {
                     text.strip_prefix('\n').unwrap_or(&text)
@@ -442,6 +451,7 @@ impl TreeBuilder {
             }
         };
         self.ack_pending = matches!(&token, Tok::StartTag(t) if t.self_closing);
+        let is_eof = matches!(token, Tok::Eof);
         let mut token = token;
         let mut as_html = false;
         let mut result = ProcessResult::Continue;
@@ -474,6 +484,11 @@ impl TreeBuilder {
         }
         if !finished {
             self.error("tree-builder-reprocess-limit");
+        }
+        if is_eof && !self.stopped {
+            // Every insertion mode ends at "stop parsing" for end-of-file;
+            // guarantee termination even if that chain was cut short.
+            self.stop_parsing(doc);
         }
         if std::mem::take(&mut self.ack_pending) {
             self.error("non-void-html-element-start-tag-with-trailing-solidus");

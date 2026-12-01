@@ -7,6 +7,26 @@ use ferrite_dom::{Document, Namespace, NodeId, QualName, atoms};
 use super::tags::{self, Scope};
 use super::{InsertionMode, MAX_TREE_DEPTH, TreeBuilder};
 
+/// HTML element names whose number of occurrences on the stack of open
+/// elements is tracked, so the frequent "has a p/select/… element in scope"
+/// checks can answer "no" without walking the stack. None of these is a
+/// formatting element, so the adoption agency algorithm's direct stack
+/// edits (which only add and replace formatting elements) keep the counts
+/// exact.
+pub(super) const TRACKED: [&str; 9] = [
+    "template", "p", "select", "button", "li", "ruby", "table", "body", "form",
+];
+
+/// Number of tracked names (the size of `TreeBuilder::open_counts`).
+pub(super) const TRACKED_COUNT: usize = TRACKED.len();
+
+fn tracked_index(name: &QualName) -> Option<usize> {
+    if name.ns != Namespace::Html {
+        return None;
+    }
+    TRACKED.iter().position(|&t| name.local.as_str() == t)
+}
+
 /// The qualified name of element `id`, if it is an element.
 pub(super) fn qual_name(doc: &Document, id: NodeId) -> Option<&QualName> {
     doc.element(id).map(|e| &e.name)
@@ -55,8 +75,11 @@ impl TreeBuilder {
 
     /// Push `el` onto the stack (no depth check; callers decide).
     pub(super) fn push(&mut self, doc: &Document, el: NodeId) {
-        if is_html_named(doc, el, "template") {
-            self.templates_open += 1;
+        if let Some(c) = qual_name(doc, el)
+            .and_then(tracked_index)
+            .and_then(|i| self.open_counts.get_mut(i))
+        {
+            *c = c.saturating_add(1);
         }
         self.open.push(el);
     }
@@ -64,10 +87,19 @@ impl TreeBuilder {
     /// Bookkeeping for an element that has left the stack: "finish parsing
     /// the children of element" (§13.2.4.2).
     pub(super) fn finish_removed_from_stack(&mut self, doc: &mut Document, el: NodeId) {
-        if is_html_named(doc, el, "template") {
-            self.templates_open = self.templates_open.saturating_sub(1);
+        if let Some(c) = qual_name(doc, el)
+            .and_then(tracked_index)
+            .and_then(|i| self.open_counts.get_mut(i))
+        {
+            *c = c.saturating_sub(1);
         }
         self.finish_parsing_children(doc, el);
+    }
+
+    /// Number of open HTML elements named `local`, if that name is tracked.
+    fn open_count(&self, local: &str) -> Option<u32> {
+        let i = TRACKED.iter().position(|&t| t == local)?;
+        self.open_counts.get(i).copied()
     }
 
     /// Pop the current node off the stack of open elements.
@@ -157,7 +189,7 @@ impl TreeBuilder {
 
     /// "There is a template element on the stack of open elements".
     pub(super) fn template_on_stack(&self) -> bool {
-        self.templates_open > 0
+        self.open_count("template").is_some_and(|c| c > 0)
     }
 
     /// "The parser is parsing template contents" (§13.2.4.4).
@@ -193,6 +225,9 @@ impl TreeBuilder {
 
     /// "Has an X element in scope" for an HTML element named `local`.
     pub(super) fn has_html_in_scope(&self, doc: &Document, local: &str, scope: Scope) -> bool {
+        if self.open_count(local) == Some(0) {
+            return false;
+        }
         self.has_in_scope(doc, scope, |_, n| {
             n.ns == Namespace::Html && n.local.as_str() == local
         })

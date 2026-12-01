@@ -1231,15 +1231,19 @@ fn max_depth(doc: &Document, root: NodeId) -> usize {
 #[test]
 fn nesting_depth_is_bounded() {
     let input = "<div>".repeat(5_000) + "x" + &"<table><tr><td>".repeat(500) + "<b><i>y";
-    let doc = parse(&input, true);
+    let doc = parse_checking_invariants(&input, true);
     // Document + html + body + MAX_TREE_DEPTH - 2 divs + one unpushed leaf.
     assert!(max_depth(&doc, doc.root()) <= MAX_TREE_DEPTH + 3);
     let html = doc.document_element().unwrap();
     assert!(doc.text_content(html).contains('x'));
     assert!(doc.text_content(html).contains('y'));
     // Deep foreign content and templates are bounded the same way.
-    let input = "<svg>".to_string() + &"<g>".repeat(3_000) + &"<template>".repeat(3_000);
-    let doc = parse(&input, true);
+    let input = "<svg>".to_string()
+        + &"<g>".repeat(3_000)
+        + &"<template>".repeat(3_000)
+        + "</svg>"
+        + &"<template><p><textarea>t</textarea><li><select><option>".repeat(300);
+    let doc = parse_checking_invariants(&input, true);
     assert!(max_depth(&doc, doc.root()) <= MAX_TREE_DEPTH + 4);
 }
 
@@ -1544,4 +1548,181 @@ fn html5lib_suite_with_mini_tokenizer() {
     }
     println!("html5lib via mini tokenizer: {passed}/{total}");
     assert!(passed >= FLOOR, "{passed} < {FLOOR}");
+}
+
+/// Parse like [`parse`], checking the tree builder's internal invariants
+/// after every token: the tracked open-element counts match the stack, the
+/// stack respects the depth limit (plus the one "text" mode element), and
+/// it only ever holds elements.
+fn parse_checking_invariants(input: &str, scripting: bool) -> Document {
+    let mut doc = Document::new();
+    let mut tb = TreeBuilder::new(scripting);
+    let mut tok = MiniTokenizer::new(input);
+    for _ in 0..1_000_000 {
+        tok.cdata_allowed = tb.cdata_allowed(&doc);
+        let t = tok.next_token();
+        let result = tb.process_token(&mut doc, t, &mut tok);
+        for (i, name) in super::stack::TRACKED.iter().enumerate() {
+            let actual = tb
+                .open
+                .iter()
+                .filter(|&&n| doc.is_html_element(n, &Atom::from(*name)))
+                .count();
+            assert_eq!(
+                tb.open_counts[i] as usize, actual,
+                "count of <{name}> for {input:?}"
+            );
+        }
+        assert!(tb.open.len() <= MAX_TREE_DEPTH + 1);
+        assert!(tb.open.iter().all(|&n| doc.is_element(n)));
+        if result == ProcessResult::Stopped {
+            assert!(tb.open.is_empty());
+            return doc;
+        }
+    }
+    panic!("tree builder did not stop");
+}
+
+/// xorshift64* — a tiny deterministic generator for the soup test.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        let i = usize::try_from(self.next() % items.len() as u64).unwrap();
+        items[i]
+    }
+}
+
+/// Random tag soup over the names the tree builder treats specially, in
+/// both scripting modes and as fragments in random contexts: nothing may
+/// panic, the depth bound must hold and the result must serialize.
+#[test]
+fn random_tag_soup() {
+    const NAMES: &[&str] = &[
+        "html",
+        "head",
+        "body",
+        "p",
+        "div",
+        "span",
+        "table",
+        "caption",
+        "colgroup",
+        "col",
+        "tbody",
+        "thead",
+        "tfoot",
+        "tr",
+        "td",
+        "th",
+        "template",
+        "select",
+        "option",
+        "optgroup",
+        "hr",
+        "button",
+        "selectedcontent",
+        "form",
+        "input",
+        "textarea",
+        "frameset",
+        "frame",
+        "noframes",
+        "svg",
+        "math",
+        "mi",
+        "mo",
+        "annotation-xml",
+        "foreignobject",
+        "desc",
+        "title",
+        "script",
+        "style",
+        "noscript",
+        "plaintext",
+        "xmp",
+        "iframe",
+        "a",
+        "b",
+        "i",
+        "nobr",
+        "font",
+        "li",
+        "ul",
+        "dd",
+        "dt",
+        "h1",
+        "h2",
+        "pre",
+        "listing",
+        "image",
+        "applet",
+        "object",
+        "marquee",
+        "ruby",
+        "rt",
+        "rp",
+        "rtc",
+        "rb",
+        "br",
+        "img",
+        "meta",
+        "link",
+        "base",
+    ];
+    const ATTRS: &[&str] = &[
+        "",
+        " id=x",
+        " type=hidden",
+        " encoding=text/html",
+        " color=red",
+        " selected",
+        " xlink:href=#a",
+        " definitionurl=u",
+        " viewbox='0 0 1 1'",
+    ];
+    for seed in 1..=400u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut input = String::new();
+        for _ in 0..120 {
+            match rng.next() % 12 {
+                0..=4 => {
+                    let close = if rng.next().is_multiple_of(6) {
+                        "/"
+                    } else {
+                        ""
+                    };
+                    input.push_str(&format!("<{}{}{close}>", rng.pick(NAMES), rng.pick(ATTRS)));
+                }
+                5..=7 => input.push_str(&format!("</{}>", rng.pick(NAMES))),
+                8 => input.push_str(rng.pick(&["x", " ", "\n", "\0", "y z", "&amp;"])),
+                9 => input.push_str("<!--c-->"),
+                10 => input.push_str("<![CDATA[d]]>"),
+                _ => input.push_str("<!DOCTYPE html>"),
+            }
+        }
+        for scripting in [true, false] {
+            let doc = parse_checking_invariants(&input, scripting);
+            assert!(max_depth(&doc, doc.root()) <= MAX_TREE_DEPTH + 4);
+            let html = serialize_children(&doc, doc.root());
+            let _ = parse(&html, scripting);
+            let mut doc = Document::new();
+            let context = match rng.next() % 3 {
+                0 => QualName::html(Atom::from(rng.pick(NAMES))),
+                1 => QualName::new(None, Namespace::Svg, Atom::from(rng.pick(NAMES))),
+                _ => QualName::new(None, Namespace::MathMl, Atom::from(rng.pick(NAMES))),
+            };
+            let ctx = doc.create_element(context, Vec::new());
+            let frag = parse_fragment_in(&mut doc, ctx, &input, scripting);
+            let _ = serialize_children(&doc, frag);
+            let _ = html5lib_tree(&doc, frag);
+        }
+    }
 }

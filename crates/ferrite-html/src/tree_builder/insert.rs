@@ -164,7 +164,14 @@ impl TreeBuilder {
         el: NodeId,
         loc: InsertionPoint,
     ) {
-        if doc.parent(el).is_some() || doc.is_inclusive_ancestor(el, loc.parent) {
+        // A detached element without children is an inclusive ancestor only
+        // of itself, which avoids an ancestor walk per inserted element.
+        let is_ancestor = if doc.first_child(el).is_none() {
+            el == loc.parent
+        } else {
+            doc.is_inclusive_ancestor(el, loc.parent)
+        };
+        if doc.parent(el).is_some() || is_ancestor {
             return;
         }
         if matches!(doc.data(loc.parent), NodeData::Document)
