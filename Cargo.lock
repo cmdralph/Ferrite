@@ -1209,6 +1209,10 @@ version = "0.1.0"
 [[package]]
 name = "ferrite-css"
 version = "0.1.0"
+dependencies = [
+ "ferrite-dom",
+ "ferrite-gfx",
+]
 
 [[package]]
 name = "ferrite-dom"
