@@ -1,0 +1,255 @@
+//! Decoded-image cache: straight-alpha RGBA8 from the display list's image
+//! table → premultiplied tiny-skia pixmaps, cached per [`ImageKey`] (and
+//! invalidated when the key is rebound to different data). Minified smooth
+//! draws use box-filtered mip levels so downscaled images do not alias.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ferrite_paint::{ImageData, ImageKey};
+use tiny_skia::Pixmap;
+
+use super::target::mul255;
+
+/// Largest image edge kept at full resolution.
+const MAX_IMAGE_EDGE: u64 = 16384;
+/// Largest image kept at full resolution, in pixels (oversized images are
+/// box-downsampled by an integer factor on upload).
+const MAX_IMAGE_PIXELS: u64 = 1 << 25;
+/// Cache budget in pixmap bytes.
+const IMAGE_CACHE_BUDGET: usize = 256 * 1024 * 1024;
+/// Entries unused for this many frames are dropped.
+const MAX_IDLE_FRAMES: u64 = 120;
+const MAX_MIP_LEVELS: usize = 16;
+
+struct CachedImage {
+    source: Arc<ImageData>,
+    /// Level 0 is full resolution (or the upload-downsampled base), each
+    /// further level halves both dimensions.
+    levels: Vec<Pixmap>,
+    last_used: u64,
+}
+
+impl CachedImage {
+    fn bytes(&self) -> usize {
+        self.levels.iter().map(|p| p.data().len()).sum()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    entries: HashMap<ImageKey, CachedImage>,
+    frame: u64,
+}
+
+impl ImageCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn end_frame(&mut self) {
+        let frame = self.frame;
+        self.entries
+            .retain(|_, e| frame.saturating_sub(e.last_used) <= MAX_IDLE_FRAMES);
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.entries.values().map(CachedImage::bytes).sum()
+    }
+
+    /// Evict least-recently-used entries (never `keep`) until `extra` more
+    /// bytes fit in the budget.
+    fn make_room(&mut self, extra: usize, keep: ImageKey) {
+        let mut total = self.total_bytes();
+        if total + extra <= IMAGE_CACHE_BUDGET {
+            return;
+        }
+        let mut order: Vec<(u64, ImageKey, usize)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| **k != keep)
+            .map(|(k, e)| (e.last_used, *k, e.bytes()))
+            .collect();
+        order.sort_unstable();
+        for (_, k, b) in order {
+            if total + extra <= IMAGE_CACHE_BUDGET {
+                break;
+            }
+            self.entries.remove(&k);
+            total = total.saturating_sub(b);
+        }
+    }
+
+    /// The pixmap to sample for drawing `image` with a device/source scale
+    /// ratio of `ratio` (≤ 1 minifies). `mipmap` selects a box-filtered level
+    /// whose remaining ratio is in `(0.5, 1]`.
+    pub fn get(
+        &mut self,
+        key: ImageKey,
+        image: &Arc<ImageData>,
+        ratio: f32,
+        mipmap: bool,
+    ) -> Option<&Pixmap> {
+        let frame = self.frame;
+        let stale = self
+            .entries
+            .get(&key)
+            .is_none_or(|e| !Arc::ptr_eq(&e.source, image));
+        if stale {
+            let base = upload(image)?;
+            self.make_room(base.data().len(), key);
+            self.entries.insert(
+                key,
+                CachedImage {
+                    source: Arc::clone(image),
+                    levels: vec![base],
+                    last_used: frame,
+                },
+            );
+        }
+        let want = if mipmap && ratio.is_finite() && ratio > 0.0 && ratio < 0.5 {
+            ((1.0 / ratio).log2().floor() as usize).min(MAX_MIP_LEVELS)
+        } else {
+            0
+        };
+        // Build missing levels.
+        let have = self.entries.get(&key).map_or(0, |e| e.levels.len());
+        if want >= have {
+            let mut extra = Vec::new();
+            {
+                let e = self.entries.get(&key)?;
+                let mut prev = e.levels.last()?;
+                for _ in have..=want {
+                    if prev.width() == 1 && prev.height() == 1 {
+                        break;
+                    }
+                    let Some(next) = halve(prev) else { break };
+                    extra.push(next);
+                    prev = extra.last()?;
+                }
+            }
+            let bytes: usize = extra.iter().map(|p| p.data().len()).sum();
+            self.make_room(bytes, key);
+            if let Some(e) = self.entries.get_mut(&key) {
+                e.levels.extend(extra);
+            }
+        }
+        let e = self.entries.get_mut(&key)?;
+        e.last_used = frame;
+        let idx = want.min(e.levels.len().saturating_sub(1));
+        e.levels.get(idx)
+    }
+}
+
+/// Straight RGBA8 → premultiplied pixmap, box-downsampled by an integer
+/// factor when the image exceeds the size caps.
+fn upload(image: &ImageData) -> Option<Pixmap> {
+    let (w, h) = (u64::from(image.width), u64::from(image.height));
+    if w == 0 || h == 0 || image.rgba.len() as u64 != w * h * 4 {
+        return None;
+    }
+    let mut k: u64 = 1;
+    k = k
+        .max(w.div_ceil(MAX_IMAGE_EDGE))
+        .max(h.div_ceil(MAX_IMAGE_EDGE));
+    let px = w * h;
+    if px > MAX_IMAGE_PIXELS {
+        let f = ((px as f64) / (MAX_IMAGE_PIXELS as f64)).sqrt().ceil() as u64;
+        k = k.max(f);
+    }
+    let (ow, oh) = (w.div_ceil(k), h.div_ceil(k));
+    let mut pm = Pixmap::new(u32::try_from(ow).ok()?, u32::try_from(oh).ok()?)?;
+    let src = &image.rgba;
+    let out = pm.data_mut();
+    if k == 1 {
+        for (d, s) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0.iter())
+        {
+            let a = u32::from(s[3]);
+            d[0] = mul255(u32::from(s[0]), a) as u8;
+            d[1] = mul255(u32::from(s[1]), a) as u8;
+            d[2] = mul255(u32::from(s[2]), a) as u8;
+            d[3] = s[3];
+        }
+        return Some(pm);
+    }
+    let (w, h, ow) = (w as usize, h as usize, ow as usize);
+    let k = k as usize;
+    for (i, d) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (ox, oy) = (i % ow, i / ow);
+        let mut acc = [0u64; 4];
+        let mut n = 0u64;
+        for y in oy * k..((oy + 1) * k).min(h) {
+            for x in ox * k..((ox + 1) * k).min(w) {
+                let Some(s) = src.get((y * w + x) * 4..(y * w + x) * 4 + 4) else {
+                    continue;
+                };
+                let a = u32::from(s[3]);
+                acc[0] += u64::from(mul255(u32::from(s[0]), a));
+                acc[1] += u64::from(mul255(u32::from(s[1]), a));
+                acc[2] += u64::from(mul255(u32::from(s[2]), a));
+                acc[3] += u64::from(s[3]);
+                n += 1;
+            }
+        }
+        let n = n.max(1);
+        for c in 0..4 {
+            d[c] = ((acc[c] + n / 2) / n).min(255) as u8;
+        }
+    }
+    Some(pm)
+}
+
+/// 2×2 box downsample of a premultiplied pixmap (odd edges replicate).
+fn halve(src: &Pixmap) -> Option<Pixmap> {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let (ow, oh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+    let mut pm = Pixmap::new(ow as u32, oh as u32)?;
+    let s = src.data();
+    let px = |x: usize, y: usize, c: usize| -> u32 {
+        let x = x.min(w - 1);
+        let y = y.min(h - 1);
+        s.get((y * w + x) * 4 + c).copied().map_or(0, u32::from)
+    };
+    for (i, d) in pm.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (ox, oy) = (i % ow, i / ow);
+        for (c, out) in d.iter_mut().enumerate() {
+            let sum = px(2 * ox, 2 * oy, c)
+                + px(2 * ox + 1, 2 * oy, c)
+                + px(2 * ox, 2 * oy + 1, c)
+                + px(2 * ox + 1, 2 * oy + 1, c);
+            *out = ((sum + 2) / 4) as u8;
+        }
+    }
+    Some(pm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premultiplies_and_rebinds() {
+        let mut c = ImageCache::default();
+        let a = Arc::new(ImageData::new(1, 1, vec![255, 0, 0, 128]).unwrap());
+        let p = c.get(ImageKey(1), &a, 1.0, true).unwrap();
+        assert_eq!(p.data(), &[128, 0, 0, 128]);
+        let b = Arc::new(ImageData::new(1, 1, vec![0, 255, 0, 255]).unwrap());
+        let p = c.get(ImageKey(1), &b, 1.0, true).unwrap();
+        assert_eq!(p.data(), &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn mip_levels_for_minification() {
+        let mut c = ImageCache::default();
+        let img = Arc::new(ImageData::new(64, 64, vec![255; 64 * 64 * 4]).unwrap());
+        let p = c.get(ImageKey(1), &img, 0.2, true).unwrap();
+        assert_eq!(p.width(), 16);
+        let p = c.get(ImageKey(1), &img, 0.2, false).unwrap();
+        assert_eq!(p.width(), 64);
+    }
+}

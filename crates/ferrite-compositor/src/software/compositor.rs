@@ -1,0 +1,1200 @@
+//! [`SoftwareCompositor`]: the tiny-skia implementation of [`Compositor`].
+//!
+//! State per frame:
+//! - a transform stack of *frame-device* transforms (local CSS px → device
+//!   px of the output pixmap): `base = scale · translate(−viewport.origin)`,
+//!   and every `push_transform(t)` post-multiplies `t` (applied first),
+//! - a [`Surface`]: the root layer plus one offscreen layer per open
+//!   compositing group, each with its own clip stack,
+//! - a group stack recording what each `push_group` turned into.
+
+use std::sync::Arc;
+
+use ferrite_gfx::{Color, CornerRadii, GlyphRasterizer, Rect};
+use ferrite_paint::{
+    BlendMode, Border, BoxShadow, ConicGradient, Filter, GlyphRun, ImageData, ImageKey,
+    ImageRendering, LinearGradient, RadialGradient,
+};
+use tiny_skia::{
+    FillRule, FilterQuality, Mask, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint,
+    PixmapRef, Shader, SpreadMode, Transform,
+};
+
+use crate::backend::{Capabilities, Compositor, FrameParams, RasterLayer};
+
+use super::border::{
+    BAND_RULE, BorderGeometry, SIDES, SidePaint, dash_outline, dot_outline, side_paint,
+};
+use super::filter::{apply_filters, filter_outset};
+use super::geom::{
+    IRect, device_bounds, is_axis_aligned, is_usable, map_point, rrect_path, safe_device_path,
+    to_ts, uniform_scale, used_radii,
+};
+use super::gradient::{self, Geometry, Ramp, premul, to_u8};
+use super::image_cache::ImageCache;
+use super::target::{ClipShape, Layer, blend_coverage, blend_rgba};
+use super::text::{CachedGlyph, GlyphCache, quantize_x};
+use super::{MAX_SURFACE_EDGE, MAX_SURFACE_PIXELS};
+
+/// Deepest nesting of offscreen groups; deeper groups render without their
+/// effect (logged).
+pub const MAX_GROUP_DEPTH: usize = 64;
+/// Memory for all open group layers together.
+const GROUP_MEMORY_BUDGET: usize = 512 * 1024 * 1024;
+/// Memory for all materialized clip masks together.
+const MASK_MEMORY_BUDGET: usize = 128 * 1024 * 1024;
+
+/// Frame geometry: output size and the base device transform.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameSetup {
+    pub width: u32,
+    pub height: u32,
+    /// Device px per CSS px actually used (after size caps).
+    pub scale: f32,
+    pub base: Transform,
+    pub clear: Color,
+}
+
+/// Sanitize a device scale factor.
+fn sanitize_scale(s: f32) -> f32 {
+    if s.is_finite() && s > 0.0 {
+        s.clamp(1.0 / 64.0, 64.0)
+    } else {
+        1.0
+    }
+}
+
+/// Pixel length for a device extent (tolerating float noise like 110.00001).
+fn device_len(v: f32) -> u32 {
+    if v.is_finite() && v > 0.0 {
+        ((v - 1e-3).ceil().max(1.0)).min(u32::MAX as f32) as u32
+    } else {
+        1
+    }
+}
+
+/// Fit a `w × h` CSS px surface at `scale` within the surface caps by
+/// reducing the scale uniformly. Returns `(scale, width, height)`.
+pub(crate) fn fit_surface(w: f32, h: f32, scale: f32) -> (f32, u32, u32) {
+    let mut s = scale;
+    let (mut dw, mut dh) = (device_len(w * s), device_len(h * s));
+    let over = |dw: u32, dh: u32| {
+        dw > MAX_SURFACE_EDGE
+            || dh > MAX_SURFACE_EDGE
+            || u64::from(dw) * u64::from(dh) > MAX_SURFACE_PIXELS
+    };
+    if over(dw, dh) {
+        let f = (MAX_SURFACE_EDGE as f32 / dw as f32)
+            .min(MAX_SURFACE_EDGE as f32 / dh as f32)
+            .min(((MAX_SURFACE_PIXELS as f64) / (f64::from(dw) * f64::from(dh))).sqrt() as f32);
+        s *= f;
+        dw = device_len(w * s).min(MAX_SURFACE_EDGE);
+        dh = device_len(h * s).min(MAX_SURFACE_EDGE);
+        while u64::from(dw) * u64::from(dh) > MAX_SURFACE_PIXELS {
+            dw = (dw - dw / 64).max(1);
+            dh = (dh - dh / 64).max(1);
+        }
+        tracing::warn!(
+            requested_scale = scale,
+            used_scale = s,
+            "surface exceeds size limits; rendering at reduced scale"
+        );
+    }
+    (s, dw, dh)
+}
+
+impl FrameSetup {
+    pub fn for_params(p: &FrameParams) -> Self {
+        let scale = sanitize_scale(p.scale);
+        let vp = if p.viewport.is_finite() {
+            p.viewport
+        } else {
+            Rect::ZERO
+        };
+        let (s, width, height) = fit_surface(vp.width().max(0.0), vp.height().max(0.0), scale);
+        Self {
+            width,
+            height,
+            scale: s,
+            base: Transform::from_row(s, 0.0, 0.0, s, -vp.x() * s, -vp.y() * s),
+            clear: p.clear_color,
+        }
+    }
+}
+
+/// Root layer + group layers, with clip-mask bookkeeping.
+pub(crate) struct Surface {
+    /// The frame's output; `None` before the first frame and after
+    /// [`SoftwareCompositor::take_pixmap`] (drawing is then a no-op).
+    pub root: Option<Layer>,
+    pub stack: Vec<Layer>,
+    mask_bytes: usize,
+    /// > 0 while inside a group that is invisible (opacity 0, clipped out).
+    pub discard_depth: usize,
+}
+
+impl Surface {
+    fn new(root: Option<Layer>) -> Self {
+        Self {
+            root,
+            stack: Vec::new(),
+            mask_bytes: 0,
+            discard_depth: 0,
+        }
+    }
+
+    pub fn top(&self) -> Option<&Layer> {
+        self.stack.last().or(self.root.as_ref())
+    }
+
+    pub fn top_mut(&mut self) -> Option<&mut Layer> {
+        match self.stack.last_mut() {
+            Some(l) => Some(l),
+            None => self.root.as_mut(),
+        }
+    }
+
+    /// Frame-device coordinates of the top layer's pixel (0,0).
+    pub fn origin(&self) -> (i32, i32) {
+        self.top().map_or((0, 0), |l| l.origin)
+    }
+
+    pub fn clip_bounds(&self) -> IRect {
+        self.top().map_or(IRect::EMPTY, Layer::clip_bounds)
+    }
+
+    fn evict_masks(&mut self) {
+        let n = self.stack.len();
+        let mut freed = self.root.as_mut().map_or(0, |r| r.evict_masks(n == 0));
+        for (i, l) in self.stack.iter_mut().enumerate() {
+            freed += l.evict_masks(i + 1 == n);
+        }
+        self.mask_bytes = self.mask_bytes.saturating_sub(freed);
+    }
+
+    /// Decide how drawing into `draw` (top-layer pixels) is clipped:
+    /// `None` = invisible, `Some(false)` = unclipped, `Some(true)` = through
+    /// the top clip mask (materialized here).
+    fn prepare(&mut self, draw: &IRect) -> Option<bool> {
+        if self.discard_depth > 0 || draw.is_empty() {
+            return None;
+        }
+        let top = self.top()?;
+        if !top.needs_mask(draw)? {
+            return Some(false);
+        }
+        if top.top_mask().is_none() {
+            let need = top.extent().area() as usize;
+            if self.mask_bytes + need > MASK_MEMORY_BUDGET {
+                self.evict_masks();
+            }
+            let added = self.top_mut()?.ensure_top_mask()?;
+            self.mask_bytes += added;
+        }
+        Some(true)
+    }
+
+    /// Run `f` on the top layer's pixmap with the clip mask that drawing into
+    /// `bounds` needs. Returns `None` when nothing would be visible.
+    pub fn draw<R>(
+        &mut self,
+        bounds: IRect,
+        f: impl FnOnce(&mut Pixmap, Option<&Mask>) -> R,
+    ) -> Option<R> {
+        let use_mask = self.prepare(&bounds)?;
+        let layer = self.top_mut()?;
+        let mask = if use_mask {
+            Some(layer.clips.last()?.mask.as_ref()?)
+        } else {
+            None
+        };
+        Some(f(&mut layer.pixmap, mask))
+    }
+
+    /// Fill a path given in top-layer pixel coordinates.
+    pub fn fill_device(&mut self, path: Path, paint: &Paint, rule: FillRule) {
+        if self.discard_depth > 0 {
+            return;
+        }
+        let visible = self.clip_bounds();
+        if visible.is_empty() {
+            return;
+        }
+        let Some(path) = safe_device_path(path, &visible) else {
+            return;
+        };
+        let Some(b) = IRect::from_ts_rect(&path.bounds()) else {
+            return;
+        };
+        self.draw(b.inflate(1), |pm, mask| {
+            pm.fill_path(&path, paint, rule, Transform::identity(), mask)
+        });
+    }
+
+    /// Composite a premultiplied pixmap whose pixel (0,0) lands at top-layer
+    /// pixel `at`.
+    pub fn composite(&mut self, src: &Pixmap, at: (i32, i32), paint: &PixmapPaint) {
+        let rect = IRect::new(
+            at.0,
+            at.1,
+            at.0.saturating_add(i32::try_from(src.width()).unwrap_or(i32::MAX)),
+            at.1.saturating_add(i32::try_from(src.height()).unwrap_or(i32::MAX)),
+        );
+        self.draw(rect, |pm, mask| {
+            pm.draw_pixmap(
+                rect.x0,
+                rect.y0,
+                src.as_ref(),
+                paint,
+                Transform::identity(),
+                mask,
+            )
+        });
+    }
+
+    fn release_layer(&mut self, layer: &Layer) {
+        self.mask_bytes = self.mask_bytes.saturating_sub(layer.mask_bytes());
+    }
+}
+
+/// What a `push_group` turned into.
+enum GroupEntry {
+    /// An offscreen layer was pushed onto the surface.
+    Layer(GroupEffect),
+    /// Children render straight into the parent (no visible effect, or the
+    /// effect could not be honoured within limits).
+    Passthrough,
+    /// Children are invisible; drawing is suppressed until the pop.
+    Discard,
+}
+
+struct GroupEffect {
+    opacity: f32,
+    /// `Normal` composites with tiny-skia's source-over; every other mode
+    /// goes through [`super::blend::composite`].
+    blend: BlendMode,
+    filters: Vec<Filter>,
+    /// Device px per local unit, for filter lengths.
+    filter_scale: f32,
+    /// Linear part of the local → device transform (drop-shadow offsets).
+    linear: Transform,
+    bytes: usize,
+}
+
+fn filter_is_finite(f: &Filter) -> bool {
+    match *f {
+        Filter::Blur(v)
+        | Filter::Brightness(v)
+        | Filter::Contrast(v)
+        | Filter::Grayscale(v)
+        | Filter::HueRotate(v)
+        | Filter::Invert(v)
+        | Filter::Opacity(v)
+        | Filter::Saturate(v)
+        | Filter::Sepia(v) => v.is_finite(),
+        Filter::DropShadow { offset, blur, .. } => {
+            offset.x.is_finite() && offset.y.is_finite() && blur.is_finite()
+        }
+    }
+}
+
+/// Largest single buffer a transformed glyph run is composited into.
+const MAX_RUN_BUFFER_PIXELS: u64 = 1 << 24;
+
+/// A glyph's baseline origin in layer pixels, if finite and near the clip.
+fn glyph_device_origin(
+    ts: &Transform,
+    g: &ferrite_paint::Glyph,
+    cull: &IRect,
+) -> Option<(f32, f32)> {
+    if !(g.origin.x.is_finite() && g.origin.y.is_finite()) {
+        return None;
+    }
+    let (dx, dy) = map_point(ts, g.origin.x, g.origin.y);
+    let inside = dx.is_finite()
+        && dy.is_finite()
+        && dx >= cull.x0 as f32
+        && dx <= cull.x1 as f32
+        && dy >= cull.y0 as f32
+        && dy <= cull.y1 as f32;
+    inside.then_some((dx, dy))
+}
+
+fn solid_paint(c: Color) -> Option<Paint<'static>> {
+    let c = c.sanitized();
+    if c.a <= 0.0 {
+        return None;
+    }
+    let color = tiny_skia::Color::from_rgba(c.r, c.g, c.b, c.a)?;
+    Some(Paint {
+        shader: Shader::SolidColor(color),
+        anti_alias: true,
+        ..Paint::default()
+    })
+}
+
+/// Clip a device path to `pm`'s extent and fill it there.
+fn fill_into(pm: &mut Pixmap, path: Path, paint: &Paint, rule: FillRule, mask: Option<&Mask>) {
+    let extent = IRect::from_size(pm.width(), pm.height());
+    if let Some(p) = safe_device_path(path, &extent) {
+        pm.fill_path(&p, paint, rule, Transform::identity(), mask);
+    }
+}
+
+fn mask_path(mask: &mut Mask, path: Path, rule: FillRule) {
+    let extent = IRect::from_size(mask.width(), mask.height());
+    if let Some(p) = safe_device_path(path, &extent) {
+        mask.fill_path(&p, rule, true, Transform::identity());
+    }
+}
+
+fn intersect_mask(mask: &mut Mask, path: Path, rule: FillRule) {
+    let extent = IRect::from_size(mask.width(), mask.height());
+    match safe_device_path(path, &extent) {
+        Some(p) => mask.intersect_path(&p, rule, true, Transform::identity()),
+        None => mask.clear(),
+    }
+}
+
+/// The tiny-skia software backend. See the [module docs](super).
+pub struct SoftwareCompositor {
+    surface: Surface,
+    transforms: Vec<Transform>,
+    groups: Vec<GroupEntry>,
+    group_bytes: usize,
+    glyphs: GlyphCache,
+    images: ImageCache,
+    frame: FrameSetup,
+}
+
+impl SoftwareCompositor {
+    /// A compositor that rasterizes text through `glyphs`.
+    pub fn new(glyphs: Arc<dyn GlyphRasterizer>) -> Self {
+        Self {
+            surface: Surface::new(None),
+            transforms: vec![Transform::identity()],
+            groups: Vec::new(),
+            group_bytes: 0,
+            glyphs: GlyphCache::new(glyphs),
+            images: ImageCache::default(),
+            frame: FrameSetup {
+                width: 1,
+                height: 1,
+                scale: 1.0,
+                base: Transform::identity(),
+                clear: Color::TRANSPARENT,
+            },
+        }
+    }
+
+    /// The rendered frame (premultiplied RGBA8, device pixels); `None` before
+    /// the first frame or after [`take_pixmap`](Self::take_pixmap).
+    pub fn pixmap(&self) -> Option<&Pixmap> {
+        self.surface.root.as_ref().map(|l| &l.pixmap)
+    }
+
+    /// Take the rendered frame (the next `begin_frame` allocates a new one).
+    pub fn take_pixmap(&mut self) -> Option<Pixmap> {
+        self.surface.stack.clear();
+        self.surface.root.take().map(|l| l.pixmap)
+    }
+
+    /// Device pixels per CSS px of the current frame (lower than requested
+    /// when the frame had to be shrunk to fit the surface limits).
+    pub fn device_scale(&self) -> f32 {
+        self.frame.scale
+    }
+
+    /// Output size in device pixels.
+    pub fn device_size(&self) -> (u32, u32) {
+        (self.frame.width, self.frame.height)
+    }
+
+    /// Drop cached glyph bitmaps and uploaded images.
+    pub fn clear_caches(&mut self) {
+        self.glyphs.clear();
+        self.images.clear();
+    }
+
+    /// Start a frame with explicit geometry (used by the fallback rasterizer).
+    pub(crate) fn begin_frame_with(&mut self, setup: FrameSetup) {
+        self.frame = setup;
+        let (w, h) = (setup.width.max(1), setup.height.max(1));
+        // Reuse the previous frame's allocation when the size is unchanged.
+        let pm = match self.surface.root.take() {
+            Some(l) if l.pixmap.width() == w && l.pixmap.height() == h => Some(l.pixmap),
+            _ => Pixmap::new(w, h),
+        };
+        let root = pm.map(|mut pm| {
+            let c = setup.clear.sanitized();
+            match tiny_skia::Color::from_rgba(c.r, c.g, c.b, c.a) {
+                Some(color) => pm.fill(color),
+                None => pm.fill(tiny_skia::Color::TRANSPARENT),
+            }
+            Layer::new(pm, (0, 0))
+        });
+        self.surface = Surface::new(root);
+        self.transforms.clear();
+        self.transforms.push(setup.base);
+        self.groups.clear();
+        self.group_bytes = 0;
+    }
+
+    fn current(&self) -> Transform {
+        self.transforms.last().copied().unwrap_or(self.frame.base)
+    }
+
+    /// Local → top-layer pixel transform.
+    fn layer_ts(&self) -> Transform {
+        let (ox, oy) = self.surface.origin();
+        self.current().post_translate(-(ox as f32), -(oy as f32))
+    }
+
+    /// The usable local → layer transform, or `None` when drawing is
+    /// suppressed (discarded group, singular or non-finite transform).
+    fn draw_ts(&self) -> Option<Transform> {
+        if self.surface.discard_depth > 0 {
+            return None;
+        }
+        let ts = self.layer_ts();
+        is_usable(&ts).then_some(ts)
+    }
+
+    fn fill_local(&mut self, path: Path, paint: &Paint, rule: FillRule, ts: Transform) {
+        if let Some(dev) = path.transform(ts) {
+            self.surface.fill_device(dev, paint, rule);
+        }
+    }
+
+    /// Fill `rect` (rounded by `radii`) with a gradient.
+    fn fill_gradient(
+        &mut self,
+        rect: Rect,
+        radii: &CornerRadii,
+        ramp: Option<Ramp>,
+        geom: Geometry,
+    ) {
+        let Some(ts) = self.draw_ts() else { return };
+        let Some(ramp) = ramp else { return };
+        let Some(dev) = rrect_path(&rect, radii).and_then(|p| p.transform(ts)) else {
+            return;
+        };
+        let clip = self.surface.clip_bounds();
+        let Some(dev) = safe_device_path(dev, &clip) else {
+            return;
+        };
+        let Some(area) = IRect::from_ts_rect(&dev.bounds()) else {
+            return;
+        };
+        let area = area.inflate(1).intersect(&clip);
+        if area.is_empty() {
+            return;
+        }
+        let Some(inv) = ts.invert() else { return };
+        let Some(pattern) = gradient::rasterize(&area, &inv, uniform_scale(&ts), &ramp, &geom)
+        else {
+            return;
+        };
+        let paint = Paint {
+            shader: Pattern::new(
+                pattern.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Nearest,
+                1.0,
+                Transform::from_translate(area.x0 as f32, area.y0 as f32),
+            ),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.surface.draw(area, |pm, mask| {
+            pm.fill_path(&dev, &paint, FillRule::Winding, Transform::identity(), mask)
+        });
+    }
+
+    fn draw_border_impl(&mut self, b: &Border) {
+        let Some(ts) = self.draw_ts() else { return };
+        let Some(g) = BorderGeometry::new(b) else {
+            return;
+        };
+        let sides = [&b.top, &b.right, &b.bottom, &b.left];
+        // Fast path: every side that has width is solid in one color → one
+        // ring fill, no seams.
+        let mut uniform: Option<Color> = None;
+        let mut simple = true;
+        for (side, s) in SIDES.iter().zip(sides) {
+            if g.width_of(*side) <= 0.0 {
+                continue;
+            }
+            if s.style != ferrite_paint::BorderStyle::Solid {
+                simple = false;
+                break;
+            }
+            match uniform {
+                None => uniform = Some(s.color),
+                Some(c) if c == s.color => {}
+                Some(_) => {
+                    simple = false;
+                    break;
+                }
+            }
+        }
+        if simple {
+            if let (Some(c), Some(ring)) = (uniform, g.band(0.0, 1.0))
+                && let Some(paint) = solid_paint(c)
+            {
+                self.fill_local(ring, &paint, BAND_RULE, ts);
+            }
+            return;
+        }
+
+        let clip = self.surface.clip_bounds();
+        let Some(dev) = device_bounds(&ts, &g.rect) else {
+            return;
+        };
+        let area = dev.inflate(1).intersect(&clip);
+        if area.is_empty() {
+            return;
+        }
+        let (Some(mut scratch), Some(mut mask)) = (
+            Pixmap::new(area.width(), area.height()),
+            Mask::new(area.width(), area.height()),
+        ) else {
+            return;
+        };
+        let sts = ts.post_translate(-(area.x0 as f32), -(area.y0 as f32));
+        let scale = uniform_scale(&ts).max(1e-6);
+        let bleed = 2.0 / scale;
+        let ring_dev = g.band(0.0, 1.0).and_then(|p| p.transform(sts));
+        for (side, s) in SIDES.iter().zip(sides) {
+            let w = g.width_of(*side);
+            if w <= 0.0 || !s.style.is_visible() {
+                continue;
+            }
+            let Some(region) = g.side_region(*side, bleed).and_then(|p| p.transform(sts)) else {
+                continue;
+            };
+            mask.clear();
+            mask_path(&mut mask, region, FillRule::Winding);
+            let plus = |c: Color| {
+                solid_paint(c).map(|mut p| {
+                    p.blend_mode = tiny_skia::BlendMode::Plus;
+                    p
+                })
+            };
+            let bands = |scratch: &mut Pixmap, mask: &Mask, bands: &[(f32, f32, Color)]| {
+                for &(f0, f1, c) in bands {
+                    if let (Some(paint), Some(path)) =
+                        (plus(c), g.band(f0, f1).and_then(|p| p.transform(sts)))
+                    {
+                        fill_into(scratch, path, &paint, BAND_RULE, Some(mask));
+                    }
+                }
+            };
+            let marks = match side_paint(*side, s, w) {
+                SidePaint::Bands(list) => {
+                    bands(&mut scratch, &mask, &list);
+                    continue;
+                }
+                SidePaint::Dots => Some(dot_outline(&g.center_line(*side, scale), w)),
+                SidePaint::Dashes => dash_outline(&g.center_line(*side, scale), w, scale),
+            };
+            match marks {
+                // Too short for a dash pattern: paint the side solid.
+                None => bands(&mut scratch, &mask, &[(0.0, 1.0, s.color)]),
+                Some(None) => {}
+                Some(Some(marks)) => {
+                    // Marks follow the center line at the side's own width;
+                    // keep them inside the ring where it narrows at corners.
+                    if let Some(ring) = ring_dev.clone() {
+                        intersect_mask(&mut mask, ring, BAND_RULE);
+                    }
+                    if let (Some(paint), Some(path)) = (plus(s.color), marks.transform(sts)) {
+                        fill_into(&mut scratch, path, &paint, FillRule::Winding, Some(&mask));
+                    }
+                }
+            }
+        }
+        self.surface
+            .composite(&scratch, (area.x0, area.y0), &PixmapPaint::default());
+    }
+
+    fn draw_glyphs_impl(&mut self, run: &GlyphRun) {
+        let Some(ts) = self.draw_ts() else { return };
+        if !(run.size.is_finite() && run.size > 0.0) {
+            return;
+        }
+        let color = to_u8(premul(run.color));
+        if !run.is_color && color[3] == 0 {
+            return;
+        }
+        let clip = self.surface.clip_bounds();
+        if clip.is_empty() {
+            return;
+        }
+        let axis = is_axis_aligned(&ts)
+            && ts.sx > 0.0
+            && ts.sy > 0.0
+            && (ts.sx - ts.sy).abs() <= 1e-4 * ts.sx;
+        let scale = if axis { ts.sx } else { uniform_scale(&ts) };
+        let em = run.size * scale;
+        if !(em.is_finite() && em > 0.0) {
+            return;
+        }
+        let margin = (em * 2.0).min(1e6) as i32 + 4;
+        let cull = clip.inflate(margin);
+        if !axis {
+            self.draw_transformed_run(run, &ts, scale, color, &cull);
+            return;
+        }
+        for g in &run.glyphs {
+            let Some((dx, dy)) = glyph_device_origin(&ts, g, &cull) else {
+                continue;
+            };
+            {
+                let (xi, variant) = quantize_x(dx);
+                let yi = dy.round() as i32;
+                let Some(bm) =
+                    self.glyphs
+                        .get(run.font, g.id, run.size, scale, variant, run.is_color)
+                else {
+                    continue;
+                };
+                let x0 = xi.saturating_add(bm.left);
+                let y0 = yi.saturating_add(bm.top);
+                let rect = IRect::new(
+                    x0,
+                    y0,
+                    x0.saturating_add(bm.width as i32),
+                    y0.saturating_add(bm.height as i32),
+                );
+                let w = bm.width as usize;
+                self.surface.draw(rect, |pm, mask| {
+                    if bm.is_color {
+                        blend_rgba(pm, &rect, &bm.data, w, (x0, y0), 255, mask);
+                    } else {
+                        blend_coverage(pm, &rect, &bm.data, w, (x0, y0), color, mask);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Rotated / skewed / mirrored text: rasterize the glyphs at the
+    /// isotropic device scale into one unrotated buffer ("glyph space" =
+    /// local × scale), then draw that buffer through the transform. One
+    /// buffer per run means adjacent glyphs tile without anti-aliasing seams.
+    fn draw_transformed_run(
+        &mut self,
+        run: &GlyphRun,
+        ts: &Transform,
+        scale: f32,
+        color: [u8; 4],
+        cull: &IRect,
+    ) {
+        let mut batch: Vec<(Arc<CachedGlyph>, i32, i32)> = Vec::new();
+        let mut union = IRect::EMPTY;
+        for g in &run.glyphs {
+            if glyph_device_origin(ts, g, cull).is_none() {
+                continue;
+            }
+            let (gx, gy) = (g.origin.x * scale, g.origin.y * scale);
+            if !(gx.abs() < 1e8 && gy.abs() < 1e8) {
+                continue;
+            }
+            let (xi, variant) = quantize_x(gx);
+            let yi = gy.round() as i32;
+            let Some(bm) = self
+                .glyphs
+                .get(run.font, g.id, run.size, scale, variant, run.is_color)
+            else {
+                continue;
+            };
+            let x0 = xi.saturating_add(bm.left);
+            let y0 = yi.saturating_add(bm.top);
+            let r = IRect::new(
+                x0,
+                y0,
+                x0.saturating_add(bm.width as i32),
+                y0.saturating_add(bm.height as i32),
+            );
+            let grown = union.union(&r);
+            if !batch.is_empty() && grown.area() > MAX_RUN_BUFFER_PIXELS {
+                self.flush_run_batch(&batch, union, ts, scale, color);
+                batch.clear();
+                union = r;
+            } else {
+                union = grown;
+            }
+            batch.push((bm, x0, y0));
+        }
+        self.flush_run_batch(&batch, union, ts, scale, color);
+    }
+
+    fn flush_run_batch(
+        &mut self,
+        batch: &[(Arc<CachedGlyph>, i32, i32)],
+        union: IRect,
+        ts: &Transform,
+        scale: f32,
+        color: [u8; 4],
+    ) {
+        if batch.is_empty() || union.is_empty() {
+            return;
+        }
+        let Some(mut buf) = Pixmap::new(union.width(), union.height()) else {
+            return;
+        };
+        for (bm, x0, y0) in batch {
+            let origin = (x0 - union.x0, y0 - union.y0);
+            let rect = IRect::new(
+                origin.0,
+                origin.1,
+                origin.0.saturating_add(bm.width as i32),
+                origin.1.saturating_add(bm.height as i32),
+            );
+            let w = bm.width as usize;
+            if bm.is_color {
+                blend_rgba(&mut buf, &rect, &bm.data, w, origin, 255, None);
+            } else {
+                blend_coverage(&mut buf, &rect, &bm.data, w, origin, color, None);
+            }
+        }
+        let t = ts
+            .pre_scale(1.0 / scale, 1.0 / scale)
+            .pre_translate(union.x0 as f32, union.y0 as f32);
+        let Some(r) =
+            tiny_skia::Rect::from_xywh(0.0, 0.0, union.width() as f32, union.height() as f32)
+        else {
+            return;
+        };
+        let Some(dev) = PathBuilder::from_rect(r).transform(t) else {
+            return;
+        };
+        let paint = Paint {
+            shader: Pattern::new(
+                buf.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Bilinear,
+                1.0,
+                t,
+            ),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.surface.fill_device(dev, &paint, FillRule::Winding);
+    }
+
+    fn push_clip_impl(&mut self, rect: Rect, radii: &CornerRadii) {
+        let ts = self.layer_ts();
+        let shape = if !rect.is_finite() || rect.is_empty() || !is_usable(&ts) {
+            ClipShape::Nothing
+        } else {
+            let radii = used_radii(radii, rect.size);
+            let mut shape = None;
+            if radii.is_zero() && is_axis_aligned(&ts) {
+                let (ax, ay) = map_point(&ts, rect.min_x(), rect.min_y());
+                let (bx, by) = map_point(&ts, rect.max_x(), rect.max_y());
+                let (x0, x1) = (ax.min(bx), ax.max(bx));
+                let (y0, y1) = (ay.min(by), ay.max(by));
+                let aligned = |v: f32| (v - v.round()).abs() < 1.0 / 256.0;
+                if aligned(x0) && aligned(x1) && aligned(y0) && aligned(y1) {
+                    shape = IRect::round_out(x0.round(), y0.round(), x1.round(), y1.round())
+                        .map(ClipShape::Rect);
+                }
+            }
+            match shape {
+                Some(s) => s,
+                None => {
+                    let extent = self.surface.top().map_or(IRect::EMPTY, Layer::extent);
+                    match rrect_path(&rect, &radii)
+                        .and_then(|p| p.transform(ts))
+                        .and_then(|p| safe_device_path(p, &extent))
+                    {
+                        Some(p) => ClipShape::Path(p),
+                        None => ClipShape::Nothing,
+                    }
+                }
+            }
+        };
+        if let Some(top) = self.surface.top_mut() {
+            top.push_clip(shape);
+        }
+    }
+
+    fn pop_clip_impl(&mut self) {
+        let freed = self.surface.top_mut().map_or(0, Layer::pop_clip);
+        self.surface.mask_bytes = self.surface.mask_bytes.saturating_sub(freed);
+    }
+
+    fn push_group_impl(
+        &mut self,
+        bounds: Rect,
+        opacity: f32,
+        blend: BlendMode,
+        filters: &[Filter],
+    ) {
+        if self.surface.discard_depth > 0 {
+            self.surface.discard_depth += 1;
+            self.groups.push(GroupEntry::Discard);
+            return;
+        }
+        let opacity = if opacity.is_nan() {
+            1.0
+        } else {
+            opacity.clamp(0.0, 1.0)
+        };
+        if opacity <= 0.0 {
+            self.surface.discard_depth += 1;
+            self.groups.push(GroupEntry::Discard);
+            return;
+        }
+        let filters: Vec<Filter> = filters.iter().copied().filter(filter_is_finite).collect();
+        if opacity >= 1.0 && blend == BlendMode::Normal && filters.is_empty() {
+            self.groups.push(GroupEntry::Passthrough);
+            return;
+        }
+        if self.surface.stack.len() >= MAX_GROUP_DEPTH {
+            tracing::warn!(
+                "compositing groups nested deeper than {MAX_GROUP_DEPTH}; effect dropped"
+            );
+            self.groups.push(GroupEntry::Passthrough);
+            return;
+        }
+        let ts = self.layer_ts();
+        if !is_usable(&ts) {
+            self.surface.discard_depth += 1;
+            self.groups.push(GroupEntry::Discard);
+            return;
+        }
+        let scale = uniform_scale(&ts);
+        let (ox, oy) = filter_outset(&filters);
+        let outset = ((ox.max(oy) * scale).ceil().min(1e6) as i32).saturating_add(2);
+        let clip = self.surface.clip_bounds();
+        let reach = clip.inflate(outset);
+        let content = if bounds.is_finite() {
+            device_bounds(&ts, &bounds.inflate(ox, oy)).map(|b| b.inflate(1))
+        } else {
+            None
+        }
+        .unwrap_or(reach);
+        let mut extent = content.intersect(&reach);
+        if extent.is_empty() {
+            self.surface.discard_depth += 1;
+            self.groups.push(GroupEntry::Discard);
+            return;
+        }
+        let fits = |e: &IRect, used: usize| {
+            e.width() <= MAX_SURFACE_EDGE
+                && e.height() <= MAX_SURFACE_EDGE
+                && e.area() <= MAX_SURFACE_PIXELS
+                && used + e.area() as usize * 4 <= GROUP_MEMORY_BUDGET
+        };
+        if !fits(&extent, self.group_bytes) {
+            extent = content.intersect(&clip);
+            if extent.is_empty() || !fits(&extent, self.group_bytes) {
+                tracing::warn!("compositing group exceeds memory limits; effect dropped");
+                self.groups.push(GroupEntry::Passthrough);
+                return;
+            }
+        }
+        let Some(pm) = Pixmap::new(extent.width(), extent.height()) else {
+            self.groups.push(GroupEntry::Passthrough);
+            return;
+        };
+        let bytes = pm.data().len();
+        let parent = self.surface.origin();
+        let origin = (
+            parent.0.saturating_add(extent.x0),
+            parent.1.saturating_add(extent.y0),
+        );
+        self.surface.stack.push(Layer::new(pm, origin));
+        self.group_bytes += bytes;
+        self.groups.push(GroupEntry::Layer(GroupEffect {
+            opacity,
+            blend,
+            filters,
+            filter_scale: scale,
+            linear: Transform::from_row(ts.sx, ts.ky, ts.kx, ts.sy, 0.0, 0.0),
+            bytes,
+        }));
+    }
+
+    fn pop_group_impl(&mut self) {
+        match self.groups.pop() {
+            None | Some(GroupEntry::Passthrough) => {}
+            Some(GroupEntry::Discard) => {
+                self.surface.discard_depth = self.surface.discard_depth.saturating_sub(1);
+            }
+            Some(GroupEntry::Layer(effect)) => {
+                let Some(mut layer) = self.surface.stack.pop() else {
+                    return;
+                };
+                self.surface.release_layer(&layer);
+                self.group_bytes = self.group_bytes.saturating_sub(effect.bytes);
+                if !effect.filters.is_empty() {
+                    apply_filters(
+                        &mut layer.pixmap,
+                        &effect.filters,
+                        effect.filter_scale,
+                        &effect.linear,
+                    );
+                }
+                let parent = self.surface.origin();
+                let at = (
+                    layer.origin.0.saturating_sub(parent.0),
+                    layer.origin.1.saturating_sub(parent.1),
+                );
+                if effect.blend == BlendMode::Normal {
+                    let paint = PixmapPaint {
+                        opacity: effect.opacity,
+                        blend_mode: tiny_skia::BlendMode::SourceOver,
+                        quality: FilterQuality::Nearest,
+                    };
+                    self.surface.composite(&layer.pixmap, at, &paint);
+                } else {
+                    let rect = IRect::new(
+                        at.0,
+                        at.1,
+                        at.0.saturating_add(layer.pixmap.width() as i32),
+                        at.1.saturating_add(layer.pixmap.height() as i32),
+                    );
+                    let src = &layer.pixmap;
+                    self.surface.draw(rect, |pm, mask| {
+                        super::blend::composite(pm, src, at, effect.opacity, effect.blend, mask)
+                    });
+                }
+            }
+        }
+    }
+
+    fn draw_image_impl(
+        &mut self,
+        key: ImageKey,
+        image: &Arc<ImageData>,
+        rect: Rect,
+        clip: Rect,
+        radii: &CornerRadii,
+        rendering: ImageRendering,
+    ) {
+        let Some(ts) = self.draw_ts() else { return };
+        if !rect.is_finite() || !clip.is_finite() || rect.is_empty() {
+            return;
+        }
+        let Some(region) = rect.intersection(&clip) else {
+            return;
+        };
+        if image.width == 0 || image.height == 0 {
+            return;
+        }
+        // Device pixels per source pixel along each axis (for mip selection).
+        let col = |x: f32, y: f32| (x * x + y * y).sqrt();
+        let rx = rect.width() * col(ts.sx, ts.ky) / image.width as f32;
+        let ry = rect.height() * col(ts.kx, ts.sy) / image.height as f32;
+        let ratio = rx.min(ry);
+        let smooth = rendering != ImageRendering::Pixelated;
+        let rounded = !used_radii(radii, clip.size).is_zero();
+        if rounded {
+            self.push_clip_impl(clip, radii);
+        }
+        if let Some(pm) = self.images.get(key, image, ratio, smooth) {
+            let (pw, ph) = (pm.width() as f32, pm.height() as f32);
+            let t = ts
+                .pre_translate(rect.x(), rect.y())
+                .pre_scale(rect.width() / pw, rect.height() / ph);
+            let quality = if smooth {
+                FilterQuality::Bilinear
+            } else {
+                FilterQuality::Nearest
+            };
+            let paint = Paint {
+                shader: Pattern::new(pm.as_ref(), SpreadMode::Pad, quality, 1.0, t),
+                anti_alias: true,
+                ..Paint::default()
+            };
+            if let Some(r) =
+                tiny_skia::Rect::from_xywh(region.x(), region.y(), region.width(), region.height())
+                && let Some(dev) = PathBuilder::from_rect(r).transform(ts)
+            {
+                self.surface.fill_device(dev, &paint, FillRule::Winding);
+            }
+        }
+        if rounded {
+            self.pop_clip_impl();
+        }
+    }
+
+    fn draw_layer_impl(&mut self, layer: &RasterLayer, dest: Rect, opacity: f32) {
+        let Some(ts) = self.draw_ts() else { return };
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if opacity <= 0.0 || layer.width == 0 || layer.height == 0 {
+            return;
+        }
+        if !dest.is_finite() || dest.is_empty() {
+            return;
+        }
+        let expected = (layer.width as usize)
+            .checked_mul(layer.height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if expected != Some(layer.pixels.len()) {
+            return;
+        }
+        let Some(src) = PixmapRef::from_bytes(layer.pixels.as_slice(), layer.width, layer.height)
+        else {
+            return;
+        };
+        let t = ts.pre_translate(dest.x(), dest.y()).pre_scale(
+            dest.width() / layer.width as f32,
+            dest.height() / layer.height as f32,
+        );
+        let paint = Paint {
+            shader: Pattern::new(src, SpreadMode::Pad, FilterQuality::Bilinear, opacity, t),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        if let Some(r) = tiny_skia::Rect::from_xywh(dest.x(), dest.y(), dest.width(), dest.height())
+            && let Some(dev) = PathBuilder::from_rect(r).transform(ts)
+        {
+            self.surface.fill_device(dev, &paint, FillRule::Winding);
+        }
+    }
+}
+
+impl Compositor for SoftwareCompositor {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::ALL
+    }
+
+    fn begin_frame(&mut self, params: &FrameParams) {
+        self.begin_frame_with(FrameSetup::for_params(params));
+    }
+
+    fn end_frame(&mut self) {
+        // Close anything an unbalanced caller left open.
+        while !self.groups.is_empty() {
+            self.pop_group_impl();
+        }
+        self.surface.stack.clear();
+        if let Some(root) = self.surface.root.as_mut() {
+            root.clips.clear();
+        }
+        self.surface.mask_bytes = 0;
+        self.surface.discard_depth = 0;
+        self.transforms.truncate(1);
+        self.group_bytes = 0;
+        self.images.end_frame();
+    }
+
+    fn fill_rect(&mut self, rect: Rect, radii: &CornerRadii, color: Color) {
+        let Some(ts) = self.draw_ts() else { return };
+        let Some(paint) = solid_paint(color) else {
+            return;
+        };
+        if let Some(path) = rrect_path(&rect, radii) {
+            self.fill_local(path, &paint, FillRule::Winding, ts);
+        }
+    }
+
+    fn draw_border(&mut self, border: &Border) {
+        self.draw_border_impl(border);
+    }
+
+    fn draw_linear_gradient(&mut self, g: &LinearGradient) {
+        let ramp = Ramp::new(&g.stops, g.extend);
+        self.fill_gradient(
+            g.rect,
+            &g.radii,
+            ramp,
+            Geometry::Linear {
+                start: g.start,
+                end: g.end,
+            },
+        );
+    }
+
+    fn draw_radial_gradient(&mut self, g: &RadialGradient) {
+        let ramp = Ramp::new(&g.stops, g.extend);
+        self.fill_gradient(
+            g.rect,
+            &g.radii,
+            ramp,
+            Geometry::Radial {
+                center: g.center,
+                rx: g.radius_x,
+                ry: g.radius_y,
+            },
+        );
+    }
+
+    fn draw_conic_gradient(&mut self, g: &ConicGradient) {
+        let ramp = Ramp::new(&g.stops, g.extend);
+        self.fill_gradient(
+            g.rect,
+            &g.radii,
+            ramp,
+            Geometry::Conic {
+                center: g.center,
+                angle: g.angle,
+            },
+        );
+    }
+
+    fn draw_box_shadow(&mut self, shadow: &BoxShadow) {
+        let Some(ts) = self.draw_ts() else { return };
+        let clip = self.surface.clip_bounds();
+        if let Some((pm, at)) = super::shadow::render(shadow, &ts, &clip) {
+            self.surface
+                .composite(&pm, (at.x0, at.y0), &PixmapPaint::default());
+        }
+    }
+
+    fn draw_glyphs(&mut self, run: &GlyphRun) {
+        self.draw_glyphs_impl(run);
+    }
+
+    fn draw_image(
+        &mut self,
+        key: ImageKey,
+        image: &Arc<ImageData>,
+        rect: Rect,
+        clip: Rect,
+        radii: &CornerRadii,
+        rendering: ImageRendering,
+    ) {
+        self.draw_image_impl(key, image, rect, clip, radii, rendering);
+    }
+
+    fn push_clip(&mut self, rect: Rect, radii: &CornerRadii) {
+        self.push_clip_impl(rect, radii);
+    }
+
+    fn pop_clip(&mut self) {
+        self.pop_clip_impl();
+    }
+
+    fn push_transform(&mut self, transform: &ferrite_gfx::Transform2D) {
+        let t = self.current().pre_concat(to_ts(transform));
+        self.transforms.push(t);
+    }
+
+    fn pop_transform(&mut self) {
+        if self.transforms.len() > 1 {
+            self.transforms.pop();
+        }
+    }
+
+    fn push_group(&mut self, bounds: Rect, opacity: f32, blend: BlendMode, filters: &[Filter]) {
+        self.push_group_impl(bounds, opacity, blend, filters);
+    }
+
+    fn pop_group(&mut self) {
+        self.pop_group_impl();
+    }
+
+    fn draw_layer(&mut self, _layer_id: u64, layer: &RasterLayer, dest: Rect, opacity: f32) {
+        self.draw_layer_impl(layer, dest, opacity);
+    }
+}

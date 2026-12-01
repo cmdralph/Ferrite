@@ -10,13 +10,15 @@
 //! - caching those layers across frames, keyed by content hash, so unchanged
 //!   fallback content is never re-rasterized.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use ferrite_gfx::{CornerRadii, Point, Rect, Transform2D};
 use ferrite_paint::{
-    BorderStyle, DisplayItem, DisplayList, ExtendMode, Filter, ScrollId, StackingContext,
+    BorderStyle, DisplayItem, DisplayList, ExtendMode, Filter, ImageData, ImageKey, ScrollId,
+    StackingContext,
 };
 
 use crate::backend::{Capabilities, Compositor, FallbackRasterizer, FrameParams, RasterLayer};
@@ -242,8 +244,29 @@ impl Driver {
         backend: &mut C,
         fallback: &mut F,
     ) -> CompositeStats {
+        self.composite_items(
+            &list.items,
+            &list.images,
+            params,
+            scroll_offsets,
+            backend,
+            fallback,
+        )
+    }
+
+    /// Slice-based variant of [`Driver::composite`]: composite `items` (with
+    /// their image table) onto `backend` as one frame. Used by the software
+    /// [`FallbackRasterizer`] to render a sub-range of a display list.
+    pub fn composite_items<C: Compositor + ?Sized, F: FallbackRasterizer + ?Sized>(
+        &mut self,
+        items: &[DisplayItem],
+        images: &BTreeMap<ImageKey, Arc<ImageData>>,
+        params: &FrameParams,
+        scroll_offsets: &HashMap<ScrollId, Point>,
+        backend: &mut C,
+        fallback: &mut F,
+    ) -> CompositeStats {
         let caps = backend.capabilities();
-        let items = &list.items;
         let pops = match_pops(items);
         let mut stats = CompositeStats::default();
 
@@ -285,7 +308,7 @@ impl Driver {
                             &local_viewport,
                             current,
                             scale,
-                            list,
+                            images,
                             backend,
                             fallback,
                             &mut stats,
@@ -314,7 +337,7 @@ impl Driver {
                             &local_viewport,
                             current,
                             scale,
-                            list,
+                            images,
                             backend,
                             fallback,
                             &mut stats,
@@ -388,7 +411,7 @@ impl Driver {
                         continue;
                     }
                     if leaf_supported(leaf, &caps) {
-                        Self::draw_leaf(leaf, list, backend);
+                        Self::draw_leaf(leaf, images, backend);
                         stats.items_drawn += 1;
                     } else {
                         self.draw_fallback(
@@ -399,7 +422,7 @@ impl Driver {
                             &local_viewport,
                             current,
                             scale,
-                            list,
+                            images,
                             backend,
                             fallback,
                             &mut stats,
@@ -433,7 +456,11 @@ impl Driver {
         stats
     }
 
-    fn draw_leaf<C: Compositor + ?Sized>(item: &DisplayItem, list: &DisplayList, backend: &mut C) {
+    fn draw_leaf<C: Compositor + ?Sized>(
+        item: &DisplayItem,
+        images: &BTreeMap<ImageKey, Arc<ImageData>>,
+        backend: &mut C,
+    ) {
         match item {
             DisplayItem::Rect { rect, radii, color } => backend.fill_rect(*rect, radii, *color),
             DisplayItem::Border(b) => {
@@ -456,7 +483,7 @@ impl Driver {
                 image,
                 rendering,
             } => {
-                if let Some(data) = list.images.get(image) {
+                if let Some(data) = images.get(image) {
                     backend.draw_image(*image, data, *rect, *clip, radii, *rendering);
                 }
             }
@@ -476,7 +503,7 @@ impl Driver {
         local_viewport: &Rect,
         current: Transform2D,
         scale: f32,
-        list: &DisplayList,
+        images: &BTreeMap<ImageKey, Arc<ImageData>>,
         backend: &mut C,
         fallback: &mut F,
         stats: &mut CompositeStats,
@@ -544,13 +571,9 @@ impl Driver {
                 l
             }
             None => {
-                let Some(mut l) = fallback.rasterize(
-                    range,
-                    &list.images,
-                    &Transform2D::IDENTITY,
-                    bounds,
-                    layer_scale,
-                ) else {
+                let Some(mut l) =
+                    fallback.rasterize(range, images, &Transform2D::IDENTITY, bounds, layer_scale)
+                else {
                     return;
                 };
                 l.content_hash = content_hash;
