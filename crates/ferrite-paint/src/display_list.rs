@@ -161,8 +161,11 @@ pub struct ConicGradient {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoxShadow {
-    /// Border box of the element casting the shadow.
+    /// Outer shadows: the element's border box (the shadow is painted only
+    /// *outside* it). Inset shadows: the element's padding box (the shadow is
+    /// painted only *inside* it). CSS Backgrounds 3 §7.1.
     pub rect: Rect,
+    /// Radii of `rect` (outer: border radii; inset: inner/padding radii).
     pub radii: CornerRadii,
     pub offset: Point,
     pub blur_radius: f32,
