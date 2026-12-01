@@ -1,0 +1,21 @@
+Vendored data files (fetched 2026-12-01):
+
+public_suffix_list.dat
+  https://publicsuffix.org/list/public_suffix_list.dat
+  VERSION 2026-12-01_05-58-15_UTC, COMMIT 72bb6bca9c33c4e9f153402f7a0319d8a4fbc7a5
+  License: Mozilla Public License 2.0 (header of the file).
+
+test_psl.txt
+  https://raw.githubusercontent.com/publicsuffix/list/main/tests/test_psl.txt
+  License: CC0 / public domain (header of the file).
+
+data-urls.json, base64.json
+  https://raw.githubusercontent.com/web-platform-tests/wpt/master/fetch/data-urls/resources/
+
+mime-types.json
+  https://raw.githubusercontent.com/web-platform-tests/wpt/master/mimesniff/mime-types/resources/
+  License (WPT): 3-Clause BSD.
+
+Refresh by re-downloading from the same URLs and running
+`cargo test -p ferrite-net` (the PSL test vectors and WPT runners must
+stay at 100%).

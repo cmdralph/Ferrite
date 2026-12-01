@@ -1,0 +1,238 @@
+//! The channel-based fetch interface for non-async callers.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use tokio::sync::Notify;
+
+use crate::error::NetError;
+use crate::response::{FetchSummary, RequestId, Response, ResponseHead};
+
+/// One step of a streamed fetch. Every fetch delivers at most one `Head`,
+/// any number of `Data` chunks, then exactly one `Done`.
+#[derive(Debug)]
+pub enum FetchEvent {
+    /// The final response's status and headers.
+    Head(Box<ResponseHead>),
+    /// A chunk of the decoded body.
+    Data(Bytes),
+    /// The fetch finished. On error, no further events follow (a `Head`
+    /// may have preceded the error).
+    Done(Result<Box<FetchSummary>, NetError>),
+}
+
+/// Where a fetch's events go. Implemented for `std::sync::mpsc::Sender`
+/// and boxed closures; the engine can implement it to forward events into
+/// its own event-loop channel.
+pub trait FetchEventSink: Send + 'static {
+    /// Delivers an event. Returning `false` means the receiver is gone, and
+    /// the fetch is cancelled.
+    fn deliver(&mut self, event: FetchEvent) -> bool;
+}
+
+impl FetchEventSink for Sender<FetchEvent> {
+    fn deliver(&mut self, event: FetchEvent) -> bool {
+        self.send(event).is_ok()
+    }
+}
+
+impl FetchEventSink for Box<dyn FnMut(FetchEvent) -> bool + Send> {
+    fn deliver(&mut self, event: FetchEvent) -> bool {
+        self(event)
+    }
+}
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+/// Cancels a running fetch. Cloneable and usable from any thread.
+#[derive(Clone, Debug, Default)]
+pub struct Canceller {
+    state: Arc<CancelState>,
+}
+
+impl Canceller {
+    /// Requests cancellation; the fetch ends with [`NetError::Cancelled`].
+    pub fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::SeqCst);
+        self.state.notify.notify_waiters();
+    }
+
+    /// Whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.state.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once cancellation is requested.
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            // Register before checking the flag so a concurrent `cancel`
+            // cannot be missed (`notify_waiters` wakes futures created
+            // before it is called).
+            let notified = self.state.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Accumulates events into a [`Response`].
+#[derive(Debug, Default)]
+pub(crate) struct Collector {
+    head: Option<ResponseHead>,
+    body: BytesMut,
+}
+
+impl Collector {
+    /// Feeds an event; returns the final result once `Done` arrives.
+    pub(crate) fn accept(&mut self, event: FetchEvent) -> Option<Result<Response, NetError>> {
+        match event {
+            FetchEvent::Head(head) => {
+                self.head = Some(*head);
+                None
+            }
+            FetchEvent::Data(bytes) => {
+                self.body.extend_from_slice(&bytes);
+                None
+            }
+            FetchEvent::Done(Err(error)) => Some(Err(error)),
+            FetchEvent::Done(Ok(summary)) => Some(match self.head.take() {
+                Some(mut head) => {
+                    head.timing = summary.timing;
+                    Ok(Response {
+                        head,
+                        body: std::mem::take(&mut self.body).freeze(),
+                    })
+                }
+                None => Err(NetError::Protocol(
+                    "fetch finished without a response".into(),
+                )),
+            }),
+        }
+    }
+}
+
+/// Cancels a fetch when dropped, unless disarmed.
+#[derive(Debug)]
+pub(crate) struct CancelOnDrop(pub(crate) Option<Canceller>);
+
+impl CancelOnDrop {
+    /// Stops the guard from cancelling.
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(canceller) = &self.0 {
+            canceller.cancel();
+        }
+    }
+}
+
+/// A running fetch: a receiver of [`FetchEvent`]s plus cancellation.
+/// Dropping the handle cancels the fetch immediately (use
+/// [`FetchHandle::into_parts`] to keep it running without the handle).
+#[derive(Debug)]
+pub struct FetchHandle {
+    id: RequestId,
+    receiver: Receiver<FetchEvent>,
+    canceller: Canceller,
+    guard: CancelOnDrop,
+}
+
+impl FetchHandle {
+    pub(crate) fn new(id: RequestId, receiver: Receiver<FetchEvent>, canceller: Canceller) -> Self {
+        Self {
+            id,
+            receiver,
+            guard: CancelOnDrop(Some(canceller.clone())),
+            canceller,
+        }
+    }
+
+    /// The fetch's id (matches observer events).
+    pub fn id(&self) -> RequestId {
+        self.id
+    }
+
+    /// The event receiver.
+    pub fn receiver(&self) -> &Receiver<FetchEvent> {
+        &self.receiver
+    }
+
+    /// Requests cancellation.
+    pub fn cancel(&self) {
+        self.canceller.cancel();
+    }
+
+    /// A cloneable canceller for this fetch.
+    pub fn canceller(&self) -> Canceller {
+        self.canceller.clone()
+    }
+
+    /// Splits the handle into its receiver and canceller. The fetch is then
+    /// cancelled only explicitly or when the receiver is dropped (noticed
+    /// at the next event).
+    pub fn into_parts(self) -> (Receiver<FetchEvent>, Canceller) {
+        let Self {
+            receiver,
+            canceller,
+            mut guard,
+            ..
+        } = self;
+        guard.disarm();
+        (receiver, canceller)
+    }
+
+    /// Blocks until the fetch finishes and returns the collected response.
+    /// Must not be called from an async context.
+    pub fn wait(self) -> Result<Response, NetError> {
+        let mut collector = Collector::default();
+        loop {
+            match self.receiver.recv() {
+                Ok(event) => {
+                    if let Some(result) = collector.accept(event) {
+                        return result;
+                    }
+                }
+                Err(_) => return Err(NetError::ServiceUnavailable),
+            }
+        }
+    }
+
+    /// Like [`FetchHandle::wait`] with an overall deadline; cancels the
+    /// fetch and returns a timeout error when it expires.
+    pub fn wait_timeout(self, timeout: Duration) -> Result<Response, NetError> {
+        let Some(deadline) = std::time::Instant::now().checked_add(timeout) else {
+            return self.wait();
+        };
+        let mut collector = Collector::default();
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.receiver.recv_timeout(remaining) {
+                Ok(event) => {
+                    if let Some(result) = collector.accept(event) {
+                        return result;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.canceller.cancel();
+                    return Err(NetError::Timeout {
+                        phase: crate::error::TimeoutPhase::Total,
+                    });
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(NetError::ServiceUnavailable),
+            }
+        }
+    }
+}
