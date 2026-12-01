@@ -48,7 +48,7 @@ fn dump_node(doc: &Document, id: NodeId, depth: usize, out: &mut String) {
             let _ = writeln!(out, "<!-- {c} -->");
         }
         NodeData::ProcessingInstruction { target, data } => {
-            let _ = writeln!(out, "<?{target} {data}>");
+            let _ = writeln!(out, "<?{target} {data}?>");
         }
         NodeData::Element(e) => {
             let prefix = match e.name.ns {
