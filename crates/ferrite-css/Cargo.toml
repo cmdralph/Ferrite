@@ -1,5 +1,6 @@
 [package]
 name = "ferrite-css"
+description = "CSS syntax, selectors, cascade and computed values for the Ferrite engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ferrite-dom.workspace = true
+ferrite-gfx.workspace = true
 
 [lints]
 workspace = true

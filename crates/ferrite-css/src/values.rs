@@ -1,0 +1,1053 @@
+//! Computed-value types (CSS Values & Units 4 and the property specs).
+//!
+//! These are the values *after* cascade and computation (CSS Cascade 5 §4.4):
+//! absolute lengths are CSS px, font-relative and viewport units are already
+//! resolved, but percentages stay percentages until layout supplies a basis.
+
+use std::sync::Arc;
+
+use ferrite_gfx::Color;
+
+/// A `calc()` / `min()` / `max()` / `clamp()` expression that still contains
+/// percentages (CSS Values 4 §10). Pure-length expressions are folded to
+/// [`LengthPercentage::Px`] at computed-value time.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalcExpr {
+    Px(f32),
+    /// Percentage, 0–100 scale.
+    Percent(f32),
+    Sum(Vec<CalcExpr>),
+    Product(Box<CalcExpr>, f32),
+    Min(Vec<CalcExpr>),
+    Max(Vec<CalcExpr>),
+    Clamp(Box<CalcExpr>, Box<CalcExpr>, Box<CalcExpr>),
+}
+
+impl CalcExpr {
+    /// Evaluate against a percentage basis (px). Non-finite results become 0.
+    pub fn eval(&self, basis: f32) -> f32 {
+        let v = match self {
+            CalcExpr::Px(v) => *v,
+            CalcExpr::Percent(p) => basis * p / 100.0,
+            CalcExpr::Sum(items) => items.iter().map(|e| e.eval(basis)).sum(),
+            CalcExpr::Product(e, k) => e.eval(basis) * k,
+            CalcExpr::Min(items) => items
+                .iter()
+                .map(|e| e.eval(basis))
+                .fold(f32::INFINITY, f32::min),
+            CalcExpr::Max(items) => items
+                .iter()
+                .map(|e| e.eval(basis))
+                .fold(f32::NEG_INFINITY, f32::max),
+            // clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX)) (CSS Values 4 §10.2).
+            CalcExpr::Clamp(min, val, max) => {
+                let (lo, v, hi) = (min.eval(basis), val.eval(basis), max.eval(basis));
+                lo.max(v.min(hi))
+            }
+        };
+        if v.is_finite() { v } else { 0.0 }
+    }
+}
+
+/// `<length-percentage>` computed value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LengthPercentage {
+    Px(f32),
+    /// 0–100 scale.
+    Percent(f32),
+    Calc(Arc<CalcExpr>),
+}
+
+impl Default for LengthPercentage {
+    fn default() -> Self {
+        LengthPercentage::Px(0.0)
+    }
+}
+
+impl LengthPercentage {
+    pub const ZERO: LengthPercentage = LengthPercentage::Px(0.0);
+
+    /// Resolve against `basis` (px).
+    pub fn resolve(&self, basis: f32) -> f32 {
+        match self {
+            LengthPercentage::Px(v) => *v,
+            LengthPercentage::Percent(p) => basis * p / 100.0,
+            LengthPercentage::Calc(c) => c.eval(basis),
+        }
+    }
+
+    /// Resolve when the basis may be indefinite: percentages (and calc with
+    /// percentages) resolve to `None` without a basis.
+    pub fn resolve_opt(&self, basis: Option<f32>) -> Option<f32> {
+        match (self, basis) {
+            (LengthPercentage::Px(v), _) => Some(*v),
+            (_, Some(b)) => Some(self.resolve(b)),
+            (_, None) => None,
+        }
+    }
+
+    pub fn has_percentage(&self) -> bool {
+        !matches!(self, LengthPercentage::Px(_))
+    }
+
+    pub fn is_zero(&self) -> bool {
+        matches!(self, LengthPercentage::Px(v) | LengthPercentage::Percent(v) if *v == 0.0)
+    }
+}
+
+/// `width` / `height` / `min-*` / `flex-basis`-style sizes (CSS Sizing 3).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Size {
+    #[default]
+    Auto,
+    Length(LengthPercentage),
+    MinContent,
+    MaxContent,
+    FitContent(Option<LengthPercentage>),
+}
+
+/// `max-width` / `max-height`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum MaxSize {
+    #[default]
+    None,
+    Length(LengthPercentage),
+    MinContent,
+    MaxContent,
+    FitContent(Option<LengthPercentage>),
+}
+
+/// Margins and insets (`top`/`right`/`bottom`/`left`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum LengthPercentageOrAuto {
+    #[default]
+    Auto,
+    Length(LengthPercentage),
+}
+
+impl LengthPercentageOrAuto {
+    pub fn zero() -> Self {
+        LengthPercentageOrAuto::Length(LengthPercentage::ZERO)
+    }
+    pub fn is_auto(&self) -> bool {
+        matches!(self, LengthPercentageOrAuto::Auto)
+    }
+}
+
+/// `<color>` computed value: `currentcolor` stays symbolic so inheritance works
+/// (CSS Color 4 §6.4); everything else is an absolute sRGB color.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ColorValue {
+    Rgba(Color),
+    #[default]
+    CurrentColor,
+}
+
+impl ColorValue {
+    pub fn resolve(&self, current: Color) -> Color {
+        match self {
+            ColorValue::Rgba(c) => *c,
+            ColorValue::CurrentColor => current,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Display (CSS Display 3)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DisplayOutside {
+    Block,
+    Inline,
+    RunIn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DisplayInside {
+    Flow,
+    FlowRoot,
+    Table,
+    Flex,
+    Grid,
+    Ruby,
+}
+
+/// Layout-internal display types (CSS Display 3 §2.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DisplayInternal {
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableRow,
+    TableCell,
+    TableColumnGroup,
+    TableColumn,
+    TableCaption,
+    RubyBase,
+    RubyText,
+    RubyBaseContainer,
+    RubyTextContainer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Display {
+    None,
+    Contents,
+    Normal {
+        outside: DisplayOutside,
+        inside: DisplayInside,
+        list_item: bool,
+    },
+    Internal(DisplayInternal),
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Display::INLINE
+    }
+}
+
+impl Display {
+    pub const INLINE: Display = Display::Normal {
+        outside: DisplayOutside::Inline,
+        inside: DisplayInside::Flow,
+        list_item: false,
+    };
+    pub const BLOCK: Display = Display::Normal {
+        outside: DisplayOutside::Block,
+        inside: DisplayInside::Flow,
+        list_item: false,
+    };
+    pub const INLINE_BLOCK: Display = Display::Normal {
+        outside: DisplayOutside::Inline,
+        inside: DisplayInside::FlowRoot,
+        list_item: false,
+    };
+    pub const LIST_ITEM: Display = Display::Normal {
+        outside: DisplayOutside::Block,
+        inside: DisplayInside::Flow,
+        list_item: true,
+    };
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Display::None)
+    }
+
+    pub fn is_inline_level(&self) -> bool {
+        matches!(
+            self,
+            Display::Normal {
+                outside: DisplayOutside::Inline,
+                ..
+            }
+        )
+    }
+
+    /// Blockification (CSS Display 3 §2.7): used for floats, absolutely
+    /// positioned boxes, the root, and flex/grid items.
+    pub fn blockified(self) -> Display {
+        match self {
+            Display::Normal {
+                outside: DisplayOutside::Inline | DisplayOutside::RunIn,
+                inside,
+                list_item,
+            } => Display::Normal {
+                outside: DisplayOutside::Block,
+                inside: if inside == DisplayInside::FlowRoot && !list_item {
+                    DisplayInside::Flow
+                } else {
+                    inside
+                },
+                list_item,
+            },
+            // Internal table/ruby boxes blockify to block.
+            Display::Internal(_) => Display::BLOCK,
+            other => other,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Box / positioning keywords
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Position {
+    #[default]
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+impl Position {
+    pub fn is_absolutely_positioned(self) -> bool {
+        matches!(self, Position::Absolute | Position::Fixed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Float {
+    #[default]
+    None,
+    Left,
+    Right,
+    InlineStart,
+    InlineEnd,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Clear {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
+    InlineStart,
+    InlineEnd,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Overflow {
+    #[default]
+    Visible,
+    Hidden,
+    Clip,
+    Scroll,
+    Auto,
+}
+
+impl Overflow {
+    /// Establishes a scroll container (CSS Overflow 3 §3).
+    pub fn is_scrollable(self) -> bool {
+        matches!(self, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Visibility {
+    #[default]
+    Visible,
+    Hidden,
+    Collapse,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BoxSizing {
+    #[default]
+    ContentBox,
+    BorderBox,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ZIndex {
+    #[default]
+    Auto,
+    Integer(i32),
+}
+
+/// `vertical-align` (CSS 2.1 §10.8.1).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum VerticalAlign {
+    #[default]
+    Baseline,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
+    Middle,
+    Top,
+    Bottom,
+    Length(LengthPercentage),
+}
+
+// ---------------------------------------------------------------------------
+// Borders, outlines, backgrounds
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineStyle {
+    #[default]
+    None,
+    Hidden,
+    Dotted,
+    Dashed,
+    Solid,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BorderSide {
+    /// Computed width in px: 0 when style is none/hidden (CSS Backgrounds 3 §3.3).
+    pub width: f32,
+    pub style: LineStyle,
+    pub color: ColorValue,
+}
+
+/// One corner's `border-*-radius` (horizontal, vertical).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CornerRadius {
+    pub horizontal: LengthPercentage,
+    pub vertical: LengthPercentage,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutlineStyle {
+    #[default]
+    None,
+    Auto,
+    Line(LineStyle),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackgroundRepeatKeyword {
+    #[default]
+    Repeat,
+    Space,
+    Round,
+    NoRepeat,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackgroundAttachment {
+    #[default]
+    Scroll,
+    Fixed,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BoxArea {
+    #[default]
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum BackgroundSize {
+    #[default]
+    Auto,
+    Cover,
+    Contain,
+    /// Each axis: `None` = auto.
+    Explicit(Option<LengthPercentage>, Option<LengthPercentage>),
+}
+
+/// One `<color-stop>` / `<color-hint>` of a gradient (CSS Images 3 §3.4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GradientItem {
+    Stop {
+        color: ColorValue,
+        position: Option<LengthPercentage>,
+    },
+    /// Interpolation hint (midpoint).
+    Hint(LengthPercentage),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinearDirection {
+    /// Radians, clockwise from "to top".
+    Angle(f32),
+    /// `to <side-or-corner>`: (horizontal: -1 left, 0 none, 1 right; vertical: -1 top, 0, 1 bottom).
+    Corner(i8, i8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RadialShape {
+    Circle,
+    Ellipse,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RadialSize {
+    ClosestSide,
+    FarthestSide,
+    ClosestCorner,
+    FarthestCorner,
+    /// Explicit radii (circle uses only the first).
+    Explicit(LengthPercentage, LengthPercentage),
+}
+
+/// `<position>` (CSS Values 4 §8.3), each axis offset from the start edge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PositionValue {
+    pub x: LengthPercentage,
+    pub y: LengthPercentage,
+}
+
+impl Default for PositionValue {
+    fn default() -> Self {
+        Self {
+            x: LengthPercentage::Percent(0.0),
+            y: LengthPercentage::Percent(0.0),
+        }
+    }
+}
+
+impl PositionValue {
+    pub fn center() -> Self {
+        Self {
+            x: LengthPercentage::Percent(50.0),
+            y: LengthPercentage::Percent(50.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Gradient {
+    Linear {
+        direction: LinearDirection,
+        items: Vec<GradientItem>,
+        repeating: bool,
+    },
+    Radial {
+        shape: RadialShape,
+        size: RadialSize,
+        position: PositionValue,
+        items: Vec<GradientItem>,
+        repeating: bool,
+    },
+    Conic {
+        /// Radians, clockwise from "up".
+        from_angle: f32,
+        position: PositionValue,
+        /// Stop positions here are angles expressed as fractions of a turn (0–1)
+        /// in `LengthPercentage::Percent` (0–100) form.
+        items: Vec<GradientItem>,
+        repeating: bool,
+    },
+}
+
+/// `<image>` computed value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageValue {
+    /// Absolute URL (resolved against the stylesheet/document base at parse time).
+    Url(Arc<str>),
+    Gradient(Arc<Gradient>),
+}
+
+/// One background layer (CSS Backgrounds 3 §2). Layers are ordered top-most first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackgroundLayer {
+    pub image: Option<ImageValue>,
+    pub position: PositionValue,
+    pub size: BackgroundSize,
+    pub repeat_x: BackgroundRepeatKeyword,
+    pub repeat_y: BackgroundRepeatKeyword,
+    pub attachment: BackgroundAttachment,
+    pub origin: BoxArea,
+    pub clip: BoxArea,
+}
+
+impl Default for BackgroundLayer {
+    fn default() -> Self {
+        Self {
+            image: None,
+            position: PositionValue::default(),
+            size: BackgroundSize::Auto,
+            repeat_x: BackgroundRepeatKeyword::Repeat,
+            repeat_y: BackgroundRepeatKeyword::Repeat,
+            attachment: BackgroundAttachment::Scroll,
+            origin: BoxArea::PaddingBox,
+            clip: BoxArea::BorderBox,
+        }
+    }
+}
+
+/// `box-shadow` / `text-shadow` entry (px values; text-shadow ignores spread/inset).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: ColorValue,
+    pub inset: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Fonts & text (CSS Fonts 4, CSS Text 3/4, CSS Inline 3)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum LineHeight {
+    #[default]
+    Normal,
+    /// Unitless multiplier (inherits as a number).
+    Number(f32),
+    /// Computed absolute length.
+    Px(f32),
+}
+
+impl LineHeight {
+    /// Used line height for a font size; `normal` uses the font's
+    /// ascent + descent + line gap, supplied by the caller.
+    pub fn resolve(&self, font_size: f32, normal: f32) -> f32 {
+        match self {
+            LineHeight::Normal => normal,
+            LineHeight::Number(n) => n * font_size,
+            LineHeight::Px(px) => *px,
+        }
+    }
+}
+
+/// `white-space-collapse` (CSS Text 4 §3); `white-space` is a shorthand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WhiteSpaceCollapse {
+    #[default]
+    Collapse,
+    Preserve,
+    PreserveBreaks,
+    BreakSpaces,
+}
+
+/// `text-wrap-mode` (CSS Text 4 §6.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextWrapMode {
+    #[default]
+    Wrap,
+    NoWrap,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    #[default]
+    Start,
+    End,
+    Left,
+    Right,
+    Center,
+    Justify,
+    /// `-webkit-match-parent` / `match-parent` resolved at computed time to the parent's.
+    MatchParent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Capitalize,
+    Uppercase,
+    Lowercase,
+    FullWidth,
+}
+
+/// `text-decoration-line` bit set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextDecorationLine(pub u8);
+
+impl TextDecorationLine {
+    pub const NONE: Self = Self(0);
+    pub const UNDERLINE: Self = Self(1);
+    pub const OVERLINE: Self = Self(2);
+    pub const LINE_THROUGH: Self = Self(4);
+    pub const BLINK: Self = Self(8);
+
+    pub fn contains(self, o: Self) -> bool {
+        self.0 & o.0 == o.0 && o.0 != 0
+    }
+    pub fn is_none(self) -> bool {
+        self.0 & 7 == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDecorationStyle {
+    #[default]
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Direction {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnicodeBidi {
+    #[default]
+    Normal,
+    Embed,
+    Isolate,
+    BidiOverride,
+    IsolateOverride,
+    Plaintext,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WritingMode {
+    #[default]
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WordBreak {
+    #[default]
+    Normal,
+    BreakAll,
+    KeepAll,
+    BreakWord,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverflowWrap {
+    #[default]
+    Normal,
+    BreakWord,
+    Anywhere,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextOverflow {
+    #[default]
+    Clip,
+    Ellipsis,
+}
+
+// ---------------------------------------------------------------------------
+// Lists & generated content (CSS Lists 3, CSS Generated Content 3)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ListStyleType {
+    None,
+    #[default]
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    DecimalLeadingZero,
+    LowerRoman,
+    UpperRoman,
+    LowerAlpha,
+    UpperAlpha,
+    LowerGreek,
+    LowerLatin,
+    UpperLatin,
+    DisclosureOpen,
+    DisclosureClosed,
+    /// A `<string>` marker.
+    String(Arc<str>),
+    /// A counter style we don't implement: falls back to decimal (logged to ferrite://compat).
+    Other(Arc<str>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ListStylePosition {
+    #[default]
+    Outside,
+    Inside,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContentItem {
+    String(Arc<str>),
+    Attr(Arc<str>),
+    Counter(Arc<str>, ListStyleType),
+    Counters(Arc<str>, Arc<str>, ListStyleType),
+    OpenQuote,
+    CloseQuote,
+    NoOpenQuote,
+    NoCloseQuote,
+    Image(ImageValue),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Content {
+    #[default]
+    Normal,
+    None,
+    Items(Vec<ContentItem>),
+}
+
+/// `counter-reset` / `counter-increment` / `counter-set` entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CounterChange {
+    pub name: Arc<str>,
+    pub value: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Flexbox & grid & alignment (CSS Flexbox 1, Grid 1, Box Alignment 3)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FlexDirection {
+    #[default]
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FlexWrap {
+    #[default]
+    NoWrap,
+    Wrap,
+    WrapReverse,
+}
+
+/// Alignment keyword for `justify-content`, `align-content`, `align-items`,
+/// `align-self`, `justify-items`, `justify-self` (Box Alignment 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Align {
+    /// `normal` (for *-self: `auto` resolves to the parent's *-items at computed time).
+    #[default]
+    Normal,
+    Auto,
+    Stretch,
+    Start,
+    End,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Left,
+    Right,
+    SelfStart,
+    SelfEnd,
+    Baseline,
+    LastBaseline,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+/// `<track-breadth>` / `minmax()` pieces (CSS Grid 1 §7.2).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackBreadth {
+    Length(LengthPercentage),
+    Fr(f32),
+    MinContent,
+    MaxContent,
+    Auto,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackSize {
+    Breadth(TrackBreadth),
+    MinMax(TrackBreadth, TrackBreadth),
+    FitContent(LengthPercentage),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RepeatCount {
+    Count(u32),
+    AutoFill,
+    AutoFit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackListItem {
+    /// `[line-names]` before the next track.
+    LineNames(Vec<Arc<str>>),
+    Track(TrackSize),
+    Repeat(RepeatCount, Vec<TrackListItem>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum GridTemplate {
+    #[default]
+    None,
+    Tracks(Vec<TrackListItem>),
+    Subgrid,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum GridLine {
+    #[default]
+    Auto,
+    /// `<integer> [<custom-ident>]` or a bare `<custom-ident>` (line number 0 = unspecified).
+    Line(i32, Option<Arc<str>>),
+    Span(u32, Option<Arc<str>>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GridAutoFlow {
+    pub column: bool,
+    pub dense: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Gap {
+    /// `normal` (0 for flex/grid; 1em for multicol).
+    #[default]
+    Normal,
+    Length(LengthPercentage),
+}
+
+// ---------------------------------------------------------------------------
+// Transforms & effects
+// ---------------------------------------------------------------------------
+
+/// Computed `<transform-function>` (CSS Transforms 1/2). Angles in radians.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransformFunction {
+    Matrix([f32; 6]),
+    Translate(LengthPercentage, LengthPercentage),
+    Scale(f32, f32),
+    Rotate(f32),
+    Skew(f32, f32),
+    /// 3D functions we parse but render flattened (logged to compat).
+    Matrix3d(Box<[f32; 16]>),
+    Perspective(f32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlendModeValue {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilterFunction {
+    Blur(f32),
+    Brightness(f32),
+    Contrast(f32),
+    DropShadow(Shadow),
+    Grayscale(f32),
+    HueRotate(f32),
+    Invert(f32),
+    Opacity(f32),
+    Saturate(f32),
+    Sepia(f32),
+    Url(Arc<str>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageRenderingValue {
+    #[default]
+    Auto,
+    Smooth,
+    HighQuality,
+    CrispEdges,
+    Pixelated,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Cursor {
+    #[default]
+    Auto,
+    Default,
+    None,
+    Pointer,
+    Text,
+    VerticalText,
+    Move,
+    Wait,
+    Progress,
+    Help,
+    Crosshair,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    ColResize,
+    RowResize,
+    EResize,
+    NResize,
+    NeResize,
+    NwResize,
+    SResize,
+    SeResize,
+    SwResize,
+    WResize,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+    ZoomIn,
+    ZoomOut,
+    ContextMenu,
+    Cell,
+    Copy,
+    Alias,
+    NoDrop,
+    AllScroll,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerEvents {
+    #[default]
+    Auto,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UserSelect {
+    #[default]
+    Auto,
+    Text,
+    None,
+    All,
+}
+
+// ---------------------------------------------------------------------------
+// Tables (CSS 2.1 §17)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BorderCollapse {
+    #[default]
+    Separate,
+    Collapse,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TableLayout {
+    #[default]
+    Auto,
+    Fixed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CaptionSide {
+    #[default]
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EmptyCells {
+    #[default]
+    Show,
+    Hide,
+}

@@ -1,0 +1,569 @@
+//! `ComputedStyle`: the computed values of every supported property for one
+//! element or pseudo-element. This is the contract between the style system
+//! and layout/paint.
+//!
+//! Properties are grouped into `Arc`-shared structs, split into inherited and
+//! reset (non-inherited) groups, in the manner of Gecko's style structs.
+//! Inheriting is a handful of `Arc` clones. Sibling elements with identical
+//! styles share groups. Mutation during the cascade goes through
+//! `Arc::make_mut`.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock};
+
+use ferrite_gfx::{Color, FamilyName, FontStretch, FontStyle, FontWeight, GenericFamily};
+
+use crate::values::*;
+
+/// `quotes` pairs (open, close) per nesting level.
+pub type Quotes = Arc<[(Arc<str>, Arc<str>)]>;
+
+/// `grid-template-areas`: rows of cell names (`None` = `.`).
+pub type GridTemplateAreas = Arc<[Vec<Option<Arc<str>>>]>;
+
+/// Pseudo-elements that generate boxes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PseudoElement {
+    Before,
+    After,
+    Marker,
+    FirstLine,
+    FirstLetter,
+    Placeholder,
+    Selection,
+}
+
+// ---------------------------------------------------------------------------
+// Inherited groups
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontVariantCaps {
+    #[default]
+    Normal,
+    SmallCaps,
+}
+
+/// Font properties (inherited).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontGroup {
+    pub family: Arc<[FamilyName]>,
+    /// Computed `font-size` in px.
+    pub size: f32,
+    pub weight: FontWeight,
+    pub style: FontStyle,
+    pub stretch: FontStretch,
+    pub variant_caps: FontVariantCaps,
+    pub line_height: LineHeight,
+}
+
+impl Default for FontGroup {
+    fn default() -> Self {
+        Self {
+            family: Arc::from(vec![FamilyName::Generic(GenericFamily::Serif)]),
+            size: 16.0,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            stretch: FontStretch::NORMAL,
+            variant_caps: FontVariantCaps::Normal,
+            line_height: LineHeight::Normal,
+        }
+    }
+}
+
+impl FontGroup {
+    pub fn descriptor(&self) -> ferrite_gfx::FontDescriptor {
+        ferrite_gfx::FontDescriptor {
+            families: self.family.to_vec(),
+            weight: self.weight,
+            style: self.style,
+            stretch: self.stretch,
+        }
+    }
+}
+
+/// Inherited text, visibility, list, table and UI properties.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InheritedGroup {
+    /// Computed `color` (always absolute).
+    pub color: Color,
+    pub white_space_collapse: WhiteSpaceCollapse,
+    pub text_wrap_mode: TextWrapMode,
+    pub text_align: TextAlign,
+    pub text_align_last: TextAlign,
+    pub text_indent: LengthPercentage,
+    pub text_transform: TextTransform,
+    /// `None` = `normal`.
+    pub letter_spacing: Option<f32>,
+    /// Extra word spacing in px (`normal` = 0).
+    pub word_spacing: LengthPercentage,
+    pub tab_size: f32,
+    pub direction: Direction,
+    pub writing_mode: WritingMode,
+    pub word_break: WordBreak,
+    pub overflow_wrap: OverflowWrap,
+    pub text_shadow: Arc<[Shadow]>,
+    pub visibility: Visibility,
+    pub cursor: Cursor,
+    pub pointer_events: PointerEvents,
+    pub list_style_type: ListStyleType,
+    pub list_style_position: ListStylePosition,
+    pub list_style_image: Option<ImageValue>,
+    /// `quotes`: `None` = `auto`.
+    pub quotes: Option<Quotes>,
+    pub border_collapse: BorderCollapse,
+    /// `border-spacing` (horizontal, vertical) px.
+    pub border_spacing: (f32, f32),
+    pub caption_side: CaptionSide,
+    pub empty_cells: EmptyCells,
+    pub image_rendering: ImageRenderingValue,
+    /// `-webkit-text-fill-color`-free world: caret color resolves to `color` when `None`.
+    pub caret_color: Option<ColorValue>,
+    pub accent_color: Option<ColorValue>,
+}
+
+impl Default for InheritedGroup {
+    fn default() -> Self {
+        Self {
+            color: Color::BLACK,
+            white_space_collapse: WhiteSpaceCollapse::Collapse,
+            text_wrap_mode: TextWrapMode::Wrap,
+            text_align: TextAlign::Start,
+            text_align_last: TextAlign::Start,
+            text_indent: LengthPercentage::ZERO,
+            text_transform: TextTransform::None,
+            letter_spacing: None,
+            word_spacing: LengthPercentage::ZERO,
+            tab_size: 8.0,
+            direction: Direction::Ltr,
+            writing_mode: WritingMode::HorizontalTb,
+            word_break: WordBreak::Normal,
+            overflow_wrap: OverflowWrap::Normal,
+            text_shadow: Arc::from(Vec::new()),
+            visibility: Visibility::Visible,
+            cursor: Cursor::Auto,
+            pointer_events: PointerEvents::Auto,
+            list_style_type: ListStyleType::Disc,
+            list_style_position: ListStylePosition::Outside,
+            list_style_image: None,
+            quotes: None,
+            border_collapse: BorderCollapse::Separate,
+            border_spacing: (0.0, 0.0),
+            caption_side: CaptionSide::Top,
+            empty_cells: EmptyCells::Show,
+            image_rendering: ImageRenderingValue::Auto,
+            caret_color: None,
+            accent_color: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reset groups
+// ---------------------------------------------------------------------------
+
+/// Box model, positioning, sizing, overflow and effects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxGroup {
+    /// Computed `display`, after blockification / root and float/abspos fixups.
+    pub display: Display,
+    /// `display` as specified before blockification (for the static position of abspos boxes).
+    pub original_display: Display,
+    pub position: Position,
+    pub float: Float,
+    pub clear: Clear,
+    /// `top`, `right`, `bottom`, `left`.
+    pub inset: [LengthPercentageOrAuto; 4],
+    pub z_index: ZIndex,
+    pub width: Size,
+    pub height: Size,
+    pub min_width: Size,
+    pub min_height: Size,
+    pub max_width: MaxSize,
+    pub max_height: MaxSize,
+    pub box_sizing: BoxSizing,
+    pub aspect_ratio: Option<(f32, f32)>,
+    /// `aspect-ratio: auto && <ratio>`.
+    pub aspect_ratio_auto: bool,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    pub vertical_align: VerticalAlign,
+    pub opacity: f32,
+    pub transform: Arc<[TransformFunction]>,
+    /// `transform-origin` (x, y); z ignored.
+    pub transform_origin: (LengthPercentage, LengthPercentage),
+    pub mix_blend_mode: BlendModeValue,
+    pub isolation_isolate: bool,
+    pub filter: Arc<[FilterFunction]>,
+    pub object_fit: ObjectFit,
+    pub object_position: PositionValue,
+    pub user_select: UserSelect,
+    /// `contain: paint` / `layout` bits relevant to stacking & layout boundaries.
+    pub contain_paint: bool,
+    pub contain_layout: bool,
+}
+
+impl Default for BoxGroup {
+    fn default() -> Self {
+        Self {
+            display: Display::INLINE,
+            original_display: Display::INLINE,
+            position: Position::Static,
+            float: Float::None,
+            clear: Clear::None,
+            inset: [
+                LengthPercentageOrAuto::Auto,
+                LengthPercentageOrAuto::Auto,
+                LengthPercentageOrAuto::Auto,
+                LengthPercentageOrAuto::Auto,
+            ],
+            z_index: ZIndex::Auto,
+            width: Size::Auto,
+            height: Size::Auto,
+            min_width: Size::Auto,
+            min_height: Size::Auto,
+            max_width: MaxSize::None,
+            max_height: MaxSize::None,
+            box_sizing: BoxSizing::ContentBox,
+            aspect_ratio: None,
+            aspect_ratio_auto: true,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
+            vertical_align: VerticalAlign::Baseline,
+            opacity: 1.0,
+            transform: Arc::from(Vec::new()),
+            transform_origin: (
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(50.0),
+            ),
+            mix_blend_mode: BlendModeValue::Normal,
+            isolation_isolate: false,
+            filter: Arc::from(Vec::new()),
+            object_fit: ObjectFit::Fill,
+            object_position: PositionValue::center(),
+            user_select: UserSelect::Auto,
+            contain_paint: false,
+            contain_layout: false,
+        }
+    }
+}
+
+/// Margins and padding: `[top, right, bottom, left]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpacingGroup {
+    pub margin: [LengthPercentageOrAuto; 4],
+    pub padding: [LengthPercentage; 4],
+}
+
+impl Default for SpacingGroup {
+    fn default() -> Self {
+        Self {
+            margin: [
+                LengthPercentageOrAuto::zero(),
+                LengthPercentageOrAuto::zero(),
+                LengthPercentageOrAuto::zero(),
+                LengthPercentageOrAuto::zero(),
+            ],
+            padding: [
+                LengthPercentage::ZERO,
+                LengthPercentage::ZERO,
+                LengthPercentage::ZERO,
+                LengthPercentage::ZERO,
+            ],
+        }
+    }
+}
+
+/// Borders, radii, outline and box shadows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BorderGroup {
+    /// `[top, right, bottom, left]`.
+    pub sides: [BorderSide; 4],
+    /// `[top-left, top-right, bottom-right, bottom-left]`.
+    pub radii: [CornerRadius; 4],
+    pub outline_width: f32,
+    pub outline_style: OutlineStyle,
+    pub outline_color: ColorValue,
+    pub outline_offset: f32,
+    pub box_shadow: Arc<[Shadow]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackgroundGroup {
+    pub color: ColorValue,
+    /// Top-most layer first; always at least one layer.
+    pub layers: Arc<[BackgroundLayer]>,
+}
+
+impl Default for BackgroundGroup {
+    fn default() -> Self {
+        Self {
+            color: ColorValue::Rgba(Color::TRANSPARENT),
+            layers: Arc::from(vec![BackgroundLayer::default()]),
+        }
+    }
+}
+
+/// Non-inherited text properties.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextResetGroup {
+    pub text_decoration_line: TextDecorationLine,
+    pub text_decoration_style: TextDecorationStyle,
+    pub text_decoration_color: ColorValue,
+    /// `None` = `auto`.
+    pub text_decoration_thickness: Option<LengthPercentage>,
+    pub unicode_bidi: UnicodeBidi,
+    pub text_overflow: TextOverflow,
+}
+
+/// Flexbox, grid and box-alignment properties.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlexGridGroup {
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    /// `auto` = `Size::Auto`; `content` = `Size::MaxContent`.
+    pub flex_basis: Size,
+    pub order: i32,
+    pub justify_content: Align,
+    pub align_content: Align,
+    pub align_items: Align,
+    pub align_self: Align,
+    pub justify_items: Align,
+    pub justify_self: Align,
+    pub row_gap: Gap,
+    pub column_gap: Gap,
+    pub grid_template_rows: GridTemplate,
+    pub grid_template_columns: GridTemplate,
+    /// `grid-template-areas`: rows of cell names (`None` = `.`).
+    pub grid_template_areas: Option<GridTemplateAreas>,
+    pub grid_auto_rows: Arc<[TrackSize]>,
+    pub grid_auto_columns: Arc<[TrackSize]>,
+    pub grid_auto_flow: GridAutoFlow,
+    pub grid_row_start: GridLine,
+    pub grid_row_end: GridLine,
+    pub grid_column_start: GridLine,
+    pub grid_column_end: GridLine,
+}
+
+impl Default for FlexGridGroup {
+    fn default() -> Self {
+        let auto_track = Arc::from(vec![TrackSize::Breadth(TrackBreadth::Auto)]);
+        Self {
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::NoWrap,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: Size::Auto,
+            order: 0,
+            justify_content: Align::Normal,
+            align_content: Align::Normal,
+            align_items: Align::Normal,
+            align_self: Align::Auto,
+            justify_items: Align::Normal,
+            justify_self: Align::Auto,
+            row_gap: Gap::Normal,
+            column_gap: Gap::Normal,
+            grid_template_rows: GridTemplate::None,
+            grid_template_columns: GridTemplate::None,
+            grid_template_areas: None,
+            grid_auto_rows: Arc::clone(&auto_track),
+            grid_auto_columns: auto_track,
+            grid_auto_flow: GridAutoFlow::default(),
+            grid_row_start: GridLine::Auto,
+            grid_row_end: GridLine::Auto,
+            grid_column_start: GridLine::Auto,
+            grid_column_end: GridLine::Auto,
+        }
+    }
+}
+
+/// Generated content, counters and table layout.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContentGroup {
+    pub content: Content,
+    pub counter_reset: Arc<[CounterChange]>,
+    pub counter_increment: Arc<[CounterChange]>,
+    pub counter_set: Arc<[CounterChange]>,
+    pub table_layout: TableLayout,
+}
+
+/// Custom properties (`--*`), inherited, stored as their token-stream text
+/// after `var()` substitution (CSS Variables 1 §3).
+pub type CustomProperties = BTreeMap<Arc<str>, Arc<str>>;
+
+/// All computed values for one element / pseudo-element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedStyle {
+    // inherited
+    pub font: Arc<FontGroup>,
+    pub inherited: Arc<InheritedGroup>,
+    pub custom: Arc<CustomProperties>,
+    // reset
+    pub box_: Arc<BoxGroup>,
+    pub spacing: Arc<SpacingGroup>,
+    pub border: Arc<BorderGroup>,
+    pub background: Arc<BackgroundGroup>,
+    pub text_reset: Arc<TextResetGroup>,
+    pub flex_grid: Arc<FlexGridGroup>,
+    pub content: Arc<ContentGroup>,
+    /// Which pseudo-element this style is for (`None` for elements).
+    pub pseudo: Option<PseudoElement>,
+}
+
+static INITIAL: LazyLock<ComputedStyle> = LazyLock::new(|| ComputedStyle {
+    font: Arc::new(FontGroup::default()),
+    inherited: Arc::new(InheritedGroup::default()),
+    custom: Arc::new(CustomProperties::new()),
+    box_: Arc::new(BoxGroup::default()),
+    spacing: Arc::new(SpacingGroup::default()),
+    border: Arc::new(BorderGroup::default()),
+    background: Arc::new(BackgroundGroup::default()),
+    text_reset: Arc::new(TextResetGroup::default()),
+    flex_grid: Arc::new(FlexGridGroup::default()),
+    content: Arc::new(ContentGroup::default()),
+    pseudo: None,
+});
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        Self::initial()
+    }
+}
+
+impl ComputedStyle {
+    /// Initial values of every property (shared groups; cheap).
+    pub fn initial() -> Self {
+        INITIAL.clone()
+    }
+
+    /// Start a child's style: inherited groups shared with the parent, reset
+    /// groups at their initial values.
+    pub fn inherit_from(parent: &ComputedStyle) -> Self {
+        let init = &*INITIAL;
+        Self {
+            font: Arc::clone(&parent.font),
+            inherited: Arc::clone(&parent.inherited),
+            custom: Arc::clone(&parent.custom),
+            box_: Arc::clone(&init.box_),
+            spacing: Arc::clone(&init.spacing),
+            border: Arc::clone(&init.border),
+            background: Arc::clone(&init.background),
+            text_reset: Arc::clone(&init.text_reset),
+            flex_grid: Arc::clone(&init.flex_grid),
+            content: Arc::clone(&init.content),
+            pseudo: None,
+        }
+    }
+
+    /// Style for an anonymous box (CSS 2.1 §9.2.1.1): inherits from `parent`,
+    /// with the given display.
+    pub fn anonymous(parent: &ComputedStyle, display: Display) -> Self {
+        let mut s = Self::inherit_from(parent);
+        let b = Arc::make_mut(&mut s.box_);
+        b.display = display;
+        b.original_display = display;
+        s
+    }
+
+    // ---- convenience accessors used by layout and paint ----
+
+    #[inline]
+    pub fn display(&self) -> Display {
+        self.box_.display
+    }
+    #[inline]
+    pub fn position(&self) -> Position {
+        self.box_.position
+    }
+    #[inline]
+    pub fn color(&self) -> Color {
+        self.inherited.color
+    }
+    #[inline]
+    pub fn font_size(&self) -> f32 {
+        self.font.size
+    }
+    pub fn is_floating(&self) -> bool {
+        self.box_.float != Float::None && !self.box_.position.is_absolutely_positioned()
+    }
+    pub fn is_out_of_flow(&self) -> bool {
+        self.is_floating() || self.box_.position.is_absolutely_positioned()
+    }
+    /// True when this element creates a stacking context (CSS 2.1 §9.9.1 +
+    /// modern triggers: opacity, transform, filter, isolation, mix-blend-mode,
+    /// position fixed/sticky, contain: paint).
+    pub fn creates_stacking_context(&self) -> bool {
+        let b = &self.box_;
+        (b.position != Position::Static && b.z_index != ZIndex::Auto)
+            || matches!(b.position, Position::Fixed | Position::Sticky)
+            || b.opacity < 1.0
+            || !b.transform.is_empty()
+            || !b.filter.is_empty()
+            || b.isolation_isolate
+            || b.mix_blend_mode != BlendModeValue::Normal
+            || b.contain_paint
+    }
+    /// The border color of a side with `currentcolor` resolved.
+    pub fn border_color(&self, side: usize) -> Color {
+        self.border
+            .sides
+            .get(side)
+            .map(|s| s.color.resolve(self.inherited.color))
+            .unwrap_or(self.inherited.color)
+    }
+    pub fn background_color(&self) -> Color {
+        self.background.color.resolve(self.inherited.color)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inheritance_shares_groups() {
+        let mut parent = ComputedStyle::initial();
+        Arc::make_mut(&mut parent.inherited).color = Color::WHITE;
+        Arc::make_mut(&mut parent.box_).display = Display::BLOCK;
+        let child = ComputedStyle::inherit_from(&parent);
+        assert!(Arc::ptr_eq(&child.inherited, &parent.inherited));
+        assert_eq!(child.color(), Color::WHITE);
+        assert_eq!(child.display(), Display::INLINE, "display is not inherited");
+    }
+
+    #[test]
+    fn blockify() {
+        assert_eq!(Display::INLINE.blockified(), Display::BLOCK);
+        assert_eq!(Display::INLINE_BLOCK.blockified(), Display::BLOCK);
+        let inline_flex = Display::Normal {
+            outside: DisplayOutside::Inline,
+            inside: DisplayInside::Flex,
+            list_item: false,
+        };
+        assert_eq!(
+            inline_flex.blockified(),
+            Display::Normal {
+                outside: DisplayOutside::Block,
+                inside: DisplayInside::Flex,
+                list_item: false
+            }
+        );
+    }
+
+    #[test]
+    fn calc_eval() {
+        let e = CalcExpr::Clamp(
+            Box::new(CalcExpr::Px(10.0)),
+            Box::new(CalcExpr::Sum(vec![
+                CalcExpr::Percent(50.0),
+                CalcExpr::Px(-5.0),
+            ])),
+            Box::new(CalcExpr::Px(100.0)),
+        );
+        assert_eq!(e.eval(100.0), 45.0);
+        assert_eq!(e.eval(10.0), 10.0);
+        assert_eq!(e.eval(1000.0), 100.0);
+    }
+}
