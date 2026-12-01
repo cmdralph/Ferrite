@@ -23,17 +23,11 @@ use ferrite_dom::dump::html5lib_tree;
 use ferrite_dom::{Atom, Document, Namespace, QualName};
 use ferrite_html::{ParseOptions, parse_document, parse_fragment};
 
-/// Minimum number of passing tests (out of 1,973 `#data` blocks).
-///
-/// This branch only has the placeholder tokenizer (it turns the whole input
-/// into one character token), so end-to-end results are meaningless until
-/// it is merged with the real tokenizer. The floor is therefore 0; the
-/// integrator raises it to the achieved total after the merge so the pass
-/// count can never silently regress. (Pre-merge check against the
-/// in-progress real tokenizer: 1,967 pass, fed whole or one character at a
-/// time; the 6 failures are the `scripted_*.dat` tests, which need script
-/// execution.)
-const PASS_FLOOR: usize = 0;
+/// Minimum number of passing tests (out of 1,973 `#data` blocks), raised
+/// whenever the pass count improves so it can never silently regress.
+/// The 6 known failures are the `scripted_*.dat` tests, which need script
+/// execution and `document.write` (Milestone 4).
+const PASS_FLOOR: usize = 1967;
 
 /// Failures printed when `FERRITE_HTML5LIB_VERBOSE` is unset.
 const SHOWN_FAILURES: usize = 10;
@@ -163,9 +157,6 @@ fn data_dir() -> PathBuf {
 }
 
 #[test]
-// While PASS_FLOOR is 0 (placeholder tokenizer) the floor check is trivially
-// true; it becomes meaningful once the integrator raises the floor.
-#[allow(clippy::absurd_extreme_comparisons)]
 fn html5lib_tree_construction() {
     let verbose = std::env::var_os("FERRITE_HTML5LIB_VERBOSE").is_some();
     let filter = std::env::var("FERRITE_HTML5LIB_FILTER").ok();

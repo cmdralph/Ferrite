@@ -175,10 +175,7 @@ enum Tok {
     Comment(String),
     /// A processing instruction token (§13.2.5.72–§13.2.5.76): inserted
     /// wherever a comment would be ("insert a processing instruction",
-    /// §13.2.6.1). Constructed by [`Tok::from_token`] once the tokenizer's
-    /// [`Token`] has a processing instruction variant; until then only the
-    /// tests build it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// §13.2.6.1).
     Pi {
         target: String,
         data: String,
@@ -200,7 +197,7 @@ impl Tok {
             Token::Comment(c) => Tok::Comment(c),
             Token::Characters(s) => Tok::Characters(s),
             Token::Eof => Tok::Eof,
-            _ => return None,
+            Token::ProcessingInstruction { target, data } => Tok::Pi { target, data },
         })
     }
 }

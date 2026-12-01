@@ -56,8 +56,9 @@ impl FallbackRasterizer for NoopFallback {
 }
 
 /// The fallback rasterizer a new surface uses.
-fn default_fallback(_text: &Arc<GpuiTextSystem>) -> Box<dyn FallbackRasterizer> {
-    Box::new(NoopFallback::default())
+fn default_fallback(text: &Arc<GpuiTextSystem>) -> Box<dyn FallbackRasterizer> {
+    let glyphs: Arc<dyn ferrite_gfx::GlyphRasterizer> = text.clone();
+    Box::new(crate::software::SoftwareRasterizer::new(glyphs))
 }
 
 /// Per-surface (per tab content area) compositing state.
