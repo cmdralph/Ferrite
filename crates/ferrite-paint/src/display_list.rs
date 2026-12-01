@@ -16,36 +16,12 @@ use std::sync::Arc;
 use ferrite_gfx::{Color, CornerRadii, FontId, GlyphId, Point, Rect, SideOffsets, Transform2D};
 use serde::{Deserialize, Serialize};
 
-/// Identifies a decoded image in [`DisplayList::images`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ImageKey(pub u64);
+pub use ferrite_gfx::image::{ImageData, ImageKey};
 
 /// Identifies a scroll frame across frames so the compositor can keep cached
 /// scroll layers and apply scroll offsets without a new display list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ScrollId(pub u64);
-
-/// A decoded raster image: straight-alpha RGBA8, row-major, no padding.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct ImageData {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-
-impl ImageData {
-    /// Returns `None` when the buffer length doesn't match the dimensions.
-    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
-        let expected = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
-        (rgba.len() == expected && width > 0 && height > 0).then_some(Self {
-            width,
-            height,
-            rgba,
-        })
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BorderStyle {

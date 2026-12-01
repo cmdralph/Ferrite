@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 ferrite-gfx.workspace = true
+ferrite-dom.workspace = true
+ferrite-css.workspace = true
+ferrite-layout.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

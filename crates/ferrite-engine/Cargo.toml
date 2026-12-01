@@ -1,5 +1,6 @@
 [package]
 name = "ferrite-engine"
+description = "Page/Tab: document lifecycle, navigation, resource loading and the engine thread"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,6 +8,18 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ferrite-dom.workspace = true
+ferrite-html.workspace = true
+ferrite-css.workspace = true
+ferrite-layout.workspace = true
+ferrite-paint.workspace = true
+ferrite-gfx.workspace = true
+ferrite-net.workspace = true
+image.workspace = true
+url.workspace = true
+serde.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "ferrite-layout"
+description = "Box tree and layout (block, inline, floats, positioning, flex, grid, tables) for the Ferrite engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,6 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ferrite-dom.workspace = true
+ferrite-css.workspace = true
+ferrite-gfx.workspace = true
+unicode-bidi.workspace = true
+unicode-linebreak.workspace = true
+unicode-segmentation.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true
