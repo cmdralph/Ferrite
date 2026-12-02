@@ -941,6 +941,23 @@ fn add_advances(adv: &mut [f32], text: &str, a: usize, s: &ShapedText, t: &TextI
     let glyphs = &s.glyphs;
     let spacing = t.letter_spacing != 0.0 || t.word_spacing != (0.0, 0.0);
     let bytes = text.as_bytes();
+    // Fast path: ASCII without spacing, one glyph per byte in order (no
+    // ASCII character in a shaped segment is invisible).
+    if !spacing
+        && bytes
+            .get(a..a + glyphs.len())
+            .is_some_and(|seg| seg.is_ascii())
+        && glyphs
+            .iter()
+            .enumerate()
+            .all(|(k, g)| g.cluster as usize == k)
+        && let Some(slots) = adv.get_mut(a..a + glyphs.len())
+    {
+        for (slot, g) in slots.iter_mut().zip(glyphs) {
+            *slot += g.advance;
+        }
+        return;
+    }
     let mut i = 0;
     while i < glyphs.len() {
         let cl = glyphs[i].cluster;
