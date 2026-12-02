@@ -2062,12 +2062,9 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
         }
         L::Clip => unstored(parse_clip(i, cx))?,
         L::ClipPath => unstored(parse_clip_path(i, cx))?,
-        L::MaskImage | L::MaskBorderSource | L::BorderImageSource => {
-            if l == L::MaskImage {
-                i.parse_comma_list(|i| parse_image_or_none(i, cx))?;
-            } else {
-                parse_image_or_none(i, cx)?;
-            }
+        L::MaskImage => S::Images(parse_layer_list(i, |i| parse_image_or_none(i, cx))?),
+        L::MaskBorderSource | L::BorderImageSource => {
+            parse_image_or_none(i, cx)?;
             S::Unstored
         }
         L::MaskMode => {

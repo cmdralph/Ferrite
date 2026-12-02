@@ -173,6 +173,7 @@ fn initial_style_matches_spec_initial_values() {
         ("user-select", "auto"),
         ("contain", "none"),
         ("appearance", "auto"),
+        ("mask-image", "none"),
         ("table-layout", "auto"),
         ("content", "normal"),
         ("counter-reset", "none"),
@@ -701,6 +702,12 @@ fn transforms_filters_shadows() {
     let s = child("filter: blur(2px) grayscale(200%); box-shadow: 1px 2px 3px red inset");
     assert_eq!(s.box_.filter[1], FilterFunction::Grayscale(1.0));
     assert!(s.border.box_shadow[0].inset);
+    let s = child("-webkit-mask-image: url(icon.svg); background-color: currentcolor");
+    assert_eq!(s.box_.mask_image.len(), 1);
+    assert!(
+        s.creates_stacking_context(),
+        "masks create stacking contexts"
+    );
     let s = child("opacity: 7");
     assert_eq!(s.box_.opacity, 1.0, "clamped");
 }

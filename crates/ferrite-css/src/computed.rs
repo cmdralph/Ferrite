@@ -221,6 +221,12 @@ pub struct BoxGroup {
     pub contain_layout: bool,
     /// `appearance` / `-webkit-appearance` (CSS UI 4 §7.1).
     pub appearance: Appearance,
+    /// `mask-image` layers that are not `none` (CSS Masking 1 §7.1). Masks
+    /// are not rendered yet (compat-logged); a non-empty list tells paint
+    /// that the element's painting was meant to be shaped by a mask (icon
+    /// fonts' replacements draw `background-color: currentcolor` through an
+    /// SVG mask).
+    pub mask_image: Arc<[ImageValue]>,
 }
 
 impl Default for BoxGroup {
@@ -265,6 +271,7 @@ impl Default for BoxGroup {
             contain_paint: false,
             contain_layout: false,
             appearance: Appearance::Auto,
+            mask_image: Arc::from(Vec::new()),
         }
     }
 }
@@ -530,6 +537,7 @@ impl ComputedStyle {
             || b.isolation_isolate
             || b.mix_blend_mode != BlendModeValue::Normal
             || b.contain_paint
+            || !b.mask_image.is_empty()
     }
     /// The border color of a side with `currentcolor` resolved.
     pub fn border_color(&self, side: usize) -> Color {

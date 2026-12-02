@@ -849,6 +849,14 @@ impl<'a> Computer<'a> {
                 set!(self.style, box_, [contain_layout], *layout);
             }
             (L::Appearance, S::Appearance(a)) => set!(self.style, box_, [appearance], *a),
+            (L::MaskImage, S::Images(list)) => {
+                let v: Arc<[ImageValue]> = self.with_cx(|cx| {
+                    list.iter()
+                        .filter_map(|i| i.as_ref().and_then(|i| i.compute(cx)))
+                        .collect()
+                });
+                set!(self.style, box_, [mask_image], v);
+            }
             // --- content & tables ---
             (L::TableLayout, S::TableLayout(t)) => set!(self.style, content, [table_layout], *t),
             (L::Content, S::Content(c)) => {
@@ -1186,6 +1194,7 @@ impl<'a> Computer<'a> {
                 cp!(dst, src, box_, [contain_layout]);
             }
             L::Appearance => cp!(dst, src, box_, [appearance]),
+            L::MaskImage => cp!(dst, src, box_, [mask_image]),
             L::TableLayout => cp!(dst, src, content, [table_layout]),
             L::Content => cp!(dst, src, content, [content]),
             L::CounterReset => cp!(dst, src, content, [counter_reset]),
