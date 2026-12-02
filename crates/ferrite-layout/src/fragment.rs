@@ -52,6 +52,11 @@ impl Fragment {
 /// Which sides of an inline box piece carry its border/padding/margin.
 /// A box split across lines draws its start edge only on the first piece
 /// and its end edge only on the last (`box-decoration-break: slice`).
+/// `start`/`end` are the inline-start/end sides in the box's own
+/// `direction` (the right side is the start of a `direction: rtl` box); a
+/// box split by bidi reordering gets them in visual order (CSS Writing
+/// Modes 3 §2.4.5). The fragment's `border`/`padding`/`margin` already have
+/// the suppressed physical sides zeroed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InlineEdges {
     pub start: bool,

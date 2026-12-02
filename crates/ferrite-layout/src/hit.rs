@@ -26,8 +26,11 @@ use ferrite_css::values::{Overflow, PointerEvents, Position, Visibility, ZIndex}
 use ferrite_dom::NodeId;
 use ferrite_gfx::{Point, Rect};
 
+use std::sync::Arc;
+
 use crate::HitTestResult;
 use crate::fragment::{BoxFragment, Fragment, FragmentTree, LineFragment, TextFragment};
+use crate::inline::TextCache;
 
 const MAX_DEPTH: usize = 4096;
 
@@ -36,18 +39,25 @@ pub(crate) fn hit_test(
     point: Point,
     scroll: &HashMap<u64, Point>,
     propagated: Option<NodeId>,
+    text: &TextCache,
 ) -> Option<HitTestResult> {
     let root = tree.root.as_ref()?;
     if !(point.x.is_finite() && point.y.is_finite()) {
         return None;
     }
-    let cx = Ctx { scroll, propagated };
+    let cx = Ctx {
+        scroll,
+        propagated,
+        text,
+    };
     cx.hit_box(root, Point::ZERO, point, None, 0)
 }
 
 struct Ctx<'a> {
     scroll: &'a HashMap<u64, Point>,
     propagated: Option<NodeId>,
+    /// Glyph clusters of text fragments (inline layout's side table).
+    text: &'a TextCache,
 }
 
 fn z(b: &BoxFragment) -> Option<i32> {
@@ -129,7 +139,7 @@ impl Ctx<'_> {
             let r = match c {
                 Fragment::Box(cb) => self.hit_box(cb, origin, p, owner_here, depth + 1),
                 Fragment::Line(l) => self.hit_line(l, origin, p, owner_here, depth + 1),
-                Fragment::Text(t) => hit_text(t, origin, p, owner_here),
+                Fragment::Text(t) => hit_text(self.text, t, origin, p, owner_here),
             };
             if r.is_some() {
                 return r;
@@ -160,7 +170,7 @@ impl Ctx<'_> {
         for c in l.children.iter().rev() {
             let hit = match c {
                 Fragment::Box(b) => self.hit_box(b, r.origin, p, owner, depth + 1),
-                Fragment::Text(t) => hit_text(t, r.origin, p, owner),
+                Fragment::Text(t) => hit_text(self.text, t, r.origin, p, owner),
                 Fragment::Line(nl) => self.hit_line(nl, r.origin, p, owner, depth + 1),
             };
             if hit.is_some() {
@@ -172,7 +182,8 @@ impl Ctx<'_> {
 }
 
 fn hit_text(
-    t: &TextFragment,
+    cache: &TextCache,
+    t: &Arc<TextFragment>,
     origin: Point,
     p: Point,
     owner: Option<NodeId>,
@@ -186,30 +197,8 @@ fn hit_text(
     }
     let node = owner?;
     let local_x = p.x - r.min_x();
-    let text_offset = t.source_range.as_ref().map(|range| {
-        // Count glyphs left of the point's midpoint; map to a byte offset
-        // through the rendered text (1:1 with the source for uncollapsed
-        // runs, an approximation otherwise).
-        let glyphs: Vec<f32> = t
-            .runs
-            .iter()
-            .flat_map(|r| r.glyphs.iter().map(|g| g.x))
-            .collect();
-        let mut i = 0;
-        for (gi, gx) in glyphs.iter().enumerate() {
-            let next = glyphs.get(gi + 1).copied().unwrap_or(r.width());
-            if local_x >= (gx + next) / 2.0 {
-                i = gi + 1;
-            }
-        }
-        let byte = t
-            .text
-            .char_indices()
-            .nth(i)
-            .map(|(b, _)| b)
-            .unwrap_or(t.text.len());
-        (t.node, (range.start + byte).min(range.end.max(range.start)))
-    });
+    // Glyph clusters map x to a source offset (crate::inline).
+    let text_offset = crate::inline::hit_text_offset(cache, t, local_x).map(|o| (t.node, o));
     Some(HitTestResult {
         node,
         local: Point::new(local_x, p.y - r.min_y()),

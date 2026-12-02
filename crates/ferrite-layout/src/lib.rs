@@ -36,10 +36,12 @@
 //!   are cached per box too, so nested shrink-to-fit stays linear.
 //! - [`float`]: `FloatContext`, the exclusion API the inline code calls to
 //!   shorten line boxes (`available_inline_space`).
-//! - [`inline`] (FIRST VERSION): white-space processing, shaping through
-//!   [`TextMeasurer`] with a cross-layout shaping cache, UAX #14 line
-//!   breaking, inline boxes with `InlineEdges`, atomic inlines,
-//!   `vertical-align` with the strut, `text-align`.
+//! - [`inline`]: inline formatting contexts — white space processing,
+//!   `text-transform`, UAX #14 line breaking with the CSS tailorings, UAX #9
+//!   bidi, shaping through [`TextMeasurer`] with a cross-layout LRU cache,
+//!   inline boxes with `InlineEdges`, atomic inlines, `vertical-align` with
+//!   the strut, alignment and justification, `::first-line` /
+//!   `::first-letter`, `text-overflow`, and text hit testing (see its docs).
 //! - [`table`] (FIRST VERSION): automatic table layout.
 //! - [`generated`] (FIRST VERSION): list markers and generated content text.
 //! - `positioned`: absolutely positioned and fixed boxes are hoisted with
@@ -66,10 +68,11 @@
 //!
 //! # Work left to the next layout agents
 //!
-//! - INLINE (src/inline): bidi (UAX #9), justification, `::first-line` /
-//!   `::first-letter`, hyphenation, `text-overflow`, `vertical-align: top /
-//!   bottom` with nested boxes, tab stops, `word-break: keep-all`, scratch
-//!   buffers to cut per-line allocations.
+//! - INLINE (src/inline): automatic hyphenation (`hyphens: auto`, needs
+//!   dictionaries), dictionary line breaking for Thai/Lao/Khmer/Myanmar,
+//!   inter-character justification for CJK, floating `::first-letter`
+//!   (needs a box-tree float), `::first-line` backgrounds, `text-indent:
+//!   each-line | hanging`, `line-break` strictness, `hanging-punctuation`.
 //! - TABLES/LISTS (src/table, src/generated): fixed table layout, percentage
 //!   columns, collapsing borders, column/colgroup widths, `visibility:
 //!   collapse`, CSS counters (`counter-reset`/`-increment`/`-set` and the
@@ -218,6 +221,8 @@ impl LayoutTree {
         self.propagated_overflow = from;
         let vw = clean(ctx.viewport.width);
         let vh = clean(ctx.viewport.height);
+        // Inline layout: shaping caches are per measurer (cleared on change).
+        self.text.begin(ctx.text);
         let root_frag = {
             let mut l = Layouter::new(&self.boxes, &mut self.caches, doc, ctx, &mut self.text);
             l.propagated_overflow = from;
@@ -273,6 +278,7 @@ impl LayoutTree {
             point,
             &HashMap::new(),
             self.propagated_overflow,
+            &self.text,
         )
     }
 
@@ -290,6 +296,7 @@ impl LayoutTree {
             point,
             scroll_offsets,
             self.propagated_overflow,
+            &self.text,
         )
     }
 
