@@ -497,4 +497,100 @@ mod tests {
         assert_eq!(page.cursor_for(inner, false, false), CursorKind::Default);
         assert_eq!(page.cursor_for(None, false, false), CursorKind::Default);
     }
+
+    /// A data: URL for a solid PNG.
+    fn png_url(w: u32, h: u32) -> String {
+        let bytes = crate::images::tests::png(w, h, [1, 2, 3, 255]);
+        let mut s = String::from("data:image/png;base64,");
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for c in bytes.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+                if i <= c.len() {
+                    s.push(A[(n >> shift) as usize & 63] as char);
+                } else {
+                    s.push('=');
+                }
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn css_images_from_computed_styles() {
+        use ferrite_css::ComputedStyle;
+        use ferrite_css::values::{BackgroundLayer, Display, ImageValue};
+        let mut p = page("<div id=bg></div><div id=hidden><span id=inside></span></div>");
+        let bg = id(&p, "bg");
+        let hidden = id(&p, "hidden");
+        let inside = id(&p, "inside");
+        let shown_url = png_url(3, 2);
+        let hidden_url = png_url(5, 5);
+        let with_image = |url: &str| {
+            let mut s = ComputedStyle::initial();
+            Arc::make_mut(&mut s.background).layers = Arc::from(vec![BackgroundLayer {
+                image: Some(ImageValue::Url(Arc::from(url))),
+                ..BackgroundLayer::default()
+            }]);
+            Arc::make_mut(&mut s.box_).display = Display::BLOCK;
+            s
+        };
+        let shown = Arc::new(with_image(&shown_url));
+        let inside_style = Arc::new(with_image(&hidden_url));
+        p.engine.page.test_set_styles_and_scan(|styles| {
+            let doc_root = ComputedStyle::initial();
+            let mut none = doc_root.clone();
+            Arc::make_mut(&mut none.box_).display = Display::None;
+            for n in [bg, hidden, inside] {
+                styles.set(n, Arc::new(doc_root.clone()));
+            }
+            styles.set(bg, shown);
+            styles.set(hidden, Arc::new(none));
+            styles.set(inside, inside_style);
+        });
+        p.wait_until_loaded();
+        let by_url = &p.engine.page.resources().by_url;
+        let loaded = by_url.get(&*shown_url).copied().unwrap();
+        assert_eq!((loaded.width, loaded.height), (3, 2));
+        assert!(
+            !by_url.contains_key(&*hidden_url),
+            "display: none subtrees are not fetched"
+        );
+    }
+
+    #[test]
+    fn device_changes_reselect_image_sources() {
+        let html = format!(
+            "<img id=i srcset='{} 1x, {} 2x'>",
+            png_url(4, 4),
+            png_url(8, 8)
+        );
+        let mut p = page(&html);
+        let img = id(&p, "i");
+        let at_1x = p.image_resources().by_node.get(&img).copied().unwrap();
+        assert_eq!((at_1x.width, at_1x.height), (4, 4));
+        p.set_device_pixel_ratio(2.0);
+        let at_2x = p.image_resources().by_node.get(&img).copied().unwrap();
+        assert_ne!(at_1x.key, at_2x.key, "the 2x candidate is used");
+        // 8×8 at 2x: the same 4×4 CSS size.
+        assert_eq!((at_2x.width, at_2x.height), (4, 4));
+    }
+
+    #[test]
+    fn zoom_scales_the_layout_viewport() {
+        let mut p = page("<p>x</p>");
+        p.engine.handle(Msg::Command(EngineCommand::SetZoom(2.0)));
+        let d = p.engine.page.device().clone();
+        assert_eq!(d.viewport, Size::new(400.0, 300.0));
+        assert_eq!(d.device_pixel_ratio, 2.0);
+        p.engine.handle(Msg::Command(EngineCommand::Resize {
+            viewport: Size::new(1000.0, 500.0),
+            device_pixel_ratio: 1.5,
+        }));
+        let d = p.engine.page.device().clone();
+        assert_eq!(d.viewport, Size::new(500.0, 250.0));
+        assert_eq!(d.device_pixel_ratio, 3.0);
+    }
 }

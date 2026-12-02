@@ -464,7 +464,7 @@ impl Engine {
         self.commit_page(req, doc, url, DocKind::Html, security, None, None, None);
     }
 
-    fn begin_navigation(&mut self, req: NavRequest) {
+    fn begin_navigation(&mut self, mut req: NavRequest) {
         let url = req.url.clone();
         if url.scheme() == "javascript" {
             report(
@@ -473,6 +473,11 @@ impl Engine {
                 &ellipsize(url.as_str(), 200),
             );
             return;
+        }
+        // HTML §7.4.2.2 "navigate": history handling "auto" becomes
+        // "replace" when the URL equals the active document's URL.
+        if req.kind == NavKind::Push && url == self.page.url && self.page.kind != DocKind::Blank {
+            req.kind = NavKind::Replace;
         }
         // HTML §7.4.2.2 "navigate" step: same document with a fragment →
         // "navigate to a fragment" (not for reloads and traversals).
@@ -1422,7 +1427,7 @@ impl Engine {
             .and_then(|e| e.get_attr(&ferrite_dom::atoms::REFERRERPOLICY))
             .and_then(ReferrerPolicy::parse)
             .unwrap_or(self.page.referrer_policy());
-        let privileged = matches!(self.page.kind, DocKind::Internal | DocKind::Error)
+        let privileged = self.page.kind == DocKind::Internal
             || matches!(self.page.url.scheme(), "file" | "data" | "ferrite");
         let initiator = Initiator::Content {
             origin: self.page.url.origin(),

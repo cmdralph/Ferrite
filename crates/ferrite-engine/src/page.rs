@@ -467,8 +467,7 @@ impl Page {
     /// Whether requests made by this document may load `file:` and app
     /// schemes (`Request::local_access`): only `file:` and internal pages.
     pub(crate) fn local_access(&self) -> bool {
-        matches!(self.url.scheme(), "file" | "ferrite")
-            || matches!(self.kind, DocKind::Internal | DocKind::Error)
+        matches!(self.url.scheme(), "file" | "ferrite") || self.kind == DocKind::Internal
     }
 
     /// Change the document URL in place (fragment navigations).
@@ -1501,24 +1500,28 @@ impl Page {
             if visited > 4_000_000 {
                 break;
             }
-            if !self.doc.is_element(n) {
-                continue;
-            }
-            let Some(style) = self.styles.get(n) else {
-                continue;
-            };
-            if style.display() == Display::None {
-                continue;
-            }
-            collect_style_images(style, n, &mut found);
-            for pseudo in [
-                PseudoElement::Before,
-                PseudoElement::After,
-                PseudoElement::Marker,
-            ] {
-                if let Some(ps) = self.styles.pseudo(n, pseudo) {
-                    collect_style_images(ps, n, &mut found);
+            match &self.doc.node(n).data {
+                NodeData::Element(_) => {
+                    let Some(style) = self.styles.get(n) else {
+                        continue;
+                    };
+                    if style.display() == Display::None {
+                        continue;
+                    }
+                    collect_style_images(style, n, &mut found);
+                    for pseudo in [
+                        PseudoElement::Before,
+                        PseudoElement::After,
+                        PseudoElement::Marker,
+                    ] {
+                        if let Some(ps) = self.styles.pseudo(n, pseudo) {
+                            collect_style_images(ps, n, &mut found);
+                        }
+                    }
                 }
+                // A dirty root can be the Document node itself.
+                NodeData::Document => {}
+                _ => continue,
             }
             // Children in reverse so the stack pops them in tree order.
             let mut child = self.doc.last_child(n);
@@ -1610,6 +1613,19 @@ impl Page {
 
     pub(crate) fn invalidate_paint(&mut self) {
         self.repaint = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// Tests: replace computed styles, then scan them for CSS images as a
+    /// full restyle would.
+    #[cfg(test)]
+    pub(crate) fn test_set_styles_and_scan(&mut self, f: impl FnOnce(&mut StyleMap)) {
+        f(&mut self.styles);
+        self.scan_css_images(None);
     }
 
     // ------------------------------------------------------------------

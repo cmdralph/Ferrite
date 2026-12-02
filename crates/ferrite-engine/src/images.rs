@@ -282,6 +282,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn decodes_ico_favicons() {
+        let mut img = image::RgbaImage::new(16, 16);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([0, 0, 255, 255]);
+        }
+        let mut out = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut out, image::ImageFormat::Ico)
+            .unwrap();
+        let f = decode_favicon(&out.into_inner()).unwrap();
+        assert_eq!((f.width, f.height), (16, 16));
+        assert_eq!(&f.rgba[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
     fn keys_are_stable() {
         assert_eq!(image_key_for_url("a"), image_key_for_url("a"));
         assert_ne!(image_key_for_url("a"), image_key_for_url("b"));
