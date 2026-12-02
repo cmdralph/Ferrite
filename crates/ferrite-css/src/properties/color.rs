@@ -1352,6 +1352,8 @@ fn parse_color_function(
             "oklab" => parse_lab_like(i, cx, origin, Space::Oklab),
             "oklch" => parse_lab_like(i, cx, origin, Space::Oklch),
             "color" => parse_color_fn(i, cx, origin),
+            // CSS Color 5 defines no relative syntax for device-cmyk().
+            "device-cmyk" if origin.is_none() => parse_device_cmyk(i, cx),
             _ => {
                 if name.starts_with("-webkit-") {
                     report(CompatArea::Css, "prefixed color function", name);
@@ -1571,6 +1573,46 @@ fn parse_color_fn(
     Ok(AbsColor { space, c, alpha: a })
 }
 
+/// `device-cmyk()` (CSS Color 5 §14.2):
+/// `device-cmyk( <number>#{4} )` or `device-cmyk( <cmyk-component>{4} [ /
+/// [ <alpha-value> | none ] ]? )`, `<cmyk-component> = <number> |
+/// <percentage> | none`, components clamped to [0, 1]. Without a CMYK
+/// color profile (`@color-profile device-cmyk` is not supported), the color
+/// is converted to sRGB naively (§14.3), as the spec prescribes.
+fn parse_device_cmyk(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<AbsColor> {
+    let legacy = i.try_parse(|i| {
+        let mut c = [0.0f32; 4];
+        for (k, slot) in c.iter_mut().enumerate() {
+            if k > 0 {
+                i.expect_comma()?;
+            }
+            *slot = component(i, cx, None, 1.0, true, false)?;
+            if slot.is_nan() {
+                return Err(ParseError);
+            }
+        }
+        Ok(c)
+    });
+    let (cmyk, alpha) = match legacy {
+        Ok(c) => (c, 1.0),
+        Err(_) => {
+            let mut c = [0.0f32; 4];
+            for slot in &mut c {
+                *slot = component(i, cx, None, 1.0, true, true)?;
+            }
+            (c, alpha_component(i, cx, None, false, 1.0)?)
+        }
+    };
+    let [cyan, magenta, yellow, black] =
+        cmyk.map(|v| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) });
+    let to_rgb = |v: f32| 1.0 - (v * (1.0 - black) + black).min(1.0);
+    Ok(AbsColor {
+        space: Space::Srgb,
+        c: [to_rgb(cyan), to_rgb(magenta), to_rgb(yellow)],
+        alpha: if alpha.is_nan() { 0.0 } else { alpha },
+    })
+}
+
 /// `color-mix( <color-interpolation-method>? , [ <color> && <percentage
 /// [0,100]>? ]#{2} )` (CSS Color 5 §2.1); the interpolation method
 /// defaults to `in oklab`.
@@ -1739,6 +1781,30 @@ mod tests {
         let [r, g, b, _] = rgba8("color(display-p3 1 0 0)").unwrap();
         assert!(r == 255 && g < 40 && b < 40, "{r} {g} {b}");
         assert_eq!(rgba8("color(foo 1 0 0)"), None);
+    }
+
+    #[test]
+    fn device_cmyk() {
+        // CSS Color 5 §14.3 naive conversion.
+        assert_eq!(rgba8("device-cmyk(0 0 0 1)"), Some([0, 0, 0, 255]));
+        assert_eq!(rgba8("device-cmyk(0 0 0 0)"), Some([255, 255, 255, 255]));
+        assert_eq!(
+            rgba8("device-cmyk(0 81% 81% 30%)"),
+            Some([179, 34, 34, 255])
+        );
+        assert_eq!(
+            rgba8("device-cmyk(0, 0.81, 0.81, 0.3)"),
+            Some([179, 34, 34, 255])
+        );
+        assert_eq!(
+            rgba8("device-cmyk(1 0 0 0 / 50%)"),
+            Some([0, 255, 255, 128])
+        );
+        assert_eq!(rgba8("device-cmyk(none 0 0 130%)"), Some([0, 0, 0, 255]));
+        assert_eq!(rgba8("device-cmyk(0, 81%, 81%, 30%)"), None);
+        assert_eq!(rgba8("device-cmyk(0, 0, 0, 0, 1)"), None);
+        assert_eq!(rgba8("device-cmyk(0 0 0)"), None);
+        assert_eq!(rgba8("device-cmyk(from red c m y k)"), None);
     }
 
     #[test]

@@ -1,11 +1,20 @@
 //! `<color>` parsing against the css-parsing-tests color suites
-//! (`tests/data/css-parsing-tests/color*.json`, when vendored) and a
-//! hand-written table of CSS Color 3/4 cases.
+//! (`tests/data/css-parsing-tests/color_*.json`, vendored at the commit in
+//! `VENDORED_COMMIT`) and a hand-written table of CSS Color 3/4/5 cases.
 //!
 //! Each suite entry is `[input, expected]` where `expected` is `null` for
-//! an invalid color or the serialization of the parsed color. Ferrite
-//! computes every color into sRGB, so the expected serialization is itself
-//! parsed and the two results are compared in 8-bit sRGB (±1 per channel).
+//! an invalid color, the serialization of the parsed color, or for
+//! `light-dark()` a `[light, dark]` pair. Ferrite computes every color into
+//! sRGB, so the expected serialization is itself parsed and the two
+//! results are compared in 8-bit sRGB (±1 per channel). The suites
+//! serialize `device-cmyk()` as `color(device-cmyk ...)`, which is not
+//! `<color>` syntax: the runner reads it back as `device-cmyk(...)`.
+//!
+//! ```text
+//! cargo test -p ferrite-css --test color_parsing -- --nocapture   # pass rates
+//! ```
+
+#![allow(clippy::expect_used)]
 
 use std::path::PathBuf;
 
@@ -19,6 +28,12 @@ use ferrite_gfx::test_font::AhemFont;
 /// Parse `value` as the `color` property and compute it on a child of a
 /// black-text root (so `currentcolor` is black).
 fn color(value: &str) -> Option<Color> {
+    color_in_scheme(value, false)
+}
+
+/// [`color`], with a dark used color scheme (`color-scheme: dark`, for
+/// the dark branch of `light-dark()`).
+fn color_in_scheme(value: &str, dark: bool) -> Option<Color> {
     let ctx = ParserContext::default();
     let raw = parse_declaration_list(&format!("color: {value}"));
     let first = raw.first()?;
@@ -26,7 +41,13 @@ fn color(value: &str) -> Option<Color> {
     if raw.len() != 1 {
         return None;
     }
-    let decls = parse_declaration(first, &ctx).ok()?;
+    let mut decls = Vec::new();
+    if dark {
+        for d in parse_declaration_list("color-scheme: dark") {
+            decls.extend(parse_declaration(&d, &ctx).ok()?);
+        }
+    }
+    decls.extend(parse_declaration(first, &ctx).ok()?);
     let applicable: Vec<ApplicableDeclaration<'_>> = decls
         .iter()
         .map(|d| ApplicableDeclaration {
@@ -43,7 +64,7 @@ fn color(value: &str) -> Option<Color> {
         quirks: false,
         is_root: false,
         element: None,
-        prefers_dark: false,
+        prefers_dark: dark,
         device_pixel_ratio: 1.0,
     };
     let root = ferrite_css::ComputedStyle::initial();
@@ -175,16 +196,35 @@ fn hand_written_color_cases() {
     );
 }
 
+/// Suite entries Ferrite deliberately does not pass, by input prefix, with
+/// the reason.
+const SUITE_ALLOWLIST: &[(&str, &str)] = &[
+    (
+        "color(--valid",
+        "custom color spaces need @color-profile (CSS Color 5 §11), which is \
+         not supported: the declaration is rejected",
+    ),
+    (
+        "light-dark(device-cmyk(0 81% 81% 30%), color(--valid",
+        "the dark branch is a custom color space (see above)",
+    ),
+];
+
+/// The suites serialize `device-cmyk()` as `color(device-cmyk ...)`.
+fn expected_syntax(s: &str) -> String {
+    match s.strip_prefix("color(device-cmyk ") {
+        Some(rest) => format!("device-cmyk({rest}"),
+        None => s.to_owned(),
+    }
+}
+
 fn suite_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/css-parsing-tests")
 }
 
 #[test]
 fn css_parsing_tests_color_suites() {
-    let Ok(entries) = std::fs::read_dir(suite_dir()) else {
-        eprintln!("css-parsing-tests not vendored; skipping");
-        return;
-    };
+    let entries = std::fs::read_dir(suite_dir()).expect("vendored css-parsing-tests");
     let mut files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -195,10 +235,7 @@ fn css_parsing_tests_color_suites() {
         })
         .collect();
     files.sort();
-    if files.is_empty() {
-        eprintln!("no color*.json files in the vendored css-parsing-tests; skipping");
-        return;
-    }
+    assert!(!files.is_empty(), "no color_*.json files vendored");
     let ctx = ParserContext::default();
     let valid = |s: &str| {
         let raw = parse_declaration_list(&format!("color: {s}"));
@@ -209,8 +246,22 @@ fn css_parsing_tests_color_suites() {
     };
     let mut total = 0;
     let mut passed = 0;
+    let mut allowed = 0;
     let mut failures = Vec::new();
+    let matches = |input: &str, exp: &serde_json::Value, dark: bool| match exp {
+        serde_json::Value::Null => color_in_scheme(input, dark).is_none() || !valid(input),
+        serde_json::Value::String(exp) => {
+            valid(input)
+                && matches!(
+                    (color_in_scheme(input, dark), color_in_scheme(&expected_syntax(exp), dark)),
+                    (Some(a), Some(b)) if close(a, b)
+                )
+        }
+        _ => false,
+    };
     for f in &files {
+        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+        let (mut file_total, mut file_passed) = (0, 0);
         let Ok(text) = std::fs::read_to_string(f) else {
             continue;
         };
@@ -224,27 +275,36 @@ fn css_parsing_tests_color_suites() {
                 continue;
             };
             total += 1;
+            file_total += 1;
             let ok = match expected {
-                serde_json::Value::Null => !valid(input),
-                serde_json::Value::String(exp) => {
-                    valid(input)
-                        && matches!((color(input), color(exp)), (Some(a), Some(b)) if close(a, b))
-                }
-                _ => false,
+                // `light-dark()`: [light, dark].
+                serde_json::Value::Array(pair) => match pair.as_slice() {
+                    [serde_json::Value::Null, serde_json::Value::Null] => !valid(input),
+                    [light, dark] => matches(input, light, false) && matches(input, dark, true),
+                    _ => false,
+                },
+                exp => matches(input, exp, false),
             };
             if ok {
                 passed += 1;
-            } else if failures.len() < 50 {
-                failures.push(format!("{}: {input:?} -> {expected}", f.display()));
+                file_passed += 1;
+            } else if SUITE_ALLOWLIST.iter().any(|(p, _)| input.starts_with(p)) {
+                allowed += 1;
+            } else {
+                failures.push(format!("{name}: {input:?} -> {expected}"));
             }
         }
+        eprintln!("  {name}: {file_passed}/{file_total}");
     }
-    eprintln!("css-parsing-tests color suites: {passed}/{total}");
+    eprintln!("css-parsing-tests color suites: {passed}/{total} ({allowed} allowlisted)");
     for f in &failures {
         eprintln!("  FAIL {f}");
     }
+    assert!(total > 8000, "only {total} color tests found");
     assert!(
-        total == 0 || passed * 100 >= total * 95,
-        "{passed}/{total} color tests passed"
+        failures.is_empty(),
+        "{} unexpected failures:\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }
