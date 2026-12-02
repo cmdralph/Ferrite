@@ -42,7 +42,7 @@ fn lay(doc: &mut ferrite_dom::Document) -> ferrite_gfx::Size {
 #[test]
 fn deep_nesting_beyond_the_cap_is_bounded() {
     let h = std::thread::Builder::new()
-        .stack_size(64 << 20)
+        .stack_size(16 << 20)
         .spawn(|| {
             let mut doc = deep_doc(5000);
             lay(&mut doc)

@@ -286,6 +286,12 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId) -> PreparedIfc {
     p.text_adv = vec![0.0; n + 1];
     p.byte_item = vec![u32::MAX; n];
     for (ii, it) in p.items.iter().enumerate() {
+        if let Item::Atomic { pos, .. } = it {
+            let a = *pos as usize;
+            for slot in p.byte_item.get_mut(a..(a + 3).min(n)).into_iter().flatten() {
+                *slot = ii as u32;
+            }
+        }
         if let Item::Text(t) = it {
             let start = t.range.start as usize;
             let end = (t.range.end as usize).min(n);
@@ -365,23 +371,12 @@ fn nowrap_before(p: &PreparedIfc, pos: usize) -> bool {
     let prev = p.byte_item.get(pos - 1).copied().unwrap_or(u32::MAX);
     match p.items.get(prev as usize) {
         Some(Item::Text(t)) => t.nowrap,
-        _ => {
-            // Atomic placeholder: use the enclosing inline box's style.
-            p.items
-                .iter()
-                .rev()
-                .find_map(|it| match it {
-                    Item::Atomic { ibox, pos: ap, .. }
-                        if (*ap as usize) < pos && (*ap as usize) + 3 >= pos =>
-                    {
-                        p.boxes
-                            .get(*ibox as usize)
-                            .map(|b| b.style.inherited.text_wrap_mode == TextWrapMode::NoWrap)
-                    }
-                    _ => None,
-                })
-                .unwrap_or(false)
-        }
+        // Atomic placeholder: the enclosing inline box's style decides.
+        Some(Item::Atomic { ibox, .. }) => p
+            .boxes
+            .get(*ibox as usize)
+            .is_some_and(|b| b.style.inherited.text_wrap_mode == TextWrapMode::NoWrap),
+        _ => false,
     }
 }
 

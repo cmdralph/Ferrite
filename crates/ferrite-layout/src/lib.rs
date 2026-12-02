@@ -55,7 +55,26 @@
 //!
 //! Stack use: layout recurses once per box-tree level (a few frames per
 //! level). The engine should run layout on a thread with at least 16 MiB
-//! of stack for documents near the 1000-level depth cap.
+//! of stack for documents near the 1000-level depth cap (tested:
+//! `tests/robustness.rs`); parser-built documents (≤ 512 levels) fit in 8 MiB.
+//!
+//! Performance (tests/perf.rs, 51k elements / 1.4 MB of HTML, Ahem font):
+//! the first layout is dominated by allocation (boxes, prepared inline
+//! content, fragments); a one-leaf text change relays out only the path to
+//! the root and replays every other box from its cache (a few ms); a
+//! no-op layout costs one scan of the node arena.
+//!
+//! # Work left to the next layout agents
+//!
+//! - INLINE (src/inline): bidi (UAX #9), justification, `::first-line` /
+//!   `::first-letter`, hyphenation, `text-overflow`, `vertical-align: top /
+//!   bottom` with nested boxes, tab stops, `word-break: keep-all`, scratch
+//!   buffers to cut per-line allocations.
+//! - TABLES/LISTS (src/table, src/generated): fixed table layout, percentage
+//!   columns, collapsing borders, column/colgroup widths, `visibility:
+//!   collapse`, CSS counters (`counter-reset`/`-increment`/`-set` and the
+//!   `list-item` counter), quotes nesting, `list-style-image`, inside
+//!   marker styling, `content: counter()`.
 
 pub mod box_tree;
 pub mod float;
