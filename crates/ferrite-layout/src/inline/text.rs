@@ -1,76 +1,188 @@
-//! Text shaping cache and white-space processing (CSS Text 3 §4).
+//! Text services shared by every inline formatting context of a layout tree:
+//! the bounded LRU shaping cache, the font-metrics cache, and the side table
+//! of glyph clusters used by text hit testing.
+//!
+//! # Shaping cache
+//!
+//! Layout shapes each text item (one style, one bidi level run) through
+//! [`TextMeasurer::shape`]. Results are cached across layouts keyed by
+//! `(font, size, direction, text)`. The font is the [`FontId`] the measurer
+//! resolved from the style's `FontDescriptor`, which is equivalent to keying
+//! by descriptor for a given measurer and stays correct when `@font-face`
+//! registration changes what a descriptor resolves to. The cache is cleared
+//! when a different measurer is used.
+//!
+//! Eviction is least-recently-used in batches: every hit or insert stamps the
+//! entry with a counter; when the cache exceeds [`MAX_ENTRIES`] entries or
+//! [`MAX_BYTES`] bytes, the older half (by stamp) is dropped. That is O(1)
+//! amortized per insert and keeps whatever the current and recent layouts
+//! used.
+//!
+//! # Direction
+//!
+//! The measurer's contract is "glyphs in visual left-to-right order". A
+//! platform shaper given right-to-left text returns visual order (clusters
+//! decreasing); a shaper that does not do bidi (the Ahem test font) returns
+//! logical order. [`TextCache::shape`] normalizes right-to-left runs so
+//! that glyphs are always in visual order with non-increasing clusters, and
+//! left-to-right runs have non-decreasing clusters (UAX #9 L2 for the run).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
+use ferrite_gfx::{FontId, FontMetrics, ShapedGlyph, ShapedText, TextMeasurer};
+
+use crate::fragment::TextFragment;
 use crate::fxhash::FxHashMap;
-use std::sync::Arc;
 
-use ferrite_css::ComputedStyle;
-use ferrite_css::values::{TextTransform, WhiteSpaceCollapse};
-use ferrite_gfx::compat::{self, CompatArea};
-use ferrite_gfx::{FontId, FontMetrics, ShapedText, TextMeasurer};
+/// Bound on cached shaping results.
+pub(crate) const MAX_ENTRIES: usize = 100_000;
+/// Bound on the approximate memory held by cached shaping results.
+pub(crate) const MAX_BYTES: usize = 64 << 20;
+/// Bound on cached font metrics (cleared wholesale when exceeded).
+const MAX_METRICS: usize = 16_384;
 
-/// Shaping results per (font, size, text), kept across layouts so a
-/// relayout (resize, incremental change) does not reshape unchanged text.
-#[derive(Debug, Default)]
-pub(crate) struct TextCache {
-    shaped: FxHashMap<(FontId, u32), HashMap<Box<str>, Arc<ShapedText>>>,
-    metrics: FxHashMap<(FontId, u32), FontMetrics>,
-    entries: usize,
+#[derive(Debug)]
+struct Entry {
+    shaped: Arc<ShapedText>,
+    stamp: u64,
+    bytes: usize,
 }
 
-/// Bound on cached shaping results (cleared wholesale when exceeded).
-const MAX_ENTRIES: usize = 200_000;
+/// Cluster map of one text fragment for hit testing (see
+/// [`TextCache::record_hit_info`]).
+#[derive(Debug)]
+pub(crate) struct HitInfo {
+    frag: Weak<TextFragment>,
+    /// Source byte offset of each glyph's cluster, in fragment glyph order
+    /// (runs concatenated).
+    pub offsets: Box<[u32]>,
+    /// Source offset just past the fragment's text.
+    pub end: u32,
+    /// Glyphs are in right-to-left order (offsets decrease left to right).
+    pub rtl: bool,
+}
+
+type ShapeKey = (FontId, u32, bool);
+
+/// Shaping and metrics caches kept by a [`crate::LayoutTree`] across layouts.
+#[derive(Debug, Default)]
+pub(crate) struct TextCache {
+    shaped: FxHashMap<ShapeKey, HashMap<Box<str>, Entry>>,
+    entries: usize,
+    bytes: usize,
+    clock: u64,
+    metrics: FxHashMap<(FontId, u32), FontMetrics>,
+    /// Data address of the measurer the caches were filled with.
+    measurer: usize,
+    /// Glyph clusters of text fragments whose glyph-to-source mapping is not
+    /// the trivial one, keyed by the fragment's address. The `Weak` keeps
+    /// the address from being reused while the entry exists.
+    hits: FxHashMap<usize, HitInfo>,
+    hits_purged_at: usize,
+    pub(crate) hits_enabled: bool,
+}
+
+fn entry_bytes(text: &str, s: &ShapedText) -> usize {
+    text.len() + s.glyphs.len() * std::mem::size_of::<ShapedGlyph>() + 64
+}
 
 impl TextCache {
+    /// Called at the start of each layout pass with that pass's measurer.
+    pub(crate) fn begin(&mut self, measurer: &dyn TextMeasurer) {
+        let addr = measurer as *const dyn TextMeasurer as *const () as usize;
+        if addr != self.measurer {
+            self.shaped.clear();
+            self.metrics.clear();
+            self.entries = 0;
+            self.bytes = 0;
+            self.measurer = addr;
+        }
+        self.hits_enabled = true;
+    }
+
+    /// Number of cached shaping results (tests and statistics).
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries
+    }
+
+    /// Shape `text` in `font` at `size`; `rtl` selects right-to-left
+    /// visual order (see the module docs). `shaped_count` is incremented
+    /// on a cache miss.
     pub(crate) fn shape(
         &mut self,
         measurer: &dyn TextMeasurer,
         text: &str,
         font: FontId,
         size: f32,
+        rtl: bool,
         shaped_count: &mut u32,
     ) -> Arc<ShapedText> {
-        let k = (font, size.to_bits());
-        if let Some(s) = self.shaped.get(&k).and_then(|m| m.get(text)) {
-            return s.clone();
-        }
-        if self.entries >= MAX_ENTRIES {
-            self.shaped.clear();
-            self.entries = 0;
+        self.clock += 1;
+        let k = (font, size.to_bits(), rtl);
+        if let Some(e) = self.shaped.get_mut(&k).and_then(|m| m.get_mut(text)) {
+            e.stamp = self.clock;
+            return e.shaped.clone();
         }
         *shaped_count = shaped_count.saturating_add(1);
-        let mut s = measurer.shape(text, font, size);
-        // Hostile fonts/backends: keep every advance finite.
-        for g in &mut s.glyphs {
-            if !g.advance.is_finite() {
-                g.advance = 0.0;
-            }
-            if !g.x.is_finite() {
-                g.x = 0.0;
-            }
-            if !g.y.is_finite() {
-                g.y = 0.0;
-            }
+        let s = Arc::new(normalize(measurer.shape(text, font, size), text, rtl));
+        let bytes = entry_bytes(text, &s);
+        if self.entries >= MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
+            self.evict_older_half();
         }
-        if !s.width.is_finite() {
-            s.width = 0.0;
-        }
-        let s = Arc::new(s);
-        self.shaped
-            .entry(k)
-            .or_default()
-            .insert(Box::from(text), s.clone());
         self.entries += 1;
+        self.bytes += bytes;
+        self.shaped.entry(k).or_default().insert(
+            Box::from(text),
+            Entry {
+                shaped: s.clone(),
+                stamp: self.clock,
+                bytes,
+            },
+        );
         s
     }
 
+    /// Drop the least recently used half of the shaping cache.
+    fn evict_older_half(&mut self) {
+        let mut stamps: Vec<u64> = self
+            .shaped
+            .values()
+            .flat_map(|m| m.values().map(|e| e.stamp))
+            .collect();
+        if stamps.is_empty() {
+            return;
+        }
+        let mid = stamps.len() / 2;
+        let (_, &mut threshold, _) = stamps.select_nth_unstable(mid);
+        let mut entries = 0;
+        let mut bytes = 0;
+        for m in self.shaped.values_mut() {
+            m.retain(|_, e| {
+                let keep = e.stamp > threshold;
+                if keep {
+                    entries += 1;
+                    bytes += e.bytes;
+                }
+                keep
+            });
+        }
+        self.shaped.retain(|_, m| !m.is_empty());
+        self.entries = entries;
+        self.bytes = bytes;
+    }
+
+    /// Metrics of `font` at `size`, with non-finite values zeroed.
     pub(crate) fn metrics(
         &mut self,
         measurer: &dyn TextMeasurer,
         font: FontId,
         size: f32,
     ) -> FontMetrics {
+        if self.metrics.len() >= MAX_METRICS {
+            self.metrics.clear();
+        }
         *self
             .metrics
             .entry((font, size.to_bits()))
@@ -89,111 +201,159 @@ impl TextCache {
                     if !v.is_finite() {
                         *v = 0.0;
                     }
+                    *v = v.clamp(-1.0e6, 1.0e6);
                 }
                 m
             })
     }
-}
 
-/// Collapse white space in `src` per the style (CSS Text 3 §4.1.1 phase I)
-/// and apply `text-transform` (§2.1). Appends to `out`, returns the
-/// mapping segments `(offset in out, offset in src)` (within a segment the
-/// mapping is 1:1 in bytes). `prev_space` carries "the previous character
-/// was a collapsible space" across inline boundaries.
-pub(crate) fn collapse_into(
-    src: &str,
-    style: &ComputedStyle,
-    out: &mut String,
-    prev_space: &mut bool,
-    map: &mut Vec<(u32, u32)>,
-) {
-    let mode = style.inherited.white_space_collapse;
-    let transform = style.inherited.text_transform;
-    if transform == TextTransform::FullWidth {
-        compat::report(
-            CompatArea::Layout,
-            "text-transform: full-width",
-            "not implemented",
-        );
-    }
-    let tab = style.inherited.tab_size.clamp(0.0, 64.0) as usize;
-    let mut word_start = *prev_space || out.is_empty();
-    let push_seg = |map: &mut Vec<(u32, u32)>, o: usize, s: usize| {
-        let o = u32::try_from(o).unwrap_or(u32::MAX);
-        let s = u32::try_from(s).unwrap_or(u32::MAX);
-        if let Some(&(lo, ls)) = map.last()
-            && o.wrapping_sub(lo) == s.wrapping_sub(ls)
-        {
+    /// Remember the glyph-to-source map of a text fragment whose mapping is
+    /// not trivial (see `inline::fragments`).
+    pub(crate) fn record_hit_info(
+        &mut self,
+        frag: &Arc<TextFragment>,
+        offsets: Box<[u32]>,
+        end: u32,
+        rtl: bool,
+    ) {
+        if !self.hits_enabled {
             return;
         }
-        map.push((o, s));
-    };
-    let base = out.len();
-    let mut chars = src.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let rel = out.len() - base;
-        match mode {
-            WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks => {
-                let is_break = c == '\n';
-                let is_space = matches!(c, ' ' | '\t' | '\r' | '\x0c');
-                if is_break && mode == WhiteSpaceCollapse::PreserveBreaks {
-                    // Spaces before a preserved break are removed.
-                    while out.ends_with(' ') && out.len() > base {
-                        out.pop();
-                    }
-                    push_seg(map, out.len() - base, i);
-                    out.push('\n');
-                    *prev_space = true;
-                    word_start = true;
-                    continue;
-                }
-                if is_space || is_break {
-                    if c == '\r' && mode == WhiteSpaceCollapse::Collapse {
-                        // CR is treated like a segment break (removed when
-                        // followed by LF).
-                        if chars.peek().is_some_and(|&(_, n)| n == '\n') {
-                            continue;
-                        }
-                    }
-                    if !*prev_space {
-                        push_seg(map, rel, i);
-                        out.push(' ');
-                        *prev_space = true;
-                    }
-                    word_start = true;
-                    continue;
-                }
-            }
-            WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => {
-                if c == '\r' {
-                    continue;
-                }
-                if c == '\t' {
-                    push_seg(map, rel, i);
-                    for _ in 0..tab.max(1) {
-                        out.push(' ');
-                    }
-                    *prev_space = false;
-                    word_start = true;
-                    continue;
-                }
-                if c == ' ' || c == '\n' {
-                    push_seg(map, rel, i);
-                    out.push(c);
-                    *prev_space = false;
-                    word_start = true;
-                    continue;
-                }
-            }
+        let key = Arc::as_ptr(frag) as usize;
+        self.hits.insert(
+            key,
+            HitInfo {
+                frag: Arc::downgrade(frag),
+                offsets,
+                end,
+                rtl,
+            },
+        );
+        // Purge entries of dropped fragments when the table doubled.
+        if self.hits.len() > 2 * self.hits_purged_at + 4096 {
+            self.hits.retain(|_, h| h.frag.strong_count() > 0);
+            self.hits_purged_at = self.hits.len();
         }
-        *prev_space = false;
-        push_seg(map, out.len() - base, i);
-        match transform {
-            TextTransform::Uppercase => out.extend(c.to_uppercase()),
-            TextTransform::Lowercase => out.extend(c.to_lowercase()),
-            TextTransform::Capitalize if word_start => out.extend(c.to_uppercase()),
-            _ => out.push(c),
+    }
+
+    /// The cluster map of `frag`, if one was recorded.
+    pub(crate) fn hit_info(&self, frag: &Arc<TextFragment>) -> Option<&HitInfo> {
+        let h = self.hits.get(&(Arc::as_ptr(frag) as usize))?;
+        let live = h.frag.upgrade()?;
+        Arc::ptr_eq(&live, frag).then_some(h)
+    }
+}
+
+/// Make every value finite, then put the glyphs of a run in visual order:
+/// non-decreasing clusters for left-to-right runs, non-increasing for
+/// right-to-left runs. Positions are recomputed from the advances when the
+/// order changes.
+fn normalize(mut s: ShapedText, text: &str, rtl: bool) -> ShapedText {
+    let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    for g in &mut s.glyphs {
+        if !g.advance.is_finite() {
+            g.advance = 0.0;
         }
-        word_start = false;
+        g.advance = g.advance.clamp(-1.0e6, 1.0e6);
+        if !g.x.is_finite() {
+            g.x = 0.0;
+        }
+        if !g.y.is_finite() {
+            g.y = 0.0;
+        }
+        g.y = g.y.clamp(-1.0e6, 1.0e6);
+        // Hostile backends: a cluster outside the text, or not on a char
+        // boundary, is moved to the previous boundary.
+        let mut c = g.cluster.min(len);
+        while c > 0 && !text.is_char_boundary(c as usize) {
+            c -= 1;
+        }
+        g.cluster = c;
+    }
+    if !s.width.is_finite() {
+        s.width = 0.0;
+    }
+    let n = s.glyphs.len();
+    if n < 2 {
+        return s;
+    }
+    let increasing = s.glyphs.windows(2).all(|w| w[0].cluster <= w[1].cluster);
+    let decreasing = s.glyphs.windows(2).all(|w| w[0].cluster >= w[1].cluster);
+    let ok = if rtl { decreasing } else { increasing };
+    if ok {
+        return s;
+    }
+    // Logical order wanted from the cluster values: sort stably by cluster
+    // (keeps glyphs of one cluster in shaper order), then reverse cluster
+    // groups for right-to-left runs.
+    let mut glyphs = std::mem::take(&mut s.glyphs);
+    glyphs.sort_by_key(|g| g.cluster);
+    if rtl {
+        let mut out: Vec<ShapedGlyph> = Vec::with_capacity(n);
+        let mut end = glyphs.len();
+        while end > 0 {
+            let c = glyphs[end - 1].cluster;
+            let mut start = end - 1;
+            while start > 0 && glyphs[start - 1].cluster == c {
+                start -= 1;
+            }
+            out.extend_from_slice(&glyphs[start..end]);
+            end = start;
+        }
+        glyphs = out;
+    }
+    let mut x = 0.0;
+    for g in &mut glyphs {
+        g.x = x;
+        x += g.advance;
+    }
+    s.glyphs = glyphs;
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrite_gfx::test_font::{AHEM_FONT_ID, AhemFont};
+
+    #[test]
+    fn rtl_runs_are_reversed_into_visual_order() {
+        let mut c = TextCache::default();
+        c.begin(&AhemFont);
+        let mut n = 0;
+        let s = c.shape(&AhemFont, "abc", AHEM_FONT_ID, 10.0, true, &mut n);
+        let clusters: Vec<u32> = s.glyphs.iter().map(|g| g.cluster).collect();
+        assert_eq!(clusters, vec![2, 1, 0]);
+        let xs: Vec<f32> = s.glyphs.iter().map(|g| g.x).collect();
+        assert_eq!(xs, vec![0.0, 10.0, 20.0]);
+        let s = c.shape(&AhemFont, "abc", AHEM_FONT_ID, 10.0, false, &mut n);
+        assert_eq!(s.glyphs[0].cluster, 0);
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn lru_keeps_recent_entries() {
+        let mut c = TextCache::default();
+        c.begin(&AhemFont);
+        let mut n = 0;
+        for i in 0..MAX_ENTRIES {
+            c.shape(
+                &AhemFont,
+                &format!("w{i}"),
+                AHEM_FONT_ID,
+                10.0,
+                false,
+                &mut n,
+            );
+            // Keep touching an old entry: it must survive eviction.
+            c.shape(&AhemFont, "keep", AHEM_FONT_ID, 10.0, false, &mut n);
+        }
+        // One batch eviction happened (half the entries), then two inserts.
+        assert!(c.len() <= MAX_ENTRIES / 2 + 3, "{}", c.len());
+        let before = n;
+        c.shape(&AhemFont, "keep", AHEM_FONT_ID, 10.0, false, &mut n);
+        assert_eq!(n, before, "recently used entry was evicted");
+        c.shape(&AhemFont, "w0", AHEM_FONT_ID, 10.0, false, &mut n);
+        assert_eq!(n, before + 1, "old entry should have been evicted");
     }
 }

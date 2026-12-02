@@ -218,6 +218,8 @@ impl LayoutTree {
         self.propagated_overflow = from;
         let vw = clean(ctx.viewport.width);
         let vh = clean(ctx.viewport.height);
+        // Inline layout: shaping caches are per measurer (cleared on change).
+        self.text.begin(ctx.text);
         let root_frag = {
             let mut l = Layouter::new(&self.boxes, &mut self.caches, doc, ctx, &mut self.text);
             l.propagated_overflow = from;
@@ -273,6 +275,7 @@ impl LayoutTree {
             point,
             &HashMap::new(),
             self.propagated_overflow,
+            &self.text,
         )
     }
 
@@ -290,6 +293,7 @@ impl LayoutTree {
             point,
             scroll_offsets,
             self.propagated_overflow,
+            &self.text,
         )
     }
 
