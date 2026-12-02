@@ -53,10 +53,12 @@ fn hangs_and_crashes_are_isolated() {
             id if id == hang => assert_eq!(status, Status::Timeout, "{r:?}"),
             id if id == abort => {
                 assert_eq!(status, Status::Crash, "{r:?}");
-                assert!(
-                    r.message.as_deref().unwrap_or("").contains("signal"),
-                    "{r:?}"
-                );
+                if cfg!(unix) {
+                    assert!(
+                        r.message.as_deref().unwrap_or("").contains("signal"),
+                        "{r:?}"
+                    );
+                }
             }
             id if id == exit => {
                 assert_eq!(status, Status::Crash, "{r:?}");

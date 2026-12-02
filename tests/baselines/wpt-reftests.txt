@@ -1,0 +1,2 @@
+# Reftests that PASS (WPT ids relative to tests/data/wpt; ferrite/ = tests/reftests).
+# `wpt run` fails when one of these does not pass; `wpt update-baselines` rewrites it.

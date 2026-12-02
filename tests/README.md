@@ -26,7 +26,7 @@ cargo run --release -p ferrite-tests --bin wpt -- run                 # everythi
 cargo run --release -p ferrite-tests --bin wpt -- run css/CSS2/borders ferrite -j 3
 cargo run --release -p ferrite-tests --bin wpt -- show css/CSS2/borders/border-001.xht
 cargo run --release -p ferrite-tests --bin wpt -- list css/css-grid    # discovery only
-cargo run --release -p ferrite-tests --bin wpt -- update-baselines    # rewrite the baseline
+cargo run --release -p ferrite-tests --bin wpt -- update-baselines    # run, then rewrite the baseline
 cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenerate TESTING.md's section
 cargo test -p ferrite-tests                                           # unit tests + smoke test
 ```
@@ -105,10 +105,12 @@ in the compat log.
 ## Baseline and TESTING.md
 
 `tests/baselines/wpt-reftests.txt` lists every PASS. Update it after an
-intentional change with `wpt update-baselines [PATHS]` (entries outside PATHS
-are kept) and commit it with the change; a number may only go down with an
-explanation. `wpt update-testing-md` regenerates the section of `TESTING.md`
-between the `wpt-reftests` markers from the last full run.
+intentional change with `wpt update-baselines [PATHS]` (runs PATHS; entries
+outside PATHS are kept) or `wpt update-baselines --last-run` (takes the PASSes
+of the last full run without running again), and commit it with the change;
+a number may only go down with an explanation. `wpt update-testing-md`
+regenerates the section of `TESTING.md` between the `wpt-reftests` markers
+from the last full run (`--run` runs everything first).
 
 ## Ferrite's own reftests
 

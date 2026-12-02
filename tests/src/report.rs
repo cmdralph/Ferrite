@@ -56,9 +56,17 @@ impl Counts {
     }
 }
 
-/// The group of `id`: its first `depth` directory components.
+/// The group of `id`: its first `depth` directory components under `css/`
+/// and `html/` (whose suites are two levels deep: `css/CSS2`,
+/// `html/syntax`), one fewer elsewhere (`dom`, `ferrite`). Depth 2 groups
+/// by suite.
 pub fn group_of(id: &str, depth: usize) -> String {
     let dirs: Vec<&str> = id.split('/').collect();
+    let depth = if matches!(dirs.first(), Some(&("css" | "html"))) {
+        depth
+    } else {
+        depth.saturating_sub(1)
+    };
     let n = dirs.len().saturating_sub(1).min(depth).max(1);
     dirs[..n.min(dirs.len())].join("/")
 }
@@ -335,7 +343,7 @@ pub fn testing_md_section(record: &RunRecord, baseline_len: usize) -> String {
     s.push_str("\n\n## Reftests (WPT and Ferrite)\n\n");
     let _ = writeln!(
         s,
-        "Last full run: {}{}, {} build, {} workers, {} tests in {:.0} s. \
+        "Last full run: {} (UTC){}, {} build, {} workers, {} tests in {:.0} s. \
          Every font is Ahem; 800×600 viewport; software compositor.",
         record.date,
         record
@@ -404,7 +412,7 @@ pub fn testing_md_section(record: &RunRecord, baseline_len: usize) -> String {
          cargo run --release -p ferrite-tests --bin wpt -- run                 # everything\n\
          cargo run --release -p ferrite-tests --bin wpt -- run css/CSS2/borders -j 3\n\
          cargo run --release -p ferrite-tests --bin wpt -- show css/CSS2/borders/border-001.xht\n\
-         cargo run --release -p ferrite-tests --bin wpt -- update-baselines    # after a full run\n\
+         cargo run --release -p ferrite-tests --bin wpt -- update-baselines --last-run  # PASSes of the last full run\n\
          cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenerates this section\n\
          ```\n\n",
     );
@@ -440,7 +448,11 @@ mod tests {
         assert_eq!(group_of("css/css-flexbox/a.html", 3), "css/css-flexbox");
         assert_eq!(group_of("css/CSS2/borders/a.xht", 2), "css/CSS2");
         assert_eq!(group_of("dom/a.html", 2), "dom");
+        assert_eq!(group_of("dom/nodes/a.html", 2), "dom");
+        assert_eq!(group_of("dom/nodes/a.html", 3), "dom/nodes");
         assert_eq!(group_of("a.html", 2), "a.html");
+        assert_eq!(group_of("ferrite/block/a.html", 2), "ferrite");
+        assert_eq!(group_of("ferrite/block/a.html", 3), "ferrite/block");
         let results = vec![
             r("css/CSS2/a/x.xht", Status::Pass, true),
             r("css/CSS2/a/y.xht", Status::Fail, true),

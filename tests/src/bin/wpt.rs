@@ -31,7 +31,8 @@ USAGE:
     wpt run [PATHS...] [OPTIONS]            run tests; exit 1 if a baseline PASS regressed
     wpt update-baselines [PATHS...] [OPTIONS]
                                             run, then rewrite tests/baselines/wpt-reftests.txt
-                                            (entries outside PATHS are kept)
+                                            (entries outside PATHS are kept; --last-run reuses
+                                            the last full run instead of running again)
     wpt update-testing-md [--run] [OPTIONS] regenerate the reftest section of TESTING.md from
                                             the last full run (tests/output/results.json)
     wpt show TEST                           render TEST and its references into
@@ -63,6 +64,7 @@ struct Options {
     retry: bool,
     verbose: bool,
     run_first: bool,
+    last_run: bool,
     ids: bool,
 }
 
@@ -78,6 +80,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         retry: true,
         verbose: false,
         run_first: false,
+        last_run: false,
         ids: false,
     };
     let mut it = args.iter();
@@ -106,6 +109,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--no-retry" => o.retry = false,
             "-v" | "--verbose" => o.verbose = true,
             "--run" => o.run_first = true,
+            "--last-run" => o.last_run = true,
             "--ids" => o.ids = true,
             "-h" | "--help" => o.command = "help".into(),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
@@ -286,6 +290,7 @@ fn clone_options(o: &Options) -> Options {
         retry: o.retry,
         verbose: o.verbose,
         run_first: o.run_first,
+        last_run: o.last_run,
         ids: o.ids,
     }
 }
@@ -402,8 +407,17 @@ fn cmd_run(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
 }
 
 fn cmd_update_baselines(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
-    let (record, diff, filters) = run_and_record(locations, o)?;
-    print_report(&record, &diff);
+    let (record, filters) = if o.last_run {
+        // Reuse the last full run instead of running again.
+        let record = report::read_record(&results_path(locations, &[]))
+            .map_err(|e| format!("{e} (no full run recorded; drop --last-run)"))?;
+        let filters = record.paths.clone();
+        (record, filters)
+    } else {
+        let (record, diff, filters) = run_and_record(locations, o)?;
+        print_report(&record, &diff);
+        (record, filters)
+    };
     let baseline = report::read_baseline(&locations.baseline_file)?;
     let updated = report::updated_baseline(&baseline, &record.results, &filters);
     report::write_baseline(&locations.baseline_file, &updated)?;
