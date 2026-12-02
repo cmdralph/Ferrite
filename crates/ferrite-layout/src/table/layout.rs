@@ -1402,7 +1402,8 @@ fn split_wrapper_styles(st: &Arc<ComputedStyle>) -> (Arc<ComputedStyle>, Arc<Com
             d => d,
         };
     }
-    wrapper.spacing = st.spacing.clone();
+    // The wrapper takes the margins; the padding stays on the grid box.
+    Arc::make_mut(&mut wrapper.spacing).margin = st.spacing.margin.clone();
     let mut grid = (**st).clone();
     {
         let gb = Arc::make_mut(&mut grid.box_);
@@ -1418,6 +1419,6 @@ fn split_wrapper_styles(st: &Arc<ComputedStyle>) -> (Arc<ComputedStyle>, Arc<Com
         gb.mix_blend_mode = init.box_.mix_blend_mode;
         gb.isolation_isolate = false;
     }
-    grid.spacing = ComputedStyle::initial().spacing;
+    Arc::make_mut(&mut grid.spacing).margin = ComputedStyle::initial().spacing.margin.clone();
     (Arc::new(wrapper), Arc::new(grid))
 }

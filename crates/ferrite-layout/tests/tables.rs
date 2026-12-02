@@ -863,6 +863,65 @@ fn wikipedia_like_infobox_and_wikitable() {
 }
 
 // ---------------------------------------------------------------------------
+// Incremental relayout and rtl
+// ---------------------------------------------------------------------------
+
+#[test]
+fn incremental_cell_text_change_matches_full_layout() {
+    let html = |t: &str| {
+        let mut s = String::from("<body><table id=t>");
+        for i in 0..50 {
+            s.push_str(&format!(
+                "<tr><td id=a{i}>row {i}</td><td id=b{i}>{}</td></tr>",
+                if i == 20 { t } else { "x" }
+            ));
+        }
+        s.push_str("</table></body>");
+        s
+    };
+    let rules = || {
+        vec![
+            rule("table", |s| {
+                collapse(s);
+                border(s, 1.0);
+            }),
+            rule("td", |s| border(s, 2.0)),
+        ]
+    };
+    let mut l = layout(&html("short"), &rules());
+    let b20 = l.id("b20");
+    let text = l.doc.first_child(b20).unwrap();
+    l.doc
+        .set_character_data(text, "a much longer text".to_string());
+    let st = l.relayout();
+    assert!(st.boxes_built < 10, "{st:?}");
+    let full = layout(&html("a much longer text"), &rules());
+    for i in [0, 19, 20, 21, 49] {
+        for c in ["a", "b"] {
+            let id = format!("{c}{i}");
+            assert_eq!(l.rect(&id), full.rect(&id), "{id}");
+        }
+    }
+    assert_eq!(l.rect("t"), full.rect("t"));
+}
+
+#[test]
+fn rtl_tables_mirror_columns() {
+    let l = layout(
+        "<body><table id=t><tr><td id=a>a</td><td id=b>bb</td></tr></table></body>",
+        &[rule("table", |s| {
+            inh(s).direction = Direction::Rtl;
+            spacing(s, 2.0, 0.0);
+        })],
+    );
+    // Column 1 is on the right.
+    let t = l.rect("t");
+    assert_eq!(t.width(), 2.0 + 10.0 + 2.0 + 20.0 + 2.0);
+    assert_eq!(l.rect("a").max_x(), t.max_x() - 2.0);
+    assert_eq!(l.rect("b").x(), t.x() + 2.0);
+}
+
+// ---------------------------------------------------------------------------
 // Pseudo-elements and tables
 // ---------------------------------------------------------------------------
 
