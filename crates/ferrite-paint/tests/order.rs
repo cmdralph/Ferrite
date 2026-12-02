@@ -614,3 +614,95 @@ fn split_inline_pieces_drop_sliced_radii() {
     assert!(radii[0].top_left.width == 5.0 && radii[0].top_right.width == 0.0);
     assert!(radii[1].top_left.width == 0.0 && radii[1].bottom_right.width == 5.0);
 }
+
+/// Flex items paint like inline blocks in order-modified document order,
+/// and a `z-index` on a static flex item creates a stacking context
+/// (CSS Flexbox 1 §5.4).
+#[test]
+fn flex_items_paint_atomically_and_honour_z_index() {
+    let flex = St::block().display(Display::Normal {
+        outside: DisplayOutside::Block,
+        inside: DisplayInside::Flex,
+        list_item: false,
+    });
+    let item = |n, x, c| {
+        block(
+            n,
+            r(x, 0.0, 50.0, 50.0),
+            &St::block().bg(c),
+            vec![block(
+                n + 100,
+                r(0.0, 0.0, 10.0, 10.0),
+                &St::block().bg(YELLOW),
+                vec![],
+            )],
+        )
+    };
+    let t = tree(
+        root(vec![
+            block(
+                10,
+                r(0.0, 0.0, 200.0, 50.0),
+                &flex,
+                vec![
+                    block(
+                        11,
+                        r(0.0, 0.0, 50.0, 50.0),
+                        &St::block().z(-1).bg(BLUE),
+                        vec![],
+                    ),
+                    item(12, 50.0, RED),
+                    item(13, 100.0, GREEN),
+                ],
+            ),
+            // A later in-flow block background paints *below* flex items.
+            block(20, r(0.0, 0.0, 10.0, 10.0), &St::block().bg(BLACK), vec![]),
+        ]),
+        400.0,
+        400.0,
+    );
+    assert_eq!(
+        rect_colors(&build(&t)),
+        vec![WHITE, BLUE, BLACK, RED, YELLOW, GREEN, YELLOW]
+    );
+}
+
+/// A positioned table row is a pseudo stacking context painted at step 8
+/// together with its cells; the table's own layers do not include them.
+#[test]
+fn positioned_table_rows_paint_their_cells() {
+    let table = St::block().display(Display::Normal {
+        outside: DisplayOutside::Block,
+        inside: DisplayInside::Table,
+        list_item: false,
+    });
+    let row = |n, y, s: St| {
+        block(
+            n,
+            r(0.0, y, 100.0, 20.0),
+            &s.display(Display::Internal(DisplayInternal::TableRow)),
+            vec![block(
+                n + 1,
+                r(0.0, 0.0, 100.0, 20.0),
+                &St::block()
+                    .display(Display::Internal(DisplayInternal::TableCell))
+                    .bg(if n == 11 { RED } else { GREEN }),
+                vec![],
+            )],
+        )
+    };
+    let t = tree(
+        root(vec![block(
+            10,
+            r(0.0, 0.0, 100.0, 40.0),
+            &table,
+            vec![
+                row(11, 0.0, St::block().position(Position::Relative).bg(BLUE)),
+                row(13, 20.0, St::block()),
+            ],
+        )]),
+        400.0,
+        400.0,
+    );
+    assert_eq!(rect_colors(&build(&t)), vec![WHITE, GREEN, BLUE, RED]);
+}
