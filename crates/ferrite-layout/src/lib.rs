@@ -112,11 +112,15 @@ use box_tree::build::Builder;
 use flow::{BoxCache, Layouter};
 use inline::TextCache;
 
-/// A decoded image's identity and intrinsic size.
+/// A decoded image's identity and natural size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoadedImage {
     pub key: ImageKey,
-    /// Intrinsic size in image pixels (CSS px at 1x density).
+    /// The density-corrected natural size in CSS px (HTML §4.8.4.3
+    /// "density-corrected natural width and height"): image pixels divided
+    /// by the selected `srcset` candidate's density, rounded, at least 1.
+    /// For CSS images (`by_url`) the density is 1, so this is the image's
+    /// size in pixels.
     pub width: u32,
     pub height: u32,
 }

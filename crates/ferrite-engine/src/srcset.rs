@@ -4,11 +4,14 @@
 //! ("update the source set"), normalizing densities (§4.8.4.3.12) and
 //! selecting a source for the device pixel ratio (§4.8.4.3.7).
 
-use ferrite_css::Device;
+use ferrite_css::{Device, MediaList};
 use ferrite_dom::{Document, NodeId, atoms};
 use ferrite_gfx::compat::{CompatArea, report};
 
-use crate::media::{length_px, media_condition_matches, media_list_matches};
+/// Font size for `em`-based lengths in `sizes` (HTML §4.8.4.3.11: the
+/// lengths are evaluated like media query values, whose relative units
+/// use the initial `font-size`, Media Queries 4 §1.3).
+const SIZES_FONT_SIZE: f32 = 16.0;
 
 /// Maximum candidates kept from one `srcset` (hostile pages).
 const MAX_CANDIDATES: usize = 256;
@@ -276,7 +279,7 @@ pub(crate) fn parse_sizes(sizes: Option<&str>, device: &Device) -> f32 {
         if condition.is_empty() {
             return size;
         }
-        if media_condition_matches(condition, device) == Some(true) {
+        if media_condition_matches(condition, device) {
             return size;
         }
     }
@@ -323,6 +326,47 @@ fn sizes_length(s: &str, device: &Device) -> Option<f32> {
         _ => length_px(n, &unit)?,
     };
     px.is_finite().then_some(px)
+}
+
+/// An absolute length or a font-relative one at the initial font size.
+fn length_px(n: f32, unit: &str) -> Option<f32> {
+    let px = match unit {
+        "px" => n,
+        "" if n == 0.0 => 0.0,
+        "em" | "rem" => n * SIZES_FONT_SIZE,
+        "ex" | "ch" => n * SIZES_FONT_SIZE / 2.0,
+        "in" => n * 96.0,
+        "cm" => n * 96.0 / 2.54,
+        "mm" => n * 96.0 / 25.4,
+        "q" => n * 96.0 / 101.6,
+        "pt" => n * 96.0 / 72.0,
+        "pc" => n * 16.0,
+        _ => return None,
+    };
+    px.is_finite().then_some(px)
+}
+
+/// Whether a `media` attribute (a `<media-query-list>`) matches `device`
+/// (HTML §2.4.? "matches the environment"; an empty list matches).
+pub(crate) fn media_list_matches(list: &str, device: &Device) -> bool {
+    MediaList::parse(list).evaluate(device)
+}
+
+/// HTML §4.8.4.3.11 "parse a sizes attribute": the component values before
+/// the size must parse as a `<media-condition>` (Media Queries 4 §3) that
+/// evaluates to true. A `<media-condition>` is a media query without a
+/// media type, so anything that does not start like one (`(`, `not (`)
+/// fails here; the rest is parsed and evaluated by [`MediaList`] (a
+/// condition that does not parse is `not all`).
+fn media_condition_matches(condition: &str, device: &Device) -> bool {
+    let c = condition.trim_matches(|ch: char| ch.is_ascii_whitespace());
+    let starts_condition = c.starts_with('(')
+        || c.get(..3).is_some_and(|k| k.eq_ignore_ascii_case("not"))
+            && c.get(3..).is_some_and(|rest| {
+                rest.trim_start_matches(|ch: char| ch.is_ascii_whitespace())
+                    .starts_with('(')
+            });
+    starts_condition && MediaList::parse(c).evaluate(device)
 }
 
 /// Whether `<source type>` names an image format we decode.
@@ -523,6 +567,49 @@ mod tests {
         );
         assert_eq!(parse_sizes(Some("calc(100vw - 10px), 200px"), &d), 200.0);
         assert_eq!(parse_sizes(Some("-1px, bogus, "), &d), 800.0);
+    }
+
+    #[test]
+    fn media_conditions_and_lists() {
+        let d = Device {
+            viewport: Size::new(500.0, 800.0),
+            ..Device::default()
+        };
+        assert!(media_condition_matches("(max-width: 600px)", &d));
+        assert!(!media_condition_matches("(min-width: 600px)", &d));
+        assert!(media_condition_matches("not (min-width: 600px)", &d));
+        assert!(media_condition_matches(
+            "(orientation: portrait) and (min-width: 20em)",
+            &d
+        ));
+        // Media types are not conditions; garbage does not parse.
+        assert!(!media_condition_matches("screen", &d));
+        assert!(!media_condition_matches("screen and (min-width: 1px)", &d));
+        assert!(!media_condition_matches("garbage (", &d));
+        assert!(!media_condition_matches(&"(".repeat(10_000), &d));
+        // Media query lists (`<source media>`): MQ4 semantics, so unknown
+        // features and invalid queries do not match.
+        for (list, expected) in [
+            ("", true),
+            ("all", true),
+            ("screen", true),
+            ("print", false),
+            ("not print", true),
+            ("screen and (max-width: 500px)", true),
+            ("(width > 500px)", false),
+            ("(min-resolution: 2dppx)", false),
+            ("(foo-bar: baz)", false),
+            ("(foo-bar: baz), (min-width: 1px)", true),
+            ("@@@", false),
+        ] {
+            assert_eq!(media_list_matches(list, &d), expected, "{list:?}");
+        }
+        // `sizes` entries whose condition is a media type are skipped.
+        assert_eq!(parse_sizes(Some("screen 100px, 200px"), &d), 200.0);
+        assert_eq!(
+            parse_sizes(Some("not (min-width: 600px) 100px, 200px"), &d),
+            100.0
+        );
     }
 
     #[test]

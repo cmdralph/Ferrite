@@ -688,3 +688,426 @@ fn internal_pages() {
     sink.wait_finished();
     assert_eq!(sink.committed_urls(), vec!["about:blank".to_string()]);
 }
+
+// ----------------------------------------------------------------------
+// End to end with real layout and hit testing (Ahem: 20px lines)
+// ----------------------------------------------------------------------
+
+use ferrite_engine::InputEvent;
+use ferrite_engine::messages::Modifiers;
+use ferrite_gfx::{Color, Point, Rect};
+use ferrite_paint::DisplayItem;
+
+const LIME: Color = Color {
+    r: 0.0,
+    g: 1.0,
+    b: 0.0,
+    a: 1.0,
+};
+
+fn input(t: &TabHandle, event: InputEvent) {
+    assert!(t.send(EngineCommand::Input(event)));
+}
+
+fn move_to(t: &TabHandle, x: f32, y: f32) {
+    input(
+        t,
+        InputEvent::MouseMove {
+            position: Point::new(x, y),
+            modifiers: Modifiers::default(),
+        },
+    );
+}
+
+fn press(t: &TabHandle, x: f32, y: f32) {
+    input(
+        t,
+        InputEvent::MouseDown {
+            position: Point::new(x, y),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        },
+    );
+}
+
+fn release(t: &TabHandle, x: f32, y: f32) {
+    input(
+        t,
+        InputEvent::MouseUp {
+            position: Point::new(x, y),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+    );
+}
+
+fn click(t: &TabHandle, x: f32, y: f32) {
+    press(t, x, y);
+    release(t, x, y);
+}
+
+/// Solid rects of `color` in the newest frame.
+fn rects_of(events: &[EngineEvent], color: Color) -> Option<Vec<Rect>> {
+    let frame = events.iter().rev().find_map(|e| match e {
+        EngineEvent::Frame(f) => Some(f),
+        _ => None,
+    })?;
+    Some(
+        frame
+            .display_list
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Rect { rect, color: c, .. } if *c == color => Some(*rect),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+fn has(events: &[EngineEvent], pred: impl Fn(&EngineEvent) -> bool) -> bool {
+    events.iter().any(pred)
+}
+
+fn newest_frame_has(events: &[EngineEvent], color: Color) -> bool {
+    rects_of(events, color).is_some_and(|r| !r.is_empty())
+}
+
+fn scrolled_to(events: &[EngineEvent]) -> Option<Point> {
+    events.iter().rev().find_map(|e| match e {
+        EngineEvent::ScrolledTo(p) => Some(*p),
+        _ => None,
+    })
+}
+
+/// Whether a frame was sent after the last commit (the committed
+/// document has been laid out and painted).
+fn painted_after_commit(events: &[EngineEvent]) -> bool {
+    let commit = events
+        .iter()
+        .rposition(|e| matches!(e, EngineEvent::Committed { .. }));
+    let frame = events
+        .iter()
+        .rposition(|e| matches!(e, EngineEvent::Frame(_)));
+    matches!((commit, frame), (Some(c), Some(f)) if f > c)
+}
+
+/// Load `url` and wait until it has finished and been painted.
+fn load_and_paint(t: &TabHandle, sink: &FakeSink, url: &str) {
+    sink.clear();
+    navigate(t, url);
+    sink.wait_finished();
+    sink.wait_for("a frame of the new document", painted_after_commit);
+}
+
+const STYLE: &str = "<!DOCTYPE html><style>body { margin: 0; font: 20px/20px Ahem }\
+                     p { margin: 0 } a:hover { background: lime } :target { background: lime }\
+                     .tall { height: 2000px }</style>";
+
+fn interactive_site() -> Server {
+    Server::start(|req| match req.path.as_str() {
+        "/" => Resp::html(&format!(
+            "{STYLE}<title>Start</title><p><a id=l href=/next>link</a> text</p>\
+             <p><a href='#t'>jump</a></p><div class=tall></div>\
+             <p id=t>target</p><div class=tall></div>"
+        )),
+        "/next" => Resp::html(&format!("{STYLE}<title>Next</title><p>next</p>")),
+        _ => Resp::not_found(),
+    })
+}
+
+#[test]
+fn hovering_a_link_sets_hover_cursor_and_status() {
+    let server = interactive_site();
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    load_and_paint(&t, &sink, &server.url("/"));
+    assert!(!newest_frame_has(&sink.events(), LIME));
+    sink.clear();
+    move_to(&t, 10.0, 10.0);
+    let events = sink.wait_for(":hover painted", |e| newest_frame_has(e, LIME));
+    assert!(has(&events, |e| matches!(
+        e,
+        EngineEvent::CursorChanged(CursorKind::Pointer)
+    )));
+    let next = server.url("/next");
+    assert!(has(
+        &events,
+        |e| matches!(e, EngineEvent::HoveredLink(Some(u)) if *u == next)
+    ));
+    // The hovered link's background: "link" is 4 × 20px.
+    let rects = rects_of(&events, LIME).unwrap();
+    assert!(
+        rects
+            .iter()
+            .any(|r| r.min_x() == 0.0 && r.min_y() == 0.0 && r.width() == 80.0),
+        "{rects:?}"
+    );
+    // Over plain text: a text cursor, no link, no :hover background.
+    sink.clear();
+    move_to(&t, 110.0, 10.0);
+    let events = sink.wait_for(":hover removed", |e| {
+        e.iter().any(|e| matches!(e, EngineEvent::Frame(_))) && !newest_frame_has(e, LIME)
+    });
+    assert!(has(&events, |e| matches!(
+        e,
+        EngineEvent::CursorChanged(CursorKind::Text)
+    )));
+    assert!(has(&events, |e| matches!(
+        e,
+        EngineEvent::HoveredLink(None)
+    )));
+}
+
+#[test]
+fn clicking_a_link_navigates() {
+    let server = interactive_site();
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    load_and_paint(&t, &sink, &server.url("/"));
+    sink.clear();
+    click(&t, 10.0, 10.0);
+    sink.wait_finished();
+    assert_eq!(sink.committed_urls(), vec![server.url("/next")]);
+    assert_eq!(sink.titles(), vec!["Next".to_string()]);
+    assert_eq!(sink.last_history(), Some((true, false)));
+    // A content-initiated navigation sends the referrer.
+    let next = server
+        .requests()
+        .into_iter()
+        .find(|r| r.path == "/next")
+        .unwrap();
+    assert_eq!(next.header("referer"), Some(server.url("/").as_str()));
+    // A press on the link released elsewhere does nothing.
+    load_and_paint(&t, &sink, &server.url("/"));
+    sink.clear();
+    press(&t, 10.0, 10.0);
+    release(&t, 110.0, 10.0);
+    move_to(&t, 1.0, 1.0);
+    sink.wait_for("hover", |e| {
+        e.iter()
+            .any(|e| matches!(e, EngineEvent::CursorChanged(CursorKind::Pointer)))
+    });
+    assert!(sink.committed_urls().is_empty());
+}
+
+#[test]
+fn fragment_links_scroll_and_set_target() {
+    let server = interactive_site();
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    load_and_paint(&t, &sink, &server.url("/"));
+    sink.clear();
+    // "jump" is on the second line; #t is at 40 + 2000.
+    click(&t, 10.0, 30.0);
+    let events = sink.wait_for(":target painted", |e| {
+        scrolled_to(e).is_some() && newest_frame_has(e, LIME)
+    });
+    assert_eq!(scrolled_to(&events), Some(Point::new(0.0, 2040.0)));
+    assert_eq!(sink.committed_urls(), vec![server.url("/#t")]);
+    let rects = rects_of(&events, LIME).unwrap();
+    assert!(
+        rects
+            .iter()
+            .any(|r| r.min_y() == 2040.0 && r.width() == 800.0),
+        "{rects:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::NavigationStarted { .. }))
+    );
+    // Back: the top again, and :target cleared.
+    sink.clear();
+    t.send(EngineCommand::GoBack);
+    sink.wait_for("back", |e| {
+        scrolled_to(e) == Some(Point::ZERO)
+            && e.iter().any(|e| matches!(e, EngineEvent::Frame(_)))
+            && !newest_frame_has(e, LIME)
+    });
+    assert_eq!(sink.committed_urls(), vec![server.url("/")]);
+    assert_eq!(sink.last_history(), Some((false, true)));
+    // Forward: the target again.
+    sink.clear();
+    t.send(EngineCommand::GoForward);
+    sink.wait_for("forward", |e| {
+        scrolled_to(e) == Some(Point::new(0.0, 2040.0)) && newest_frame_has(e, LIME)
+    });
+}
+
+#[test]
+fn back_and_forward_restore_scroll_positions() {
+    let server = interactive_site();
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    load_and_paint(&t, &sink, &server.url("/"));
+    // The user scrolls (UI-side root scrolling).
+    t.send(EngineCommand::ScrollTo(Point::new(0.0, 700.0)));
+    load_and_paint(&t, &sink, &server.url("/next"));
+    sink.clear();
+    t.send(EngineCommand::GoBack);
+    sink.wait_finished();
+    sink.wait_for("restored scroll", |e| {
+        scrolled_to(e) == Some(Point::new(0.0, 700.0))
+    });
+    assert_eq!(sink.committed_urls(), vec![server.url("/")]);
+    // A frame is painted for the restored position.
+    sink.wait_for("frame at the restored position", |e| {
+        e.iter()
+            .any(|e| matches!(e, EngineEvent::Frame(f) if f.scroll == Point::new(0.0, 700.0)))
+    });
+    // Forward: /next is too short to scroll.
+    sink.clear();
+    t.send(EngineCommand::GoForward);
+    sink.wait_finished();
+    sink.wait_for("forward scroll", |e| scrolled_to(e) == Some(Point::ZERO));
+    assert_eq!(sink.committed_urls(), vec![server.url("/next")]);
+}
+
+#[test]
+fn error_pages_offer_a_working_try_again_link() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let server = Server::start(move |req| match req.path.as_str() {
+        "/flaky" => {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                Resp::new(503, "text/html", "")
+            } else {
+                Resp::html("<title>Recovered</title><p>ok</p>")
+            }
+        }
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    navigate(&t, &server.url("/flaky"));
+    let events = sink.wait_for("failed load and a frame", |e| {
+        e.iter()
+            .any(|e| matches!(e, EngineEvent::LoadFailed { .. }))
+            && painted_after_commit(e)
+    });
+    assert!(events.iter().any(|e| matches!(
+        e,
+        EngineEvent::LoadFailed { url, error }
+            if *url == server.url("/flaky") && error == "HTTP 503 Service Unavailable"
+    )));
+    assert_eq!(
+        sink.titles(),
+        vec!["HTTP 503 Service Unavailable".to_string()]
+    );
+    // The "Try again" button (by its background colour).
+    let button = rects_of(&events, Color::from_hex_rgb(0x0a64d6))
+        .and_then(|r| r.first().copied())
+        .expect("a Try again button");
+    sink.clear();
+    click(
+        &t,
+        button.min_x() + button.width() / 2.0,
+        button.min_y() + button.height() / 2.0,
+    );
+    sink.wait_finished();
+    assert_eq!(sink.titles(), vec!["Recovered".to_string()]);
+    assert_eq!(sink.committed_urls(), vec![server.url("/flaky")]);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    // The retry replaced the error page's history entry.
+    assert_eq!(sink.last_history(), Some((false, false)));
+}
+
+#[test]
+fn tls_failures_render_an_error_page() {
+    // Plain HTTP where TLS is expected.
+    let server = Server::start(|_| Resp::html("<p>not TLS"));
+    let url = format!("https://127.0.0.1:{}/", server.addr.port());
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    navigate(&t, &url);
+    let events = sink.wait_finished();
+    let error = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::LoadFailed { url: u, error } if *u == url => Some(error.clone()),
+            _ => None,
+        })
+        .expect("LoadFailed");
+    assert!(error.contains("TLS"), "{error}");
+    assert_eq!(sink.titles(), vec!["Secure connection failed".to_string()]);
+    assert_eq!(sink.committed_urls(), vec![url]);
+}
+
+/// Deep documents render in a tab thread ([`ferrite_engine::TAB_STACK_SIZE`]
+/// stack): layout recursion follows the box tree, up to its 1000-level cap.
+#[test]
+fn deep_documents_render_in_a_tab() {
+    let openers = [
+        "<div>",
+        "<span><div>",
+        "<table><tr><td>",
+        "<div style='float:left'>",
+        "<span style='display:inline-block'>",
+        "<div style='overflow:auto;max-height:400px'>",
+    ];
+    let server = Server::start(move |req| {
+        let i: usize = req.path.trim_start_matches('/').parse().unwrap_or(0);
+        let open = openers.get(i).copied().unwrap_or("<div>");
+        Resp::html(&format!(
+            "<!DOCTYPE html><title>deep {i}</title><body>{}deep",
+            open.repeat(1000)
+        ))
+    });
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    for i in 0..openers.len() {
+        load_and_paint(&t, &sink, &server.url(&format!("/{i}")));
+        move_to(&t, 5.0, 5.0);
+        input(
+            &t,
+            InputEvent::Wheel {
+                position: Point::new(5.0, 5.0),
+                delta: Point::new(0.0, 50.0),
+                modifiers: Modifiers::default(),
+            },
+        );
+        t.send(EngineCommand::ScrollTo(Point::new(0.0, 100.0)));
+        load_and_paint(&t, &sink, &server.url("/b"));
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Crashed { .. })),
+            "document {i} crashed the tab"
+        );
+    }
+    assert!(!t.is_finished());
+}
+
+/// Regression: CSS images (found only by a restyle) are part of the load,
+/// so `LoadFinished` waits for them instead of firing as soon as the
+/// style sheets arrived.
+#[test]
+fn load_finishes_after_css_images() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/" => Resp::html(
+            "<!DOCTYPE html><link rel=stylesheet href=/s.css>\
+             <div style='width:10px;height:10px;background-image:url(/inline-bg.png)'></div>\
+             <ul><li>item</li></ul>",
+        ),
+        "/s.css" => Resp::new(200, "text/css", "ul { list-style-image: url(/marker.png) }"),
+        "/inline-bg.png" | "/marker.png" => {
+            Resp::new(200, "image/png", png(2, 2)).delay(Duration::from_millis(300))
+        }
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    let start = std::time::Instant::now();
+    navigate(&t, &server.url("/"));
+    sink.wait_finished();
+    assert_eq!(server.count("/inline-bg.png"), 1, "{:?}", server.paths());
+    assert_eq!(server.count("/marker.png"), 1, "{:?}", server.paths());
+    assert!(
+        start.elapsed() >= Duration::from_millis(300),
+        "LoadFinished before the CSS images arrived"
+    );
+}
