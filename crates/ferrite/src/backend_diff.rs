@@ -17,7 +17,8 @@ use std::fmt::Write as _;
 
 use ferrite_compositor::Capabilities;
 use ferrite_compositor::driver::{
-    is_clip_native, is_leaf_native, is_stacking_context_native, stacking_context_extent,
+    fold_rounded_clip, is_clip_native, is_leaf_native, is_stacking_context_native,
+    stacking_context_extent,
 };
 use ferrite_compositor::software::Rgba8Image;
 use ferrite_gfx::{Color, CornerRadii, Point, Rect, Size, Transform2D};
@@ -308,7 +309,26 @@ fn walk_regions(
                 i = end;
             }
             DisplayItem::PushClip { rect, radii } => {
-                if !is_clip_native(radii, caps) {
+                // A rounded clip around one image or fill is drawn as that
+                // item with rounded corners (see `fold_rounded_clip`).
+                let folded = (!is_clip_native(radii, caps))
+                    .then(|| items.get(i..=end.min(items.len().saturating_sub(1))))
+                    .flatten()
+                    .and_then(fold_rounded_clip)
+                    .filter(|leaf| is_leaf_native(leaf, caps));
+                if let Some(leaf) = folded {
+                    if let Some(bounds) = leaf.paint_bounds().as_ref().and_then(to_page) {
+                        let (kind, detail) = describe(&leaf, list);
+                        out.push(Region {
+                            item: i,
+                            kind,
+                            detail: format!("{detail} (in a rounded clip)"),
+                            path: PaintPath::Native,
+                            bounds,
+                        });
+                    }
+                    i = end;
+                } else if !is_clip_native(radii, caps) {
                     i = fallback_range(
                         "Clip",
                         format!("rounded clip, radius {}", radii.top_left.width),
@@ -517,6 +537,7 @@ fn solid_side(width: f32, color: Color) -> BorderSide {
 ///   borders meet in two colors), which the GPUI backend draws natively;
 /// - `image-rendering: pixelated` at integer and fractional magnifications
 ///   and minified (CSS Images 3 §5.2);
+/// - a rounded clip around a single image (folded into a rounded image);
 /// - a fixed-position badge (`StackingContext::fixed`) in the viewport's
 ///   top-right corner, which must stay put in every scrolled capture.
 ///
@@ -667,6 +688,15 @@ pub fn append_compositor_checks(list: &mut DisplayList) {
         CHECKER_IMAGE,
         ImageRendering::Auto,
     );
+    // A rounded clip around one image (an avatar), which the GPUI backend
+    // draws as a rounded image instead of a fallback layer.
+    let avatar = Rect::new(col(3.0) + 80.0, y, 64.0, 64.0);
+    list.push(DisplayItem::PushClip {
+        rect: avatar,
+        radii: CornerRadii::uniform(32.0),
+    });
+    image(list, avatar, GRADIENT_IMAGE, ImageRendering::Auto);
+    list.push(DisplayItem::PopClip);
     y += 96.0 + 24.0;
     let _ = y;
 

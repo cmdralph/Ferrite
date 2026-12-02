@@ -328,6 +328,66 @@ pub fn filter_reach(bounds: &Rect, filters: &[Filter]) -> Rect {
     reach
 }
 
+/// A rounded clip whose whole content is one image or solid fill, as that
+/// single item with the clip's corner radii, when that is exactly
+/// equivalent: `range` is `[PushClip, leaf, pop]`, the leaf has square
+/// corners and covers the clip rectangle (a fill may extend beyond it; an
+/// image must fill it exactly, since its radii round its own destination).
+/// Backends without rounded clips then draw it natively instead of
+/// rasterizing a fallback layer (avatars, thumbnails, rounded cards).
+pub fn fold_rounded_clip(range: &[DisplayItem]) -> Option<DisplayItem> {
+    let [DisplayItem::PushClip { rect: r, radii }, leaf, pop] = range else {
+        return None;
+    };
+    if !matches!(
+        pop,
+        DisplayItem::PopClip | DisplayItem::PopStackingContext | DisplayItem::PopScrollFrame
+    ) || !r.is_finite()
+        || r.is_empty()
+        || radii.is_zero()
+    {
+        return None;
+    }
+    let covers = |outer: &Rect| {
+        outer.min_x() <= r.min_x()
+            && outer.min_y() <= r.min_y()
+            && outer.max_x() >= r.max_x()
+            && outer.max_y() >= r.max_y()
+    };
+    let same = |a: &Rect| {
+        const EPS: f32 = 1e-3;
+        (a.min_x() - r.min_x()).abs() <= EPS
+            && (a.min_y() - r.min_y()).abs() <= EPS
+            && (a.max_x() - r.max_x()).abs() <= EPS
+            && (a.max_y() - r.max_y()).abs() <= EPS
+    };
+    match leaf {
+        DisplayItem::Rect {
+            rect,
+            radii: own,
+            color,
+        } if own.is_zero() && covers(rect) => Some(DisplayItem::Rect {
+            rect: *r,
+            radii: *radii,
+            color: *color,
+        }),
+        DisplayItem::Image {
+            rect,
+            clip,
+            radii: own,
+            image,
+            rendering,
+        } if own.is_zero() && covers(clip) && same(rect) => Some(DisplayItem::Image {
+            rect: *rect,
+            clip: *rect,
+            radii: *radii,
+            image: *image,
+            rendering: *rendering,
+        }),
+        _ => None,
+    }
+}
+
 /// For every push item, the index of its matching pop (or `items.len()` if unclosed).
 fn match_pops(items: &[DisplayItem]) -> Vec<usize> {
     let mut out = vec![usize::MAX; items.len()];
@@ -731,6 +791,19 @@ impl Driver {
                         continue;
                     }
                     if needs_rounded(radii) && !caps.rounded_clips {
+                        // A rounded clip around one image or fill is that
+                        // item with rounded corners: drawn natively when the
+                        // backend supports the radii.
+                        let folded = items
+                            .get(i..=end.min(items.len().saturating_sub(1)))
+                            .and_then(fold_rounded_clip)
+                            .filter(|leaf| leaf_supported(leaf, &caps));
+                        if let Some(leaf) = folded {
+                            Self::draw_leaf(&leaf, images, backend);
+                            stats.items_drawn += 1;
+                            i = end.saturating_add(1);
+                            continue;
+                        }
                         self.draw_fallback(
                             items, i, end, *rect, &space, scale, images, backend, fallback,
                             &mut stats,
@@ -1404,6 +1477,60 @@ mod tests {
             log(&dl, &params(), caps),
             vec!["image Auto", "image Pixelated"]
         );
+    }
+
+    #[test]
+    fn rounded_clips_around_one_image_or_fill_are_folded() {
+        let r = Rect::new(10.0, 10.0, 40.0, 30.0);
+        let clip = DisplayItem::PushClip {
+            rect: r,
+            radii: CornerRadii::uniform(6.0),
+        };
+        let fill = DisplayItem::Rect {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            radii: CornerRadii::ZERO,
+            color: Color::BLACK,
+        };
+        let image = |rect: Rect| DisplayItem::Image {
+            rect,
+            clip: Rect::new(0.0, 0.0, 100.0, 100.0),
+            radii: CornerRadii::ZERO,
+            image: ImageKey(1),
+            rendering: ImageRendering::Auto,
+        };
+        assert_eq!(
+            fold_rounded_clip(&[clip.clone(), fill.clone(), DisplayItem::PopClip]),
+            Some(DisplayItem::Rect {
+                rect: r,
+                radii: CornerRadii::uniform(6.0),
+                color: Color::BLACK,
+            })
+        );
+        assert!(matches!(
+            fold_rounded_clip(&[clip.clone(), image(r), DisplayItem::PopClip]),
+            Some(DisplayItem::Image { clip, radii, .. }) if clip == r && radii == CornerRadii::uniform(6.0)
+        ));
+        // An image larger than the clip (object-fit: cover) is not folded.
+        let cover = Rect::new(0.0, 0.0, 60.0, 60.0);
+        assert!(fold_rounded_clip(&[clip.clone(), image(cover), DisplayItem::PopClip]).is_none());
+        // Nor are two items, or a fill that does not cover the clip.
+        assert!(
+            fold_rounded_clip(&[clip.clone(), fill.clone(), fill, DisplayItem::PopClip]).is_none()
+        );
+        let small = DisplayItem::Rect {
+            rect: Rect::new(20.0, 20.0, 5.0, 5.0),
+            radii: CornerRadii::ZERO,
+            color: Color::BLACK,
+        };
+        assert!(fold_rounded_clip(&[clip.clone(), small, DisplayItem::PopClip]).is_none());
+        // The driver draws the folded item natively.
+        let mut dl = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
+        dl.items = vec![clip, image(r), DisplayItem::PopClip];
+        dl.images.insert(
+            ImageKey(1),
+            Arc::new(ImageData::new(1, 1, vec![0, 0, 0, 255]).unwrap()),
+        );
+        assert_eq!(log(&dl, &params(), Capabilities::NONE), vec!["image Auto"]);
     }
 
     /// Drop-shadow reach follows the offset: content scrolled out on the

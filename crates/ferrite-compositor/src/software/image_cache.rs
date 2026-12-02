@@ -3,8 +3,9 @@
 //! invalidated when the key is rebound to different data). Minified smooth
 //! draws use box-filtered mip levels so downscaled images do not alias;
 //! magnified `image-rendering: pixelated` draws use a nearest-neighbour
-//! integer upscale ([`crate::pixelated`]), kept per image for its latest
-//! factors.
+//! integer upscale ([`crate::pixelated`]), kept per image for the last few
+//! factors it was drawn with (an image shown at two sizes does not
+//! re-upscale every frame).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,21 +25,28 @@ const IMAGE_CACHE_BUDGET: usize = 256 * 1024 * 1024;
 /// Entries unused for this many frames are dropped.
 const MAX_IDLE_FRAMES: u64 = 120;
 const MAX_MIP_LEVELS: usize = 16;
+/// Integer-upscaled copies kept per image (most recently used).
+const MAX_PIXELATED_VARIANTS: usize = 4;
 
 struct CachedImage {
     source: Arc<ImageData>,
     /// Level 0 is full resolution (or the upload-downsampled base), each
     /// further level halves both dimensions.
     levels: Vec<Pixmap>,
-    /// Integer-upscaled copy of level 0 for `pixelated` and its factors.
-    pixelated: Option<((u32, u32), Pixmap)>,
+    /// Integer-upscaled copies of level 0 for `pixelated`, with their
+    /// factors, least recently used first.
+    pixelated: Vec<((u32, u32), Pixmap)>,
     last_used: u64,
 }
 
 impl CachedImage {
     fn bytes(&self) -> usize {
         self.levels.iter().map(|p| p.data().len()).sum::<usize>()
-            + self.pixelated.as_ref().map_or(0, |(_, p)| p.data().len())
+            + self
+                .pixelated
+                .iter()
+                .map(|(_, p)| p.data().len())
+                .sum::<usize>()
     }
 }
 
@@ -101,7 +109,7 @@ impl ImageCache {
                 CachedImage {
                     source: Arc::clone(image),
                     levels: vec![base],
-                    pixelated: None,
+                    pixelated: Vec::new(),
                     last_used: self.frame,
                 },
             );
@@ -125,8 +133,7 @@ impl ImageCache {
         let have = self
             .entries
             .get(&key)
-            .and_then(|e| e.pixelated.as_ref())
-            .is_some_and(|(k, _)| *k == (kx, ky));
+            .is_some_and(|e| e.pixelated.iter().any(|(k, _)| *k == (kx, ky)));
         if !have {
             let upscaled = {
                 let base = self.entries.get(&key)?.levels.first()?;
@@ -139,15 +146,30 @@ impl ImageCache {
                         Pixmap::from_vec(data, size)
                     })
             };
-            if let Some(pm) = &upscaled {
-                self.make_room(pm.data().len(), key);
+            match &upscaled {
+                Some(pm) => self.make_room(pm.data().len(), key),
+                None => ferrite_gfx::compat::report(
+                    ferrite_gfx::CompatArea::Image,
+                    "image-rendering: pixelated (drawn smooth)",
+                    &format!("{}x{} image magnified {kx}x{ky}", image.width, image.height),
+                ),
             }
             let e = self.entries.get_mut(&key)?;
-            e.pixelated = upscaled.map(|pm| ((kx, ky), pm));
+            if let Some(pm) = upscaled {
+                if e.pixelated.len() >= MAX_PIXELATED_VARIANTS {
+                    e.pixelated.remove(0);
+                }
+                e.pixelated.push(((kx, ky), pm));
+            }
         }
         let e = self.entries.get_mut(&key)?;
         e.last_used = frame;
-        match &e.pixelated {
+        // Most recently used last.
+        if let Some(i) = e.pixelated.iter().position(|(k, _)| *k == (kx, ky)) {
+            let variant = e.pixelated.remove(i);
+            e.pixelated.push(variant);
+        }
+        match e.pixelated.last() {
             Some((k, pm)) if *k == (kx, ky) => Some(pm),
             _ => e.levels.first(),
         }

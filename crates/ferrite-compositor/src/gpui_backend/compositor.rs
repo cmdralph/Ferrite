@@ -677,7 +677,16 @@ impl Compositor for GpuiCompositor<'_> {
             (1, 1)
         };
         let uploaded = if kx > 1 || ky > 1 {
-            self.resources.pixelated_image(key, image, kx, ky)
+            self.resources
+                .pixelated_image(key, image, kx, ky)
+                .or_else(|| {
+                    ferrite_gfx::compat::report(
+                        ferrite_gfx::CompatArea::Image,
+                        "image-rendering: pixelated (drawn smooth)",
+                        &format!("{}x{} image magnified {kx}x{ky}", image.width, image.height),
+                    );
+                    self.resources.image(key, image)
+                })
         } else {
             self.resources.image(key, image)
         };
