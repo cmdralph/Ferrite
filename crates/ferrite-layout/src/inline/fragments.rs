@@ -461,6 +461,17 @@ fn char_at(text: &str, at: usize) -> char {
 /// leaf's left edge and its cluster offset in the prepared text.
 trait GlyphSink {
     fn glyph(&mut self, g: &ShapedGlyph, x: f32, off: u32);
+
+    /// Glyphs of consecutive one-glyph clusters starting at byte `off`,
+    /// placed from pen position `pen` by their advances. Returns the pen
+    /// position after them.
+    fn ascii_run(&mut self, glyphs: &[ShapedGlyph], mut pen: f32, off: u32) -> f32 {
+        for (k, g) in glyphs.iter().enumerate() {
+            self.glyph(g, pen, off.wrapping_add(k as u32));
+            pen += g.advance;
+        }
+        pen
+    }
 }
 
 impl GlyphSink for Vec<LeafGlyph> {
@@ -484,6 +495,40 @@ impl GlyphSink for RunSink<'_> {
     fn glyph(&mut self, g: &ShapedGlyph, x: f32, off: u32) {
         push_glyph(&mut self.runs, g, x, self.size, self.cap);
         self.offs.push(off);
+    }
+
+    fn ascii_run(&mut self, glyphs: &[ShapedGlyph], mut pen: f32, off: u32) -> f32 {
+        let mut i = 0;
+        while let Some(g0) = glyphs.get(i) {
+            // A stretch of glyphs from one face (font fallback splits runs).
+            let n = glyphs
+                .get(i..)
+                .unwrap_or(&[])
+                .iter()
+                .position(|g| g.font != g0.font || g.is_color != g0.is_color)
+                .unwrap_or(glyphs.len() - i);
+            let part = glyphs.get(i..i + n).unwrap_or(&[]);
+            // First glyph through the general path (it opens a run when
+            // the face changes), the rest appended in bulk.
+            push_glyph(&mut self.runs, g0, pen, self.size, self.cap);
+            pen += g0.advance;
+            if let Some(r) = self.runs.last_mut() {
+                r.glyphs.extend(part.iter().skip(1).map(|g| {
+                    let pg = PositionedGlyph {
+                        id: g.id,
+                        x: pen,
+                        y: g.y,
+                    };
+                    pen += g.advance;
+                    pg
+                }));
+            }
+            let start = off.wrapping_add(i as u32);
+            self.offs
+                .extend((0..n).map(|k| start.wrapping_add(k as u32)));
+            i += n.max(1);
+        }
+        pen
     }
 }
 
@@ -546,6 +591,23 @@ fn text_glyphs<S: GlyphSink>(
     let spacing = t.letter_spacing != 0.0 || t.word_spacing != (0.0, 0.0) || justify != 0.0;
     let base = seg.start as usize;
     let text = p.text.as_bytes();
+    // Fast path (most Latin text): left-to-right ASCII without spacing and
+    // exactly one glyph per character, in order.
+    if !spacing
+        && !rtl
+        && slice.len() == b.saturating_sub(a)
+        && text.get(a..b).is_some_and(|s| s.is_ascii())
+        && slice
+            .iter()
+            .enumerate()
+            .all(|(k, g)| g.cluster as usize == ra as usize + k)
+    {
+        pen = out.ascii_run(slice, pen, u32::try_from(a).unwrap_or(0));
+        st.count += slice.len();
+        push_hyphen(out, &mut pen, &mut st);
+        st.width = pen;
+        return st;
+    }
     let mut i = 0;
     while i < slice.len() {
         let g0 = &slice[i];
