@@ -211,6 +211,16 @@ pub(crate) struct PaintTree<'f> {
 }
 
 impl PaintTree<'_> {
+    /// A capacity hint for the display list: one item per entry.
+    pub(crate) fn item_count_hint(&self) -> usize {
+        let entries: usize = self
+            .nodes
+            .iter()
+            .map(|n| n.bg.len() + n.content.len() + n.outlines.len() + 4)
+            .sum();
+        entries.min(1 << 22)
+    }
+
     pub(crate) fn clip(&self, id: ClipId) -> Option<&ClipNode> {
         if id == NO_CLIP {
             None
@@ -859,6 +869,14 @@ impl<'f> TreeBuilder<'f, '_, '_> {
                     radii,
                 },
             );
+        }
+        // `overflow` and `contain: paint` do not apply to non-atomic inline
+        // boxes (CSS Overflow 3 §3, CSS Contain 2 §3.3).
+        if matches!(
+            b.kind,
+            BoxFragmentKind::Inline { .. } | BoxFragmentKind::Marker
+        ) {
+            return parent;
         }
         // The root's overflow (and `<body>`'s when the root's is `visible`)
         // applies to the viewport, not to the element (CSS Overflow 3 §3.3).

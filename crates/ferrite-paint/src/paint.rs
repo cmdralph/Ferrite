@@ -202,7 +202,7 @@ impl Painter<'_, '_> {
     /// shadows, border).
     fn paint_box(&mut self, b: &BoxFragment, origin: ferrite_gfx::Point, part: Part) {
         let style = &*b.style;
-        if !Self::is_visible(style) {
+        if !Self::is_visible(style) || !paints_decorations(b) {
             return;
         }
         let g = BoxGeom::new(b, origin);
@@ -283,4 +283,19 @@ impl Painter<'_, '_> {
             self.paint_box(frag, origin, part);
         }
     }
+}
+
+/// Cheap pre-check: can this box paint any shadow, background or border?
+/// (Most boxes of a large page paint nothing; skip their geometry.)
+fn paints_decorations(b: &BoxFragment) -> bool {
+    let style = &*b.style;
+    let bg = &style.background;
+    let border = &b.border;
+    !style.border.box_shadow.is_empty()
+        || !matches!(bg.color, ferrite_css::values::ColorValue::Rgba(c) if c.a <= 0.0)
+        || bg.layers.iter().any(|l| l.image.is_some())
+        || border.top > 0.0
+        || border.right > 0.0
+        || border.bottom > 0.0
+        || border.left > 0.0
 }

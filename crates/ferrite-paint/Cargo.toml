@@ -17,3 +17,9 @@ thiserror.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Integration tests only (the compositor depends on this crate): PNG goldens
+# rendered with the software backend.
+ferrite-compositor.workspace = true
+serde_json.workspace = true

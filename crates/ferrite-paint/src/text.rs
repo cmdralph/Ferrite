@@ -221,29 +221,29 @@ impl Painter<'_, '_> {
                 }
                 let gx = origin.x + d.0;
                 let gy = baseline + d.1;
-                let glyphs: Vec<Glyph> = run
-                    .glyphs
-                    .iter()
-                    .filter(|g| g.x.is_finite() && g.y.is_finite())
-                    .map(|g| Glyph {
-                        id: g.id,
-                        origin: Point::new(gx + g.x, gy + g.y),
-                    })
-                    .collect();
-                if glyphs.is_empty() {
-                    continue;
-                }
+                let mut glyphs: Vec<Glyph> = Vec::with_capacity(run.glyphs.len());
                 let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (
                     f32::INFINITY,
                     f32::NEG_INFINITY,
                     f32::INFINITY,
                     f32::NEG_INFINITY,
                 );
-                for g in &glyphs {
-                    lo_x = lo_x.min(g.origin.x);
-                    hi_x = hi_x.max(g.origin.x);
-                    lo_y = lo_y.min(g.origin.y);
-                    hi_y = hi_y.max(g.origin.y);
+                for g in &run.glyphs {
+                    let o = Point::new(gx + g.x, gy + g.y);
+                    if !(o.x.is_finite() && o.y.is_finite()) {
+                        continue;
+                    }
+                    lo_x = lo_x.min(o.x);
+                    hi_x = hi_x.max(o.x);
+                    lo_y = lo_y.min(o.y);
+                    hi_y = hi_y.max(o.y);
+                    glyphs.push(Glyph {
+                        id: g.id,
+                        origin: o,
+                    });
+                }
+                if glyphs.is_empty() {
+                    continue;
                 }
                 let s = run.size;
                 // Generous ink bounds: glyphs may overhang their advance

@@ -66,9 +66,9 @@ pub(crate) struct Emitter {
 }
 
 impl Emitter {
-    pub(crate) fn new(visible: Rect) -> Emitter {
+    pub(crate) fn new(visible: Rect, capacity: usize) -> Emitter {
         Emitter {
-            items: Vec::new(),
+            items: Vec::with_capacity(capacity),
             open: Vec::new(),
             bases: Vec::new(),
             frames: Vec::new(),

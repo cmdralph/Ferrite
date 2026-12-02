@@ -185,7 +185,7 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
     let mut painter = Painter {
         env: &env,
         tree: &tree,
-        em: Emitter::new(visible),
+        em: Emitter::new(visible, tree.item_count_hint()),
         rep: &mut rep,
         images: BTreeMap::new(),
         scratch: Vec::new(),
@@ -193,7 +193,7 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
     };
     painter.emit_node(0);
     let images = std::mem::take(&mut painter.images);
-    let em = std::mem::replace(&mut painter.em, Emitter::new(visible));
+    let em = std::mem::replace(&mut painter.em, Emitter::new(visible, 0));
     list.items = em.finish(&tree);
     list.images = images;
     list
