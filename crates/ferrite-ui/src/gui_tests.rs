@@ -563,11 +563,12 @@ fn viewport_zoom_and_scale_factor_reach_the_engine() {
     cx.run_until_parked();
     let commands = drain(&log, id);
     assert!(commands.contains(&EngineCommand::SetZoom(1.1)));
-    let Some(&(zoomed, zoomed_dpr)) = resizes(&commands).last() else {
-        panic!("no Resize after zooming");
-    };
-    assert!((zoomed.width - viewport.width / 1.1).abs() < 0.01);
-    assert!((zoomed_dpr - scale * 1.1).abs() < 1e-5);
+    // The engine applies the zoom: Resize keeps carrying window points and
+    // the screen's scale (`ferrite_engine::messages`).
+    for (zoomed, zoomed_dpr) in resizes(&commands) {
+        assert!((zoomed.width - viewport.width).abs() < 0.01, "{zoomed:?}");
+        assert_eq!(zoomed_dpr, scale);
+    }
     cx.simulate_keystrokes(&format!("{P}-0"));
     assert!(drain(&log, id).contains(&EngineCommand::SetZoom(1.0)));
 

@@ -222,6 +222,23 @@ pub fn page_point(
     (x.is_finite() && y.is_finite()).then(|| ferrite_gfx::Point::new(x, y))
 }
 
+/// The `Resize` command for a content area showing `viewport` CSS px at
+/// page zoom `zoom` on a screen with `scale` device px per window point.
+/// Following `ferrite_engine::messages`, the engine gets the viewport in
+/// window points (CSS px at 100% zoom) and the screen's scale, and applies
+/// the zoom itself (it was told with `SetZoom`).
+pub fn resize_command(viewport: ferrite_gfx::Size, zoom: f32, scale: f32) -> EngineCommand {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    EngineCommand::Resize {
+        viewport: ferrite_gfx::Size::new(viewport.width * zoom, viewport.height * zoom),
+        device_pixel_ratio: scale,
+    }
+}
+
 /// Tab width for `count` tabs in `available` logical px.
 pub fn tab_width(available: f32, count: usize) -> f32 {
     let min = f32::from(metrics::tab_min_width());
@@ -351,9 +368,9 @@ impl BrowserWindow {
 
     // --- tabs -----------------------------------------------------------
 
-    /// The viewport (CSS px at `zoom`) a new tab starts with: the content
-    /// area if it was laid out, else an estimate from the window size.
-    fn current_viewport(&self, window: &Window, zoom: f32) -> ferrite_gfx::Size {
+    /// The viewport (window points) a new tab starts with: the content area
+    /// if it was laid out, else an estimate from the window size.
+    fn current_viewport(&self, window: &Window) -> ferrite_gfx::Size {
         let (width, height) = match self.content_bounds.get() {
             Some(b) => (f32::from(b.size.width), f32::from(b.size.height)),
             None => {
@@ -362,22 +379,22 @@ impl BrowserWindow {
                 (f32::from(v.width), f32::from(v.height - chrome))
             }
         };
-        ferrite_gfx::Size::new((width / zoom).max(1.0), (height / zoom).max(1.0))
+        ferrite_gfx::Size::new(width.max(1.0), height.max(1.0))
     }
 
-    /// Start an engine for tab `id` at page zoom `zoom`.
+    /// Start an engine for tab `id` (at 100% zoom; a zoomed tab is sent
+    /// `SetZoom` next).
     fn spawn_engine(
         &self,
         id: TabId,
         initial: Option<String>,
-        zoom: f32,
         window: &Window,
     ) -> Result<Box<dyn TabEngine>, String> {
         let request = SpawnRequest {
             id,
             initial,
-            viewport: self.current_viewport(window, zoom),
-            device_pixel_ratio: window.scale_factor() * zoom,
+            viewport: self.current_viewport(window),
+            device_pixel_ratio: window.scale_factor(),
         };
         let sink: Arc<dyn ferrite_engine::EventSink> = self.sink.clone();
         self.engine.spawn(request, sink).map_err(|err| {
@@ -398,7 +415,7 @@ impl BrowserWindow {
     ) -> usize {
         let id = next_tab_id();
         let mut page = PageState::new(initial.as_deref().unwrap_or(""));
-        let engine = match self.spawn_engine(id, initial.clone(), 1.0, window) {
+        let engine = match self.spawn_engine(id, initial.clone(), window) {
             Ok(engine) => Some(engine),
             Err(reason) => {
                 page.crashed = Some(reason);
@@ -448,11 +465,10 @@ impl BrowserWindow {
         };
         let input = input.or_else(|| (!tab.page.url.is_empty()).then(|| tab.page.url.clone()));
         let old_id = tab.id;
-        let zoom = tab.zoom;
         let id = next_tab_id();
-        // The zoom is part of the initial viewport and device pixel ratio;
-        // `SetZoom` below tells the engine the factor itself.
-        let engine = self.spawn_engine(id, input.clone(), zoom, window);
+        // The engine starts at 100%; `SetZoom` below restores the tab's zoom
+        // (the engine applies it to the viewport and device pixel ratio).
+        let engine = self.spawn_engine(id, input.clone(), window);
         self.sink.forget(old_id);
         let active = self.tabs.active_index() == Some(index);
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -701,7 +717,8 @@ impl BrowserWindow {
         changes
     }
 
-    /// The content area's viewport changed (CSS px); tell the engine.
+    /// The content area's viewport changed (`viewport` in CSS px at the
+    /// tab's zoom); tell the engine.
     fn viewport_resized(&mut self, id: TabId, viewport: ferrite_gfx::Size, scale: f32) {
         let Some(index) = self.index_of(id) else {
             return;
@@ -710,14 +727,8 @@ impl BrowserWindow {
             return;
         };
         tab.viewport = Some(viewport);
-        let device_pixel_ratio = scale * tab.zoom;
-        self.send(
-            index,
-            EngineCommand::Resize {
-                viewport,
-                device_pixel_ratio,
-            },
-        );
+        let command = resize_command(viewport, tab.zoom, scale);
+        self.send(index, command);
     }
 
     /// Per-frame bookkeeping: propagate scale factor changes, report
@@ -731,14 +742,8 @@ impl BrowserWindow {
                     continue;
                 };
                 if let Some(viewport) = tab.viewport {
-                    let device_pixel_ratio = scale * tab.zoom;
-                    self.send(
-                        index,
-                        EngineCommand::Resize {
-                            viewport,
-                            device_pixel_ratio,
-                        },
-                    );
+                    let command = resize_command(viewport, tab.zoom, scale);
+                    self.send(index, command);
                 }
             }
         }
@@ -1636,6 +1641,10 @@ fn icon_button(
 mod gui_tests;
 
 #[cfg(test)]
+#[path = "engine_gui_tests.rs"]
+mod engine_gui_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1684,6 +1693,28 @@ mod tests {
                 ferrite_gfx::Point::new(f32::NAN, 0.0)
             ),
             None
+        );
+    }
+
+    #[test]
+    fn resize_commands_carry_window_points_and_the_screen_scale() {
+        // Regression: the viewport was sent in zoomed CSS px and the DPR
+        // multiplied by the zoom, which the engine applies again (it laid
+        // a 200% page out for a quarter of the width).
+        let css = ferrite_gfx::Size::new(500.0, 300.0);
+        assert_eq!(
+            resize_command(css, 2.0, 2.0),
+            EngineCommand::Resize {
+                viewport: ferrite_gfx::Size::new(1000.0, 600.0),
+                device_pixel_ratio: 2.0
+            }
+        );
+        assert_eq!(
+            resize_command(css, f32::NAN, 1.0),
+            EngineCommand::Resize {
+                viewport: css,
+                device_pixel_ratio: 1.0
+            }
         );
     }
 

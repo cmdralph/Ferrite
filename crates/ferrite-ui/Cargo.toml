@@ -23,6 +23,9 @@ unicode-segmentation.workspace = true
 # `TestAppContext` / `VisualTestContext`: drive the window with simulated
 # keystrokes and mouse events in unit tests (src/gui_tests.rs).
 gpui = { workspace = true, features = ["test-support"] }
+# The real engine in end-to-end window tests (src/engine_gui_tests.rs)
+# loads its `file:` test pages through the network service.
+ferrite-net.workspace = true
 
 [lints]
 workspace = true

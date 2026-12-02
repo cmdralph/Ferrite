@@ -1601,6 +1601,7 @@ dependencies = [
  "ferrite-compositor",
  "ferrite-engine",
  "ferrite-gfx",
+ "ferrite-net",
  "ferrite-paint",
  "futures",
  "gpui",
