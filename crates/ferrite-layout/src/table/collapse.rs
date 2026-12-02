@@ -32,7 +32,7 @@ use crate::flow::Layouter;
 use crate::style::non_neg;
 
 /// Largest grid (rows × columns) resolved edge by edge.
-pub(crate) const MAX_SLOTS: usize = 4_000_000;
+pub(crate) const MAX_SLOTS: usize = 500_000;
 
 /// A resolved border: width, style and color.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,7 +155,7 @@ pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Coll
             compat::report(
                 CompatArea::Layout,
                 "border-collapse on a huge table",
-                "cells keep their own borders above 4M grid slots",
+                "cells keep their own borders above 500k grid slots",
             );
         }
         let cells = g

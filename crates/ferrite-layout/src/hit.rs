@@ -104,7 +104,9 @@ impl Ctx<'_> {
                 return None;
             }
         }
-        let owner_here = b.node.filter(|_| b.pseudo.is_none()).or(owner);
+        // Pseudo-element boxes (::before/::after/::marker) carry their
+        // originating element, which is what hits inside them report.
+        let owner_here = b.node.or(owner);
         let mut origin = bb.origin;
         if let Some(id) = b.scroll_id
             && let Some(off) = self.scroll.get(&id)
