@@ -73,9 +73,9 @@ pub(crate) struct TextItem {
     pub size: f32,
     pub shaped: Arc<ShapedText>,
     /// Glyph pen positions including letter/word spacing.
-    pub glyph_x: Arc<[f32]>,
+    pub glyph_x: Option<Arc<[f32]>>,
     /// Collapsed-offset → source-offset segments (relative offsets).
-    pub src_map: Arc<[(u32, u32)]>,
+    pub src_map: Range<u32>,
     pub collapsible: bool,
     pub nowrap: bool,
     pub can_break_anywhere: bool,
@@ -138,12 +138,17 @@ pub(crate) struct PreparedIfc {
     pub boxes: Vec<IBox>,
     /// Advance deltas per byte (index `cluster + 1`), text only.
     pub text_adv: Vec<f32>,
+    /// Prefix sums of `text_adv`: text-only width of `[a, b)` is
+    /// `text_cum[b] - text_cum[a]`.
+    pub text_cum: Vec<f32>,
     /// Sorted break opportunities `(position, mandatory)`.
     pub breaks: Vec<(u32, bool)>,
     /// Any content that makes line boxes non-empty (CSS 2.1 §9.4.2).
     pub has_content: bool,
     /// For each byte, the index of the text item covering it (u32::MAX if none).
     pub byte_item: Vec<u32>,
+    /// Collapsed-to-source offset segments of all text items.
+    pub src_maps: Vec<(u32, u32)>,
 }
 
 /// Bound on the text of one IFC (longer content is truncated, reported).
@@ -184,9 +189,11 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId) -> PreparedIfc {
             parent: 0,
         }],
         text_adv: Vec::new(),
+        text_cum: Vec::new(),
         breaks: Vec::new(),
         has_content: false,
         byte_item: Vec::new(),
+        src_maps: Vec::new(),
     };
     let mut prev_space = false;
     let mut extra_breaks: Vec<(u32, bool)> = Vec::new();
@@ -250,8 +257,10 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId) -> PreparedIfc {
             }
             (BoxKind::LineBreak, _) => {
                 p.has_content = true;
+                // A forced break: a newline in the text (UAX #14 class LF
+                // gives the mandatory break), excluded from rendering.
                 p.items.push(Item::Br { ibox: ib, pos });
-                extra_breaks.push((pos, true));
+                p.text.push('\n');
                 prev_space = false;
             }
             (BoxKind::WordBreak, _) => {
@@ -286,9 +295,12 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId) -> PreparedIfc {
             let sub = p.text.get(start..end).unwrap_or("");
             for (gi, g) in t.shaped.glyphs.iter().enumerate() {
                 let cl = start + g.cluster as usize;
-                let adv = match (t.glyph_x.get(gi), t.glyph_x.get(gi + 1)) {
-                    (Some(a), Some(b)) => b - a,
-                    _ => g.advance,
+                let adv = match &t.glyph_x {
+                    Some(gx) => match (gx.get(gi), gx.get(gi + 1)) {
+                        (Some(a), Some(b)) => b - a,
+                        _ => g.advance,
+                    },
+                    None => g.advance,
                 };
                 let ch = sub.get(g.cluster as usize..).and_then(|s| s.chars().next());
                 let adv = if ch == Some('\n') { 0.0 } else { adv };
@@ -298,6 +310,15 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId) -> PreparedIfc {
             }
         }
     }
+    let mut acc = 0.0f32;
+    p.text_cum = p
+        .text_adv
+        .iter()
+        .map(|v| {
+            acc += v;
+            acc
+        })
+        .collect();
     // Break opportunities (UAX #14 via unicode-linebreak), plus <br>/<wbr>,
     // minus those suppressed by `text-wrap-mode: nowrap`.
     let mut breaks: Vec<(u32, bool)> = Vec::new();
@@ -388,7 +409,7 @@ fn push_text(
     if end == start {
         return;
     }
-    let sub = p.text.get(start..end).unwrap_or("").to_owned();
+    let sub = p.text.get(start..end).unwrap_or("");
     let collapsible = matches!(
         style.inherited.white_space_collapse,
         WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
@@ -399,29 +420,37 @@ fn push_text(
     let (font, _, _) = metrics_for(l, &style);
     let size = non_neg(style.font_size()).min(10_000.0);
     let mut shaped_count = 0;
-    let shaped = l
-        .text
-        .shape(l.ctx.text, &sub, font, size, &mut shaped_count);
+    let shaped = l.text.shape(l.ctx.text, sub, font, size, &mut shaped_count);
     l.stats.text_runs_shaped = l.stats.text_runs_shaped.saturating_add(shaped_count);
     let ls = style.inherited.letter_spacing.map(clamp_len).unwrap_or(0.0);
     let ws = lp(&style.inherited.word_spacing, 0.0);
-    let mut gx = Vec::with_capacity(shaped.glyphs.len() + 1);
-    let mut extra = 0.0;
-    let mut last_cluster = u32::MAX;
-    for g in &shaped.glyphs {
-        if g.cluster != last_cluster && last_cluster != u32::MAX {
+    // Glyph positions with letter/word spacing (only materialized when
+    // spacing applies).
+    let glyph_x = if ls != 0.0 || ws != 0.0 {
+        let mut gx = Vec::with_capacity(shaped.glyphs.len() + 1);
+        let mut extra = 0.0;
+        let mut last_cluster = u32::MAX;
+        for g in &shaped.glyphs {
+            if g.cluster != last_cluster && last_cluster != u32::MAX {
+                extra += ls;
+            }
+            gx.push(g.x + extra);
+            if sub.get(g.cluster as usize..).and_then(|s| s.chars().next()) == Some(' ') {
+                extra += ws;
+            }
+            last_cluster = g.cluster;
+        }
+        if !shaped.glyphs.is_empty() {
             extra += ls;
         }
-        gx.push(g.x + extra);
-        if sub.get(g.cluster as usize..).and_then(|s| s.chars().next()) == Some(' ') {
-            extra += ws;
-        }
-        last_cluster = g.cluster;
-    }
-    if !shaped.glyphs.is_empty() {
-        extra += ls;
-    }
-    gx.push(shaped.width + extra);
+        gx.push(shaped.width + extra);
+        Some(Arc::from(gx))
+    } else {
+        None
+    };
+    let map_start = u32::try_from(p.src_maps.len()).unwrap_or(u32::MAX);
+    p.src_maps.extend_from_slice(&map);
+    let map_end = u32::try_from(p.src_maps.len()).unwrap_or(u32::MAX);
     let item = TextItem {
         node,
         generated,
@@ -430,8 +459,8 @@ fn push_text(
         font,
         size,
         shaped,
-        glyph_x: Arc::from(gx),
-        src_map: Arc::from(map),
+        glyph_x,
+        src_map: map_start..map_end,
         collapsible,
         nowrap: style.inherited.text_wrap_mode == TextWrapMode::NoWrap,
         can_break_anywhere: matches!(
@@ -492,25 +521,29 @@ fn ibox_edges(b: &IBox, cb_w: f32) -> (f32, f32, SideOffsets, SideOffsets, SideO
     (start, end, bd, pd, m)
 }
 
-fn build_measure(p: &PreparedIfc, atomic_w: &dyn Fn(usize) -> f32, cb_w: f32) -> Measure {
+type Edges = (f32, f32, SideOffsets, SideOffsets, SideOffsets);
+
+fn all_edges(p: &PreparedIfc, cb_w: f32) -> Vec<Edges> {
+    p.boxes.iter().map(|b| ibox_edges(b, cb_w)).collect()
+}
+
+fn build_measure(p: &PreparedIfc, atomic_w: &dyn Fn(usize) -> f32, edges: &[Edges]) -> Measure {
     let n = p.text.len();
     let mut d = p.text_adv.clone();
     for (ii, it) in p.items.iter().enumerate() {
         match it {
             Item::Start { ibox, pos } => {
-                if let Some(b) = p.boxes.get(*ibox as usize) {
-                    let (s, _, _, _, _) = ibox_edges(b, cb_w);
-                    if let Some(slot) = d.get_mut((*pos as usize + 1).min(n)) {
-                        *slot += s;
-                    }
+                if let Some(e) = edges.get(*ibox as usize)
+                    && let Some(slot) = d.get_mut((*pos as usize + 1).min(n))
+                {
+                    *slot += e.0;
                 }
             }
             Item::End { ibox, pos } => {
-                if let Some(b) = p.boxes.get(*ibox as usize) {
-                    let (_, e, _, _, _) = ibox_edges(b, cb_w);
-                    if let Some(slot) = d.get_mut((*pos as usize).min(n)) {
-                        *slot += e;
-                    }
+                if let Some(e) = edges.get(*ibox as usize)
+                    && let Some(slot) = d.get_mut((*pos as usize).min(n))
+                {
+                    *slot += e.1;
                 }
             }
             Item::Atomic { pos, .. } => {
@@ -551,8 +584,9 @@ pub(crate) fn intrinsic(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
             _ => {}
         }
     }
-    let mmin = build_measure(&p, &|i| amin.get(i).copied().unwrap_or(0.0), 0.0);
-    let mmax = build_measure(&p, &|i| amax.get(i).copied().unwrap_or(0.0), 0.0);
+    let edges = all_edges(&p, 0.0);
+    let mmin = build_measure(&p, &|i| amin.get(i).copied().unwrap_or(0.0), &edges);
+    let mmax = build_measure(&p, &|i| amax.get(i).copied().unwrap_or(0.0), &edges);
     let indent = match &l.b(id).style.inherited.text_indent {
         ferrite_css::values::LengthPercentage::Px(v) => clamp_len(*v),
         _ => 0.0,
@@ -653,7 +687,7 @@ enum PieceKind {
         m: SideOffsets,
     },
     Atomic {
-        out: BoxOutput,
+        out: Box<BoxOutput>,
     },
 }
 
@@ -686,6 +720,7 @@ pub(crate) fn layout(
         }
     }
     let atomic_w = |o: &BoxOutput| o.frag.border_box.width() + o.margin.left + o.margin.right;
+    let edges = all_edges(&p, width);
     let meas = build_measure(
         &p,
         &|i| {
@@ -695,7 +730,7 @@ pub(crate) fn layout(
                 .map(atomic_w)
                 .unwrap_or(0.0)
         },
-        width,
+        &edges,
     );
     let top = if p.has_content {
         Some(seq.resolve())
@@ -732,9 +767,30 @@ pub(crate) fn layout(
     let mut guard = 0usize;
     let mut deferred_floats: Vec<BoxId> = Vec::new();
     let mut break_idx = 0usize;
+    let mut placed = vec![false; p.items.len()];
     loop {
         if s >= n && item_idx >= p.items.len() {
             break;
+        }
+        // Floats at the very start of the line (nothing before them on it)
+        // are placed first, so the line flows around them (CSS 2.1 §9.5).
+        {
+            let mut k = item_idx;
+            while let Some(it) = p.items.get(k) {
+                if it.pos() as usize > s
+                    || matches!(it, Item::Text(_) | Item::Atomic { .. } | Item::Br { .. })
+                {
+                    break;
+                }
+                if let Item::Float { id: f, .. } = it
+                    && !placed[k]
+                {
+                    placed[k] = true;
+                    let h = l.layout_float(*f, cb, content_x, width, base_y + y, seq);
+                    out.hoisted.extend(h);
+                }
+                k += 1;
+            }
         }
         guard += 1;
         if guard > n + p.items.len() + 64 {
@@ -793,11 +849,16 @@ pub(crate) fn layout(
         while let Some(it) = p.items.get(scan) {
             let ip = it.pos() as usize;
             if (ip > e || (ip == e && !is_last))
-                && !matches!(it, Item::End { .. } | Item::Br { .. } | Item::Wbr { .. })
+                && !matches!(it, Item::End { .. } | Item::Wbr { .. })
             {
                 break;
             }
-            if let Item::Float { id: f, .. } = it {
+            if let Item::Float { id: f, .. } = it
+                && !placed.get(scan).copied().unwrap_or(true)
+            {
+                if let Some(slot) = placed.get_mut(scan) {
+                    *slot = true;
+                }
                 let o = l.layout_independent(*f, cb, WidthMode::Shrink(width), None);
                 let fw = o.frag.border_box.width() + o.margin.left + o.margin.right;
                 let (l2, r2) = seq.floats.available_inline_space(
@@ -824,7 +885,7 @@ pub(crate) fn layout(
         let built = build_line(
             l,
             &p,
-            &meas,
+            &edges,
             &mut atomics,
             &mut item_idx,
             &mut open,
@@ -956,7 +1017,7 @@ struct BuiltLine {
 fn build_line(
     l: &mut Layouter<'_>,
     p: &PreparedIfc,
-    meas: &Measure,
+    edges: &[Edges],
     atomics: &mut [Option<BoxOutput>],
     item_idx: &mut usize,
     open: &mut Vec<u32>,
@@ -967,15 +1028,18 @@ fn build_line(
 ) -> BuiltLine {
     let s2 = skip_leading(p, s, e);
     let e2 = trim_trailing(p, s, e).max(s2);
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
+    let mut pieces: Vec<Piece> = Vec::with_capacity(open.len() + 32);
+    let mut stack: Vec<usize> = Vec::with_capacity(open.len() + 8);
     let mut pen = indent;
     let mut has_content = false;
     let mut abspos = Vec::new();
     // Re-open inline boxes continuing from the previous line.
     for &ib in open.iter() {
         let b = &p.boxes[ib as usize];
-        let (_, _, bd, pd, m) = ibox_edges(b, 0.0);
+        let (_, _, bd, pd, m) = edges
+            .get(ib as usize)
+            .copied()
+            .unwrap_or_else(|| ibox_edges(b, 0.0));
         pieces.push(Piece {
             kind: PieceKind::Box {
                 ibox: ib,
@@ -1005,7 +1069,8 @@ fn build_line(
                 let a = ts.max(s2);
                 let b = te.min(e2);
                 if b > a {
-                    let w = meas.w(a, b);
+                    let w = p.text_cum.get(b).copied().unwrap_or(0.0)
+                        - p.text_cum.get(a).copied().unwrap_or(0.0);
                     let text = p.text.get(a..b).unwrap_or("");
                     if text
                         .chars()
@@ -1036,7 +1101,10 @@ fn build_line(
                     break;
                 }
                 let b = &p.boxes[*ibox as usize];
-                let (sw, _, bd, pd, m) = ibox_edges(b, 0.0);
+                let (sw, _, bd, pd, m) = edges
+                    .get(*ibox as usize)
+                    .copied()
+                    .unwrap_or_else(|| ibox_edges(b, 0.0));
                 if b.first && sw > 0.0 {
                     has_content = true;
                 }
@@ -1065,7 +1133,10 @@ fn build_line(
                     break;
                 }
                 let b = &p.boxes[*ibox as usize];
-                let (_, ew, _, _, m) = ibox_edges(b, 0.0);
+                let (_, ew, _, _, m) = edges
+                    .get(*ibox as usize)
+                    .copied()
+                    .unwrap_or_else(|| ibox_edges(b, 0.0));
                 if b.last && ew > 0.0 {
                     has_content = true;
                 }
@@ -1089,7 +1160,7 @@ fn build_line(
                 if let Some(o) = atomics.get_mut(*item_idx).and_then(Option::take) {
                     let w = o.frag.border_box.width() + o.margin.left + o.margin.right;
                     pieces.push(Piece {
-                        kind: PieceKind::Atomic { out: o },
+                        kind: PieceKind::Atomic { out: Box::new(o) },
                         parent: stack.last().copied(),
                         x: pen,
                         width: w,
@@ -1115,14 +1186,11 @@ fn build_line(
                 *item_idx += 1;
             }
             Item::Br { .. } => {
-                if ip > e {
+                if ip >= e {
                     break;
                 }
                 has_content = true;
                 *item_idx += 1;
-                if ip == e {
-                    break;
-                }
             }
             Item::Wbr { .. } => {
                 if ip > e {
@@ -1357,7 +1425,7 @@ fn finish_line(
     // Bottom-up fragment construction (children have larger indices).
     let n = pieces.len();
     let mut kids: Vec<Vec<Fragment>> = (0..n).map(|_| Vec::new()).collect();
-    let mut roots: Vec<Fragment> = Vec::new();
+    let mut roots: Vec<Fragment> = Vec::with_capacity(n);
     for i in (0..n).rev() {
         let (px, py) = match pieces[i].parent {
             Some(pi) => (geos[pi].x, geos[pi].y),
@@ -1475,13 +1543,28 @@ fn text_fragment(p: &PreparedIfc, t: &TextItem, range: Range<usize>, origin: Poi
     let mut runs: Vec<GlyphRunData> = Vec::new();
     let mut x0: Option<f32> = None;
     let mut end_x = 0.0f32;
-    for (gi, g) in t.shaped.glyphs.iter().enumerate() {
-        if g.cluster < ra || g.cluster >= rb {
+    // Glyphs are in logical order for left-to-right runs, so the line's
+    // glyphs are a contiguous range found by binary search (a long text
+    // node broken over many lines stays linear).
+    let first = t.shaped.glyphs.partition_point(|g| g.cluster < ra);
+    for (gi, g) in t.shaped.glyphs.iter().enumerate().skip(first) {
+        if g.cluster >= rb {
+            break;
+        }
+        if g.cluster < ra {
             continue;
         }
-        let gx = t.glyph_x.get(gi).copied().unwrap_or(g.x);
+        let gx = t
+            .glyph_x
+            .as_ref()
+            .and_then(|v| v.get(gi).copied())
+            .unwrap_or(g.x);
         let start = *x0.get_or_insert(gx);
-        let next = t.glyph_x.get(gi + 1).copied().unwrap_or(gx + g.advance);
+        let next = t
+            .glyph_x
+            .as_ref()
+            .and_then(|v| v.get(gi + 1).copied())
+            .unwrap_or(gx + g.advance);
         end_x = end_x.max(next - start);
         if sub.get(g.cluster as usize..).and_then(|s| s.chars().next()) == Some('\n') {
             continue;
@@ -1501,13 +1584,22 @@ fn text_fragment(p: &PreparedIfc, t: &TextItem, range: Range<usize>, origin: Poi
             }),
         }
     }
-    let text: Arc<str> = Arc::from(p.text.get(range.clone()).unwrap_or("").replace('\n', ""));
+    let raw = p.text.get(range.clone()).unwrap_or("");
+    let text: Arc<str> = if raw.contains('\n') {
+        Arc::from(raw.replace('\n', ""))
+    } else {
+        Arc::from(raw)
+    };
+    let src_map = p
+        .src_maps
+        .get(t.src_map.start as usize..t.src_map.end as usize)
+        .unwrap_or(&[]);
     let source_range = if t.generated {
         None
     } else {
         let map = |c: u32| -> usize {
-            let idx = t.src_map.partition_point(|&(o, _)| o <= c);
-            match idx.checked_sub(1).and_then(|i| t.src_map.get(i)) {
+            let idx = src_map.partition_point(|&(o, _)| o <= c);
+            match idx.checked_sub(1).and_then(|i| src_map.get(i)) {
                 Some(&(o, s)) => (s + (c - o)) as usize,
                 None => c as usize,
             }

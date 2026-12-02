@@ -19,3 +19,6 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+ferrite-html.workspace = true

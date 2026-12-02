@@ -202,11 +202,14 @@ pub(crate) struct IndepKey {
     forced_h: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InFlowKey {
     cb_w: u32,
     cb_h: u64,
     pending: (u32, u32),
+    /// Active floats relative to the entry position (see
+    /// `FloatContext::signature`).
+    floats: Vec<(bool, [u32; 4])>,
 }
 
 #[derive(Clone, Debug)]
@@ -232,8 +235,8 @@ pub(crate) struct IntrinsicSizes {
 /// Per-box layout caches (ARCHITECTURE.md §6.4).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BoxCache {
-    pub indep: Option<(IndepKey, BoxOutput)>,
-    pub in_flow: Option<(InFlowKey, InFlowCached)>,
+    pub indep: Option<Box<(IndepKey, BoxOutput)>>,
+    pub in_flow: Option<Box<(InFlowKey, InFlowCached)>>,
     /// Border-box intrinsic widths of the box (without margins).
     pub intrinsic: Option<IntrinsicSizes>,
     pub ifc: Option<Arc<PreparedIfc>>,
@@ -289,7 +292,7 @@ pub(crate) struct Layouter<'a> {
     /// Element whose overflow was propagated to the viewport (its used
     /// overflow is `visible`, CSS Overflow 3 §3.3).
     pub propagated_overflow: Option<NodeId>,
-    pub fonts: std::collections::HashMap<usize, FontId>,
+    pub fonts: crate::fxhash::FxHashMap<usize, FontId>,
     depth: usize,
 }
 
@@ -316,7 +319,7 @@ impl<'a> Layouter<'a> {
             text,
             stats: LayoutStats::default(),
             propagated_overflow: None,
-            fonts: std::collections::HashMap::new(),
+            fonts: crate::fxhash::FxHashMap::default(),
             depth: 0,
         }
     }
@@ -603,7 +606,8 @@ impl<'a> Layouter<'a> {
             mode: mode.key(),
             forced_h: key_opt(forced_height),
         };
-        if let Some((ck, out)) = &self.cache(id).indep
+        if let Some(entry) = &self.cache(id).indep
+            && let (ck, out) = &**entry
             && *ck == k
         {
             let out = out.clone();
@@ -624,7 +628,7 @@ impl<'a> Layouter<'a> {
             _ => self.layout_block_root(id, cb, mode, forced_height),
         };
         self.depth -= 1;
-        self.cache(id).indep = Some((k, out.clone()));
+        self.cache(id).indep = Some(Box::new((k, out.clone())));
         out
     }
 
@@ -922,10 +926,12 @@ impl<'a> Layouter<'a> {
             cb_w: key(cb.width),
             cb_h: key_opt(cb.height),
             pending: (key(seq.pending.pos), key(seq.pending.neg)),
+            floats: seq
+                .floats
+                .signature(content_x, seq.cursor + seq.pending.neg.min(0.0)),
         };
-        let entry_clear = seq.floats.clear_below(seq.cursor + seq.pending.neg);
-        if entry_clear
-            && let Some((ck, c)) = &self.cache(id).in_flow
+        if let Some(entry) = &self.cache(id).in_flow
+            && let (ck, c) = &**entry
             && *ck == ik
         {
             let c = c.clone();
@@ -1034,7 +1040,7 @@ impl<'a> Layouter<'a> {
             self.finish(id, &g, used_h, Point::new(bfc_x, top), kids, Vec::new());
         let frag = Arc::new(frag);
         self.depth -= 1;
-        if entry_clear && seq.floats.count() == floats_before {
+        if seq.floats.count() == floats_before {
             let cached = InFlowCached {
                 frag: frag.clone(),
                 hoisted: hoisted.clone(),
@@ -1046,7 +1052,7 @@ impl<'a> Layouter<'a> {
                 first_res_off: first_res.map(|r| r - c0),
                 last_baseline,
             };
-            self.cache(id).in_flow = Some((ik, cached));
+            self.cache(id).in_flow = Some(Box::new((ik, cached)));
         } else {
             self.cache(id).in_flow = None;
         }

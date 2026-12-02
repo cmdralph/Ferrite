@@ -1,6 +1,8 @@
 //! Text shaping cache and white-space processing (CSS Text 3 §4).
 
 use std::collections::HashMap;
+
+use crate::fxhash::FxHashMap;
 use std::sync::Arc;
 
 use ferrite_css::ComputedStyle;
@@ -12,8 +14,8 @@ use ferrite_gfx::{FontId, FontMetrics, ShapedText, TextMeasurer};
 /// relayout (resize, incremental change) does not reshape unchanged text.
 #[derive(Debug, Default)]
 pub(crate) struct TextCache {
-    shaped: HashMap<(FontId, u32), HashMap<Box<str>, Arc<ShapedText>>>,
-    metrics: HashMap<(FontId, u32), FontMetrics>,
+    shaped: FxHashMap<(FontId, u32), HashMap<Box<str>, Arc<ShapedText>>>,
+    metrics: FxHashMap<(FontId, u32), FontMetrics>,
     entries: usize,
 }
 

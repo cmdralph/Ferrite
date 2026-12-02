@@ -228,7 +228,7 @@ pub(crate) fn border_boxes(tree: &FragmentTree, node: NodeId) -> Vec<Rect> {
         out.push(root.border_box);
     }
     let o = root.border_box.origin;
-    for c in &root.children {
+    for c in root.children.iter().rev() {
         stack.push((c, o));
     }
     while let Some((f, origin)) = stack.pop() {
@@ -238,13 +238,13 @@ pub(crate) fn border_boxes(tree: &FragmentTree, node: NodeId) -> Vec<Rect> {
                 if b.node == Some(node) && b.pseudo.is_none() {
                     out.push(r);
                 }
-                for c in &b.children {
+                for c in b.children.iter().rev() {
                     stack.push((c, r.origin));
                 }
             }
             Fragment::Line(l) => {
                 let r = l.rect.translate(origin.x, origin.y);
-                for c in &l.children {
+                for c in l.children.iter().rev() {
                     stack.push((c, r.origin));
                 }
             }

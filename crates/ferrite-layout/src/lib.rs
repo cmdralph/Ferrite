@@ -61,6 +61,7 @@ pub mod box_tree;
 pub mod float;
 pub mod flow;
 pub mod fragment;
+mod fxhash;
 pub mod generated;
 pub mod hit;
 pub mod incremental;
@@ -356,7 +357,13 @@ fn clear_layout_bits(doc: &mut Document, full: bool) {
         NodeFlags::LAYOUT_DIRTY | NodeFlags::DESCENDANT_LAYOUT_DIRTY | NodeFlags::CHILDREN_DIRTY;
     let root = doc.root();
     if full {
-        doc.clear_dirty(root, flags);
+        // Every node, by arena index (no traversal allocation).
+        let count = u32::try_from(doc.len()).unwrap_or(u32::MAX);
+        for i in 1..=count {
+            if let Some(n) = NodeId::from_u32(i) {
+                doc.node_mut(n).flags.remove(flags);
+            }
+        }
         return;
     }
     let mut stack = vec![root];

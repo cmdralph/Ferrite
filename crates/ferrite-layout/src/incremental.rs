@@ -88,28 +88,48 @@ pub(crate) fn update(
     if tree.get(root_box).and_then(|b| b.node) != Some(root_el) {
         return UpdateResult::NeedFull;
     }
-    // (target element, rebuild in place)
     let mut targets: Vec<NodeId> = Vec::new();
     let mut invalidate: Vec<BoxId> = Vec::new();
-    // Explicit stack: (node, depth).
-    let mut stack: Vec<(NodeId, usize)> = vec![(root_el, 0)];
-    while let Some((n, depth)) = stack.pop() {
-        if depth > MAX_DEPTH {
-            continue;
+    // Does `n`'s parent render its children (has a non-replaced box, or is
+    // `display: contents` inside such a parent)?
+    let parent_renders = |n: NodeId| -> bool {
+        let mut cur = doc.parent(n);
+        let mut guard = 0;
+        while let Some(p) = cur {
+            if let Some(b) = live_principal(tree, p) {
+                return tree.get(b).is_some_and(|x| {
+                    !matches!(x.kind, BoxKind::Replaced(_)) && x.as_replaced.is_none()
+                });
+            }
+            if styles.get(p).map(|s| s.display()) != Some(Display::Contents) {
+                return false;
+            }
+            cur = doc.parent(p);
+            guard += 1;
+            if guard > MAX_DEPTH {
+                return false;
+            }
         }
+        false
+    };
+    // Scan the node arena (cache-friendly, no traversal stack); only nodes
+    // whose boxes are stale are examined further.
+    let count = u32::try_from(doc.len()).unwrap_or(u32::MAX);
+    for i in 1..=count {
+        let Some(n) = NodeId::from_u32(i) else {
+            continue;
+        };
         let node = doc.node(n);
         let flags = node.flags;
-        match &node.data {
+        let stale = match &node.data {
             NodeData::Text(_) => {
-                if flags.contains(NodeFlags::LAYOUT_DIRTY) {
-                    targets.push(n);
-                }
+                flags.contains(NodeFlags::LAYOUT_DIRTY)
+                    && (live_principal(tree, n).is_some() || parent_renders(n))
             }
             NodeData::Element(el) => {
                 let style = styles.get(n);
                 let pb = live_principal(tree, n);
-                let display = style.map(|s| s.display());
-                let mut stale = flags.contains(NodeFlags::CHILDREN_DIRTY);
+                let mut stale = false;
                 match (pb, style) {
                     (Some(b), Some(s)) => {
                         if tree.get(b).is_some_and(|x| !Arc::ptr_eq(&x.style, s)) {
@@ -121,6 +141,9 @@ pub(crate) fn update(
                             }
                             invalidate.push(b);
                         }
+                        if flags.contains(NodeFlags::CHILDREN_DIRTY) {
+                            stale = true;
+                        }
                     }
                     (Some(_), None) => stale = true,
                     (None, Some(s)) => {
@@ -129,35 +152,22 @@ pub(crate) fn update(
                             && el
                                 .get_attr(&atoms::TYPE)
                                 .is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
-                        if !d.is_none() && d != Display::Contents && !hidden_input {
-                            // Gained a box (or never had one because of an
-                            // ancestor we do not descend into).
+                        let candidate = (!d.is_none() && !hidden_input && d != Display::Contents)
+                            || (d == Display::Contents
+                                && flags.contains(NodeFlags::CHILDREN_DIRTY));
+                        if candidate && parent_renders(n) {
+                            // Gained a box (or a contents element's children changed).
                             stale = true;
                         }
                     }
                     (None, None) => {}
                 }
-                if stale {
-                    targets.push(n);
-                    continue;
-                }
-                // Descend only where boxes exist (or display: contents).
-                let descend = match pb {
-                    Some(b) => {
-                        !matches!(tree.get(b).map(|x| &x.kind), Some(BoxKind::Replaced(_)))
-                            && tree.get(b).is_some_and(|x| x.as_replaced.is_none())
-                    }
-                    None => display == Some(Display::Contents),
-                };
-                if descend {
-                    let mut c = doc.first_child(n);
-                    while let Some(ch) = c {
-                        stack.push((ch, depth + 1));
-                        c = doc.next_sibling(ch);
-                    }
-                }
+                stale
             }
-            _ => {}
+            _ => false,
+        };
+        if stale && doc.is_connected(n) {
+            targets.push(n);
         }
     }
     if targets.is_empty() {

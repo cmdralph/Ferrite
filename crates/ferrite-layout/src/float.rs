@@ -29,6 +29,11 @@ pub(crate) struct PlacedFloat {
 #[derive(Debug, Default)]
 pub(crate) struct FloatContext {
     floats: Vec<PlacedFloat>,
+    /// `prefix_max[i]` = max bottom of `floats[..=i]`. Floats are placed with
+    /// non-decreasing tops (rule 5), so a scan from the end can stop at the
+    /// first index whose prefix max is above the query: queries cost
+    /// O(active floats), not O(all floats).
+    prefix_max: Vec<f32>,
     /// Lowest bottom edge of any float (fast path for "no floats here").
     max_bottom: f32,
     /// Rule 5: a float's top may not be above an earlier float's top.
@@ -43,6 +48,7 @@ impl FloatContext {
     pub(crate) fn new() -> Self {
         Self {
             floats: Vec::new(),
+            prefix_max: Vec::new(),
             max_bottom: f32::NEG_INFINITY,
             last_top: f32::NEG_INFINITY,
             fragments: Vec::new(),
@@ -80,7 +86,7 @@ impl FloatContext {
         let h = height.max(0.0);
         let mut left = left_limit;
         let mut right = right_limit;
-        for f in &self.floats {
+        for f in self.active(y) {
             if !overlaps(f, y, h) {
                 continue;
             }
@@ -96,8 +102,7 @@ impl FloatContext {
     /// `[y, y + height)`; where to retry when content does not fit.
     pub(crate) fn next_bottom(&self, y: f32, height: f32) -> Option<f32> {
         let h = height.max(0.0);
-        self.floats
-            .iter()
+        self.active(y)
             .filter(|f| overlaps(f, y, h) && f.bottom > y)
             .map(|f| f.bottom)
             .fold(None, |acc: Option<f32>, b| {
@@ -172,9 +177,51 @@ impl FloatContext {
             bottom: y + h,
         };
         self.floats.push(pf);
+        let pm = self
+            .prefix_max
+            .last()
+            .copied()
+            .unwrap_or(f32::NEG_INFINITY)
+            .max(pf.bottom);
+        self.prefix_max.push(pm);
         self.max_bottom = self.max_bottom.max(pf.bottom);
         self.last_top = self.last_top.max(y);
         (x, y)
+    }
+}
+
+impl FloatContext {
+    /// Floats whose bottom edge is below `y` (the only ones that can
+    /// affect content at or below `y`), most recent first.
+    fn active(&self, y: f32) -> impl Iterator<Item = &PlacedFloat> {
+        let n = self.prefix_max.partition_point(|&m| m <= y);
+        self.floats
+            .get(n..)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+            .filter(move |f| f.bottom > y)
+    }
+
+    /// The active floats at block position `y`, relative to (`x0`, `y`):
+    /// two in-flow layouts with equal signatures see identical exclusions.
+    pub(crate) fn signature(&self, x0: f32, y: f32) -> Vec<(bool, [u32; 4])> {
+        if self.max_bottom <= y {
+            return Vec::new();
+        }
+        self.active(y)
+            .map(|f| {
+                (
+                    f.side == FloatSide::Left,
+                    [
+                        (f.left - x0).to_bits(),
+                        (f.right - x0).to_bits(),
+                        (f.top - y).to_bits(),
+                        (f.bottom - y).to_bits(),
+                    ],
+                )
+            })
+            .collect()
     }
 }
 

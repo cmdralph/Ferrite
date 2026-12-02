@@ -27,12 +27,10 @@ use crate::generated;
 pub(crate) const MAX_DEPTH: usize = 1000;
 
 /// Flags that make a node's existing box subtree unusable for reuse.
+/// (Style changes are detected by comparing style `Arc`s: layout runs after
+/// restyle, so stale style bits carry no information here.)
 const ANY_DIRTY: NodeFlags = NodeFlags(
-    NodeFlags::STYLE_DIRTY.0
-        | NodeFlags::DESCENDANT_STYLE_DIRTY.0
-        | NodeFlags::CHILDREN_DIRTY.0
-        | NodeFlags::LAYOUT_DIRTY.0
-        | NodeFlags::DESCENDANT_LAYOUT_DIRTY.0,
+    NodeFlags::CHILDREN_DIRTY.0 | NodeFlags::LAYOUT_DIRTY.0 | NodeFlags::DESCENDANT_LAYOUT_DIRTY.0,
 );
 
 pub(crate) struct Builder<'a> {
