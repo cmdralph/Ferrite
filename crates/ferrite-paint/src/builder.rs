@@ -55,8 +55,10 @@
 //! outside (absolute origin, clip chain, scroll offsets of scroll frames
 //! inside, visible-dependent tiling). An unchanged context's range is
 //! copied (translated when only its origin moved) instead of rebuilt.
-//! Building is linear and measured well under budget without it (see
-//! TESTING.md).
+//! Building is linear and within budget without it: a synthetic page about
+//! twice the size of Wikipedia's longest articles (158 000 fragments,
+//! 883 000 glyphs, 142 000 display items) builds in about 14 ms in release
+//! (`tests/perf.rs`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

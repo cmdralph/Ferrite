@@ -221,7 +221,8 @@ impl Painter<'_, '_> {
                 }
                 let gx = origin.x + d.0;
                 let gy = baseline + d.1;
-                let mut glyphs: Vec<Glyph> = Vec::with_capacity(run.glyphs.len());
+                // Offsets (x and y) bound the run's ink; checking them
+                // first keeps the common all-finite case a straight copy.
                 let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (
                     f32::INFINITY,
                     f32::NEG_INFINITY,
@@ -229,19 +230,47 @@ impl Painter<'_, '_> {
                     f32::NEG_INFINITY,
                 );
                 for g in &run.glyphs {
-                    let o = Point::new(gx + g.x, gy + g.y);
-                    if !(o.x.is_finite() && o.y.is_finite()) {
-                        continue;
-                    }
-                    lo_x = lo_x.min(o.x);
-                    hi_x = hi_x.max(o.x);
-                    lo_y = lo_y.min(o.y);
-                    hi_y = hi_y.max(o.y);
-                    glyphs.push(Glyph {
-                        id: g.id,
-                        origin: o,
-                    });
+                    lo_x = lo_x.min(g.x);
+                    hi_x = hi_x.max(g.x);
+                    lo_y = lo_y.min(g.y);
+                    hi_y = hi_y.max(g.y);
                 }
+                let finite = |v: f32| v.is_finite() && v.abs() < 1.0e9;
+                let glyphs: Vec<Glyph> = if [lo_x, hi_x, lo_y, hi_y].iter().all(|&v| finite(v))
+                    && run
+                        .glyphs
+                        .iter()
+                        .all(|g| g.x.is_finite() && g.y.is_finite())
+                {
+                    run.glyphs
+                        .iter()
+                        .map(|g| Glyph {
+                            id: g.id,
+                            origin: Point::new(gx + g.x, gy + g.y),
+                        })
+                        .collect()
+                } else {
+                    // Hostile offsets: keep only the finite glyphs.
+                    (lo_x, hi_x, lo_y, hi_y) = (
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                    );
+                    let mut v = Vec::with_capacity(run.glyphs.len());
+                    for g in run.glyphs.iter().filter(|g| finite(g.x) && finite(g.y)) {
+                        lo_x = lo_x.min(g.x);
+                        hi_x = hi_x.max(g.x);
+                        lo_y = lo_y.min(g.y);
+                        hi_y = hi_y.max(g.y);
+                        v.push(Glyph {
+                            id: g.id,
+                            origin: Point::new(gx + g.x, gy + g.y),
+                        });
+                    }
+                    v
+                };
+                let (lo_x, hi_x, lo_y, hi_y) = (gx + lo_x, gx + hi_x, gy + lo_y, gy + hi_y);
                 if glyphs.is_empty() {
                     continue;
                 }

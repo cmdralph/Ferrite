@@ -651,6 +651,9 @@ impl<'f> TreeBuilder<'f, '_, '_> {
         }
         child.table = if is_table {
             child_table
+        } else if node_idx.is_some() {
+            // A positioned or stacking row/group paints its cells itself.
+            NO_TABLE
         } else if matches!(
             style.display(),
             Display::Internal(
@@ -848,8 +851,18 @@ impl<'f> TreeBuilder<'f, '_, '_> {
     /// overflow clip or scroll frame (CSS Overflow 3 §3; `contain: paint`,
     /// CSS Contain 2 §3.3; replaced content clipped to the content box).
     fn children_clip(&mut self, b: &BoxFragment, abs: Point, parent: ClipId, root: bool) -> ClipId {
+        let bx = &b.style.box_;
+        if bx.overflow_x == Overflow::Visible
+            && bx.overflow_y == Overflow::Visible
+            && !bx.contain_paint
+            && !matches!(
+                b.kind,
+                BoxFragmentKind::Replaced(ReplacedContent::BrokenImage)
+            )
+        {
+            return parent;
+        }
         let style = &*b.style;
-        let bx = &style.box_;
         let bb = rect_at(abs, b.border_box.size);
         let widths = sanitize_sides(&b.border);
         if let BoxFragmentKind::Replaced(ReplacedContent::BrokenImage) = b.kind {

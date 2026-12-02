@@ -67,6 +67,12 @@ pub(crate) fn resolve_radii(
     size: Size,
 ) -> CornerRadii {
     let r = &style.border.radii;
+    // Fast path: most boxes have square corners.
+    if r.iter()
+        .all(|c| c.horizontal.is_zero() || c.vertical.is_zero())
+    {
+        return CornerRadii::ZERO;
+    }
     let mut radii = CornerRadii {
         top_left: corner(&r[0], size),
         top_right: corner(&r[1], size),
