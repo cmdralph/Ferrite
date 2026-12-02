@@ -240,6 +240,9 @@ pub(crate) struct BoxCache {
     /// Border-box intrinsic widths of the box (without margins).
     pub intrinsic: Option<IntrinsicSizes>,
     pub ifc: Option<Arc<PreparedIfc>>,
+    /// A table cell's placed fragment (crate::table), reused while its
+    /// layout and placement are unchanged.
+    pub table_cell: Option<Box<crate::table::PlacedCell>>,
 }
 
 /// Used horizontal and specified vertical sizes of a box.

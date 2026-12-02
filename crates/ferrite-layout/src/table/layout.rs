@@ -430,19 +430,8 @@ fn collapsed_style(
     cache: &mut FxHashMap<(usize, [u32; 24]), Arc<ComputedStyle>>,
     st: &Arc<ComputedStyle>,
     e: &[collapse::Edge; 4],
+    key: [u32; 24],
 ) -> Arc<ComputedStyle> {
-    let mut key = [0u32; 24];
-    for (i, side) in e.iter().enumerate() {
-        let c = side.color;
-        key[i * 6..i * 6 + 6].copy_from_slice(&[
-            side.used().to_bits(),
-            side.style as u32,
-            c.r.to_bits(),
-            c.g.to_bits(),
-            c.b.to_bits(),
-            c.a.to_bits(),
-        ]);
-    }
     let k = (Arc::as_ptr(st) as usize, key);
     if let Some(s) = cache.get(&k) {
         return s.clone();
@@ -463,9 +452,60 @@ fn collapsed_style(
 
 /// Move a laid-out cell into its slot: resize it, give it its fragment
 /// border and shift its content (vertical alignment, collapsed borders).
+/// How a cell's fragment style is derived from its own style.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CellStyle {
+    Own,
+    /// `empty-cells: hide`: no borders.
+    Hidden,
+    /// Collapsing borders: the resolved winners (see `collapsed_style`).
+    Collapsed([u32; 24]),
+}
+
+/// Everything a placed cell fragment depends on besides its layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlaceKey {
+    size: (u32, u32),
+    origin: (u32, u32),
+    shift: u32,
+    border: [u32; 4],
+    empty: bool,
+    style: CellStyle,
+    base_style: usize,
+}
+
+/// The placed fragment of a table cell, cached in the cell's `BoxCache`
+/// and reused while the cell's layout (`source`) and placement are
+/// unchanged (incremental relayout of big tables).
+#[derive(Clone, Debug)]
+pub(crate) struct PlacedCell {
+    /// The laid-out cell (kept alive so pointer equality is meaningful).
+    source: Arc<BoxFragment>,
+    key: PlaceKey,
+    result: Arc<BoxFragment>,
+}
+
+fn edges_key(e: &[collapse::Edge; 4]) -> [u32; 24] {
+    let mut key = [0u32; 24];
+    for (i, side) in e.iter().enumerate() {
+        let c = side.color;
+        key[i * 6..i * 6 + 6].copy_from_slice(&[
+            side.used().to_bits(),
+            side.style as u32,
+            c.r.to_bits(),
+            c.g.to_bits(),
+            c.b.to_bits(),
+            c.a.to_bits(),
+        ]);
+    }
+    key
+}
+
+#[allow(clippy::too_many_arguments)]
 fn place_cell_content(
     frag: &Arc<BoxFragment>,
     frame: &CellFrame,
+    origin: Point,
     size: (f32, f32),
     shift: f32,
     empty: bool,
@@ -474,6 +514,7 @@ fn place_cell_content(
     let dx = frame.frag_border.left - frame.style_border.left;
     let dy = frame.frag_border.top - frame.style_border.top + shift;
     let mut f = (**frag).clone();
+    f.border_box.origin = Point::new(clamp_len(origin.x), clamp_len(origin.y));
     f.border_box.size.width = non_neg(size.0);
     f.border_box.size.height = non_neg(size.1);
     f.border = frame.frag_border;
@@ -857,16 +898,61 @@ pub(crate) fn layout_table(
         let out = frame.out();
         let empty = is_empty_cell(l, cid);
         let hide = empty && s.collapsed.is_none() && cst.inherited.empty_cells == EmptyCells::Hide;
-        let style = match s.collapsed.as_ref().and_then(|x| x.cells.get(ci)) {
-            Some(e) => Some(collapsed_style(collapse_cache, &cst, e)),
-            None if hide => Some(without_borders(&cst)),
-            None => None,
+        let edges = s.collapsed.as_ref().and_then(|x| x.cells.get(ci));
+        let style_choice = match edges {
+            Some(e) => CellStyle::Collapsed(edges_key(e)),
+            None if hide => CellStyle::Hidden,
+            None => CellStyle::Own,
         };
         let size = (
             slot_w[ci] + out.left + out.right,
             cell_h + out.top + out.bottom,
         );
-        let frag = place_cell_content(&o.frag, &frame, size, shift, empty, style);
+        let x_phys = phys(col_left[c.col], col_right(last_col));
+        let rel = o.rel;
+        let origin = Point::new(
+            x_phys - out.left - rows_x + rel.x,
+            -out.top + (top - row_y[c.row]) + rel.y,
+        );
+        let key = PlaceKey {
+            size: (size.0.to_bits(), size.1.to_bits()),
+            origin: (origin.x.to_bits(), origin.y.to_bits()),
+            shift: shift.to_bits(),
+            border: [
+                frame.frag_border.top.to_bits(),
+                frame.frag_border.right.to_bits(),
+                frame.frag_border.bottom.to_bits(),
+                frame.frag_border.left.to_bits(),
+            ],
+            empty,
+            style: style_choice,
+            base_style: Arc::as_ptr(&cst) as usize,
+        };
+        let cached = l
+            .cache(cid)
+            .table_cell
+            .as_ref()
+            .filter(|pc| pc.key == key && Arc::ptr_eq(&pc.source, &o.frag))
+            .map(|pc| pc.result.clone());
+        let placed = match cached {
+            Some(f) => f,
+            None => {
+                let style = match (style_choice, edges) {
+                    (CellStyle::Collapsed(k), Some(e)) => {
+                        Some(collapsed_style(collapse_cache, &cst, e, k))
+                    }
+                    (CellStyle::Hidden, _) => Some(without_borders(&cst)),
+                    _ => None,
+                };
+                let f = place_cell_content(&o.frag, &frame, origin, size, shift, empty, style);
+                l.cache(cid).table_cell = Some(Box::new(PlacedCell {
+                    source: o.frag.clone(),
+                    key,
+                    result: f.clone(),
+                }));
+                f
+            }
+        };
         if row_baseline[c.row].is_none() && aligns[ci] != VAlign::Baseline && c.rowspan == 1 {
             // A row without baseline-aligned cells: the bottom of the
             // content box of its cells (CSS 2.1 §17.5.3).
@@ -875,11 +961,6 @@ pub(crate) fn layout_table(
                 shift + nat_h[ci] - frame.slot_border.bottom - cpd.bottom,
             ));
         }
-        let x_phys = phys(col_left[c.col], col_right(last_col));
-        let fx = x_phys - out.left - rows_x;
-        let fy = -out.top + (top - row_y[c.row]);
-        let rel = o.rel;
-        let placed = positioned(&frag, Point::new(fx + rel.x, fy + rel.y));
         for h in &o.hoisted {
             hoisted.push(h.shifted(x_phys - out.left + rel.x, top - out.top + rel.y));
         }
@@ -987,7 +1068,13 @@ pub(crate) fn layout_table(
             .id
             .map(|i| relative_offset(&l.b(i).style, cell_cb))
             .unwrap_or(Point::ZERO);
-        let rect = Rect::new(rows_x + rel.x, y + rel.y, rows_w, h);
+        // Rows in a group are placed relative to it (its top is its first
+        // row's top, its left the rows' left).
+        let (gx, gy) = match row.group.and_then(|gi| g.groups.get(gi as usize)) {
+            Some(gr) => (rows_x, row_y.get(gr.start).copied().unwrap_or(0.0)),
+            None => (0.0, 0.0),
+        };
+        let rect = Rect::new(rows_x - gx + rel.x, y - gy + rel.y, rows_w, h);
         let rf = part_fragment(l, row.id, &anon_row, rect, kids, Some(bl));
         match row.group {
             Some(gi) => match groups.last_mut() {
@@ -1253,10 +1340,6 @@ fn flush_groups(
             .checked_sub(1)
             .and_then(|r| Some(row_y.get(r)? + row_h.get(r)?))
             .unwrap_or(top);
-        let rows: Vec<Fragment> = rows
-            .into_iter()
-            .map(|f| shift_fragment(&f, -rows_x, -top))
-            .collect();
         let baseline = rows.iter().find_map(|f| match f {
             Fragment::Box(b) => b.baseline.map(|v| v + b.border_box.min_y()),
             _ => None,

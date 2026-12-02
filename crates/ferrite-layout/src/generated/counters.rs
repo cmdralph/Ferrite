@@ -67,10 +67,11 @@ struct Instance {
     reversed: bool,
 }
 
-struct Frame<'a> {
+struct Frame {
+    /// The element (`None` for the document frame).
+    element: Option<NodeId>,
     /// Counter names (indices) instantiated by children of this element.
     created: Vec<u32>,
-    lang: Option<&'a str>,
 }
 
 pub(super) struct Pass<'a> {
@@ -79,7 +80,9 @@ pub(super) struct Pass<'a> {
     images: &'a ImageResources,
     names: HashMap<Arc<str>, u32>,
     stacks: Vec<Vec<Instance>>,
-    frames: Vec<Frame<'a>>,
+    frames: Vec<Frame>,
+    /// Index of the `list-item` counter name.
+    list_item: u32,
     quote_depth: usize,
     out: Generated,
     reversed_budget: usize,
@@ -136,9 +139,10 @@ impl<'a> Pass<'a> {
             doc,
             styles,
             images,
-            names: HashMap::new(),
-            stacks: Vec::new(),
+            names: HashMap::from([(Arc::from("list-item"), 0)]),
+            stacks: vec![Vec::new()],
             frames: Vec::new(),
+            list_item: 0,
             quote_depth: 0,
             out: Generated::default(),
             reversed_budget: REVERSED_BUDGET,
@@ -152,14 +156,15 @@ impl<'a> Pass<'a> {
         };
         // Frame 0: the document (owner of the root's counters).
         self.frames.push(Frame {
+            element: None,
             created: Vec::new(),
-            lang: None,
         });
+        let styles: &'a StyleMap = self.styles;
         // Iterative walk: (node, entering).
         let mut stack: Vec<(NodeId, bool)> = vec![(root, true)];
         while let Some((n, entering)) = stack.pop() {
             if entering {
-                let Some(st) = self.styles.get(n).cloned() else {
+                let Some(st) = styles.get(n) else {
                     continue;
                 };
                 if st.display().is_none() || !self.doc.is_element(n) {
@@ -168,7 +173,7 @@ impl<'a> Pass<'a> {
                 if self.frames.len() > MAX_DEPTH {
                     continue;
                 }
-                self.enter(n, &st);
+                self.enter(n, st);
                 stack.push((n, false));
                 if renders_children(self.doc, n) {
                     // Children in reverse so the first is processed first.
@@ -256,7 +261,7 @@ impl<'a> Pass<'a> {
             }
         }
         if list_item && !names_list_item {
-            let ni = self.name_index(&Arc::from("list-item"));
+            let ni = self.list_item;
             if let Some(inst) = self.innermost(ni, owner) {
                 let d = if inst.reversed { -1 } else { 1 };
                 inst.value = add_counter(inst.value, d);
@@ -384,13 +389,8 @@ impl<'a> Pass<'a> {
         add_counter(num, last_nonzero)
     }
 
-    fn enter(&mut self, n: NodeId, st: &Arc<ComputedStyle>) {
-        let parent_lang = self.frames.last().and_then(|f| f.lang);
-        let lang = self
-            .doc
-            .element(n)
-            .and_then(|e| e.get_attr(&atoms::LANG))
-            .or(parent_lang);
+    fn enter(&mut self, n: NodeId, st: &'a ComputedStyle) {
+        let styles: &'a StyleMap = self.styles;
         let owner = self.depth();
         let list_item = is_list_item(st);
         self.apply_counters(n, st, owner, list_item);
@@ -404,34 +404,54 @@ impl<'a> Pass<'a> {
         }
         // The element's own frame: owner of its children's counters.
         self.frames.push(Frame {
+            element: Some(n),
             created: Vec::new(),
-            lang,
         });
         let me = self.depth();
         // ::marker (CSS Lists 3 §3.2), first child in tree order.
         if list_item {
-            let ms = self.styles.pseudo(n, PseudoElement::Marker).cloned();
-            if let Some(pieces) = self.marker_content(n, st, ms.as_deref(), me) {
+            let ms = styles.pseudo(n, PseudoElement::Marker).map(|s| &**s);
+            if let Some(pieces) = self.marker_content(n, st, ms, me) {
                 self.out.markers.insert(n, pieces);
             }
         }
         // ::before.
-        if let Some(ps) = self.styles.pseudo(n, PseudoElement::Before).cloned()
-            && generates_box(&ps)
+        if let Some(ps) = styles.pseudo(n, PseudoElement::Before)
+            && generates_box(ps)
         {
-            self.apply_counters(n, &ps, me, is_list_item(&ps));
-            let pieces = self.content(n, &ps, me);
+            self.apply_counters(n, ps, me, is_list_item(ps));
+            let pieces = self.content(n, ps, me);
             self.out.before.insert(n, pieces);
         }
     }
 
+    /// The content language: the nearest `lang` attribute (HTML §3.2.6.2).
+    fn lang(&self) -> Option<&'a str> {
+        let doc: &'a Document = self.doc;
+        let start = self.frames.last().and_then(|f| f.element)?;
+        let mut cur = Some(start);
+        let mut guard = 0;
+        while let Some(e) = cur {
+            if let Some(l) = doc.element(e).and_then(|el| el.get_attr(&atoms::LANG)) {
+                return Some(l);
+            }
+            cur = doc.parent_element(e);
+            guard += 1;
+            if guard > MAX_DEPTH {
+                break;
+            }
+        }
+        None
+    }
+
     fn exit(&mut self, n: NodeId) {
         let me = self.depth();
-        if let Some(ps) = self.styles.pseudo(n, PseudoElement::After).cloned()
-            && generates_box(&ps)
+        let styles: &'a StyleMap = self.styles;
+        if let Some(ps) = styles.pseudo(n, PseudoElement::After)
+            && generates_box(ps)
         {
-            self.apply_counters(n, &ps, me, is_list_item(&ps));
-            let pieces = self.content(n, &ps, me);
+            self.apply_counters(n, ps, me, is_list_item(ps));
+            let pieces = self.content(n, ps, me);
             self.out.after.insert(n, pieces);
         }
         // Leave the element: counters its children created go out of scope.
@@ -483,7 +503,7 @@ impl<'a> Pass<'a> {
         if matches!(ty, ListStyleType::None) {
             return None;
         }
-        let ni = self.name_index(&Arc::from("list-item"));
+        let ni = self.list_item;
         let value = self.value(ni, me);
         let text = counter_style::marker(ty, value)?;
         Some(Arc::from(vec![Piece::Text(text.into())]))
@@ -538,7 +558,7 @@ impl<'a> Pass<'a> {
                     }
                 }
                 ContentItem::OpenQuote => {
-                    let lang = self.frames.last().and_then(|f| f.lang);
+                    let lang = self.lang();
                     if let Some((open, _)) = quote_pair(ps, lang, self.quote_depth) {
                         text.push_str(&open);
                     }
@@ -547,7 +567,7 @@ impl<'a> Pass<'a> {
                 ContentItem::CloseQuote => {
                     if self.quote_depth > 0 {
                         self.quote_depth -= 1;
-                        let lang = self.frames.last().and_then(|f| f.lang);
+                        let lang = self.lang();
                         if let Some((_, close)) = quote_pair(ps, lang, self.quote_depth) {
                             text.push_str(&close);
                         }

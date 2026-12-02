@@ -55,7 +55,7 @@ use ferrite_css::values::{
     Display, DisplayInside, ListStylePosition, TextTransform, TextWrapMode, WhiteSpaceCollapse,
 };
 use ferrite_css::{ComputedStyle, PseudoElement, StyleMap};
-use ferrite_dom::{Document, NodeId};
+use ferrite_dom::{Document, NodeData, NodeFlags, NodeId};
 use ferrite_gfx::compat::{self, CompatArea};
 use ferrite_gfx::{Point, Rect, SideOffsets};
 
@@ -100,6 +100,11 @@ impl Generated {
         if self.seen == Some(doc.generation()) {
             return Vec::new();
         }
+        if self.seen.is_some() && !element_dirty(doc) {
+            // Only text changed since the last pass: generated content
+            // depends on elements, their styles and attributes alone.
+            return Vec::new();
+        }
         let new = counters::Pass::new(doc, styles, images).run();
         let mut changed = Vec::new();
         for (old, new) in [
@@ -131,6 +136,26 @@ impl Generated {
     pub(crate) fn mark_seen(&mut self, generation: u64) {
         self.seen = Some(generation);
     }
+}
+
+/// Does any element carry a dirty bit (children, style, layout, paint or
+/// content: structure, style or attribute changes)? One scan of the node
+/// arena, stopping at the first hit.
+fn element_dirty(doc: &Document) -> bool {
+    const MASK: NodeFlags = NodeFlags(
+        NodeFlags::CHILDREN_DIRTY.0
+            | NodeFlags::LAYOUT_DIRTY.0
+            | NodeFlags::PAINT_DIRTY.0
+            | NodeFlags::STYLE_DIRTY.0
+            | NodeFlags::CONTENT_DIRTY.0,
+    );
+    let count = u32::try_from(doc.len()).unwrap_or(u32::MAX);
+    (1..=count).any(|i| {
+        NodeId::from_u32(i).is_some_and(|n| {
+            let node = doc.node(n);
+            node.flags.intersects(MASK) && matches!(node.data, NodeData::Element(_))
+        })
+    })
 }
 
 /// The `::marker` style of `element`, or an anonymous one with the UA

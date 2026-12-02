@@ -20,8 +20,6 @@
 //! columns entries; tables above [`MAX_SLOTS`] slots fall back to each
 //! cell keeping its own borders (reported).
 
-use std::sync::Arc;
-
 use ferrite_css::ComputedStyle;
 use ferrite_css::values::{Direction, LineStyle};
 use ferrite_gfx::compat::{self, CompatArea};
@@ -143,12 +141,13 @@ fn pick(best: &mut Edge, cand: Edge) {
 }
 
 /// Resolve the collapsed borders of `g` (table style `table`).
-pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Collapsed {
+pub(crate) fn resolve<'a>(l: &Layouter<'a>, g: &Grid, table: &ComputedStyle) -> Collapsed {
     let nr = g.nrows();
     let nc = g.ncols();
     let rtl = table.inherited.direction == Direction::Rtl;
-    let style_of = |id: Option<crate::box_tree::BoxId>| -> Option<Arc<ComputedStyle>> {
-        id.map(|i| l.b(i).style.clone())
+    // Borrowed styles (the box tree outlives this pass).
+    let style_of = |id: Option<crate::box_tree::BoxId>| -> Option<&'a ComputedStyle> {
+        id.map(|i| &*l.b(i).style)
     };
     if nr == 0 || nc == 0 || nr.saturating_mul(nc) > MAX_SLOTS {
         if nr.saturating_mul(nc) > MAX_SLOTS {
@@ -183,19 +182,12 @@ pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Coll
             }
         }
     }
-    let cell_style: Vec<Arc<ComputedStyle>> =
-        g.cells.iter().map(|c| l.b(c.id).style.clone()).collect();
-    let row_style: Vec<Option<Arc<ComputedStyle>>> =
-        g.rows.iter().map(|r| style_of(r.id)).collect();
-    let group_style: Vec<Arc<ComputedStyle>> =
-        g.groups.iter().map(|x| l.b(x.id).style.clone()).collect();
-    let col_style: Vec<Option<Arc<ComputedStyle>>> =
-        g.cols.iter().map(|c| style_of(c.id)).collect();
-    let colgroup_style: Vec<Arc<ComputedStyle>> = g
-        .col_groups
-        .iter()
-        .map(|x| l.b(x.id).style.clone())
-        .collect();
+    let cell_style: Vec<&ComputedStyle> = g.cells.iter().map(|c| &*l.b(c.id).style).collect();
+    let row_style: Vec<Option<&ComputedStyle>> = g.rows.iter().map(|r| style_of(r.id)).collect();
+    let group_style: Vec<&ComputedStyle> = g.groups.iter().map(|x| &*l.b(x.id).style).collect();
+    let col_style: Vec<Option<&ComputedStyle>> = g.cols.iter().map(|c| style_of(c.id)).collect();
+    let colgroup_style: Vec<&ComputedStyle> =
+        g.col_groups.iter().map(|x| &*l.b(x.id).style).collect();
     let own = |r: usize, k: usize| -> Option<usize> {
         owner
             .get(r * nc + k)
@@ -217,13 +209,13 @@ pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Coll
                 && let Some(c) = g.cells.get(a)
                 && c.row + c.rowspan == r
             {
-                pick(&mut best, Edge::of(&cell_style[a], 2, CELL));
+                pick(&mut best, Edge::of(cell_style[a], 2, CELL));
             }
             if let Some(b) = below
                 && let Some(c) = g.cells.get(b)
                 && c.row == r
             {
-                pick(&mut best, Edge::of(&cell_style[b], 0, CELL));
+                pick(&mut best, Edge::of(cell_style[b], 0, CELL));
             }
             if r > 0
                 && let Some(Some(s)) = row_style.get(r - 1)
@@ -240,14 +232,14 @@ pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Coll
                 && let Some(gr) = g.groups.get(gi as usize)
                 && gr.end == r
             {
-                pick(&mut best, Edge::of(&group_style[gi as usize], 2, ROW_GROUP));
+                pick(&mut best, Edge::of(group_style[gi as usize], 2, ROW_GROUP));
             }
             if r < nr
                 && let Some(gi) = g.rows[r].group
                 && let Some(gr) = g.groups.get(gi as usize)
                 && gr.start == r
             {
-                pick(&mut best, Edge::of(&group_style[gi as usize], 0, ROW_GROUP));
+                pick(&mut best, Edge::of(group_style[gi as usize], 0, ROW_GROUP));
             }
             if r == 0 || r == nr {
                 let side = if r == 0 { 0 } else { 2 };
@@ -257,7 +249,7 @@ pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Coll
                 if let Some(gi) = g.cols[k].group {
                     pick(
                         &mut best,
-                        Edge::of(&colgroup_style[gi as usize], side, COL_GROUP),
+                        Edge::of(colgroup_style[gi as usize], side, COL_GROUP),
                     );
                 }
                 pick(&mut best, Edge::of(table, side, TABLE));
@@ -285,13 +277,13 @@ pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Coll
                 && let Some(c) = g.cells.get(a)
                 && c.col + c.colspan == k
             {
-                pick(&mut best, Edge::of(&cell_style[a], end_side, CELL));
+                pick(&mut best, Edge::of(cell_style[a], end_side, CELL));
             }
             if let Some(b) = after
                 && let Some(c) = g.cells.get(b)
                 && c.col == k
             {
-                pick(&mut best, Edge::of(&cell_style[b], start_side, CELL));
+                pick(&mut best, Edge::of(cell_style[b], start_side, CELL));
             }
             if k == 0 || k == nc {
                 let side = if k == 0 { start_side } else { end_side };
@@ -301,7 +293,7 @@ pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Coll
                 if let Some(gi) = g.rows[r].group {
                     pick(
                         &mut best,
-                        Edge::of(&group_style[gi as usize], side, ROW_GROUP),
+                        Edge::of(group_style[gi as usize], side, ROW_GROUP),
                     );
                 }
             }
@@ -322,7 +314,7 @@ pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Coll
             {
                 pick(
                     &mut best,
-                    Edge::of(&colgroup_style[gi as usize], end_side, COL_GROUP),
+                    Edge::of(colgroup_style[gi as usize], end_side, COL_GROUP),
                 );
             }
             if k < nc
@@ -332,7 +324,7 @@ pub(crate) fn resolve(l: &Layouter<'_>, g: &Grid, table: &ComputedStyle) -> Coll
             {
                 pick(
                     &mut best,
-                    Edge::of(&colgroup_style[gi as usize], start_side, COL_GROUP),
+                    Edge::of(colgroup_style[gi as usize], start_side, COL_GROUP),
                 );
             }
             if k == 0 || k == nc {

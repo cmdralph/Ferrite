@@ -318,18 +318,13 @@ pub(crate) fn build(l: &Layouter<'_>, table: BoxId) -> Grid {
     let mut ncols = g.cols.len();
     let mut dropped = false;
     for (ri, &end) in group_end.iter().enumerate() {
-        let cells: Vec<BoxId> = match g.rows[ri].id {
-            Some(r) => l
-                .b(r)
-                .children
-                .iter()
-                .copied()
-                .filter(|&c| is_cell(l, c))
-                .collect(),
-            None => g.rows[ri].loose.clone(),
+        let loose = std::mem::take(&mut g.rows[ri].loose);
+        let kids: &[BoxId] = match g.rows[ri].id {
+            Some(r) => &l.b(r).children,
+            None => &loose,
         };
         let mut col = 0usize;
-        for c in cells {
+        for &c in kids.iter().filter(|&&c| is_cell(l, c)) {
             while occupied_until.get(col).is_some_and(|&u| u > ri) {
                 col += 1;
             }
