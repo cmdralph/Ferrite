@@ -6,6 +6,14 @@
 //!   values), An+B (§6), `unicode-range` values
 //! - [`encoding`]: decoding stylesheet bytes (CSS Syntax 3 §3.2)
 //! - [`stylist`]: public entry point ([`Stylist`], [`StyleMap`], [`Stylesheet`], [`Device`])
+//! - [`selectors`]: Selectors 4 parsing, specificity and serialization
+//! - [`matching`]: right-to-left selector matching (HTML pseudo-classes)
+//! - [`bloom`]: the ancestor Bloom filter used during restyle
+//! - [`cascade`]: rule buckets, layers and cascade ordering ([`cascade::CascadeEntry`] debug API)
+//! - [`rules`]: the typed rule tree (nesting, `@media`, `@supports`, `@layer`, `@import`, `@font-face`)
+//! - [`media`]: media queries ([`MediaList`])
+//! - [`supports`]: `@supports` conditions
+//! - [`invalidation`]: style invalidation maps
 //! - [`properties`]: property tables, value parsing, computation
 //! - [`html_rules`]: HTML §15 rendering rules (UA sheet, quirks sheet, presentational hints)
 //! - [`values`]: computed-value types
@@ -70,25 +78,56 @@
 //! Compare at-rule names, idents and function names with
 //! `eq_ignore_ascii_case` ([`syntax::Token::is_ident`]); they keep the case
 //! the author wrote.
+//!
+//! # Style resolution API
+//!
+//! | Need | API |
+//! |---|---|
+//! | Parse a `<link>`/`<style>`/`@import`ed sheet | [`Stylesheet::parse`]; inline `<style>`: [`Stylesheet::parse_with_base`] with the document base URL |
+//! | `<link media>` / `<style media>` | [`MediaList::parse`] + [`MediaList::evaluate`], or [`Stylesheet::set_media`] (re-evaluated on device changes) |
+//! | Imports to fetch | [`Stylesheet::import_urls`] (absolute), then [`Stylist::provide_import`] (and recurse into the fetched sheet's own imports) |
+//! | Install sheets | [`Stylist::set_author_sheets`], [`Stylist::set_user_sheets`] |
+//! | Viewport, DPR, color scheme | [`Stylist::set_device`] |
+//! | Bring styles up to date | [`Stylist::restyle`] → [`StyleMap`] (+ `LAYOUT_DIRTY`/`PAINT_DIRTY`/`CHILDREN_DIRTY` bits) |
+//! | After DOM changes | [`Stylist::invalidate_attribute_change`], [`Stylist::invalidate_state_change`] (after `Document::set_element_state`), [`Stylist::invalidate_children_change`] |
+//! | Devtools: why does this element look like this? | [`Stylist::applicable_declarations`] → [`CascadeEntry`] list in cascade order |
+//! | `querySelector`-style matching | [`SelectorList::parse`] + [`matching::matches_list`] |
+//! | `@font-face` | [`Stylist::font_faces`] |
+//!
+//! Unsupported CSS (unknown at-rules, `@container` contents, unknown
+//! pseudo-classes, pseudo-elements without rendering, unknown media
+//! features, declarations the property code rejects) is dropped per the
+//! specs' error handling and reported to `ferrite://compat`.
 
+pub mod bloom;
+pub mod cascade;
 pub mod computed;
 pub mod encoding;
 pub mod html_rules;
+pub mod invalidation;
+pub mod matching;
+pub mod media;
 pub mod parser;
 pub mod properties;
+pub mod rules;
+pub mod selectors;
 pub mod stylist;
+pub mod supports;
 pub mod syntax;
 pub mod tokenizer;
 pub mod values;
 
+pub use cascade::{CascadeEntry, DeclarationSource};
 pub use computed::{ComputedStyle, PseudoElement};
 pub use encoding::decode_stylesheet_bytes;
+pub use media::MediaList;
 pub use parser::{
     BlockContents, BlockItem, RawRule, SyntaxError, parse_anb, parse_block_contents,
     parse_comma_separated_component_values, parse_component_value, parse_component_values,
     parse_declaration, parse_declaration_list, parse_rule, parse_rule_list, parse_stylesheet,
     parse_unicode_ranges,
 };
+pub use selectors::{SelectorList, Specificity};
 pub use stylist::{Device, FontFaceRule, RestyleStats, StyleMap, Stylesheet, Stylist};
 pub use syntax::{ComponentValue, RawDeclaration, Token};
 pub use tokenizer::tokenize;

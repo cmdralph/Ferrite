@@ -390,7 +390,12 @@ impl Document {
         id: NodeId,
         state: crate::ElementState,
     ) -> Option<crate::ElementState> {
-        let element = self.element_mut(id)?;
+        // Not `element_mut`: that marks the element style-dirty, which is
+        // exactly what state changes must not do unconditionally.
+        let element = self
+            .nodes
+            .get_mut(id.index())
+            .and_then(Node::as_element_mut)?;
         let old = element.state;
         element.state = state;
         if old != state {
@@ -429,6 +434,15 @@ impl Document {
             }
             pn.flags.insert(up);
             cur = pn.parent;
+        }
+    }
+
+    /// Clear dirty bits on one node only (O(1); the incremental restyle
+    /// clears exactly the nodes it visited). Like [`Self::clear_dirty`],
+    /// this is bookkeeping, not a mutation: the generation is unchanged.
+    pub fn clear_node_flags(&mut self, id: NodeId, flags: NodeFlags) {
+        if let Some(n) = self.nodes.get_mut(id.index()) {
+            n.flags.remove(flags);
         }
     }
 

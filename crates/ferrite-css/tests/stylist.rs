@@ -1,0 +1,446 @@
+//! Stylist behaviour: the restyle traversal, style sharing, dirty bits
+//! and invalidation precision.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+
+use ferrite_css::properties::Origin;
+use ferrite_css::{Device, MediaList, StyleMap, Stylesheet, Stylist};
+use ferrite_dom::{Atom, Document, ElementState, NodeFlags, NodeId, atoms};
+use ferrite_gfx::Size;
+use ferrite_gfx::test_font::AhemFont;
+use ferrite_html::{ParseOptions, parse_document};
+
+struct Page {
+    doc: Document,
+    stylist: Stylist,
+    styles: StyleMap,
+}
+
+impl Page {
+    fn new(html: &str, css: &str) -> Self {
+        let doc = parse_document(html, &ParseOptions::default());
+        let mut stylist = Stylist::new(Device::default());
+        stylist.set_author_sheets(vec![Arc::new(Stylesheet::parse(
+            css,
+            None,
+            Origin::Author,
+            false,
+        ))]);
+        let mut p = Self {
+            doc,
+            stylist,
+            styles: StyleMap::new(),
+        };
+        p.restyle();
+        p
+    }
+
+    fn restyle(&mut self) -> ferrite_css::RestyleStats {
+        self.stylist
+            .restyle(&mut self.doc, &mut self.styles, &AhemFont)
+    }
+
+    fn id(&self, id: &str) -> NodeId {
+        self.doc
+            .get_element_by_id(self.doc.root(), id)
+            .unwrap_or_else(|| panic!("no #{id}"))
+    }
+
+    fn elements(&self) -> Vec<NodeId> {
+        self.doc
+            .descendants(self.doc.root())
+            .filter(|&n| self.doc.is_element(n))
+            .collect()
+    }
+
+    /// Ids (or tag names) of elements marked STYLE_DIRTY.
+    fn dirty(&self) -> Vec<String> {
+        self.elements()
+            .into_iter()
+            .filter(|&n| self.doc.node(n).flags.contains(NodeFlags::STYLE_DIRTY))
+            .map(|n| {
+                let e = self.doc.element(n).unwrap();
+                e.id.as_ref()
+                    .map_or_else(|| e.name.local.to_string(), |i| i.to_string())
+            })
+            .collect()
+    }
+
+    fn set_class(&mut self, id: &str, class: &str) {
+        let n = self.id(id);
+        let old = self
+            .doc
+            .element(n)
+            .unwrap()
+            .get_attr(&atoms::CLASS)
+            .map(str::to_owned);
+        self.doc
+            .element_mut(n)
+            .unwrap()
+            .set_attr(atoms::CLASS, class);
+        self.stylist.invalidate_attribute_change(
+            &mut self.doc,
+            n,
+            &atoms::CLASS,
+            old.as_deref(),
+            Some(class),
+        );
+    }
+
+    fn set_state(&mut self, id: &str, state: ElementState) {
+        let n = self.id(id);
+        let old = self.doc.set_element_state(n, state).unwrap();
+        self.stylist
+            .invalidate_state_change(&mut self.doc, n, old, state);
+    }
+}
+
+fn names(s: &str) -> Vec<String> {
+    s.split_whitespace().map(str::to_owned).collect()
+}
+
+const PAGE: &str = r#"<!DOCTYPE html><html><head><title>t</title></head><body>
+<div id=main class=content>
+  <p id=p1>a <b id=b1>b</b></p>
+  <p id=p2 class=x>c</p>
+  <p id=p3>d</p>
+</div>
+<ul id=list><li id=l1>1</li><li id=l2>2</li><li id=l3>3</li><li id=l4>4</li><li id=l5>5</li></ul>
+<div id=side><span id=s1></span></div>
+</body></html>"#;
+
+/// The engine moves the stylist to its thread and shares parsed sheets.
+#[test]
+fn thread_safety() {
+    fn send<T: Send>() {}
+    fn send_sync<T: Send + Sync>() {}
+    send::<Stylist>();
+    send::<StyleMap>();
+    send_sync::<Stylesheet>();
+    send_sync::<Arc<Stylesheet>>();
+    send_sync::<MediaList>();
+    send_sync::<ferrite_css::SelectorList>();
+}
+
+#[test]
+fn full_restyle_styles_every_element_and_clears_bits() {
+    let mut p = Page::new(PAGE, "p { --a: 1 }");
+    for n in p.elements() {
+        assert!(p.styles.get(n).is_some());
+    }
+    for n in p.doc.descendants(p.doc.root()) {
+        assert!(
+            !p.doc
+                .node(n)
+                .flags
+                .intersects(NodeFlags::STYLE_DIRTY | NodeFlags::DESCENDANT_STYLE_DIRTY),
+            "{n:?} still dirty"
+        );
+    }
+    // Nothing changed: nothing restyled.
+    let stats = p.restyle();
+    assert_eq!(stats.elements_styled + stats.elements_reused, 0);
+    // A fresh StyleMap forces a full restyle.
+    p.styles = StyleMap::new();
+    let stats = p.restyle();
+    assert_eq!(
+        (stats.elements_styled + stats.elements_reused) as usize,
+        p.elements().len()
+    );
+}
+
+#[test]
+fn style_sharing_between_siblings_respects_structural_rules() {
+    let p = Page::new(
+        "<ul><li>1</li><li>2</li><li>3</li><li>4</li><li>5</li></ul>\
+         <div><p>a</p><p class=x>b</p><p>c</p><p>d</p><p title=t>e</p></div>",
+        "li:first-child { --a: 1 } li:nth-child(2n) { --b: 1 } .x + p { --c: 1 }",
+    );
+    let by_tag = |tag: &str| -> Vec<NodeId> {
+        p.elements()
+            .into_iter()
+            .filter(|&n| p.doc.element(n).unwrap().name.local.as_str() == tag)
+            .collect()
+    };
+    let eq = |a: NodeId, b: NodeId| Arc::ptr_eq(p.styles.get(a).unwrap(), p.styles.get(b).unwrap());
+    let li = by_tag("li");
+    // 2 and 4 are both even, not first: shared. 3 and 5 likewise.
+    assert!(eq(li[1], li[3]));
+    assert!(eq(li[2], li[4]));
+    assert!(!eq(li[0], li[2]));
+    assert!(!eq(li[1], li[2]));
+    let ps = by_tag("p");
+    // The third p follows .x, the first does not: no sharing despite
+    // equal attributes; the fourth shares with the first.
+    assert!(!eq(ps[0], ps[2]));
+    assert!(eq(ps[0], ps[3]));
+    // Different classes never share.
+    assert!(!eq(ps[0], ps[1]));
+    // An attribute no selector looks at does not prevent sharing...
+    assert!(eq(ps[3], ps[4]));
+
+    // ...but one an attribute selector (or :link, :checked, ...) depends on does.
+    let p = Page::new(
+        "<div><a href=/a>a</a><a href=/b title=t>b</a><a href=/c>c</a><a>d</a>\
+         <span lang=de>x</span><span>y</span><input><input type=checkbox></div>",
+        "[title] { --t: 1 } :link { --l: 1 } span { --s: 1 }",
+    );
+    let tag = |t: &str| -> Vec<NodeId> {
+        p.elements()
+            .into_iter()
+            .filter(|&n| p.doc.element(n).unwrap().name.local.as_str() == t)
+            .collect()
+    };
+    let eq = |a: NodeId, b: NodeId| Arc::ptr_eq(p.styles.get(a).unwrap(), p.styles.get(b).unwrap());
+    let a = tag("a");
+    assert!(eq(a[0], a[2]), "different hrefs, same matching");
+    assert!(!eq(a[0], a[1]), "[title]");
+    assert!(!eq(a[0], a[3]), ":link");
+    let span = tag("span");
+    assert!(!eq(span[0], span[1]), "lang is inherited state");
+    let input = tag("input");
+    assert!(
+        !eq(input[0], input[1]),
+        "form controls compare all attributes"
+    );
+}
+
+#[test]
+fn style_sharing_stats_and_cousins() {
+    let mut html = String::from("<body>");
+    for _ in 0..50 {
+        html.push_str("<div class=row><span class=cell>x</span><span class=cell>y</span></div>");
+    }
+    let mut p = Page::new(&html, ".row { --a: 1 } .cell { --b: 2 }");
+    p.styles = StyleMap::new();
+    let stats = p.restyle();
+    // 150 elements of 3 kinds (plus html/head/body): almost all shared.
+    assert!(stats.elements_reused >= 140, "{stats:?}");
+    assert!(stats.elements_styled <= 10, "{stats:?}");
+    let cells: Vec<NodeId> = p
+        .elements()
+        .into_iter()
+        .filter(|&n| p.doc.element(n).unwrap().has_class(&Atom::from("cell")))
+        .collect();
+    // Cousins (cells of different rows) share too.
+    assert!(Arc::ptr_eq(
+        p.styles.get(cells[0]).unwrap(),
+        p.styles.get(cells[10]).unwrap()
+    ));
+}
+
+#[test]
+fn class_change_restyles_only_dependents() {
+    let mut p = Page::new(
+        PAGE,
+        ".x { --a: 1 } .content .hl b { --b: 1 } .y + p { --c: 1 } .content > p:first-child { --d: 1 }",
+    );
+    // `.x` is only ever a subject: just the element.
+    p.set_class("p3", "x");
+    assert_eq!(p.dirty(), names("p3"));
+    let stats = p.restyle();
+    assert_eq!(stats.elements_styled + stats.elements_reused, 1);
+    // An unknown class: the DOM marks the element itself, nothing else.
+    p.set_class("p3", "x unknown");
+    assert_eq!(p.dirty(), names("p3"));
+    p.restyle();
+    // `.hl` is an ancestor position: descendants that can match the
+    // subject (`b`).
+    p.set_class("p1", "hl");
+    assert_eq!(p.dirty(), names("p1 b1"));
+    p.restyle();
+    // `.y` is followed by a sibling combinator: later siblings.
+    p.set_class("p1", "hl y");
+    assert_eq!(p.dirty(), names("p1 p2 p3"));
+    p.restyle();
+    // `.content` changes on #main: the `b` and `p` elements of its subtree.
+    p.set_class("main", "");
+    assert_eq!(p.dirty(), names("main p1 b1 p2 p3"));
+    let stats = p.restyle();
+    assert_eq!(stats.elements_styled + stats.elements_reused, 5);
+}
+
+#[test]
+fn state_change_invalidation_is_compound_precise() {
+    let mut p = Page::new(
+        PAGE,
+        "a:hover { --a: 1 } #side:hover span { --b: 1 } .x:focus + p { --c: 1 } :focus-within { --d: 1 }",
+    );
+    // Nothing selects a hovered <p>.
+    p.set_state("p1", ElementState::HOVER);
+    assert!(p.dirty().is_empty(), "{:?}", p.dirty());
+    p.set_state("side", ElementState::HOVER);
+    assert_eq!(p.dirty(), names("s1"));
+    p.restyle();
+    p.set_state("p2", ElementState::FOCUS);
+    // .x:focus + p → p3; :focus-within (FOCUS counts) → p2 itself.
+    assert_eq!(p.dirty(), names("p2 p3"));
+    p.restyle();
+    p.set_state("p2", ElementState::default());
+    assert_eq!(p.dirty(), names("p2 p3"));
+}
+
+#[test]
+fn has_invalidation_reaches_anchors() {
+    let mut p = Page::new(PAGE, "div:has(.hot) { --a: 1 } .z { --b: 1 }");
+    p.set_class("b1", "hot");
+    let d = p.dirty();
+    assert!(d.contains(&"main".to_owned()), "{d:?}");
+    assert!(d.contains(&"b1".to_owned()));
+    assert!(!d.contains(&"side".to_owned()));
+}
+
+#[test]
+fn children_change() {
+    let mut p = Page::new(PAGE, "li:first-child { --a: 1 }");
+    let list = p.id("list");
+    let l1 = p.id("l1");
+    let new = p.doc.create_html_element("li", &[("id", "l0")]);
+    let text = p.doc.create_text("0");
+    p.doc.append_child(new, text).unwrap();
+    p.doc.insert_before(list, new, Some(l1)).unwrap();
+    p.stylist.invalidate_children_change(&mut p.doc, list);
+    // Structural rules: every child, plus the parent and the new node.
+    assert_eq!(p.dirty(), names("list l0 l1 l2 l3 l4 l5"));
+    p.restyle();
+    assert!(p.styles.get(new).is_some());
+    assert!(p.dirty().is_empty());
+
+    // Without structural rules only the parent and the new subtree.
+    let mut p = Page::new(PAGE, "li { --a: 1 }");
+    let side = p.id("side");
+    let sub = p.doc.create_html_element("div", &[("id", "sub")]);
+    let inner = p.doc.create_html_element("em", &[("id", "inner")]);
+    p.doc.append_child(sub, inner).unwrap();
+    p.doc.append_child(side, sub).unwrap();
+    p.stylist.invalidate_children_change(&mut p.doc, side);
+    assert_eq!(p.dirty(), names("side sub inner"));
+    let stats = p.restyle();
+    assert_eq!(stats.elements_styled + stats.elements_reused, 3);
+    assert!(p.doc.node(inner).flags.contains(NodeFlags::LAYOUT_DIRTY));
+}
+
+#[test]
+fn device_and_sheet_changes() {
+    let mut p = Page::new(
+        PAGE,
+        "@media (min-width: 1000px) { p { --a: 1 } } li { --w: 1vw }",
+    );
+    let n = p.elements().len() as u32;
+    // Same sheets: nothing to do.
+    let sheets = vec![Arc::new(Stylesheet::parse(
+        "p {--a: 1}",
+        None,
+        Origin::Author,
+        false,
+    ))];
+    p.stylist.set_author_sheets(sheets.clone());
+    let s = p.restyle();
+    assert_eq!(s.elements_styled + s.elements_reused, n);
+    p.stylist.set_author_sheets(sheets);
+    let s = p.restyle();
+    assert_eq!(s.elements_styled + s.elements_reused, 0);
+    // DPR change without media dependence: no restyle.
+    p.stylist.set_device(Device {
+        device_pixel_ratio: 2.0,
+        ..Device::default()
+    });
+    let s = p.restyle();
+    assert_eq!(s.elements_styled + s.elements_reused, 0);
+
+    let mut p = Page::new(PAGE, "@media (min-width: 1000px) { p { --a: 1 } }");
+    // Resize keeping the media result: nothing.
+    p.stylist.set_device(Device {
+        viewport: Size::new(1100.0, 700.0),
+        ..Device::default()
+    });
+    let s = p.restyle();
+    assert_eq!(s.elements_styled + s.elements_reused, 0);
+    // Crossing the breakpoint: full restyle.
+    p.stylist.set_device(Device {
+        viewport: Size::new(900.0, 700.0),
+        ..Device::default()
+    });
+    let s = p.restyle();
+    assert_eq!(s.elements_styled + s.elements_reused, n);
+    // Viewport units: a resize restyles everything.
+    let mut p = Page::new(PAGE, "li { --w: 1vw }");
+    p.stylist.set_device(Device {
+        viewport: Size::new(900.0, 700.0),
+        ..Device::default()
+    });
+    let s = p.restyle();
+    assert_eq!(s.elements_styled + s.elements_reused, n);
+}
+
+#[test]
+fn sheet_media_attribute() {
+    let mut sheet = Stylesheet::parse("p { --a: 1 }", None, Origin::Author, false);
+    sheet.set_media(MediaList::parse("print"));
+    let doc = parse_document(PAGE, &ParseOptions::default());
+    let mut s = Stylist::new(Device::default());
+    s.set_author_sheets(vec![Arc::new(sheet)]);
+    let p1 = doc.get_element_by_id(doc.root(), "p1").unwrap();
+    assert!(s.applicable_declarations(&doc, p1, None).is_empty());
+    s.set_device(Device {
+        media_type_print: true,
+        ..Device::default()
+    });
+    assert_eq!(s.applicable_declarations(&doc, p1, None).len(), 1);
+}
+
+#[test]
+fn font_faces_collected() {
+    let mut s = Stylist::new(Device::default());
+    s.set_author_sheets(vec![Arc::new(Stylesheet::parse(
+        "@font-face { font-family: A; src: url(a.woff2) format(woff2) }
+         @media print { @font-face { font-family: B; src: url(b.woff) } }",
+        Some(Arc::from("https://fonts.test/css/main.css")),
+        Origin::Author,
+        false,
+    ))]);
+    let faces = s.font_faces();
+    assert_eq!(faces.len(), 1);
+    assert_eq!(&*faces[0].sources[0].0, "https://fonts.test/css/a.woff2");
+}
+
+#[test]
+fn hostile_document_shapes() {
+    // Deep nesting through the DOM API and very wide sibling lists: the
+    // traversal and the sibling index cache stay iterative and linear.
+    let mut doc = Document::new();
+    let html = doc.create_html_element("html", &[]);
+    let root = doc.root();
+    doc.append_child(root, html).unwrap();
+    let mut parent = html;
+    for i in 0..50_000 {
+        let c = doc.create_html_element("div", &[("class", if i % 2 == 0 { "a" } else { "b" })]);
+        doc.append_child(parent, c).unwrap();
+        parent = c;
+    }
+    let leaf = doc.create_html_element("span", &[]);
+    doc.append_child(parent, leaf).unwrap();
+    let wide = doc.create_html_element("ul", &[]);
+    doc.append_child(html, wide).unwrap();
+    for _ in 0..20_000 {
+        let li = doc.create_html_element("li", &[]);
+        doc.append_child(wide, li).unwrap();
+    }
+    let mut stylist = Stylist::new(Device::default());
+    stylist.set_author_sheets(vec![Arc::new(Stylesheet::parse(
+        ".a .b .a .b div { --x: 1 } li:nth-child(odd) { --y: 1 } li:nth-last-of-type(3) { --z: 1 } \
+         li:has(+ li) { --q: 1 } div:has(.nope) { --h: 1 } div:has(span) { --i: 1 } \
+         :is(.nope div) { --j: 1 } .nope :where(div) { --k: 1 }",
+        None,
+        Origin::Author,
+        false,
+    ))]);
+    let mut styles = StyleMap::new();
+    let stats = stylist.restyle(&mut doc, &mut styles, &AhemFont);
+    assert_eq!(
+        (stats.elements_styled + stats.elements_reused) as usize,
+        1 + 50_000 + 1 + 1 + 20_000
+    );
+}
