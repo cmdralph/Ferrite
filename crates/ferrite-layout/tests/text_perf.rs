@@ -102,7 +102,7 @@ const WORDS: &[&str] = &[
     "consti\u{AD}tution",
 ];
 
-fn article(target_bytes: usize) -> String {
+fn article(target_bytes: usize, rtl_words: bool) -> String {
     let mut s = String::with_capacity(target_bytes + 4096);
     s.push_str("<body><div id=content>");
     let mut i = 0usize;
@@ -124,7 +124,9 @@ fn article(target_bytes: usize) -> String {
                 match i % 37 {
                     0 => s.push_str(&format!("<a href=#x{i}>{word}</a>")),
                     5 => s.push_str(&format!("<b>{word}</b>")),
-                    9 => s.push_str("\u{05D9}\u{05E8}\u{05D5}\u{05E9}\u{05DC}\u{05D9}\u{05DD}"),
+                    9 if rtl_words => {
+                        s.push_str("\u{05D9}\u{05E8}\u{05D5}\u{05E9}\u{05DC}\u{05D9}\u{05DD}")
+                    }
                     _ => s.push_str(word),
                 }
                 s.push(' ');
@@ -145,7 +147,7 @@ fn article(target_bytes: usize) -> String {
 #[test]
 #[ignore]
 fn text_loop_for_profiler() {
-    let html = article(1_800_000);
+    let html = article(1_800_000, true);
     let doc = parse(&html);
     let styles = style(
         &doc,
@@ -179,7 +181,13 @@ fn best_of(n: usize, mut f: impl FnMut() -> Duration) -> Duration {
 
 #[test]
 fn one_megabyte_of_text() {
-    let html = article(1_800_000);
+    // Left-to-right only (the common case: bidi is skipped).
+    measure("ltr", &article(1_800_000, false));
+    // A Hebrew word every 37 words: bidi runs in nearly every paragraph.
+    measure("bidi", &article(1_800_000, true));
+}
+
+fn measure(label: &str, html: &str) {
     let rules = vec![
         rule("#content", |s| {
             sp(s).padding = [px(10.0), px(20.0), px(10.0), px(20.0)]
@@ -192,7 +200,7 @@ fn one_megabyte_of_text() {
             font(s).size = 8.0;
         }),
     ];
-    let mut doc = parse(&html);
+    let mut doc = parse(html);
     let styles = style(&doc, &rules);
     let elements = doc
         .descendants(doc.root())
@@ -244,9 +252,9 @@ fn one_megabyte_of_text() {
         n
     };
     println!(
-        "html={}KB text={}KB elements={elements} lines={lines}\n\
-         cold layout={cold:?} resize={resize:?}\n\
-         first={first:?}\nresize={resize_stats:?}",
+        "[{label}] html={}KB text={}KB elements={elements} lines={lines}\n\
+         [{label}] cold layout={cold:?} resize={resize:?}\n\
+         [{label}] first={first:?}\n[{label}] resize={resize_stats:?}",
         html.len() / 1024,
         text_bytes / 1024,
     );

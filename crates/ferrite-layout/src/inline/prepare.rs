@@ -641,29 +641,54 @@ fn push_text(
         && style.inherited.text_wrap_mode == TextWrapMode::Wrap;
     let sub = bld.p.text.get(start..end).unwrap_or("");
     let mut content = false;
-    bld.p.flags.reserve(end - start);
-    for ch in sub.chars() {
+    let flags = &mut bld.p.flags;
+    flags.reserve(end - start);
+    let bytes = sub.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            // ASCII fast path.
+            let f = match b {
+                b' ' if collapsible => base_flags | F_COLLAPSIBLE | F_SEP,
+                b' ' if hangs => {
+                    content = true;
+                    base_flags | F_HANG | F_SEP
+                }
+                b'\t' if hangs => {
+                    content = true;
+                    base_flags | F_HANG
+                }
+                b' ' => {
+                    content = true;
+                    base_flags | F_SEP
+                }
+                _ => {
+                    content = true;
+                    base_flags
+                }
+            };
+            flags.push(f);
+            i += 1;
+            continue;
+        }
+        let Some(ch) = sub.get(i..).and_then(|s| s.chars().next()) else {
+            flags.push(base_flags);
+            i += 1;
+            continue;
+        };
         let mut f = base_flags;
-        match ch {
-            ' ' if collapsible => f |= F_COLLAPSIBLE | F_SEP,
-            ' ' | '\t' | '\u{3000}' if hangs => {
-                f |= F_HANG;
-                if ch == ' ' {
-                    f |= F_SEP;
-                }
-                content = true;
-            }
-            _ => {
-                if is_word_separator(ch) {
-                    f |= F_SEP;
-                }
-                content = true;
-            }
+        if ch == '\u{3000}' && hangs {
+            f |= F_HANG;
+        } else if is_word_separator(ch) {
+            f |= F_SEP;
         }
-        bld.p.flags.push(f);
+        content = true;
+        flags.push(f);
         for _ in 1..ch.len_utf8() {
-            bld.p.flags.push(base_flags);
+            flags.push(base_flags);
         }
+        i += ch.len_utf8();
     }
     if content {
         bld.p.has_content = true;
