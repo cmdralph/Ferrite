@@ -1759,8 +1759,14 @@ impl Page {
             }
         }
         if self.painted_generation != Some(self.doc.generation()) {
-            let root = self.doc.root();
-            self.doc.clear_dirty(root, NodeFlags::PAINT_DIRTY);
+            // Every node by arena index: no traversal or allocation (this
+            // runs on every frame after a change).
+            let count = u32::try_from(self.doc.len()).unwrap_or(u32::MAX);
+            for i in 1..=count {
+                if let Some(n) = NodeId::from_u32(i) {
+                    self.doc.node_mut(n).flags.remove(NodeFlags::PAINT_DIRTY);
+                }
+            }
         }
         self.painted_generation = Some(self.doc.generation());
         self.repaint = false;

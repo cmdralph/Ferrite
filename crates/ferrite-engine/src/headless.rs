@@ -104,8 +104,10 @@ impl HeadlessPage {
 
     /// Fetch and load a URL (blocking). Accepts absolute URLs and, as a
     /// convenience for the CLI, host names and file paths (address-bar
-    /// fixup without search). Returns an error for network failures and
-    /// for content that cannot be displayed; HTTP error pages load.
+    /// fixup without search). Returns an error (the `LoadFailed` message)
+    /// for network failures, HTTP errors without a body and content that
+    /// cannot be displayed; the generated error document is loaded all the
+    /// same and renders. HTTP errors with a body load as pages.
     pub fn load_url(&mut self, url: &str) -> Result<(), String> {
         let parsed = match Url::parse(url) {
             Ok(u) => u,
