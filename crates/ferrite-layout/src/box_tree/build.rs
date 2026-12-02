@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use ferrite_css::values::{
-    Content, Display, DisplayInside, DisplayInternal, DisplayOutside, Float, WhiteSpaceCollapse,
+    Display, DisplayInside, DisplayInternal, DisplayOutside, Float, WhiteSpaceCollapse,
 };
 use ferrite_css::{ComputedStyle, PseudoElement, StyleMap};
 use ferrite_dom::{Document, Namespace, NodeData, NodeFlags, NodeId, atoms};
@@ -19,7 +19,6 @@ use ferrite_gfx::compat::{self, CompatArea};
 use super::{BoxId, BoxKind, BoxTree, LayoutBox, Outer, Replaced};
 use crate::ImageResources;
 use crate::fragment::ReplacedContent;
-use crate::generated;
 
 /// Maximum box-tree depth. Firefox stops reflowing at a few hundred
 /// levels; the HTML parser itself caps the tree at 512, so only scripted
@@ -45,26 +44,38 @@ pub(crate) struct Builder<'a> {
     pub reused: Vec<BoxId>,
     pub built: u32,
     depth_reported: bool,
-    /// Ordinal for the next list item's marker.
-    next_ordinal: i64,
 }
 
 /// Children being collected for one block container.
-struct Container {
-    style: Arc<ComputedStyle>,
+// (pub(crate) for the table and generated-content builders in
+// `crate::table::build` and `crate::generated`.)
+pub(crate) struct Container {
+    pub(crate) style: Arc<ComputedStyle>,
     anon_style: Option<Arc<ComputedStyle>>,
     /// Flex/grid containers (laid out as blocks in M2) blockify children.
-    blockify: bool,
+    pub(crate) blockify: bool,
     inline_run: Vec<BoxId>,
     blocks: Vec<BoxId>,
     has_blocks: bool,
     /// Open inline box pieces, innermost last.
-    open: Vec<BoxId>,
+    pub(crate) open: Vec<BoxId>,
     /// Anonymous table wrapping misparented table-internal boxes.
-    anon_table: Option<BoxId>,
-    /// List ordinal state for list-item children.
-    ordinal: i64,
-    ordinal_step: i64,
+    pub(crate) anon_table: Option<BoxId>,
+}
+
+impl Container {
+    pub(crate) fn new(style: Arc<ComputedStyle>, blockify: bool) -> Self {
+        Self {
+            style,
+            anon_style: None,
+            blockify,
+            inline_run: Vec::new(),
+            blocks: Vec::new(),
+            has_blocks: false,
+            open: Vec::new(),
+            anon_table: None,
+        }
+    }
 }
 
 impl<'a> Builder<'a> {
@@ -83,11 +94,10 @@ impl<'a> Builder<'a> {
             reused: Vec::new(),
             built: 0,
             depth_reported: false,
-            next_ordinal: 1,
         }
     }
 
-    fn new_box(
+    pub(crate) fn new_box(
         &mut self,
         node: Option<NodeId>,
         pseudo: Option<PseudoElement>,
@@ -125,7 +135,7 @@ impl<'a> Builder<'a> {
         id
     }
 
-    fn set_children(&mut self, parent: BoxId, children: Vec<BoxId>) {
+    pub(crate) fn set_children(&mut self, parent: BoxId, children: Vec<BoxId>) {
         for &c in &children {
             if let Some(b) = self.tree.boxes.get_mut(c.idx()) {
                 b.parent = Some(parent);
@@ -136,7 +146,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn push_child(&mut self, parent: BoxId, child: BoxId) {
+    pub(crate) fn push_child(&mut self, parent: BoxId, child: BoxId) {
         if let Some(b) = self.tree.boxes.get_mut(child.idx()) {
             b.parent = Some(parent);
         }
@@ -145,7 +155,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn depth_ok(&mut self, depth: usize) -> bool {
+    pub(crate) fn depth_ok(&mut self, depth: usize) -> bool {
         if depth <= MAX_DEPTH {
             return true;
         }
@@ -224,7 +234,7 @@ impl<'a> Builder<'a> {
 
     /// Create the principal box of a non-inline-flow element and its
     /// descendants.
-    fn build_element(
+    pub(crate) fn build_element(
         &mut self,
         node: NodeId,
         style: &Arc<ComputedStyle>,
@@ -445,57 +455,24 @@ impl<'a> Builder<'a> {
                 ..
             }
         );
-        let (ordinal, step) = generated::list_start(self.doc, element);
-        let mut cont = Container {
-            style: style.clone(),
-            anon_style: None,
-            blockify,
-            inline_run: Vec::new(),
-            blocks: Vec::new(),
-            has_blocks: false,
-            open: Vec::new(),
-            anon_table: None,
-            ordinal,
-            ordinal_step: step,
-        };
-        let my_ordinal = self.next_ordinal;
-        let mut marker = None;
-        if let Display::Normal {
+        let mut cont = Container::new(style.clone(), blockify);
+        // List marker and ::before/::after: contents resolved by the
+        // generated-content pass (crate::generated).
+        let marker = if let Display::Normal {
             list_item: true, ..
         } = style.display()
-            && let Some(text) = generated::marker_text(&style.inherited.list_style_type, my_ordinal)
         {
-            let mstyle = self
-                .styles
-                .pseudo(element, PseudoElement::Marker)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(ComputedStyle::anonymous(style, Display::INLINE)));
-            let outside = style.inherited.list_style_position
-                == ferrite_css::values::ListStylePosition::Outside;
-            let m = self.new_box(
-                Some(element),
-                Some(PseudoElement::Marker),
-                mstyle,
-                BoxKind::Marker(Arc::from(text)),
-                if outside {
-                    Outer::OutsideMarker
-                } else {
-                    Outer::Inline
-                },
-            );
-            if outside {
-                marker = Some(m);
-            } else {
-                self.push_inline(&mut cont, m);
-            }
-        }
-        self.handle_pseudo(&mut cont, element, PseudoElement::Before, style, depth + 1);
+            self.build_marker(&mut cont, element, style)
+        } else {
+            None
+        };
+        self.build_pseudo(&mut cont, element, PseudoElement::Before, depth + 1);
         let mut child = self.doc.first_child(element);
         while let Some(c) = child {
             self.handle(&mut cont, c, style, depth + 1);
             child = self.doc.next_sibling(c);
         }
-        self.handle_pseudo(&mut cont, element, PseudoElement::After, style, depth + 1);
+        self.build_pseudo(&mut cont, element, PseudoElement::After, depth + 1);
         let (children, inline) = self.finish(&mut cont);
         (children, inline, marker)
     }
@@ -506,7 +483,7 @@ impl<'a> Builder<'a> {
             .clone()
     }
 
-    fn push_inline(&mut self, cont: &mut Container, b: BoxId) {
+    pub(crate) fn push_inline(&mut self, cont: &mut Container, b: BoxId) {
         cont.anon_table = None;
         if let Some(&top) = cont.open.last() {
             self.push_child(top, b);
@@ -515,7 +492,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn push_out_of_flow(&mut self, cont: &mut Container, b: BoxId) {
+    pub(crate) fn push_out_of_flow(&mut self, cont: &mut Container, b: BoxId) {
         if let Some(&top) = cont.open.last() {
             self.push_child(top, b);
         } else if cont.inline_run.is_empty() && cont.has_blocks {
@@ -525,7 +502,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn push_block(&mut self, cont: &mut Container, b: BoxId) {
+    pub(crate) fn push_block(&mut self, cont: &mut Container, b: BoxId) {
         if !cont.open.is_empty() {
             // Block-in-inline (CSS 2.1 §9.2.1.1): close the open inline
             // pieces, flush them into an anonymous block, add the block,
@@ -612,7 +589,7 @@ impl<'a> Builder<'a> {
         cont.blocks.push(anon);
     }
 
-    fn finish(&mut self, cont: &mut Container) -> (Vec<BoxId>, bool) {
+    pub(crate) fn finish(&mut self, cont: &mut Container) -> (Vec<BoxId>, bool) {
         if !cont.has_blocks {
             return (std::mem::take(&mut cont.inline_run), true);
         }
@@ -621,7 +598,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Generate boxes for one DOM child.
-    fn handle(
+    pub(crate) fn handle(
         &mut self,
         cont: &mut Container,
         node: NodeId,
@@ -688,22 +665,14 @@ impl<'a> Builder<'a> {
                     if is_unusual_for_contents(&local, is_html) {
                         return;
                     }
-                    self.handle_pseudo(cont, node, PseudoElement::Before, &style, depth);
+                    self.build_pseudo(cont, node, PseudoElement::Before, depth);
                     let mut child = doc.first_child(node);
                     while let Some(c) = child {
                         self.handle(cont, c, &style, depth + 1);
                         child = doc.next_sibling(c);
                     }
-                    self.handle_pseudo(cont, node, PseudoElement::After, &style, depth);
+                    self.build_pseudo(cont, node, PseudoElement::After, depth);
                     return;
-                }
-                if let Display::Normal {
-                    list_item: true, ..
-                } = display
-                {
-                    self.next_ordinal =
-                        generated::list_item_value(doc, node).unwrap_or(cont.ordinal);
-                    cont.ordinal = self.next_ordinal.saturating_add(cont.ordinal_step);
                 }
                 let outer = classify(&style, cont.blockify);
                 // Reuse a clean block-level subtree from the previous tree.
@@ -789,19 +758,13 @@ impl<'a> Builder<'a> {
                                 );
                                 self.push_inline(cont, b);
                                 cont.open.push(b);
-                                self.handle_pseudo(
-                                    cont,
-                                    node,
-                                    PseudoElement::Before,
-                                    &style,
-                                    depth,
-                                );
+                                self.build_pseudo(cont, node, PseudoElement::Before, depth);
                                 let mut child = doc.first_child(node);
                                 while let Some(c) = child {
                                     self.handle(cont, c, &style, depth + 1);
                                     child = doc.next_sibling(c);
                                 }
-                                self.handle_pseudo(cont, node, PseudoElement::After, &style, depth);
+                                self.build_pseudo(cont, node, PseudoElement::After, depth);
                                 cont.open.pop();
                             }
                         }
@@ -817,260 +780,14 @@ impl<'a> Builder<'a> {
                     }
                     Outer::TableInternal | Outer::OutsideMarker => {
                         // Misparented table-internal box: wrap runs of them
-                        // in an anonymous table (CSS 2.1 §17.2.1 rule 3).
-                        let table = match cont.anon_table {
-                            Some(t) => t,
-                            None => {
-                                let ts = Arc::new(ComputedStyle::anonymous(
-                                    &cont.style,
-                                    Display::Normal {
-                                        outside: DisplayOutside::Block,
-                                        inside: DisplayInside::Table,
-                                        list_item: false,
-                                    },
-                                ));
-                                let t = self.new_box(None, None, ts, BoxKind::Table, Outer::Block);
-                                self.push_block(cont, t);
-                                cont.anon_table = Some(t);
-                                t
-                            }
-                        };
-                        let b = self.build_element(node, &style, Outer::TableInternal, depth);
-                        self.push_child(table, b);
+                        // in an anonymous table (CSS 2.1 §17.2.1 rule 3,
+                        // crate::table::build).
+                        self.misparented_table_part(cont, node, &style, depth);
                     }
                 }
             }
             _ => {}
         }
-    }
-
-    /// `::before` / `::after` boxes (CSS Generated Content 3 / CSS 2.1 §12.1).
-    fn handle_pseudo(
-        &mut self,
-        cont: &mut Container,
-        element: NodeId,
-        pseudo: PseudoElement,
-        _parent_style: &Arc<ComputedStyle>,
-        depth: usize,
-    ) {
-        let Some(style) = self.styles.pseudo(element, pseudo).cloned() else {
-            return;
-        };
-        if style.display().is_none()
-            || matches!(style.content.content, Content::Normal | Content::None)
-        {
-            return;
-        }
-        if !self.depth_ok(depth + 1) {
-            return;
-        }
-        let text = generated::content_text(self.doc, element, &style.content.content);
-        let outer = classify(&style, cont.blockify);
-        let text_box = |this: &mut Self, s: &Arc<ComputedStyle>| {
-            (!text.is_empty()).then(|| {
-                this.new_box(
-                    Some(element),
-                    Some(pseudo),
-                    s.clone(),
-                    BoxKind::Text {
-                        text: Arc::from(text.as_str()),
-                        generated: true,
-                    },
-                    Outer::Inline,
-                )
-            })
-        };
-        let inline_flow = outer == Outer::Inline
-            && matches!(
-                style.display(),
-                Display::Normal {
-                    inside: DisplayInside::Flow,
-                    ..
-                }
-            );
-        let kind = if inline_flow {
-            BoxKind::Inline {
-                first: true,
-                last: true,
-            }
-        } else {
-            BoxKind::Block {
-                inline_content: true,
-            }
-        };
-        let b = self.new_box(Some(element), Some(pseudo), style.clone(), kind, outer);
-        if let Some(t) = text_box(self, &style) {
-            self.set_children(b, vec![t]);
-        }
-        match outer {
-            Outer::Inline => self.push_inline(cont, b),
-            Outer::Float | Outer::Abspos => self.push_out_of_flow(cont, b),
-            _ => self.push_block(cont, b),
-        }
-    }
-
-    /// Children of a table, row group or row, generating the missing
-    /// anonymous table parts (CSS 2.1 §17.2.1, simplified: stray cells get
-    /// an anonymous row, other content an anonymous row and cell).
-    fn build_table_children(
-        &mut self,
-        element: NodeId,
-        style: &Arc<ComputedStyle>,
-        kind: &BoxKind,
-        depth: usize,
-    ) -> Vec<BoxId> {
-        let mut out: Vec<BoxId> = Vec::new();
-        // Anonymous row (in tables / row groups) and anonymous cell (in rows).
-        let mut anon_row: Option<BoxId> = None;
-        let mut anon_cell: Option<(BoxId, Container)> = None;
-        let doc = self.doc;
-        let mut child = doc.first_child(element);
-        while let Some(c) = child {
-            child = doc.next_sibling(c);
-            if !self.depth_ok(depth + 1) {
-                break;
-            }
-            let (cstyle, internal) = match &doc.node(c).data {
-                NodeData::Text(t) => {
-                    if is_collapsible_ws(t, style) {
-                        continue;
-                    }
-                    (None, None)
-                }
-                NodeData::Element(_) => {
-                    let Some(cs) = self.styles.get(c).cloned() else {
-                        continue;
-                    };
-                    if cs.display().is_none() {
-                        continue;
-                    }
-                    let internal = match cs.display() {
-                        Display::Internal(i) if !cs.is_out_of_flow() => Some(i),
-                        _ => None,
-                    };
-                    (Some(cs), internal)
-                }
-                _ => continue,
-            };
-            let part_ok = matches!(
-                (kind, internal),
-                (BoxKind::TableRow, Some(DisplayInternal::TableCell))
-                    | (
-                        BoxKind::Table,
-                        Some(
-                            DisplayInternal::TableRowGroup
-                                | DisplayInternal::TableHeaderGroup
-                                | DisplayInternal::TableFooterGroup
-                                | DisplayInternal::TableRow
-                                | DisplayInternal::TableCaption
-                                | DisplayInternal::TableColumn
-                                | DisplayInternal::TableColumnGroup,
-                        ),
-                    )
-                    | (BoxKind::TableRowGroup, Some(DisplayInternal::TableRow))
-            );
-            if part_ok {
-                // Close anonymous wrappers.
-                if let Some((cell, mut cc)) = anon_cell.take() {
-                    let (ch, inl) = self.finish(&mut cc);
-                    self.finish_anon_cell(cell, ch, inl);
-                }
-                anon_row = None;
-                if let Some(cs) = cstyle {
-                    let b = self.build_element(c, &cs, Outer::TableInternal, depth + 1);
-                    out.push(b);
-                }
-                continue;
-            }
-            // A cell outside a row: anonymous row.
-            if matches!(kind, BoxKind::Table | BoxKind::TableRowGroup)
-                && internal == Some(DisplayInternal::TableCell)
-            {
-                if let Some((cell, mut cc)) = anon_cell.take() {
-                    let (ch, inl) = self.finish(&mut cc);
-                    self.finish_anon_cell(cell, ch, inl);
-                }
-                let row = self.anon_row(&mut anon_row, &mut out, style);
-                if let Some(cs) = cstyle {
-                    let b = self.build_element(c, &cs, Outer::TableInternal, depth + 1);
-                    self.push_child(row, b);
-                }
-                continue;
-            }
-            // Anything else goes into an anonymous cell.
-            if anon_cell.is_none() {
-                let cell_style = Arc::new(ComputedStyle::anonymous(
-                    style,
-                    Display::Internal(DisplayInternal::TableCell),
-                ));
-                let cell = self.new_box(
-                    None,
-                    None,
-                    cell_style.clone(),
-                    BoxKind::Block {
-                        inline_content: true,
-                    },
-                    Outer::TableInternal,
-                );
-                match kind {
-                    BoxKind::TableRow => out.push(cell),
-                    _ => {
-                        let row = self.anon_row(&mut anon_row, &mut out, style);
-                        self.push_child(row, cell);
-                    }
-                }
-                anon_cell = Some((
-                    cell,
-                    Container {
-                        style: cell_style,
-                        anon_style: None,
-                        blockify: false,
-                        inline_run: Vec::new(),
-                        blocks: Vec::new(),
-                        has_blocks: false,
-                        open: Vec::new(),
-                        anon_table: None,
-                        ordinal: 1,
-                        ordinal_step: 1,
-                    },
-                ));
-            }
-            if let Some((_, cc)) = anon_cell.as_mut() {
-                let parent_style = cc.style.clone();
-                self.handle(cc, c, &parent_style, depth + 2);
-            }
-        }
-        if let Some((cell, mut cc)) = anon_cell.take() {
-            let (ch, inl) = self.finish(&mut cc);
-            self.finish_anon_cell(cell, ch, inl);
-        }
-        out
-    }
-
-    fn anon_row(
-        &mut self,
-        anon_row: &mut Option<BoxId>,
-        out: &mut Vec<BoxId>,
-        style: &Arc<ComputedStyle>,
-    ) -> BoxId {
-        if let Some(r) = *anon_row {
-            return r;
-        }
-        let rs = Arc::new(ComputedStyle::anonymous(
-            style,
-            Display::Internal(DisplayInternal::TableRow),
-        ));
-        let r = self.new_box(None, None, rs, BoxKind::TableRow, Outer::TableInternal);
-        out.push(r);
-        *anon_row = Some(r);
-        r
-    }
-
-    fn finish_anon_cell(&mut self, cell: BoxId, children: Vec<BoxId>, inline_content: bool) {
-        if let Some(x) = self.tree.boxes.get_mut(cell.idx()) {
-            x.kind = BoxKind::Block { inline_content };
-        }
-        self.set_children(cell, children);
     }
 
     /// Replaced-element handling for HTML elements (HTML §15.4, §15.5).

@@ -22,7 +22,9 @@
 
 use std::collections::HashMap;
 
-use ferrite_css::values::{Overflow, PointerEvents, Position, Visibility, ZIndex};
+use ferrite_css::values::{
+    Display, DisplayInternal, Overflow, PointerEvents, Position, Visibility, ZIndex,
+};
 use ferrite_dom::NodeId;
 use ferrite_gfx::{Point, Rect};
 
@@ -48,6 +50,13 @@ pub(crate) fn hit_test(
 struct Ctx<'a> {
     scroll: &'a HashMap<u64, Point>,
     propagated: Option<NodeId>,
+}
+
+fn is_table_column(b: &BoxFragment) -> bool {
+    matches!(
+        b.style.display(),
+        Display::Internal(DisplayInternal::TableColumn | DisplayInternal::TableColumnGroup)
+    )
 }
 
 fn z(b: &BoxFragment) -> Option<i32> {
@@ -76,7 +85,9 @@ impl Ctx<'_> {
         owner: Option<NodeId>,
         depth: usize,
     ) -> Option<HitTestResult> {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || is_table_column(b) {
+            // Columns and column groups only carry backgrounds; their area
+            // belongs to the rows and cells (crate::table).
             return None;
         }
         let bb = b.border_box.translate(parent_origin.x, parent_origin.y);
@@ -223,29 +234,35 @@ pub(crate) fn border_boxes(tree: &FragmentTree, node: NodeId) -> Vec<Rect> {
     let Some(root) = tree.root.as_ref() else {
         return out;
     };
-    let mut stack: Vec<(&Fragment, Point)> = Vec::new();
-    if root.node == Some(node) && root.pseudo.is_none() {
+    // (fragment, parent origin, the parent box is a principal box of `node`)
+    let mut stack: Vec<(&Fragment, Point, bool)> = Vec::new();
+    let root_is = root.node == Some(node) && root.pseudo.is_none();
+    if root_is {
         out.push(root.border_box);
     }
     let o = root.border_box.origin;
     for c in root.children.iter().rev() {
-        stack.push((c, o));
+        stack.push((c, o, root_is));
     }
-    while let Some((f, origin)) = stack.pop() {
+    while let Some((f, origin, parent_is)) = stack.pop() {
         match f {
             Fragment::Box(b) => {
                 let r = b.border_box.translate(origin.x, origin.y);
-                if b.node == Some(node) && b.pseudo.is_none() {
+                let is = b.node == Some(node) && b.pseudo.is_none();
+                // A box directly inside another box of the same element
+                // (the table grid box inside its wrapper) is not reported
+                // separately.
+                if is && !parent_is {
                     out.push(r);
                 }
                 for c in b.children.iter().rev() {
-                    stack.push((c, r.origin));
+                    stack.push((c, r.origin, is));
                 }
             }
             Fragment::Line(l) => {
                 let r = l.rect.translate(origin.x, origin.y);
                 for c in l.children.iter().rev() {
-                    stack.push((c, r.origin));
+                    stack.push((c, r.origin, false));
                 }
             }
             Fragment::Text(t) => {

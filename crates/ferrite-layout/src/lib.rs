@@ -186,6 +186,10 @@ impl LayoutTree {
                 .and_then(|b| b.node)
                 != root_el;
         let mut full = need_full;
+        // Counters, quotes and markers are resolved in tree order before
+        // boxes are built; elements whose generated content changed are
+        // rebuilt (crate::generated).
+        let generated_changed = self.boxes.generated.update(doc, ctx.styles, ctx.images);
         if !full {
             match incremental::update(
                 &mut self.boxes,
@@ -193,13 +197,17 @@ impl LayoutTree {
                 doc,
                 ctx.styles,
                 ctx.images,
+                &generated_changed,
             ) {
                 incremental::UpdateResult::Done { built } => stats.boxes_built = built,
                 incremental::UpdateResult::NeedFull => full = true,
             }
         }
         if full {
-            self.boxes = BoxTree::default();
+            self.boxes = BoxTree {
+                generated: std::mem::take(&mut self.boxes.generated),
+                ..BoxTree::default()
+            };
             self.caches.clear();
             let mut b = Builder::new(doc, ctx.styles, ctx.images, &mut self.boxes);
             let root = b.build_root();
@@ -244,6 +252,7 @@ impl LayoutTree {
             canvas_background: canvas_background(doc, ctx.styles),
         };
         clear_layout_bits(doc, full);
+        self.boxes.generated.mark_seen(doc.generation());
         stats
     }
 
