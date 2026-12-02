@@ -32,7 +32,7 @@ use ferrite_css::values::{Direction, DisplayInside, Float, Position, Size, TextA
 use ferrite_css::{ComputedStyle, values::Display};
 use ferrite_dom::{Document, NodeId};
 use ferrite_gfx::compat::{self, CompatArea};
-use ferrite_gfx::{FontId, Point, Rect, SideOffsets};
+use ferrite_gfx::{FontId, FontMetrics, Point, Rect, SideOffsets};
 
 use crate::box_tree::{BoxId, BoxKind, BoxTree, LayoutBox, Outer};
 use crate::float::{FloatContext, FloatSide};
@@ -295,7 +295,7 @@ pub(crate) struct Layouter<'a> {
     /// Element whose overflow was propagated to the viewport (its used
     /// overflow is `visible`, CSS Overflow 3 §3.3).
     pub propagated_overflow: Option<NodeId>,
-    pub fonts: crate::fxhash::FxHashMap<usize, FontId>,
+    pub fonts: crate::fxhash::FxHashMap<usize, (FontId, FontMetrics, f32, f32)>,
     /// Inline layout buffers reused across inline formatting contexts.
     pub(crate) inline_bufs: Option<Box<inline::LayoutBufs>>,
     /// Buffers for preparing inline content (crate::inline::prepare).
@@ -351,15 +351,25 @@ impl<'a> Layouter<'a> {
         &mut self.caches[i]
     }
 
-    /// Font for a style (cached per `FontGroup` allocation for this pass).
-    pub(crate) fn font(&mut self, style: &ComputedStyle) -> FontId {
+    /// Font, metrics, used line height and font size of a style: they
+    /// depend on the font group alone, so they are cached per `FontGroup`
+    /// allocation for this pass (the styles outlive it).
+    pub(crate) fn font_info(&mut self, style: &ComputedStyle) -> (FontId, FontMetrics, f32, f32) {
         let k = Arc::as_ptr(&style.font) as usize;
         if let Some(f) = self.fonts.get(&k) {
             return *f;
         }
-        let f = self.ctx.text.resolve_font(&style.font.descriptor());
-        self.fonts.insert(k, f);
-        f
+        let font = self.ctx.text.resolve_font(&style.font.descriptor());
+        let size = inline::prepare::font_size(style);
+        let m = self.text.metrics(self.ctx.text, font, size);
+        let normal = m.ascent + m.descent + m.line_gap;
+        // CSS Inline 3 §4 / CSS 2.1 §10.8.1: `normal` uses the font
+        // metrics; numbers and lengths as computed. Negative values are
+        // invalid.
+        let lh = non_neg(style.font.line_height.resolve(size, normal));
+        let info = (font, m, lh, size);
+        self.fonts.insert(k, info);
+        info
     }
 
     /// Used overflow values (after viewport propagation).

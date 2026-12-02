@@ -55,14 +55,7 @@ pub(crate) fn metrics_for(
     l: &mut Layouter<'_>,
     style: &ComputedStyle,
 ) -> (FontId, FontMetrics, f32, f32) {
-    let font = l.font(style);
-    let size = font_size(style);
-    let m = l.text.metrics(l.ctx.text, font, size);
-    let normal = m.ascent + m.descent + m.line_gap;
-    // CSS Inline 3 §4 / CSS 2.1 §10.8.1: `normal` uses the font metrics;
-    // numbers and lengths as computed. Negative values are invalid.
-    let lh = non_neg(style.font.line_height.resolve(size, normal));
-    (font, m, lh, size)
+    l.font_info(style)
 }
 
 pub(crate) fn font_size(style: &ComputedStyle) -> f32 {
@@ -704,12 +697,15 @@ fn push_text(
         && style.inherited.text_wrap_mode == TextWrapMode::Wrap;
     let sub = bld.p.text.get(start..end).unwrap_or("");
     let mut content = false;
+    // Every byte starts with the item's flags; spaces, tabs and other word
+    // separators are then marked (continuation bytes keep the item's).
     let flags = &mut bld.p.flags;
-    flags.reserve(end - start);
+    let base = flags.len();
+    flags.resize(base + sub.len(), base_flags);
+    let out = flags.get_mut(base..).unwrap_or(&mut []);
     let bytes = sub.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if b < 0x80 {
             // ASCII fast path.
             let f = match b {
@@ -728,15 +724,17 @@ fn push_text(
                 }
                 _ => {
                     content = true;
-                    base_flags
+                    i += 1;
+                    continue;
                 }
             };
-            flags.push(f);
+            if let Some(slot) = out.get_mut(i) {
+                *slot = f;
+            }
             i += 1;
             continue;
         }
         let Some(ch) = sub.get(i..).and_then(|s| s.chars().next()) else {
-            flags.push(base_flags);
             i += 1;
             continue;
         };
@@ -747,9 +745,8 @@ fn push_text(
             f |= F_SEP;
         }
         content = true;
-        flags.push(f);
-        for _ in 1..ch.len_utf8() {
-            flags.push(base_flags);
+        if let Some(slot) = out.get_mut(i) {
+            *slot = f;
         }
         i += ch.len_utf8();
     }
