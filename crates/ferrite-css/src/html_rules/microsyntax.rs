@@ -173,7 +173,7 @@ pub const MAX_HINT_NUMBER: f64 = 1.0e7;
 
 /// Format a non-negative number for CSS: clamped to
 /// [0, [`MAX_HINT_NUMBER`]], rounded to 6 decimals, no exponent.
-pub fn number(v: f64) -> String {
+pub(crate) fn number(v: f64) -> String {
     let v = if v.is_nan() {
         0.0
     } else {
@@ -186,21 +186,21 @@ pub fn number(v: f64) -> String {
 }
 
 /// `<n>px`, through [`number`].
-pub fn px(v: f64) -> String {
+pub(crate) fn px(v: f64) -> String {
     let mut s = number(v);
     s.push_str("px");
     s
 }
 
 /// `<n>px` for an integer (clamped like [`number`]).
-pub fn px_int(v: i64) -> String {
+pub(crate) fn px_int(v: i64) -> String {
     // i64 -> f64 is exact for every value below the clamp.
     px(v as f64)
 }
 
 /// Serialize `s` as a CSS `<string>` (CSSOM "serialize a string"), for
 /// putting attribute text into `url("...")` safely.
-pub fn css_string(s: &str) -> String {
+pub(crate) fn css_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
