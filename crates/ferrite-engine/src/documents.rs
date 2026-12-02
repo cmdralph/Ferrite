@@ -1,6 +1,7 @@
 //! Building documents from responses (HTML §7.5 "Loading web pages":
 //! "load a document" picks the loader from the response's MIME type).
 
+use encoding_rs::Encoding;
 use ferrite_dom::{Document, QuirksMode};
 use ferrite_html::{ParseOptions, parse_document, parse_document_bytes};
 use ferrite_net::MimeType;
@@ -137,8 +138,9 @@ fn sniff(body: &[u8]) -> ContentKind {
 }
 
 /// Parse an HTML document from its bytes with the transport charset.
-pub(crate) fn html_document(bytes: &[u8], charset: Option<&str>) -> Document {
-    parse_document_bytes(bytes, charset, &parse_options()).0
+/// Returns the document and its character encoding.
+pub(crate) fn html_document(bytes: &[u8], charset: Option<&str>) -> (Document, &'static Encoding) {
+    parse_document_bytes(bytes, charset, &parse_options())
 }
 
 /// Parse an internal (generated) HTML page.
@@ -153,12 +155,13 @@ const TEXT_STYLE: &str = "pre { white-space: pre-wrap; overflow-wrap: break-word
 /// HTML §7.5.4 "loading text documents": a no-quirks document whose body
 /// is one `pre` element holding the decoded text (equivalent to the
 /// parser receiving `<pre>` and a newline, then switching to PLAINTEXT).
-pub(crate) fn text_document(bytes: &[u8], charset: Option<&str>) -> Document {
+/// Returns the document and the encoding the text was decoded with.
+pub(crate) fn text_document(bytes: &[u8], charset: Option<&str>) -> (Document, &'static Encoding) {
     let encoding = charset
-        .and_then(|c| encoding_rs::Encoding::for_label(c.as_bytes()))
+        .and_then(|c| Encoding::for_label(c.as_bytes()))
         .unwrap_or(encoding_rs::UTF_8);
     // `decode` sniffs a BOM first (Encoding §6 "decode").
-    let (text, _, _) = encoding.decode(bytes);
+    let (text, used, _) = encoding.decode(bytes);
     // Input stream preprocessing (HTML §13.2.3.5): CR LF / CR → LF; the
     // PLAINTEXT state turns U+0000 into U+FFFD.
     let mut normalized = String::with_capacity(text.len());
@@ -192,7 +195,7 @@ pub(crate) fn text_document(bytes: &[u8], charset: Option<&str>) -> Document {
     if !normalized.is_empty() {
         let _ = doc.append_text(pre, &normalized);
     }
-    doc
+    (doc, used)
 }
 
 /// Style for image documents: the image centred on a neutral canvas.
@@ -324,16 +327,19 @@ mod tests {
 
     #[test]
     fn text_documents() {
-        let doc = text_document(b"a\r\nb\rc\0<b>", None);
+        let (doc, encoding) = text_document(b"a\r\nb\rc\0<b>", None);
+        assert_eq!(encoding, encoding_rs::UTF_8);
         let pre = doc
             .descendants(doc.root())
             .find(|&n| doc.is_html_element(n, &ferrite_dom::atoms::PRE))
             .unwrap();
         assert_eq!(doc.text_content(pre), "a\nb\nc\u{FFFD}<b>");
-        let latin1 = text_document(b"caf\xe9", Some("iso-8859-1"));
+        let (latin1, encoding) = text_document(b"caf\xe9", Some("iso-8859-1"));
         assert!(doc_text(&latin1).contains("café"));
-        let bom = text_document(b"\xef\xbb\xbfhi", Some("iso-8859-1"));
+        assert_eq!(encoding, encoding_rs::WINDOWS_1252);
+        let (bom, encoding) = text_document(b"\xef\xbb\xbfhi", Some("iso-8859-1"));
         assert!(doc_text(&bom).ends_with("hi"));
+        assert_eq!(encoding, encoding_rs::UTF_8);
     }
 
     fn doc_text(doc: &Document) -> String {

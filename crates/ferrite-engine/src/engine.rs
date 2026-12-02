@@ -62,6 +62,20 @@ fn check_panic_trigger(url: &str) {
     }
 }
 
+/// What a committed document brings besides its URL, kind and security
+/// state.
+#[derive(Default)]
+pub(crate) struct DocExtras {
+    /// Title for documents without `<title>` (text and image documents).
+    pub title: Option<String>,
+    /// From the `Referrer-Policy` response header.
+    pub policy: Option<ReferrerPolicy>,
+    /// An image document's own bytes.
+    pub prefetched: Option<(Url, ferrite_net::Bytes)>,
+    /// The document's character encoding (`None`: UTF-8).
+    pub encoding: Option<&'static encoding_rs::Encoding>,
+}
+
 /// What the engine needs besides the event sink.
 #[derive(Clone)]
 pub(crate) struct EngineSetup {
@@ -119,6 +133,8 @@ struct Navigation {
     request: NavRequest,
     expected: Option<u64>,
     progress: f32,
+    /// When the fetch started (document network time).
+    started: Instant,
 }
 
 /// Where to scroll once layout allows.
@@ -271,6 +287,7 @@ impl Engine {
                 prefetched: None,
                 cache_mode: CacheMode::Default,
                 device: device.clone(),
+                encoding: encoding_rs::UTF_8,
             },
             env.clone(),
         )
@@ -461,7 +478,7 @@ impl Engine {
             restore_scroll: None,
         };
         self.load_finished_sent = false;
-        self.commit_page(req, doc, url, DocKind::Html, security, None, None, None);
+        self.commit_page(req, doc, url, DocKind::Html, security, DocExtras::default());
     }
 
     fn begin_navigation(&mut self, mut req: NavRequest) {
@@ -582,6 +599,7 @@ impl Engine {
             request: req,
             expected: None,
             progress: 0.05,
+            started: Instant::now(),
         });
     }
 
@@ -642,7 +660,10 @@ impl Engine {
 
     fn nav_done(&mut self, nav: Navigation, result: Result<Box<Response>, NetError>) {
         match result {
-            Ok(response) => self.finish_navigation(nav.request, *response),
+            Ok(response) => {
+                let network = nav.started.elapsed();
+                self.finish_navigation(nav.request, *response, network);
+            }
             Err(error) if error.is_cancelled() => {}
             Err(error) => {
                 if error.is_connection_failure()
@@ -662,7 +683,7 @@ impl Engine {
     }
 
     /// HTML §7.5 "load a document": build the document for a response.
-    fn finish_navigation(&mut self, req: NavRequest, response: Response) {
+    fn finish_navigation(&mut self, req: NavRequest, response: Response, network: Duration) {
         let head = &response.head;
         let mut url = head.url.clone();
         // Fetch §4.4 step: a redirect target without a fragment keeps the
@@ -687,10 +708,21 @@ impl Engine {
             .header_str("referrer-policy")
             .and_then(ReferrerPolicy::from_header_value);
         if !head.ok() && response.body.is_empty() {
+            // An HTTP error with nothing to show: our own error document,
+            // and a failed load. (Error statuses with a body show the
+            // server's page, as every browser does.)
             let reason = head.status.canonical_reason().unwrap_or("");
             let html = internal_pages::http_status_page(url.as_str(), status, reason);
             let doc = internal_document(&html);
-            self.commit_page(req, doc, url, DocKind::Error, security, None, policy, None);
+            let extras = DocExtras {
+                policy,
+                ..DocExtras::default()
+            };
+            self.commit_page(req, doc, url.clone(), DocKind::Error, security, extras);
+            self.send(EngineEvent::LoadFailed {
+                url: url.to_string(),
+                error: format!("HTTP {status} {reason}").trim_end().to_string(),
+            });
             return;
         }
         let log = self.setup.compat.clone();
@@ -705,39 +737,38 @@ impl Engine {
                     );
                 }
                 let start = Instant::now();
-                let doc = html_document(&response.body, charset.as_deref());
+                let (doc, encoding) = html_document(&response.body, charset.as_deref());
                 let parse = start.elapsed();
-                self.commit_page(req, doc, url, DocKind::Html, security, None, policy, None);
+                let extras = DocExtras {
+                    policy,
+                    encoding: Some(encoding),
+                    ..DocExtras::default()
+                };
+                self.commit_page(req, doc, url, DocKind::Html, security, extras);
                 self.page.timings.parse = parse;
+                self.page.timings.network = network;
             }
             ContentKind::Text => {
-                let doc = text_document(&response.body, charset.as_deref());
-                let title = file_name_title(&url);
-                self.commit_page(
-                    req,
-                    doc,
-                    url,
-                    DocKind::Text,
-                    security,
-                    Some(title),
+                let (doc, encoding) = text_document(&response.body, charset.as_deref());
+                let extras = DocExtras {
+                    title: Some(file_name_title(&url)),
                     policy,
-                    None,
-                );
+                    encoding: Some(encoding),
+                    ..DocExtras::default()
+                };
+                self.commit_page(req, doc, url, DocKind::Text, security, extras);
+                self.page.timings.network = network;
             }
             ContentKind::Image => {
                 let doc = image_document(&url);
-                let title = file_name_title(&url);
-                let prefetched = Some((url.clone(), response.body.clone()));
-                self.commit_page(
-                    req,
-                    doc,
-                    url,
-                    DocKind::Image,
-                    security,
-                    Some(title),
+                let extras = DocExtras {
+                    title: Some(file_name_title(&url)),
                     policy,
-                    prefetched,
-                );
+                    prefetched: Some((url.clone(), response.body.clone())),
+                    ..DocExtras::default()
+                };
+                self.commit_page(req, doc, url, DocKind::Image, security, extras);
+                self.page.timings.network = network;
             }
             ContentKind::Unsupported(essence) => {
                 self.commit_unsupported(req, &url, &essence);
@@ -755,9 +786,7 @@ impl Engine {
             url.clone(),
             DocKind::Error,
             security,
-            None,
-            None,
-            None,
+            DocExtras::default(),
         );
         self.send(EngineEvent::LoadFailed {
             url: url.to_string(),
@@ -784,9 +813,7 @@ impl Engine {
             url.clone(),
             DocKind::Error,
             SecurityState::Internal,
-            None,
-            None,
-            None,
+            DocExtras::default(),
         );
         self.send(EngineEvent::LoadFailed {
             url: url.to_string(),
@@ -813,12 +840,16 @@ impl Engine {
             user_activated: false,
             restore_scroll: req.restore_scroll,
         };
-        self.commit_page(request, doc, url, kind, security, title, policy, None);
+        let extras = DocExtras {
+            title,
+            policy,
+            ..DocExtras::default()
+        };
+        self.commit_page(request, doc, url, kind, security, extras);
     }
 
     /// Replace the page with a new document and update history (HTML
     /// §7.4.2.? "finalize a cross-document navigation").
-    #[allow(clippy::too_many_arguments)]
     fn commit_page(
         &mut self,
         req: NavRequest,
@@ -826,9 +857,7 @@ impl Engine {
         url: Url,
         kind: DocKind,
         security: SecurityState,
-        title: Option<String>,
-        policy: Option<ReferrerPolicy>,
-        prefetched: Option<(Url, ferrite_net::Bytes)>,
+        extras: DocExtras,
     ) {
         self.nav = None;
         let init = PageInit {
@@ -836,11 +865,12 @@ impl Engine {
             url: url.clone(),
             kind,
             security: security.clone(),
-            title_override: title,
-            referrer_policy: policy,
-            prefetched,
+            title_override: extras.title,
+            referrer_policy: extras.policy,
+            prefetched: extras.prefetched,
             cache_mode: req.cache_mode,
             device: self.device.clone(),
+            encoding: extras.encoding.unwrap_or(encoding_rs::UTF_8),
         };
         let page = Page::new(init, self.env.clone());
         let mut old = std::mem::replace(&mut self.page, page);
@@ -1570,6 +1600,7 @@ impl Engine {
             prefetched: None,
             cache_mode: CacheMode::Default,
             device: self.device.clone(),
+            encoding: encoding_rs::UTF_8,
         };
         self.page = Page::new(init, self.env.clone());
         self.reset_document_state();

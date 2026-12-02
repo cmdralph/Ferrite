@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use encoding_rs::Encoding;
 use ferrite_css::properties::Origin;
 use ferrite_css::values::{ContentItem, Cursor, Display, ImageValue, Overflow};
-use ferrite_css::{Device, PseudoElement, StyleMap, Stylesheet, Stylist};
+use ferrite_css::{Device, MediaList, PseudoElement, StyleMap, Stylesheet, Stylist};
 use ferrite_dom::{Document, ElementState, Namespace, NodeData, NodeFlags, NodeId, atoms};
 use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_gfx::{ImageData, ImageKey, Point, Rect, Size, TextMeasurer};
@@ -30,7 +31,6 @@ use crate::images::{DecodeError, Decoded, image_key_for_url};
 use crate::loader::{
     DecodeOutput, Loader, MAX_FAVICON_BYTES, MAX_IMAGE_BYTES, MAX_STYLESHEET_BYTES, SinkMode,
 };
-use crate::media::media_list_matches;
 use crate::messages::{CursorKind, EngineEvent, SecurityState};
 use crate::srcset::select_image_source;
 
@@ -49,6 +49,8 @@ const MAX_DECODED_BYTES: usize = 1 << 30;
 pub(crate) const RENDER_BLOCK_TIMEOUT: Duration = Duration::from_secs(3);
 /// CSS users remembered per image URL (for invalidation on arrival).
 const MAX_CSS_USERS: usize = 4096;
+/// Failed subresources remembered per document.
+const MAX_FAILED: usize = 512;
 /// Bound on ancestor chains (hover, active, links).
 const MAX_CHAIN: usize = 4096;
 
@@ -89,6 +91,9 @@ pub(crate) struct PageInit {
     pub prefetched: Option<(Url, Bytes)>,
     pub cache_mode: CacheMode,
     pub device: Device,
+    /// The document's character encoding (HTML "document's character
+    /// encoding"): the environment encoding of its style sheets.
+    pub encoding: &'static Encoding,
 }
 
 #[derive(Debug)]
@@ -101,10 +106,12 @@ enum SheetSource {
 #[derive(Debug)]
 struct SheetSlot {
     source: SheetSource,
-    media: Option<String>,
+    /// The owner's `media` attribute. The sheet carries it too
+    /// ([`Stylesheet::set_media`]), so the stylist re-evaluates it on
+    /// device changes.
+    media: Option<MediaList>,
     /// Not disabled, not an alternate or non-preferred titled sheet.
     enabled: bool,
-    media_matches: bool,
     sheet: Option<Arc<Stylesheet>>,
 }
 
@@ -145,6 +152,9 @@ enum Pending {
         depth: u32,
         chain: Vec<Arc<str>>,
         blocking: bool,
+        /// The importing sheet's encoding (the imported sheet's
+        /// environment encoding, CSS Syntax 3 §3.2).
+        environment: &'static Encoding,
     },
     Image {
         url: Arc<str>,
@@ -172,18 +182,46 @@ pub(crate) struct ScrollContainer {
     pub ancestors: Vec<u64>,
 }
 
-/// Per-stage timings of the last rendering update, for benchmarks and
-/// the performance overlay.
+/// Per-stage timings of a page, for benchmarks, `ferrite --screenshot`
+/// and the performance overlay. `restyle`, `layout` and `paint` (and their
+/// counters) describe the last rendering update that did that work; the
+/// `*_total` fields add up every update since the document was committed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PageTimings {
+    /// Fetching the document: navigation start to its last body byte
+    /// (zero for documents that were not fetched, such as `load_html`).
+    pub network: Duration,
+    /// Parsing the document (bytes to DOM, encoding sniffing included).
     pub parse: Duration,
+    /// The discovery pass over the new document (base URL, inline style
+    /// sheets parsed, fetches started).
     pub discover: Duration,
+    /// Decoding and parsing style sheets (inline, linked, imported).
+    pub stylesheet_parse: Duration,
+    /// Wall-clock time from the commit until the last subresource (style
+    /// sheets, imports, images, their decoding) loaded or failed. It
+    /// overlaps the other stages.
+    pub subresources: Duration,
     pub restyle: Duration,
     pub layout: Duration,
     pub paint: Duration,
+    pub restyle_total: Duration,
+    pub layout_total: Duration,
+    pub paint_total: Duration,
     pub elements_styled: u32,
     pub boxes_laid_out: u32,
     pub display_items: usize,
+    /// Subresource loads started (favicons excluded).
+    pub subresources_requested: u32,
+    /// Subresources that failed (see [`FailedLoad`]).
+    pub subresources_failed: u32,
+}
+
+/// A subresource that could not be used, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedLoad {
+    pub url: String,
+    pub reason: String,
 }
 
 /// The target of a fragment (HTML §7.4.6.4 "the indicated part").
@@ -204,6 +242,7 @@ pub(crate) struct Page {
     pub security: SecurityState,
     pub title: Option<String>,
     quirks: bool,
+    encoding: &'static Encoding,
     env: PageEnv,
     stylist: Stylist,
     styles: StyleMap,
@@ -245,6 +284,8 @@ pub(crate) struct Page {
     /// Outgoing events (favicon, content size) for the engine to forward.
     pub events: Vec<EngineEvent>,
     pub timings: PageTimings,
+    created: Instant,
+    failed: Vec<FailedLoad>,
 }
 
 /// HTML "child text content": the concatenated data of Text children.
@@ -284,13 +325,25 @@ fn meta_referrer_policy(value: &str) -> Option<ReferrerPolicy> {
     }
 }
 
-/// The interim stylesheet decoder: UTF-8 with replacement characters, a
-/// BOM stripped. CSS Syntax 3 §3.2 "determine the fallback encoding"
-/// (`@charset`, the transport charset, the referring document's encoding)
-/// is ferrite-css's `decode_stylesheet_bytes`, which replaces this helper.
-pub(crate) fn decode_stylesheet_bytes(bytes: &[u8], _charset: Option<&str>) -> String {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    String::from_utf8_lossy(bytes).into_owned()
+/// Decode and parse a fetched style sheet (`<link>` or `@import`): CSS
+/// Syntax 3 §3.2 "decode" with the Content-Type charset and the
+/// environment encoding (the referring document's or style sheet's), then
+/// parse with the response URL as the sheet URL (relative URLs resolve
+/// against it). Returns the sheet and the encoding it was decoded with.
+fn parse_fetched_sheet(
+    response: &Response,
+    environment: &'static Encoding,
+    quirks: bool,
+) -> (Stylesheet, &'static Encoding) {
+    let charset = response
+        .head
+        .mime_type()
+        .and_then(|m| m.charset().map(str::to_string));
+    let (text, encoding) =
+        ferrite_css::decode_stylesheet_bytes(&response.body, charset.as_deref(), Some(environment));
+    let url: Arc<str> = Arc::from(response.head.url.as_str());
+    let sheet = Stylesheet::parse(&text, Some(url), Origin::Author, quirks);
+    (sheet, encoding)
 }
 
 /// Split a `rel` attribute into lowercase tokens.
@@ -304,28 +357,40 @@ fn rel_tokens(rel: &str) -> Vec<String> {
 /// Whether a stylesheet response may be applied (HTML §4.6.7.? link type
 /// "stylesheet", "process the linked resource": an OK status, and a
 /// `text/css` Content-Type, which may be missing; in quirks mode a
-/// same-origin response of any type is accepted).
-fn stylesheet_response_ok(response: &Response, doc_url: &Url, quirks: bool) -> bool {
+/// same-origin response of any type is accepted). `Err` holds the reason.
+fn stylesheet_response_ok(response: &Response, doc_url: &Url, quirks: bool) -> Result<(), String> {
     if !response.head.ok() {
-        return false;
+        return Err(http_status_reason(response));
     }
     match response.head.mime_type() {
-        None => true,
-        Some(m) if m.essence() == "text/css" => true,
+        None => Ok(()),
+        Some(m) if m.essence() == "text/css" => Ok(()),
         Some(m) => {
             let same_origin = response.head.url.origin() == doc_url.origin();
             if quirks && same_origin {
-                true
+                Ok(())
             } else {
                 report(
                     CompatArea::Css,
                     "style sheet with a non-CSS Content-Type (ignored)",
                     &format!("{} ({})", response.head.url, m.essence()),
                 );
-                false
+                Err(format!("Content-Type {} is not text/css", m.essence()))
             }
         }
     }
+}
+
+/// `HTTP 404 Not Found`.
+fn http_status_reason(response: &Response) -> String {
+    let status = response.head.status;
+    format!(
+        "HTTP {} {}",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("")
+    )
+    .trim_end()
+    .to_string()
 }
 
 impl Page {
@@ -342,6 +407,7 @@ impl Page {
             prefetched,
             cache_mode,
             device,
+            encoding,
         } = init;
         let url_arc: Arc<str> = Arc::from(url.as_str());
         doc.url = Some(url_arc.clone());
@@ -357,6 +423,7 @@ impl Page {
             security,
             title: title_override,
             quirks,
+            encoding,
             stylist: Stylist::new(device.clone()),
             styles: StyleMap::new(),
             layout: LayoutTree::new(),
@@ -394,6 +461,8 @@ impl Page {
             layout_count: 0,
             events: Vec::new(),
             timings: PageTimings::default(),
+            created: Instant::now(),
+            failed: Vec::new(),
         };
         let start = Instant::now();
         let has_explicit_policy = referrer_policy.is_some();
@@ -430,7 +499,11 @@ impl Page {
     pub(crate) fn applied_stylesheets(&self) -> Vec<String> {
         self.sheets
             .iter()
-            .filter(|s| s.enabled && s.media_matches && s.sheet.is_some())
+            .filter(|s| {
+                s.enabled
+                    && s.sheet.is_some()
+                    && s.media.as_ref().is_none_or(|m| m.evaluate(&self.device))
+            })
             .map(|s| match &s.source {
                 SheetSource::Inline => "inline".to_string(),
                 SheetSource::Linked { url } => url.to_string(),
@@ -655,7 +728,8 @@ impl Page {
             return;
         };
         let is_link = el.local_name() == &atoms::LINK;
-        let media = el.get_attr(&atoms::MEDIA).map(str::to_string);
+        // HTML §4.2.4 / §4.2.6: the `media` attribute is a media query list.
+        let media = el.get_attr(&atoms::MEDIA).map(MediaList::parse);
         let title = el.get_attr(&atoms::TITLE).unwrap_or("").trim().to_string();
         let type_attr = el
             .get_attr(&atoms::TYPE)
@@ -699,31 +773,36 @@ impl Page {
             }
             SheetSource::Inline
         };
-        let media_matches = media
-            .as_deref()
-            .is_none_or(|m| media_list_matches(m, &self.device));
+        let media_matches = media.as_ref().is_none_or(|m| m.evaluate(&self.device));
         let slot_index = self.sheets.len();
         match &source {
             SheetSource::Inline => {
                 let text = child_text_content(&self.doc, node);
-                // Inline sheets resolve `url()` and `@import` against the
-                // document base URL, passed as the sheet URL.
-                let base: Arc<str> = Arc::from(self.base_url.as_str());
-                let sheet = Arc::new(Stylesheet::parse(
+                // CSSOM §6.1: an inline sheet has no location; its `url()`
+                // values and `@import`s resolve against the document base
+                // URL.
+                let start = Instant::now();
+                let mut sheet = Stylesheet::parse_with_base(
                     &text,
-                    Some(base),
+                    None,
+                    Some(self.base_url.as_str()),
                     Origin::Author,
                     self.quirks,
-                ));
+                );
+                self.timings.stylesheet_parse += start.elapsed();
+                if let Some(m) = &media {
+                    sheet.set_media(m.clone());
+                }
+                let sheet = Arc::new(sheet);
                 self.sheets.push(SheetSlot {
                     source,
                     media,
                     enabled,
-                    media_matches,
                     sheet: Some(sheet.clone()),
                 });
                 let blocking = before_body && media_matches && enabled;
-                self.request_imports(&sheet, None, &[], 0, blocking);
+                let encoding = self.encoding;
+                self.request_imports(&sheet, None, &[], 0, blocking, encoding);
             }
             SheetSource::Linked { url } => {
                 let url_str = url.clone();
@@ -731,7 +810,6 @@ impl Page {
                     source,
                     media,
                     enabled,
-                    media_matches,
                     sheet: None,
                 });
                 let Ok(parsed) = Url::parse(&url_str) else {
@@ -766,6 +844,7 @@ impl Page {
         chain: &[Arc<str>],
         depth: u32,
         blocking: bool,
+        environment: &'static Encoding,
     ) {
         let urls = sheet.import_urls();
         if urls.is_empty() {
@@ -801,6 +880,7 @@ impl Page {
                     depth: depth + 1,
                     chain: next_chain,
                     blocking,
+                    environment,
                 },
                 MAX_STYLESHEET_BYTES,
                 blocking,
@@ -808,13 +888,15 @@ impl Page {
         }
     }
 
-    /// The active author sheets in document order (enabled, media
-    /// matching, loaded), pushed to the stylist when they change.
+    /// The active author sheets in document order (enabled and loaded),
+    /// pushed to the stylist when they change. Sheets whose `media` does
+    /// not match are included: the stylist evaluates their media lists
+    /// for the current device (and again after device changes).
     fn refresh_author_sheets(&mut self) {
         let active: Vec<Arc<Stylesheet>> = self
             .sheets
             .iter()
-            .filter(|s| s.enabled && s.media_matches)
+            .filter(|s| s.enabled)
             .filter_map(|s| s.sheet.clone())
             .collect();
         let same = active.len() == self.active_sheets.len()
@@ -860,6 +942,7 @@ impl Page {
         }
         if counts {
             self.loads_total += 1;
+            self.timings.subresources_requested += 1;
         }
         if blocking {
             self.blocking_pending += 1;
@@ -997,6 +1080,7 @@ impl Page {
             self.decoding
                 .insert(token, Decoding::Image { url: url.clone() });
             self.loads_total += 1;
+            self.timings.subresources_requested += 1;
             self.env.loader.spawn_decode(token, bytes, false);
             ImageState::Decoding
         } else {
@@ -1134,12 +1218,13 @@ impl Page {
                 depth,
                 chain,
                 blocking,
+                environment,
             } => {
                 self.loads_done += 1;
                 if blocking {
                     self.blocking_pending = self.blocking_pending.saturating_sub(1);
                 }
-                self.import_loaded(url, depth, chain, blocking, result);
+                self.import_loaded(url, depth, chain, blocking, environment, result);
             }
             Pending::Image { url } => match result {
                 Ok(response) if response.head.ok() && !response.body.is_empty() => {
@@ -1151,8 +1236,14 @@ impl Page {
                     }
                     self.env.loader.spawn_decode(token, response.body, false);
                 }
-                _ => {
+                other => {
                     self.loads_done += 1;
+                    let reason = match other {
+                        Err(e) => e.to_string(),
+                        Ok(r) if !r.head.ok() => http_status_reason(&r),
+                        Ok(_) => "empty response".to_string(),
+                    };
+                    self.load_failed(&url, reason);
                     self.image_failed(&url);
                 }
             },
@@ -1167,7 +1258,32 @@ impl Page {
                 }
             }
         }
+        self.loads_settled();
         true
+    }
+
+    /// Record a failed subresource (bounded) for diagnostics.
+    fn load_failed(&mut self, url: &str, reason: String) {
+        self.timings.subresources_failed += 1;
+        tracing::debug!(url = %crate::internal_pages::ellipsize(url, 300), %reason, "subresource failed");
+        if self.failed.len() < MAX_FAILED {
+            self.failed.push(FailedLoad {
+                url: crate::internal_pages::ellipsize(url, 2000),
+                reason,
+            });
+        }
+    }
+
+    /// Subresources that failed (bounded), in the order they failed.
+    pub(crate) fn failed_loads(&self) -> &[FailedLoad] {
+        &self.failed
+    }
+
+    /// After a completion: note when the last outstanding load finished.
+    fn loads_settled(&mut self) {
+        if self.loads_total > 0 && self.loads_done >= self.loads_total {
+            self.timings.subresources = self.created.elapsed();
+        }
     }
 
     fn sheet_loaded(
@@ -1176,25 +1292,26 @@ impl Page {
         blocking: bool,
         result: Result<Box<Response>, NetError>,
     ) {
-        let Ok(response) = result else {
-            return;
+        let requested_url = match self.sheets.get(slot).map(|s| &s.source) {
+            Some(SheetSource::Linked { url }) => url.to_string(),
+            _ => String::new(),
         };
-        if !stylesheet_response_ok(&response, &self.url, self.quirks) {
-            return;
+        let response = match result {
+            Ok(r) => r,
+            Err(e) => return self.load_failed(&requested_url, e.to_string()),
+        };
+        if let Err(reason) = stylesheet_response_ok(&response, &self.url, self.quirks) {
+            return self.load_failed(&requested_url, reason);
         }
-        let charset = response
-            .head
-            .mime_type()
-            .and_then(|m| m.charset().map(str::to_string));
-        let text = decode_stylesheet_bytes(&response.body, charset.as_deref());
+        let start = Instant::now();
+        let (mut sheet, encoding) = parse_fetched_sheet(&response, self.encoding, self.quirks);
+        self.timings.stylesheet_parse += start.elapsed();
+        if let Some(m) = self.sheets.get(slot).and_then(|s| s.media.clone()) {
+            sheet.set_media(m);
+        }
+        let sheet = Arc::new(sheet);
         let final_url = response.head.url.clone();
         let sheet_url: Arc<str> = Arc::from(final_url.as_str());
-        let sheet = Arc::new(Stylesheet::parse(
-            &text,
-            Some(sheet_url.clone()),
-            Origin::Author,
-            self.quirks,
-        ));
         let requested = match self.sheets.get(slot).map(|s| &s.source) {
             Some(SheetSource::Linked { url }) => url.clone(),
             _ => sheet_url.clone(),
@@ -1203,7 +1320,7 @@ impl Page {
             s.sheet = Some(sheet.clone());
         }
         let chain = vec![requested, sheet_url];
-        self.request_imports(&sheet, Some(&final_url), &chain, 0, blocking);
+        self.request_imports(&sheet, Some(&final_url), &chain, 0, blocking, encoding);
         self.refresh_author_sheets();
     }
 
@@ -1213,29 +1330,30 @@ impl Page {
         depth: u32,
         chain: Vec<Arc<str>>,
         blocking: bool,
+        environment: &'static Encoding,
         result: Result<Box<Response>, NetError>,
     ) {
-        let Ok(response) = result else {
-            return;
+        let response = match result {
+            Ok(r) => r,
+            Err(e) => return self.load_failed(&url, e.to_string()),
         };
-        if !stylesheet_response_ok(&response, &self.url, self.quirks) {
-            return;
+        if let Err(reason) = stylesheet_response_ok(&response, &self.url, self.quirks) {
+            return self.load_failed(&url, reason);
         }
-        let charset = response
-            .head
-            .mime_type()
-            .and_then(|m| m.charset().map(str::to_string));
-        let text = decode_stylesheet_bytes(&response.body, charset.as_deref());
+        let start = Instant::now();
+        let (sheet, encoding) = parse_fetched_sheet(&response, environment, self.quirks);
+        self.timings.stylesheet_parse += start.elapsed();
+        let sheet = Arc::new(sheet);
         let final_url = response.head.url.clone();
-        let sheet = Arc::new(Stylesheet::parse(
-            &text,
-            Some(Arc::from(final_url.as_str())),
-            Origin::Author,
-            self.quirks,
-        ));
+        // The stylist splices the sheet in place of every `@import` of the
+        // requested URL (the key `import_urls` returned).
         self.imports.insert(url.clone(), true);
         self.stylist.provide_import(&url, sheet.clone());
-        self.request_imports(&sheet, Some(&final_url), &chain, depth, blocking);
+        let mut chain = chain;
+        if final_url.as_str() != &*url {
+            chain.push(Arc::from(final_url.as_str()));
+        }
+        self.request_imports(&sheet, Some(&final_url), &chain, depth, blocking, encoding);
         // An import changes its parent sheet's rules: restyle everything.
         self.stylist.set_author_sheets(self.active_sheets.clone());
         self.full_restyle = true;
@@ -1282,6 +1400,7 @@ impl Page {
             }
             (Decoding::Favicon, _) => {}
         }
+        self.loads_settled();
         true
     }
 
@@ -1289,6 +1408,7 @@ impl Page {
         let decoded = match result {
             Ok(d) => d,
             Err(e) => {
+                self.load_failed(url, format!("image decoding: {}", e.detail));
                 if let Some(feature) = e.unsupported {
                     report(
                         CompatArea::Image,
@@ -1322,6 +1442,7 @@ impl Page {
                 "decoded image memory limit reached (image dropped)",
                 &crate::internal_pages::ellipsize(url, 200),
             );
+            self.load_failed(url, "decoded image memory limit reached".into());
             self.image_failed(url);
             return;
         }
@@ -1396,6 +1517,33 @@ impl Page {
             c.cancel();
         }
         let dropped = self.pending.len() + self.decoding.len();
+        let mut cancelled: Vec<String> = Vec::new();
+        for p in self.pending.values() {
+            match p {
+                Pending::Sheet { slot, .. } => {
+                    if let Some(SheetSlot {
+                        source: SheetSource::Linked { url },
+                        ..
+                    }) = self.sheets.get(*slot)
+                    {
+                        cancelled.push(url.to_string());
+                    }
+                }
+                Pending::Import { url, .. } | Pending::Image { url } => {
+                    cancelled.push(url.to_string());
+                }
+                Pending::Favicon => {}
+            }
+        }
+        for d in self.decoding.values() {
+            if let Decoding::Image { url } = d {
+                cancelled.push(url.to_string());
+            }
+        }
+        cancelled.sort();
+        for url in cancelled {
+            self.load_failed(&url, "cancelled (stopped or timed out)".into());
+        }
         self.pending.clear();
         self.decoding.clear();
         self.blocking_pending = 0;
@@ -1422,17 +1570,8 @@ impl Page {
         if let Some(root) = self.doc.document_element() {
             self.doc.mark_dirty(root, NodeFlags::LAYOUT_DIRTY);
         }
-        for i in 0..self.sheets.len() {
-            let matches = self
-                .sheets
-                .get(i)
-                .and_then(|s| s.media.as_deref())
-                .is_none_or(|m| media_list_matches(m, &self.device));
-            if let Some(s) = self.sheets.get_mut(i) {
-                s.media_matches = matches;
-            }
-        }
-        self.refresh_author_sheets();
+        // Sheet `media` lists are re-evaluated by the stylist
+        // (`Stylesheet::set_media`).
         let imgs = self.img_elements.clone();
         for img in imgs {
             self.bind_img(img);
@@ -1482,6 +1621,7 @@ impl Page {
             .stylist
             .restyle(&mut self.doc, &mut self.styles, &*self.env.text);
         self.timings.restyle = start.elapsed();
+        self.timings.restyle_total += self.timings.restyle;
         self.timings.elements_styled = stats.elements_styled;
         if self.full_restyle {
             // Conservative: a full restyle may change any box.
@@ -1567,6 +1707,7 @@ impl Page {
         };
         let stats = self.layout.layout(&mut self.doc, &ctx);
         self.timings.layout = start.elapsed();
+        self.timings.layout_total += self.timings.layout;
         self.timings.boxes_laid_out = stats.boxes_laid_out;
         self.layout_forced = false;
         self.repaint = true;
@@ -1615,6 +1756,7 @@ impl Page {
         self.painted_generation = Some(self.doc.generation());
         self.repaint = false;
         self.timings.paint = start.elapsed();
+        self.timings.paint_total += self.timings.paint;
         self.timings.display_items = list.items.len();
         list
     }
@@ -1640,11 +1782,14 @@ impl Page {
     // Hit testing, element state, links
     // ------------------------------------------------------------------
 
+    /// The topmost box at `point` (page coordinates, see
+    /// [`crate::messages`]), honouring the scroll offsets of nested scroll
+    /// containers.
     pub(crate) fn hit_test(&self, point: Point) -> Option<HitTestResult> {
         if !point.x.is_finite() || !point.y.is_finite() {
             return None;
         }
-        self.layout.hit_test(point)
+        self.layout.hit_test_scrolled(point, &self.scroll_offsets)
     }
 
     /// The element for a hit (text hits report their parent element).

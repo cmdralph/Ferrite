@@ -15,8 +15,8 @@
 //! - [`fixup`]: address-bar input → URL
 //! - `documents`, `internal_pages`: documents built from responses, and
 //!   `ferrite:` / error pages
-//! - `srcset`, `media`, `images`: responsive images, media queries
-//!   (stopgap), decoding
+//! - `srcset`, `images`: responsive images (media queries are
+//!   `ferrite_css::MediaList`), decoding
 //! - [`HeadlessPage`]: the synchronous variant for reftests and the CLI
 
 pub mod messages;
@@ -30,7 +30,6 @@ mod history;
 mod images;
 mod internal_pages;
 mod loader;
-mod media;
 mod page;
 mod srcset;
 mod tab;
@@ -43,7 +42,16 @@ use ferrite_net::NetService;
 
 pub use headless::{DEFAULT_LOAD_TIMEOUT, HeadlessPage};
 pub use messages::{EngineCommand, EngineEvent, Frame, InputEvent, SecurityState, TabId};
-pub use page::PageTimings;
+pub use page::{FailedLoad, PageTimings};
+
+/// Stack size of tab threads, and the minimum for threads that drive a
+/// [`HeadlessPage`]. Layout recurses once per box-tree level, up to the
+/// layout crate's 1000-level cap (the HTML parser caps the DOM at 512
+/// levels, but anonymous boxes and script-built trees go deeper); every
+/// other pass over the document is iterative or bounded. Measured: a
+/// 1000-level box tree needs well under this (see the `deep_documents`
+/// tests).
+pub const TAB_STACK_SIZE: usize = 16 << 20;
 
 use loader::Msg;
 
@@ -107,6 +115,7 @@ pub fn spawn_tab(
     let engine_tx = tx.clone();
     let thread = std::thread::Builder::new()
         .name(format!("ferrite-tab-{}", id.0))
+        .stack_size(TAB_STACK_SIZE)
         .spawn(move || tab::run(id, config, initial, events, rx, engine_tx))?;
     Ok(TabHandle {
         id,

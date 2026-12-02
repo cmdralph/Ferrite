@@ -18,7 +18,7 @@ use crate::engine::{Engine, EngineSetup, about_blank};
 use crate::fixup::{InputKind, fixup_input};
 use crate::loader::Msg;
 use crate::messages::{EngineCommand, EngineEvent, TabId};
-use crate::page::PageTimings;
+use crate::page::{FailedLoad, PageTimings};
 use crate::tab::guarded;
 use crate::{EventSink, dump};
 
@@ -117,6 +117,7 @@ impl HeadlessPage {
         self.sink.take();
         guarded(&mut self.engine, |e| e.navigate_url(parsed));
         self.wait_until_loaded();
+        self.log_load();
         for event in self.sink.take() {
             match event {
                 EngineEvent::LoadFailed { error, .. } => return Err(error),
@@ -125,6 +126,28 @@ impl HeadlessPage {
             }
         }
         Ok(())
+    }
+
+    /// Log the load's timings and failed subresources (`ferrite
+    /// --screenshot` shows them at the default `info` level).
+    fn log_load(&self) {
+        let t = self.engine.page.timings;
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        tracing::info!(
+            url = %crate::internal_pages::ellipsize(self.engine.page.url.as_str(), 300),
+            network_ms = ms(t.network),
+            parse_ms = ms(t.parse),
+            discover_ms = ms(t.discover),
+            css_parse_ms = ms(t.stylesheet_parse),
+            subresources_ms = ms(t.subresources),
+            restyle_ms = ms(t.restyle_total),
+            requested = t.subresources_requested,
+            failed = t.subresources_failed,
+            "page loaded"
+        );
+        for f in self.engine.page.failed_loads().iter().take(40) {
+            tracing::info!(url = %crate::internal_pages::ellipsize(&f.url, 300), reason = %f.reason, "subresource failed");
+        }
     }
 
     pub fn set_viewport(&mut self, viewport: Size) {
@@ -171,6 +194,17 @@ impl HeadlessPage {
             }
         };
         self.last_list = Some(list.clone());
+        let t = self.engine.page.timings;
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        tracing::debug!(
+            restyle_ms = ms(t.restyle_total),
+            layout_ms = ms(t.layout_total),
+            paint_ms = ms(t.paint_total),
+            elements = t.elements_styled,
+            boxes = t.boxes_laid_out,
+            items = t.display_items,
+            "page rendered"
+        );
         list
     }
 
@@ -233,6 +267,12 @@ impl HeadlessPage {
     /// Per-stage timings of the last load and render.
     pub fn timings(&self) -> PageTimings {
         self.engine.page.timings
+    }
+
+    /// Subresources of the current document that failed to load or
+    /// decode, with the reason (bounded).
+    pub fn failed_subresources(&self) -> Vec<FailedLoad> {
+        self.engine.page.failed_loads().to_vec()
     }
 
     /// The DOM in html5lib test format.
@@ -487,14 +527,70 @@ mod tests {
         assert!(!p.engine.page.needs_update());
     }
 
+    /// Rows of 20px Ahem text, one per line, at y = 0, 20, 40, ...
+    const CURSORS: &str = "<!DOCTYPE html><style>\
+        body { margin: 0; font: 20px/20px Ahem; }\
+        p { margin: 0; height: 20px; }\
+        .wait { cursor: wait }\
+        a.auto { cursor: auto }\
+        </style>\
+        <p><a id=link href=other><span id=inner>xx</span></a> plain</p>\
+        <p></p>\
+        <p class=wait>ww</p>\
+        <p><a class=auto href=other>aa</a></p>";
+
+    fn move_to(p: &mut HeadlessPage, x: f32, y: f32) -> Vec<EngineEvent> {
+        p.sink.take();
+        let event = crate::messages::InputEvent::MouseMove {
+            position: ferrite_gfx::Point::new(x, y),
+            modifiers: Modifiers::default(),
+        };
+        p.engine.handle(Msg::Command(EngineCommand::Input(event)));
+        p.sink.take()
+    }
+
+    fn cursor_of(events: &[EngineEvent]) -> Option<CursorKind> {
+        events.iter().rev().find_map(|e| match e {
+            EngineEvent::CursorChanged(c) => Some(*c),
+            _ => None,
+        })
+    }
+
+    /// Cursors come from real hit testing: the UA sheet's `:any-link {
+    /// cursor: pointer }` (inherited by the link's text), `auto` over text
+    /// (CSS UI 4 §6.1.1: a text cursor), an author `cursor`, and `auto`
+    /// over nothing. (This test used to call `cursor_for` with a link's
+    /// descendant while claiming it was not over a link, which the UA
+    /// sheet's `cursor: pointer` on links now contradicts.)
     #[test]
     fn cursors() {
-        let p = page(LINKS);
-        let inner = Some(id(&p, "inner"));
+        let mut p = page(CURSORS);
+        let _ = p.render();
+        let over_link = move_to(&mut p, 10.0, 10.0);
+        assert_eq!(cursor_of(&over_link), Some(CursorKind::Pointer));
+        assert!(over_link.iter().any(|e| matches!(
+            e,
+            EngineEvent::HoveredLink(Some(u)) if u == "https://example.test/dir/other"
+        )));
+        let inner = id(&p, "inner");
+        assert!(has_state(&p, inner, ElementState::HOVER));
+        // " plain" starts after "xx " (3 × 20px).
+        let over_text = move_to(&mut p, 90.0, 10.0);
+        assert_eq!(cursor_of(&over_text), Some(CursorKind::Text));
+        assert!(
+            over_text
+                .iter()
+                .any(|e| matches!(e, EngineEvent::HoveredLink(None)))
+        );
+        assert!(!has_state(&p, inner, ElementState::HOVER));
+        let over_nothing = move_to(&mut p, 10.0, 30.0);
+        assert_eq!(cursor_of(&over_nothing), Some(CursorKind::Default));
+        let author = move_to(&mut p, 10.0, 50.0);
+        assert_eq!(cursor_of(&author), Some(CursorKind::Wait));
+        // `cursor: auto` on a link: still a pointer over the link.
+        let auto_link = move_to(&mut p, 10.0, 70.0);
+        assert_eq!(cursor_of(&auto_link), Some(CursorKind::Pointer));
         let page = &p.engine.page;
-        assert_eq!(page.cursor_for(inner, true, true), CursorKind::Pointer);
-        assert_eq!(page.cursor_for(inner, true, false), CursorKind::Text);
-        assert_eq!(page.cursor_for(inner, false, false), CursorKind::Default);
         assert_eq!(page.cursor_for(None, false, false), CursorKind::Default);
     }
 
