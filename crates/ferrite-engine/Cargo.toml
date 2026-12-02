@@ -15,8 +15,11 @@ ferrite-layout.workspace = true
 ferrite-paint.workspace = true
 ferrite-gfx.workspace = true
 ferrite-net.workspace = true
-image.workspace = true
+# `ico` (which implies `bmp`) adds no crates; it decodes `/favicon.ico`.
+image = { workspace = true, features = ["ico"] }
 url.workspace = true
+encoding_rs.workspace = true
+rayon.workspace = true
 serde.workspace = true
 tracing.workspace = true
 thiserror.workspace = true

@@ -1471,6 +1471,7 @@ dependencies = [
 name = "ferrite-engine"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "ferrite-css",
  "ferrite-dom",
  "ferrite-gfx",
@@ -1479,6 +1480,7 @@ dependencies = [
  "ferrite-net",
  "ferrite-paint",
  "image",
+ "rayon",
  "serde",
  "thiserror 2.0.21",
  "tracing",
