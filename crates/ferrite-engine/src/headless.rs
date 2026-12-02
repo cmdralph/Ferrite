@@ -52,6 +52,10 @@ impl CollectingSink {
 /// Synchronous, single-threaded page for headless rendering, reftests and
 /// the CLI `--screenshot` mode: load → (subresources) → style → layout →
 /// paint. Deterministic: the same input renders the same display list.
+///
+/// It runs on the calling thread, which should have a stack of at least
+/// [`crate::TAB_STACK_SIZE`] (as tab threads do): layout recursion follows
+/// the box tree, up to 1000 levels.
 pub struct HeadlessPage {
     engine: Engine,
     rx: Mutex<Receiver<Msg>>,
