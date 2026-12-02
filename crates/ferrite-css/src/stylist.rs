@@ -1110,6 +1110,8 @@ impl<'a> RestylePass<'a> {
             quirks: self.quirks,
             is_root,
             element: Some((doc, e)),
+            prefers_dark: self.device.prefers_dark,
+            device_pixel_ratio: self.device.device_pixel_ratio,
         };
         let style = Arc::new(properties::compute_style(
             &decls,
@@ -1265,6 +1267,8 @@ impl<'a> RestylePass<'a> {
                 quirks: self.quirks,
                 is_root: false,
                 element: Some((doc, e)),
+                prefers_dark: self.device.prefers_dark,
+                device_pixel_ratio: self.device.device_pixel_ratio,
             };
             let mut ps = properties::compute_style(
                 &decls,

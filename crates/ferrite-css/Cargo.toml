@@ -18,7 +18,6 @@ smallvec.workspace = true
 [dev-dependencies]
 ferrite-html.workspace = true
 serde_json.workspace = true
-ferrite-html.workspace = true
 
 [lints]
 workspace = true

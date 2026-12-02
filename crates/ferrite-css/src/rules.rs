@@ -1010,7 +1010,8 @@ mod tests {
         let CssRule::Style(a) = &s.rules[0] else {
             panic!()
         };
-        assert_eq!(a.block.len(), 3);
+        // Three custom properties plus `width` (real property parser).
+        assert_eq!(a.block.len(), 4);
         assert!(matches!(
             &a.block.declarations[0],
             PropertyDeclaration::Custom {
