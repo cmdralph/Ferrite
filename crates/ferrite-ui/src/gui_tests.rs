@@ -14,7 +14,7 @@ use ferrite_engine::messages::MouseButton as PageButton;
 use ferrite_engine::{
     EngineCommand, EngineEvent, EventSink, Frame, InputEvent, SecurityState, TabId,
 };
-use ferrite_gfx::{Color, Point};
+use ferrite_gfx::{Color, CompatLog, ImageData, Point};
 use ferrite_paint::DisplayList;
 use gpui::{
     ClipboardItem, Entity, Modifiers, MouseButton, NavigationDirection, NoopTextSystem,
@@ -82,6 +82,14 @@ fn open<'a>(
     cx: &'a mut TestAppContext,
     urls: &[&str],
 ) -> (Entity<BrowserWindow>, &'a mut VisualTestContext, SharedLog) {
+    open_with(cx, urls, None)
+}
+
+fn open_with<'a>(
+    cx: &'a mut TestAppContext,
+    urls: &[&str],
+    compat: Option<CompatLog>,
+) -> (Entity<BrowserWindow>, &'a mut VisualTestContext, SharedLog) {
     cx.update(crate::init);
     let log = SharedLog::default();
     let engine = Rc::new(FakeEngine(log.clone()));
@@ -94,7 +102,7 @@ fn open<'a>(
                 engine,
                 urls,
                 size: size(px(1000.), px(700.)),
-                compat: None,
+                compat,
             },
             window,
             cx,
@@ -594,4 +602,57 @@ fn tab_clicks_activate_middle_click_closes_and_the_last_tab_closes_the_window() 
     cx.simulate_keystrokes(&format!("{P}-w"));
     assert!(cx.cx.windows().is_empty());
     assert_eq!(log.borrow().dropped.len(), 2);
+}
+
+#[test]
+fn favicons_cursors_and_status_follow_the_engine() {
+    let mut cx = TestAppContext::single();
+    let compat = CompatLog::new();
+    let (view, cx, log) = open_with(&mut cx, &["https://a.test/"], Some(compat.clone()));
+    let id = tab_id(&log, 0);
+    let icon = ImageData::new(32, 32, vec![200; 32 * 32 * 4]).map(Arc::new);
+    send(&log, id, EngineEvent::Favicon(icon), cx);
+    let has_favicon = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            view.read(app)
+                .tabs
+                .active()
+                .is_some_and(|t| t.favicon.is_some())
+        })
+    };
+    assert!(has_favicon(cx));
+    // A favicon whose data is inconsistent is dropped, not drawn.
+    let bad = Arc::new(ImageData {
+        width: 64,
+        height: 64,
+        rgba: vec![0; 3],
+    });
+    send(&log, id, EngineEvent::Favicon(Some(bad)), cx);
+    assert!(!has_favicon(cx));
+
+    send(
+        &log,
+        id,
+        EngineEvent::HoveredLink(Some("https://a.test/next".into())),
+        cx,
+    );
+    cx.update(|_, app| {
+        let link = view
+            .read(app)
+            .active_page()
+            .and_then(|p| p.hovered_link.clone());
+        assert_eq!(link.as_deref(), Some("https://a.test/next"));
+    });
+    // GPUI has no wait cursor: the fallback is recorded for ferrite://compat.
+    send(
+        &log,
+        id,
+        EngineEvent::CursorChanged(ferrite_engine::messages::CursorKind::Wait),
+        cx,
+    );
+    let entries = compat.entries();
+    assert!(
+        entries.iter().any(|e| &*e.feature == "cursor: wait"),
+        "{entries:?}"
+    );
 }

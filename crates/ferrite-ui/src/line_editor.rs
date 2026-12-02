@@ -28,6 +28,9 @@ pub const MAX_LEN: usize = 32 * 1024;
 /// Undo snapshots kept (the oldest are dropped).
 pub const MAX_UNDO: usize = 100;
 
+/// Bytes of input [`sanitize_single_line`] examines.
+pub const MAX_SANITIZE_INPUT: usize = 4 * MAX_LEN;
+
 /// Word-movement convention (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WordStyle {
@@ -127,7 +130,12 @@ pub struct LineEditor {
 /// wrapped over several lines pastes as one URL, as Chromium's omnibox does
 /// with `CollapseWhitespace(text, true)`), tabs become spaces, and other C0/C1
 /// controls are removed.
+///
+/// Only the first [`MAX_SANITIZE_INPUT`] bytes are examined: the editor
+/// keeps at most [`MAX_LEN`] bytes anyway, and a multi-megabyte clipboard or
+/// URL must not cost the UI thread more than that.
 pub fn sanitize_single_line(text: &str) -> String {
+    let text = truncate_to(text, MAX_SANITIZE_INPUT);
     let mut out = String::with_capacity(text.len().min(MAX_LEN));
     // Whitespace seen since the last non-whitespace char; dropped if it
     // contains a line break.
@@ -1179,6 +1187,22 @@ mod tests {
         assert_eq!(show(&e), "newtext|");
         assert_eq!(e.marked_range(), None);
         assert!(!e.can_undo());
+    }
+
+    #[test]
+    fn huge_input_costs_bounded_work() {
+        let started = std::time::Instant::now();
+        // 32 MB of controls: only the first MAX_SANITIZE_INPUT bytes are
+        // looked at, so nothing survives.
+        let mut e = ed(&("\u{0}".repeat(32 << 20) + "tail"));
+        assert!(e.is_empty());
+        e.paste(&"x".repeat(32 << 20));
+        assert_eq!(e.len(), MAX_LEN);
+        assert_eq!(
+            sanitize_single_line(&"é".repeat(1 << 20)).len(),
+            MAX_SANITIZE_INPUT
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
