@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ferrite_gfx::{Point, Rect, Size, Transform2D};
+use ferrite_gfx::{CompatLog, Point, Rect, Size, Transform2D};
 use ferrite_paint::{DisplayItem, DisplayList, ImageData, ImageKey, ScrollId};
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
@@ -76,6 +76,9 @@ pub struct SurfaceState {
     /// Last viewport size (CSS px) reported to the resize callback.
     viewport: Option<Size>,
     last_stats: CompositeStats,
+    /// Where compositing reports unsupported features (`ferrite://compat`),
+    /// and the document URL entries are tagged with.
+    compat: Option<(CompatLog, Option<Arc<str>>)>,
 }
 
 impl std::fmt::Debug for SurfaceState {
@@ -108,7 +111,16 @@ impl SurfaceState {
             zoom: 1.0,
             viewport: None,
             last_stats: CompositeStats::default(),
+            compat: None,
         }
+    }
+
+    /// Report unsupported features met while compositing (approximated
+    /// filters, `image-rendering: pixelated` drawn smooth, ...) to `log`,
+    /// tagged with `document` (the URL of the page the surface shows). `None`
+    /// stops reporting.
+    pub fn set_compat_scope(&mut self, scope: Option<(CompatLog, Option<Arc<str>>)>) {
+        self.compat = scope;
     }
 
     /// Wrap in the shared handle [`DisplayListElement`] takes.
@@ -176,6 +188,15 @@ impl SurfaceState {
     }
 
     fn composite(&mut self, list: &Arc<DisplayList>, element: Rect, window: &mut Window) {
+        match self.compat.clone() {
+            Some((log, document)) => {
+                log.scope(document, || self.composite_unscoped(list, element, window));
+            }
+            None => self.composite_unscoped(list, element, window),
+        }
+    }
+
+    fn composite_unscoped(&mut self, list: &Arc<DisplayList>, element: Rect, window: &mut Window) {
         let viewport_size = viewport_size(&element, self.zoom);
         self.scroll = clamp_scroll(self.scroll, list.canvas_size, viewport_size);
         let params = FrameParams {

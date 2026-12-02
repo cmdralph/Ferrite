@@ -404,6 +404,8 @@ fn a_crashed_tab_restarts_on_reload() {
         let crashed = view.read(app).active_page().and_then(|p| p.crashed.clone());
         assert_eq!(crashed.as_deref(), Some("engine panicked"));
     });
+    // The crash overlay covers the content area.
+    assert!(cx.debug_bounds("page-overlay").is_some());
     assert_eq!(log.borrow().dropped, vec![id]);
     cx.simulate_keystrokes("f5");
     let log = log.borrow();
@@ -413,6 +415,123 @@ fn a_crashed_tab_restarts_on_reload() {
         Some("https://a.test/page")
     );
     assert_ne!(log.spawned[1].id, id);
+}
+
+#[test]
+fn failed_loads_show_the_engine_error_page_without_an_overlay() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &["https://unreachable.test/"]);
+    let id = tab_id(&log, 0);
+    send(
+        &log,
+        id,
+        EngineEvent::NavigationStarted {
+            url: "https://unreachable.test/".into(),
+        },
+        cx,
+    );
+    send(
+        &log,
+        id,
+        EngineEvent::LoadFailed {
+            url: "https://unreachable.test/".into(),
+            error: "connection refused".into(),
+        },
+        cx,
+    );
+    // The engine commits and paints its own error document.
+    send(&log, id, frame(600.0, 1), cx);
+    cx.update(|_, app| {
+        let page = view.read(app).active_page().cloned();
+        assert!(page.is_some_and(|p| p.load_error.is_some() && !p.loading));
+    });
+    assert_eq!(cx.debug_bounds("page-overlay"), None);
+    // The status bubble is not hidden behind an overlay either.
+    send(
+        &log,
+        id,
+        EngineEvent::HoveredLink(Some("https://unreachable.test/retry".into())),
+        cx,
+    );
+    assert_eq!(cx.debug_bounds("page-overlay"), None);
+}
+
+/// A fallback rasterizer that reports an unsupported feature whenever it
+/// is asked for a layer (standing in for the software backend's reports).
+struct ReportingFallback;
+
+impl ferrite_compositor::FallbackRasterizer for ReportingFallback {
+    fn rasterize(
+        &mut self,
+        _items: &[ferrite_paint::DisplayItem],
+        _images: &std::collections::BTreeMap<ferrite_paint::ImageKey, Arc<ImageData>>,
+        _transform: &ferrite_gfx::Transform2D,
+        _bounds: ferrite_gfx::Rect,
+        _scale: f32,
+    ) -> Option<ferrite_compositor::RasterLayer> {
+        ferrite_gfx::compat::report(ferrite_gfx::CompatArea::Paint, "test: fallback layer", "");
+        None
+    }
+}
+
+#[test]
+fn compositor_reports_reach_ferrite_compat_with_the_tab_url() {
+    use ferrite_paint::{Border, BorderSide, BorderStyle, DisplayItem};
+    let mut cx = TestAppContext::single();
+    let compat = CompatLog::new();
+    let (view, cx, log) = open_with(&mut cx, &["https://a.test/"], Some(compat.clone()));
+    let id = tab_id(&log, 0);
+    send(
+        &log,
+        id,
+        EngineEvent::Committed {
+            url: "https://a.test/page".into(),
+            security: SecurityState::Insecure,
+        },
+        cx,
+    );
+    cx.update(|_, app| {
+        if let Some(tab) = view.read(app).tabs.active() {
+            tab.surface
+                .borrow_mut()
+                .set_fallback(Box::new(ReportingFallback));
+        }
+    });
+    // A dashed border is drawn through a fallback layer.
+    let mut list = DisplayList::new(ferrite_gfx::Size::new(1000.0, 600.0), Color::WHITE);
+    let dashed = BorderSide {
+        width: 4.0,
+        color: Color::BLACK,
+        style: BorderStyle::Dashed,
+    };
+    list.push(DisplayItem::Border(Border {
+        rect: ferrite_gfx::Rect::new(10.0, 10.0, 200.0, 100.0),
+        radii: Default::default(),
+        top: dashed,
+        right: dashed,
+        bottom: dashed,
+        left: dashed,
+    }));
+    send(
+        &log,
+        id,
+        EngineEvent::Frame(Frame {
+            display_list: Arc::new(list),
+            damage: None,
+            epoch: 1,
+            scroll: Point::ZERO,
+        }),
+        cx,
+    );
+    cx.run_until_parked();
+    let entries = compat.entries();
+    let entry = entries
+        .iter()
+        .find(|e| &*e.feature == "test: fallback layer");
+    assert!(
+        entry.is_some_and(|e| e.document.as_deref() == Some("https://a.test/page")),
+        "{entries:?}"
+    );
 }
 
 #[test]

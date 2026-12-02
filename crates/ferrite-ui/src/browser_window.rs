@@ -405,11 +405,13 @@ impl BrowserWindow {
                 None
             }
         };
+        let mut surface = SurfaceState::new(self.text_system.clone());
+        surface.set_compat_scope(self.compat_scope(&page.url));
         let tab = Tab {
             id,
             page,
             engine,
-            surface: SurfaceState::new(self.text_system.clone()).shared(),
+            surface: surface.shared(),
             zoom: 1.0,
             viewport: None,
             sent_scroll: ferrite_gfx::Point::ZERO,
@@ -458,6 +460,13 @@ impl BrowserWindow {
         };
         tab.id = id;
         tab.page = PageState::new(input.as_deref().unwrap_or(""));
+        let scope = self
+            .compat
+            .clone()
+            .map(|log| (log, input.as_deref().map(Arc::from)));
+        if let Ok(mut surface) = tab.surface.try_borrow_mut() {
+            surface.set_compat_scope(scope);
+        }
         tab.sent_scroll = ferrite_gfx::Point::ZERO;
         tab.viewport = None;
         tab.pressed = None;
@@ -551,6 +560,13 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    /// The compat scope a tab's surface composites in: the window's log,
+    /// tagged with the tab's URL.
+    fn compat_scope(&self, url: &str) -> Option<(CompatLog, Option<Arc<str>>)> {
+        let document = (!url.is_empty()).then(|| Arc::from(url));
+        self.compat.clone().map(|log| (log, document))
+    }
+
     fn index_of(&self, id: TabId) -> Option<usize> {
         self.tabs.position(|t| t.id == id)
     }
@@ -622,6 +638,15 @@ impl BrowserWindow {
             return Changes::default();
         };
         let changes = tab.page.apply(event);
+        if changes.url || changes.committed {
+            let scope = self
+                .compat
+                .clone()
+                .map(|log| (log, Some(Arc::from(tab.page.url.as_str()))));
+            if let Ok(mut surface) = tab.surface.try_borrow_mut() {
+                surface.set_compat_scope(scope);
+            }
+        }
         if changes.committed {
             // A new document starts at the top unless the engine scrolls it
             // (history restoration, fragments) with `ScrolledTo`.
@@ -1321,23 +1346,18 @@ impl BrowserWindow {
 
     fn render_overlay(&self, tab: &Tab, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = self.theme;
-        let (heading, detail, button) = if let Some(reason) = &tab.page.crashed {
-            ("This tab crashed", reason.clone(), "Reload")
-        } else if let Some(error) = &tab.page.load_error {
-            (
-                "This page could not be opened",
-                format!("{}\n{}", error.url, error.error),
-                "Try again",
-            )
-        } else {
-            return None;
-        };
+        // Only crashes get an overlay: for a failed load the engine commits
+        // and paints its own error document (with the URL and the reason),
+        // which stays scrollable, selectable and reloadable like any page.
+        let reason = tab.page.crashed.as_ref()?;
+        let (heading, detail, button) = ("This tab crashed", reason.clone(), "Reload");
         let detail: SharedString = crate::tab_model::truncate_bytes(&detail, 1024)
             .to_owned()
             .into();
         Some(
             div()
                 .id("page-overlay")
+                .debug_selector(|| "page-overlay".to_owned())
                 .absolute()
                 .top_0()
                 .left_0()
