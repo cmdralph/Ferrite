@@ -262,7 +262,10 @@ pub fn parse_comma_separated_component_values(css: &str) -> Vec<Vec<ComponentVal
 }
 
 /// Split already-parsed component values at top-level commas (the token
-/// form of §5.4.10, for values that are already component values).
+/// form of §5.4.10, for values that are already component values). Unlike
+/// §5.4.10, every comma separates two groups, so a leading or trailing
+/// comma yields an empty group that grammars can reject. Empty input
+/// yields no groups.
 pub fn split_on_commas(values: &[ComponentValue]) -> Vec<&[ComponentValue]> {
     if values.is_empty() {
         return Vec::new();
