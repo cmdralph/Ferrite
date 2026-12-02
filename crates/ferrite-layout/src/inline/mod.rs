@@ -348,7 +348,9 @@ pub(crate) fn hit_text_offset(
     let local_x = if local_x.is_finite() { local_x } else { 0.0 };
     match cache.hit_info(t) {
         Some(h) => {
-            let (gi, x0, x1) = glyph_at(local_x)?;
+            let Some((gi, x0, x1)) = glyph_at(local_x) else {
+                return Some(range.start);
+            };
             let o = *h.offsets.get(gi)? as usize;
             // The cluster's extent in the source: up to the next glyph with
             // a different offset (in logical order).

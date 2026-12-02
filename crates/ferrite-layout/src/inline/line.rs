@@ -827,19 +827,17 @@ pub(super) fn map_pos(from: &PreparedIfc, to: &PreparedIfc, pos: usize) -> usize
         }
         // Different lengths (first-line text-transform): map through the
         // source offset.
+        // The first position at or after the same source character.
         let so = from.source_offset(t, u32::try_from(pos).unwrap_or(u32::MAX));
-        let mut best = u.range.start as usize;
         if let Some(sub) = to.text.get(u.range.start as usize..u.range.end as usize) {
             for (k, _) in sub.char_indices() {
                 let at = u.range.start as usize + k;
-                if to.source_offset(u, u32::try_from(at).unwrap_or(u32::MAX)) <= so {
-                    best = at;
-                } else {
-                    break;
+                if to.source_offset(u, u32::try_from(at).unwrap_or(u32::MAX)) >= so {
+                    return at;
                 }
             }
         }
-        return best;
+        return u.range.end as usize;
     }
     let pos32 = u32::try_from(pos).unwrap_or(u32::MAX);
     let k = from.items.partition_point(|it| it.pos() < pos32);

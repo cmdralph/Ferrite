@@ -530,6 +530,22 @@ fn first_line_styles_the_first_formatted_line() {
 }
 
 #[test]
+fn first_line_transform_that_changes_lengths() {
+    // U+FB01 (3 bytes) uppercases to "FI" (2 bytes): the first line's end
+    // is mapped back to the normal text through the source offsets.
+    let l = layout(
+        "<body><div id=d>\u{FB01}x \u{FB01}y \u{FB01}z</div></body>",
+        &[
+            rule("#d", |s| width(s, 40.0)),
+            pseudo_rule("#d", PseudoElement::FirstLine, |s| {
+                inh(s).text_transform = TextTransform::Uppercase;
+            }),
+        ],
+    );
+    assert_eq!(l.line_texts("d"), vec!["FIX", "\u{FB01}y", "\u{FB01}z"]);
+}
+
+#[test]
 fn first_letter_with_punctuation() {
     let l = layout(
         "<body><div id=d>\u{201C}Hello\u{201D} world</div></body>",
