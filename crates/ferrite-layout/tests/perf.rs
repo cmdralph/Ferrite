@@ -570,9 +570,37 @@ fn real_page() {
         tree.layout(&mut doc, &c);
         t0.elapsed()
     });
+    // A viewport change as the engine handles it: the stylist restyles
+    // every element (new style `Arc`s, mostly with unchanged values), then
+    // layout runs at the new width. (Paint clears the paint bits first.)
+    let root = doc.root();
+    let mut restyle_resize = Duration::MAX;
+    let mut relayout = Duration::MAX;
+    let mut restyle_stats = None;
+    for i in 0..4 {
+        let vw = if i % 2 == 0 { 1279.0 } else { 1280.0 };
+        doc.clear_dirty(root, ferrite_dom::NodeFlags::PAINT_DIRTY);
+        stylist.set_device(Device {
+            viewport: GSize::new(vw, 900.0),
+            ..Device::default()
+        });
+        let t0 = Instant::now();
+        stylist.restyle(&mut doc, &mut styles, &AhemFont);
+        restyle_resize = restyle_resize.min(t0.elapsed());
+        let c = LayoutContext {
+            styles: &styles,
+            text: &AhemFont,
+            images: &images,
+            viewport: GSize::new(vw, 900.0),
+        };
+        let t0 = Instant::now();
+        restyle_stats = Some(tree.layout(&mut doc, &c));
+        relayout = relayout.min(t0.elapsed());
+    }
     println!(
         "real page: {path} ({:.2} MB, {elements} elements) restyle={restyle:?} full={full:?} \
-         resize={resize:?} noop={noop:?} height={}\n{stats:?}",
+         resize={resize:?} noop={noop:?} restyled_resize={restyle_resize:?}+{relayout:?} \
+         height={}\n{stats:?}\nafter a restyling resize: {restyle_stats:?}",
         html.len() as f64 / 1e6,
         tree.content_size().height
     );
