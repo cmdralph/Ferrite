@@ -467,3 +467,113 @@ fn loop_for_profiler() {
         t.layout(&mut d, &c);
     }
 }
+
+/// A real page through the CSS stylist and layout (Ahem text), with its
+/// inline `<style>` sheets plus an optional external stylesheet file:
+///
+/// ```text
+/// FERRITE_LAYOUT_PAGE=page.html FERRITE_LAYOUT_CSS=all.css \
+///   cargo test --release -p ferrite-layout --test perf -- --ignored real_page --nocapture
+/// ```
+///
+/// (e.g. the HTML of a long Wikipedia article and its `load.php` sheets.)
+/// Prints the full layout (fresh tree, cold caches), a relayout after a
+/// width change (box tree and prepared text reused) and a no-op layout.
+#[test]
+#[ignore = "benchmark; needs FERRITE_LAYOUT_PAGE"]
+fn real_page() {
+    use ferrite_css::properties::Origin;
+    use ferrite_css::{Device, Stylesheet, Stylist};
+    let Ok(path) = std::env::var("FERRITE_LAYOUT_PAGE") else {
+        eprintln!("FERRITE_LAYOUT_PAGE not set; skipping");
+        return;
+    };
+    let html = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+    let mut doc = parse(&html);
+    let quirks = doc.quirks_mode() == ferrite_dom::QuirksMode::Quirks;
+    let mut sheets = Vec::new();
+    if let Ok(css_path) = std::env::var("FERRITE_LAYOUT_CSS") {
+        let css = String::from_utf8_lossy(&std::fs::read(css_path).unwrap()).into_owned();
+        sheets.push(std::sync::Arc::new(Stylesheet::parse(
+            &css,
+            None,
+            Origin::Author,
+            quirks,
+        )));
+    }
+    let style_tags: Vec<_> = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.is_html_element(n, &ferrite_dom::atoms::STYLE))
+        .collect();
+    for n in style_tags {
+        let css = doc.text_content(n);
+        sheets.push(std::sync::Arc::new(Stylesheet::parse(
+            &css,
+            None,
+            Origin::Author,
+            quirks,
+        )));
+    }
+    let viewport = GSize::new(1280.0, 900.0);
+    let mut stylist = Stylist::new(Device {
+        viewport,
+        ..Device::default()
+    });
+    stylist.set_author_sheets(sheets);
+    let mut styles = ferrite_css::StyleMap::new();
+    let t0 = Instant::now();
+    stylist.restyle(&mut doc, &mut styles, &AhemFont);
+    let restyle = t0.elapsed();
+    let elements = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.is_element(n))
+        .count();
+    let images = Default::default();
+    let ctx = |w: f32| LayoutContext {
+        styles: &styles,
+        text: &AhemFont,
+        images: &images,
+        viewport: GSize::new(w, 900.0),
+    };
+    // Profiling: `FERRITE_LAYOUT_LOOP=<seconds>` repeats fresh full layouts.
+    if let Some(secs) = std::env::var("FERRITE_LAYOUT_LOOP")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            let mut d = doc.clone();
+            LayoutTree::new().layout(&mut d, &ctx(1280.0));
+        }
+    }
+    let full = best_of(5, || {
+        let mut d = doc.clone();
+        let mut t = LayoutTree::new();
+        let c = ctx(1280.0);
+        let t0 = Instant::now();
+        t.layout(&mut d, &c);
+        t0.elapsed()
+    });
+    let mut tree = LayoutTree::new();
+    let stats = tree.layout(&mut doc, &ctx(1280.0));
+    let mut w = 1280.0;
+    let resize = best_of(6, || {
+        w = if w > 1279.5 { 1279.0 } else { 1280.0 };
+        let c = ctx(w);
+        let t0 = Instant::now();
+        tree.layout(&mut doc, &c);
+        t0.elapsed()
+    });
+    let noop = best_of(5, || {
+        let c = ctx(w);
+        let t0 = Instant::now();
+        tree.layout(&mut doc, &c);
+        t0.elapsed()
+    });
+    println!(
+        "real page: {path} ({:.2} MB, {elements} elements) restyle={restyle:?} full={full:?} \
+         resize={resize:?} noop={noop:?} height={}\n{stats:?}",
+        html.len() as f64 / 1e6,
+        tree.content_size().height
+    );
+}

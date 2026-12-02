@@ -55,7 +55,7 @@ use ferrite_dom::NodeId;
 use ferrite_gfx::{FontId, FontMetrics, Rect, ShapedText, SideOffsets};
 
 pub(crate) use intrinsic::intrinsic;
-pub(crate) use line::layout;
+pub(crate) use line::{LayoutBufs, layout};
 pub(crate) use prepare::prepared;
 pub(crate) use text::TextCache;
 

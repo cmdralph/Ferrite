@@ -310,6 +310,8 @@ struct Builder<'s> {
     first_letter: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>, NodeId)>,
     /// Text styles derived for the first-line variant, by original pointer.
     derived: Vec<(usize, Arc<ComputedStyle>)>,
+    /// Source map of the text being processed (reused across texts).
+    map: Vec<(u32, u32)>,
 }
 
 impl Builder<'_> {
@@ -394,6 +396,7 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId, variant: &Variant) -> PreparedIfc {
         variant,
         first_letter,
         derived: Vec::new(),
+        map: Vec::new(),
     };
     // Iterative walk: (box, next child index, ibox index).
     let mut stack: Vec<(BoxId, usize, u32)> = vec![(id, 0, 0)];
@@ -530,14 +533,14 @@ fn push_text(
         return;
     };
     let start = bld.p.text.len();
-    let mut map = Vec::new();
-    let res = whitespace::process(&src, &style, &mut bld.p.text, &mut bld.ws, &mut map);
+    bld.map.clear();
+    let res = whitespace::process(&src, &style, &mut bld.p.text, &mut bld.ws, &mut bld.map);
     let end = bld.p.text.len();
     if end == start {
         return;
     }
     let map_start = len32(bld.p.src_maps.len());
-    bld.p.src_maps.extend_from_slice(&map);
+    bld.p.src_maps.extend_from_slice(&bld.map);
     let map_end = len32(bld.p.src_maps.len());
     // `::first-letter`: split off the first letter as a synthetic box.
     let mut split: Option<(usize, usize, Arc<ComputedStyle>)> = None;

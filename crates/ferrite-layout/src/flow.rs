@@ -296,6 +296,8 @@ pub(crate) struct Layouter<'a> {
     /// overflow is `visible`, CSS Overflow 3 §3.3).
     pub propagated_overflow: Option<NodeId>,
     pub fonts: crate::fxhash::FxHashMap<usize, FontId>,
+    /// Inline layout buffers reused across inline formatting contexts.
+    pub(crate) inline_bufs: Option<Box<inline::LayoutBufs>>,
     depth: usize,
 }
 
@@ -323,6 +325,7 @@ impl<'a> Layouter<'a> {
             stats: LayoutStats::default(),
             propagated_overflow: None,
             fonts: crate::fxhash::FxHashMap::default(),
+            inline_bufs: None,
             depth: 0,
         }
     }

@@ -63,6 +63,34 @@ pub(super) fn ibox_edges(b: &IBox, cb_w: f32) -> Edges {
     }
 }
 
+/// Buffers of [`Meas`], reused across inline formatting contexts.
+#[derive(Default)]
+pub(crate) struct MeasBufs {
+    edges: Vec<Edges>,
+    keys: Vec<u32>,
+    ex_cum: Vec<f32>,
+    ex: Vec<(u32, f32)>,
+    start_pos: Vec<u32>,
+}
+
+/// Buffers of [`layout`] kept by the [`Layouter`] between inline formatting
+/// contexts, so laying out thousands of paragraphs does not allocate them
+/// thousands of times (a nested context, inside an atomic inline, uses its
+/// own).
+#[derive(Default)]
+pub(crate) struct LayoutBufs {
+    line: Line,
+    open: Vec<u32>,
+    next_open: Vec<u32>,
+    stack: Vec<u32>,
+    deferred: Vec<BoxId>,
+    placed: Vec<bool>,
+    atomics: Vec<Option<BoxOutput>>,
+    scratch: fragments::Scratch,
+    pub(super) meas0: MeasBufs,
+    pub(super) meas1: MeasBufs,
+}
+
 /// Measurement of one prepared variant for one layout.
 pub(super) struct Meas<'a> {
     pub p: &'a PreparedIfc,
@@ -74,11 +102,22 @@ pub(super) struct Meas<'a> {
 }
 
 impl<'a> Meas<'a> {
-    pub(super) fn new(p: &'a PreparedIfc, cb_w: f32, atomic_w: &dyn Fn(usize) -> f32) -> Self {
-        let edges: Vec<Edges> = p.boxes.iter().map(|b| ibox_edges(b, cb_w)).collect();
+    /// The measurement of `p` at containing block width `cb_w`, with
+    /// buffers taken from `bufs` (see [`Meas::recycle`]).
+    pub(super) fn with_bufs(
+        p: &'a PreparedIfc,
+        cb_w: f32,
+        atomic_w: &dyn Fn(usize) -> f32,
+        bufs: &mut MeasBufs,
+    ) -> Self {
+        let mut edges = std::mem::take(&mut bufs.edges);
+        edges.clear();
+        edges.extend(p.boxes.iter().map(|b| ibox_edges(b, cb_w)));
         let n = u32::try_from(p.text.len()).unwrap_or(u32::MAX);
-        let mut ex: Vec<(u32, f32)> = Vec::new();
-        let mut start_pos: Vec<u32> = Vec::new();
+        let ex = &mut bufs.ex;
+        ex.clear();
+        let start_pos = &mut bufs.start_pos;
+        start_pos.clear();
         for (ii, it) in p.items.iter().enumerate() {
             match it {
                 Item::Start { ibox, pos } => {
@@ -112,20 +151,33 @@ impl<'a> Meas<'a> {
                 _ => {}
             }
         }
-        ex.sort_by_key(|e| e.0);
-        let mut ex_cum = Vec::with_capacity(ex.len() + 1);
+        // Extras with equal keys are always counted together, so their
+        // relative order does not matter.
+        ex.sort_unstable_by_key(|e| e.0);
+        let mut ex_cum = std::mem::take(&mut bufs.ex_cum);
+        ex_cum.clear();
         ex_cum.push(0.0f32);
         let mut acc = 0.0f32;
-        for e in &ex {
+        for e in ex.iter() {
             acc += e.1;
             ex_cum.push(acc);
         }
+        let mut keys = std::mem::take(&mut bufs.keys);
+        keys.clear();
+        keys.extend(ex.iter().map(|e| e.0));
         Self {
             p,
             edges,
-            keys: ex.iter().map(|e| e.0).collect(),
+            keys,
             ex_cum,
         }
+    }
+
+    /// Give the buffers back for the next [`Meas::with_bufs`].
+    pub(super) fn recycle(self, bufs: &mut MeasBufs) {
+        bufs.edges = self.edges;
+        bufs.keys = self.keys;
+        bufs.ex_cum = self.ex_cum;
     }
 
     #[inline]
@@ -861,9 +913,23 @@ pub(crate) fn layout(
     let p0 = prepared(l, id);
     let p1 = p0.first_line.clone();
     let mut out = IfcOutput::default();
+    let mut bufs = l.inline_bufs.take().unwrap_or_default();
+    let LayoutBufs {
+        line,
+        open,
+        next_open,
+        stack,
+        deferred,
+        placed,
+        atomics,
+        scratch,
+        meas0: mb0,
+        meas1: mb1,
+    } = &mut *bufs;
     // Atomic inlines are laid out up front (their size does not depend on
     // their position).
-    let mut atomics: Vec<Option<BoxOutput>> = vec![None; p0.items.len()];
+    atomics.clear();
+    atomics.resize(p0.items.len(), None);
     for (ii, it) in p0.items.iter().enumerate() {
         if let Item::Atomic { id: a, .. } = it
             && let Some(slot) = atomics.get_mut(ii)
@@ -884,8 +950,10 @@ pub(crate) fn layout(
             o.frag.border_box.width() + o.margin.left + o.margin.right
         })
     };
-    let m0 = Meas::new(&p0, width, &atomic_w);
-    let m1 = p1.as_deref().map(|p| Meas::new(p, width, &atomic_w));
+    let m0 = Meas::with_bufs(&p0, width, &atomic_w, mb0);
+    let m1 = p1
+        .as_deref()
+        .map(|p| Meas::with_bufs(p, width, &atomic_w, mb1));
     let top = if p0.has_content {
         Some(seq.resolve())
     } else {
@@ -909,16 +977,12 @@ pub(crate) fn layout(
     let mut s = 0usize;
     let mut y = 0.0f32;
     let mut item_idx = 0usize;
-    let mut open: Vec<u32> = Vec::new();
+    open.clear();
     let mut first_line = true;
     let mut guard = 0usize;
-    let mut deferred: Vec<BoxId> = Vec::new();
-    let mut placed = vec![false; p0.items.len()];
-    // Buffers reused across lines.
-    let mut line = Line::default();
-    let mut next_open: Vec<u32> = Vec::new();
-    let mut stack: Vec<u32> = Vec::new();
-    let mut scratch = fragments::Scratch::default();
+    deferred.clear();
+    placed.clear();
+    placed.resize(p0.items.len(), false);
     loop {
         if s >= n && item_idx >= p0.items.len() {
             break;
@@ -1043,18 +1107,18 @@ pub(crate) fn layout(
                     forced: found.forced,
                     hyphen: found.hyphen,
                     item_idx,
-                    open: &open,
-                    atomics: &atomics,
+                    open,
+                    atomics,
                     indent: ind,
                     x0,
                     avail: avail2,
                 },
-                &mut line,
-                &mut next_open,
-                &mut stack,
+                line,
+                next_open,
+                stack,
             );
             let (vt, vb) = if line.has_content {
-                fragments::vertical(l, p, &mut line)
+                fragments::vertical(l, p, line)
             } else {
                 (0.0, 0.0)
             };
@@ -1105,7 +1169,7 @@ pub(crate) fn layout(
                 vt,
                 vb,
             };
-            let lf = fragments::emit(l, m, &mut line, &geo, &mut out.hoisted, &mut scratch);
+            let lf = fragments::emit(l, m, line, &geo, &mut out.hoisted, scratch);
             if out.first_baseline.is_none() {
                 out.first_baseline = Some(y + lf.baseline);
             }
@@ -1116,7 +1180,7 @@ pub(crate) fn layout(
         } else {
             // An empty line: only abspos static positions.
             fragments::emit_empty(
-                &line,
+                line,
                 line_x,
                 line_top,
                 content_x,
@@ -1130,7 +1194,7 @@ pub(crate) fn layout(
             out.hoisted.extend(h);
         }
         item_idx = next_item;
-        std::mem::swap(&mut open, &mut next_open);
+        std::mem::swap(open, next_open);
         if e0 <= s && is_last && item_idx >= p0.items.len() {
             break;
         }
@@ -1143,6 +1207,11 @@ pub(crate) fn layout(
     if let Some(t) = top {
         seq.cursor = t + y;
     }
+    m0.recycle(mb0);
+    if let Some(m1) = m1 {
+        m1.recycle(mb1);
+    }
+    l.inline_bufs = Some(bufs);
     out
 }
 
