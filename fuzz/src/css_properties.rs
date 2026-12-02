@@ -8,7 +8,7 @@ use ferrite_css::computed::ComputedStyle;
 use ferrite_css::parse_declaration_list;
 use ferrite_css::properties::{
     ApplicableDeclaration, ComputeContext, LonghandId, Origin, ParserContext, PropertyDeclaration,
-    compute_style, parse_declaration,
+    compute_style, parse_declaration, shorthand_longhands,
 };
 use ferrite_gfx::Size;
 use ferrite_gfx::test_font::AhemFont;
@@ -26,11 +26,21 @@ fn parse(text: &str, origin: Origin, ctx: &ParserContext, out: &mut Decls) {
         let Ok(list) = parse_declaration(&raw, ctx) else {
             continue;
         };
+        // A shorthand expands to its own longhands only; a longhand (or an
+        // alias of one) to itself.
+        let allowed = shorthand_longhands(&raw.name)
+            .or_else(|| LonghandId::from_name(&raw.name).map(|l| vec![l]));
         for d in list {
             if let PropertyDeclaration::Longhand { id, .. } = &d {
                 assert!(
                     usize::from(id.0) < LonghandId::count() && !id.name().is_empty(),
                     "bad longhand id {id:?}"
+                );
+                assert!(
+                    allowed.as_ref().is_some_and(|a| a.contains(id)),
+                    "{} expanded to {}",
+                    raw.name,
+                    id.name()
                 );
             }
             out.push((d, origin, raw.important));
