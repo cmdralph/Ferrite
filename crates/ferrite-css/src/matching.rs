@@ -33,6 +33,10 @@ pub struct MatchCaches {
     nth_of: HashMap<(NodeId, usize), (u32, u32)>,
     /// `(anchor, :has() list)` → result.
     has: HashMap<(NodeId, usize), bool>,
+    /// `(element, relative selector)` → whether some strict descendant
+    /// matches, for `:has(<compound>)` (descendant searches memoized
+    /// across nested anchors).
+    has_subtree: HashMap<(NodeId, usize), bool>,
     /// `<select>` → its selected option when the selectedness algorithm
     /// picks one by default.
     select_default: HashMap<NodeId, Option<NodeId>>,
@@ -53,6 +57,7 @@ impl MatchCaches {
         self.nth.clear();
         self.nth_of.clear();
         self.has.clear();
+        self.has_subtree.clear();
         self.select_default.clear();
         self.default_button.clear();
         self.radio_group_checked.clear();
@@ -475,6 +480,12 @@ fn has_relative(rel: &ComplexSelector, anchor: NodeId, cx: &mut MatchingContext<
             .filter(|c| c.combinator == Some(Combinator::Child))
             .count();
     let doc = cx.doc;
+    if leading == Combinator::Descendant
+        && inner.is_empty()
+        && let Some(target) = rel.compounds.first()
+    {
+        return has_descendant_matching(rel, target, anchor, cx);
+    }
     if leading.is_sibling() {
         let deeper = child_steps > 0 || any_descendant;
         let mut sib = next_element_sibling(doc, anchor);
@@ -504,6 +515,75 @@ fn has_relative(rel: &ComplexSelector, anchor: NodeId, cx: &mut MatchingContext<
         };
         search_subtree(rel, anchor, max_depth, cx)
     }
+}
+
+/// `:has(X)` for a single compound `X`: whether a strict descendant of
+/// `anchor` matches `X`. Whether an element matches `X` does not depend on
+/// the anchor, so every subtree searched without a match is remembered as
+/// such (and every ancestor of a match as having one): nested anchors
+/// (`div:has(.x)` on a 100k-deep chain) cost linear time overall.
+fn has_descendant_matching(
+    rel: &ComplexSelector,
+    target: &Compound,
+    anchor: NodeId,
+    cx: &mut MatchingContext<'_>,
+) -> bool {
+    enum Step {
+        Enter(NodeId),
+        Exit(NodeId),
+    }
+    let key = std::ptr::from_ref(rel) as usize;
+    if let Some(&v) = cx.caches.has_subtree.get(&(anchor, key)) {
+        return v;
+    }
+    let doc = cx.doc;
+    let mut stack: Vec<Step> = doc.element_children(anchor).map(Step::Enter).collect();
+    stack.reverse();
+    let mut found_under: Option<NodeId> = None;
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit(e) => {
+                cx.caches.has_subtree.insert((e, key), false);
+            }
+            Step::Enter(e) => {
+                if matches_compound(target, e, cx) {
+                    found_under = doc.parent_element(e);
+                    break;
+                }
+                match cx.caches.has_subtree.get(&(e, key)) {
+                    Some(true) => {
+                        found_under = Some(e);
+                        break;
+                    }
+                    Some(false) => continue,
+                    None => {}
+                }
+                stack.push(Step::Exit(e));
+                let start = stack.len();
+                stack.extend(doc.element_children(e).map(Step::Enter));
+                if let Some(s) = stack.get_mut(start..) {
+                    s.reverse();
+                }
+            }
+        }
+    }
+    let Some(mut cur) = found_under else {
+        cx.caches.has_subtree.insert((anchor, key), false);
+        return false;
+    };
+    // Every element from the match's parent up to the anchor has a match
+    // below it.
+    loop {
+        cx.caches.has_subtree.insert((cur, key), true);
+        if cur == anchor {
+            break;
+        }
+        match doc.parent_element(cur) {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    true
 }
 
 /// Whether some strict descendant of `root` within `max_depth` levels

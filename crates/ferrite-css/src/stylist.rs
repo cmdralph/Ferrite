@@ -1243,19 +1243,27 @@ impl<'a> RestylePass<'a> {
     }
 
     /// Results of the revalidation selectors for `e` (in bucket order).
+    ///
+    /// The Bloom filter holds the ancestors of the element being styled; it
+    /// is also valid for sharing candidates, whose parent style is the same
+    /// `Arc`: siblings have the same ancestors, and cousins' parents only
+    /// share a style after the cache verified identical names, ids and
+    /// classes up the chain.
     fn revalidation(&mut self, e: NodeId, data: &ElementData) -> Vec<bool> {
         let mut out = Vec::new();
         if self.cascade.revalidation.is_empty() {
             return out;
         }
+        let bloom = &self.bloom;
         let mut cx = MatchingContext::new(self.doc, self.caches);
         self.cascade
             .revalidation
             .for_each_candidate(data, self.quirks, |entry| {
                 out.push(
-                    entry
-                        .selector()
-                        .is_some_and(|s| matches_complex(s, e, &mut cx)),
+                    bloom.might_match(&entry.ancestor_hashes)
+                        && entry
+                            .selector()
+                            .is_some_and(|s| matches_complex(s, e, &mut cx)),
                 );
             });
         out

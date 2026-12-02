@@ -380,6 +380,8 @@ fn hostile_document_shapes() {
         doc.append_child(parent, c).unwrap();
         parent = c;
     }
+    let leaf = doc.create_html_element("span", &[]);
+    doc.append_child(parent, leaf).unwrap();
     let wide = doc.create_html_element("ul", &[]);
     doc.append_child(html, wide).unwrap();
     for _ in 0..20_000 {
@@ -388,7 +390,8 @@ fn hostile_document_shapes() {
     }
     let mut stylist = Stylist::new(Device::default());
     stylist.set_author_sheets(vec![Arc::new(Stylesheet::parse(
-        ".a .b .a .b div { --x: 1 } li:nth-child(odd) { --y: 1 } li:nth-last-of-type(3) { --z: 1 } li:has(+ li) { --q: 1 }",
+        ".a .b .a .b div { --x: 1 } li:nth-child(odd) { --y: 1 } li:nth-last-of-type(3) { --z: 1 } \
+         li:has(+ li) { --q: 1 } div:has(.nope) { --h: 1 } div:has(span) { --i: 1 }",
         None,
         Origin::Author,
         false,
@@ -397,6 +400,6 @@ fn hostile_document_shapes() {
     let stats = stylist.restyle(&mut doc, &mut styles, &AhemFont);
     assert_eq!(
         (stats.elements_styled + stats.elements_reused) as usize,
-        1 + 50_000 + 1 + 20_000
+        1 + 50_000 + 1 + 1 + 20_000
     );
 }
