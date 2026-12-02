@@ -13,7 +13,7 @@
 //!
 //! | File | Contents |
 //! |---|---|
-//! | `longhands.rs` | the longhand table (`longhands!`), the [`Specified`](longhands::Specified) value type and every longhand grammar |
+//! | `longhands.rs` | the longhand table (`longhands!`), the `Specified` value type and every longhand grammar |
 //! | `shorthands.rs` | the shorthand table and grammars |
 //! | `numeric.rs` | lengths, numbers, angles, … and the math functions (CSS Values 4 §5–§10) |
 //! | `color.rs` | `<color>` (CSS Color 4/5) |
