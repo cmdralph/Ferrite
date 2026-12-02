@@ -41,6 +41,12 @@ use super::{MAX_SURFACE_EDGE, MAX_SURFACE_PIXELS};
 pub const MAX_GROUP_DEPTH: usize = 64;
 /// Memory for all open group layers together.
 const GROUP_MEMORY_BUDGET: usize = 512 * 1024 * 1024;
+/// A filtered group's layer may be this many times larger than its visible
+/// output (filter reach around the clip) before it is filtered over the
+/// visible part only...
+const MAX_FILTER_LAYER_RATIO: u64 = 16;
+/// ...unless it is at most this many pixels anyway.
+const MIN_FILTER_BUDGET_PIXELS: u64 = 1 << 20;
 /// Memory for all materialized clip masks together.
 const MASK_MEMORY_BUDGET: usize = 128 * 1024 * 1024;
 
@@ -906,9 +912,25 @@ impl SoftwareCompositor {
                 && e.area() <= MAX_SURFACE_PIXELS
                 && used + e.area() as usize * 4 <= GROUP_MEMORY_BUDGET
         };
-        if !fits(&extent, self.group_bytes) {
+        // Work budget: a filter's cost grows with the layer, so a layer far
+        // larger than what is visible (a huge blur seen through a small
+        // clip) is filtered over the visible part only.
+        let excessive = extent.area() > MIN_FILTER_BUDGET_PIXELS
+            && extent.area() > needs.visible.area().saturating_mul(MAX_FILTER_LAYER_RATIO);
+        if excessive || !fits(&extent, self.group_bytes) {
             // Degrade: filter only the visible output (edges near the clip
             // lose what lies outside it).
+            ferrite_gfx::compat::report(
+                ferrite_gfx::CompatArea::Paint,
+                "filter (approximated at the clip edge)",
+                &format!(
+                    "group layer {}x{} px for {}x{} px visible",
+                    extent.width(),
+                    extent.height(),
+                    needs.visible.width(),
+                    needs.visible.height()
+                ),
+            );
             extent = needs.visible;
             if extent.is_empty() || !fits(&extent, self.group_bytes) {
                 tracing::warn!("compositing group exceeds memory limits; effect dropped");

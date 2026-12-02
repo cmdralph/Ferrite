@@ -8,7 +8,7 @@ use ferrite_gfx::Point;
 use ferrite_paint::Filter;
 use tiny_skia::{Pixmap, Transform};
 
-use super::blur::{Edge, blur_a8, blur_extent, blur_rgba};
+use super::blur::{Edge, blur_extent, blur_large};
 use super::geom::IRect;
 use super::gradient::premul;
 use super::target::mul255;
@@ -328,7 +328,7 @@ pub(crate) fn apply_filters(pm: &mut Pixmap, filters: &[Filter], scale: f32, lin
             Filter::Blur(sigma) => {
                 let s = device_sigma(sigma, scale);
                 if blur_extent(s) > 0 {
-                    blur_rgba(pm.data_mut(), w, h, s, s, Edge::Zero);
+                    blur_large(pm.data_mut(), w, h, 4, s, Edge::Zero);
                 }
             }
             // §13.1.10: blur the alpha mask, offset, flood with the color,
@@ -373,7 +373,7 @@ fn drop_shadow(
     let dy = oy.round().clamp(-(h as f32), h as f32) as i64;
     let mut alpha: Vec<u8> = pm.data().as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     if blur_extent(sigma) > 0 {
-        blur_a8(&mut alpha, w, h, sigma, sigma, Edge::Zero);
+        blur_large(&mut alpha, w, h, 1, sigma, Edge::Zero);
     }
     let data = pm.data_mut();
     for y in 0..h {
