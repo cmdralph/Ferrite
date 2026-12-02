@@ -3,17 +3,85 @@
 //!
 //! CONTRACT used by `ferrite-engine` and `ferrite-paint`: [`LayoutTree`],
 //! [`LayoutContext`], [`ImageResources`], [`HitTestResult`], and the
-//! [`fragment`] tree consumed by the paint builder. PLACEHOLDER bodies
-//! below lay out nothing until Milestone 2.
+//! [`fragment`] tree consumed by the paint builder.
+//!
+//! # Internal architecture
+//!
+//! ```text
+//! DOM + StyleMap ──▶ box_tree (build, incremental) ──▶ flow::Layouter ──▶ fragment::FragmentTree
+//!                                                     ├─ flow       block formatting contexts, margins, BFC roots
+//!                                                     ├─ float      FloatContext (exclusions, rules 1–9)
+//!                                                     ├─ inline/    inline formatting contexts (lines, text)
+//!                                                     ├─ table/     table layout
+//!                                                     ├─ generated/ list markers, ::before/::after text
+//!                                                     ├─ positioned absolute/fixed (hoisting)
+//!                                                     └─ replaced   replaced sizing, object-fit
+//! hit                hit testing and border-box queries over the fragment tree
+//! ```
+//!
+//! - [`box_tree`]: the persistent box tree, an arena of [`box_tree::LayoutBox`]
+//!   addressed by `BoxId`, built per CSS Display 3 / CSS 2.1 §9.2 (anonymous
+//!   boxes, block-in-inline splitting, whitespace between blocks,
+//!   `::before`/`::after`/`::marker` boxes, replaced elements and form
+//!   controls, `<br>`/`<wbr>`, anonymous table parts). The box tree depth
+//!   is capped (`box_tree::build::MAX_DEPTH`).
+//! - [`flow`]: the `Layouter`, which owns one layout pass. Block layout
+//!   uses a sequential state (`Seq`) per block formatting context for
+//!   margin collapsing and floats in BFC coordinates; boxes that establish
+//!   an independent formatting context (BFC roots, tables, replaced
+//!   elements, inline-blocks, floats, abspos) go through
+//!   `Layouter::layout_independent`. Results are cached per box
+//!   (`flow::BoxCache`) keyed by their inputs, so clean subtrees return
+//!   their `Arc`'d fragments unchanged. Intrinsic (min/max-content) sizes
+//!   are cached per box too, so nested shrink-to-fit stays linear.
+//! - [`float`]: `FloatContext`, the exclusion API the inline code calls to
+//!   shorten line boxes (`available_inline_space`).
+//! - [`inline`] (FIRST VERSION): white-space processing, shaping through
+//!   [`TextMeasurer`] with a cross-layout shaping cache, UAX #14 line
+//!   breaking, inline boxes with `InlineEdges`, atomic inlines,
+//!   `vertical-align` with the strut, `text-align`.
+//! - [`table`] (FIRST VERSION): automatic table layout.
+//! - [`generated`] (FIRST VERSION): list markers and generated content text.
+//! - `positioned`: absolutely positioned and fixed boxes are hoisted with
+//!   their static position to the containing block, which lays them out
+//!   (CSS 2.1 §10.3.7/§10.6.4).
+//! - [`incremental`]: reconciles the box tree with DOM dirty bits and style
+//!   changes before each pass, rebuilding only stale subtrees.
+//!
+//! Hostile input: every length is clamped to ±1e7 px and NaN-free
+//! ([`style`]), recursion is bounded by the box-tree depth cap, inline
+//! content per formatting context is bounded, and unsupported features are
+//! reported to `ferrite://compat` through [`ferrite_gfx::compat::report`].
+//!
+//! Stack use: layout recurses once per box-tree level (a few frames per
+//! level). The engine should run layout on a thread with at least 16 MiB
+//! of stack for documents near the 1000-level depth cap.
 
+pub mod box_tree;
+pub mod float;
+pub mod flow;
 pub mod fragment;
+pub mod generated;
+pub mod hit;
+pub mod incremental;
+pub mod inline;
+mod positioned;
+mod replaced;
+pub mod style;
+pub mod table;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ferrite_css::StyleMap;
-use ferrite_dom::{Document, NodeId};
+use ferrite_css::values::Overflow;
+use ferrite_dom::{Document, NodeFlags, NodeId};
 use ferrite_gfx::{ImageKey, Point, Rect, Size, TextMeasurer};
+
+use box_tree::BoxTree;
+use box_tree::build::Builder;
+use flow::{BoxCache, Layouter};
+use inline::TextCache;
 
 /// A decoded image's identity and intrinsic size.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,6 +137,11 @@ pub struct HitTestResult {
 pub struct LayoutTree {
     content_size: Size,
     fragments: fragment::FragmentTree,
+    boxes: BoxTree,
+    caches: Vec<BoxCache>,
+    text: TextCache,
+    viewport_overflow: (Overflow, Overflow),
+    propagated_overflow: Option<NodeId>,
 }
 
 impl LayoutTree {
@@ -81,14 +154,77 @@ impl LayoutTree {
     /// dependents (reusing cached fragments otherwise), then clear layout
     /// dirty bits. Callers must pass `&mut Document` so bits can be cleared.
     pub fn layout(&mut self, doc: &mut Document, ctx: &LayoutContext<'_>) -> LayoutStats {
-        self.content_size = ctx.viewport;
-        doc.clear_dirty(
-            doc.root(),
-            ferrite_dom::NodeFlags::LAYOUT_DIRTY
-                | ferrite_dom::NodeFlags::DESCENDANT_LAYOUT_DIRTY
-                | ferrite_dom::NodeFlags::CHILDREN_DIRTY,
-        );
-        LayoutStats::default()
+        let mut stats = LayoutStats::default();
+        let root_el = doc.document_element();
+        let need_full = self.boxes.root.is_none()
+            || root_el.is_none()
+            || self.boxes.dead > self.boxes.live_count().max(1024)
+            || self
+                .boxes
+                .root
+                .and_then(|r| self.boxes.get(r))
+                .and_then(|b| b.node)
+                != root_el;
+        let mut full = need_full;
+        if !full {
+            match incremental::update(
+                &mut self.boxes,
+                &mut self.caches,
+                doc,
+                ctx.styles,
+                ctx.images,
+            ) {
+                incremental::UpdateResult::Done { built } => stats.boxes_built = built,
+                incremental::UpdateResult::NeedFull => full = true,
+            }
+        }
+        if full {
+            self.boxes = BoxTree::default();
+            self.caches.clear();
+            let mut b = Builder::new(doc, ctx.styles, ctx.images, &mut self.boxes);
+            let root = b.build_root();
+            stats.boxes_built = b.built;
+            self.boxes.root = root;
+        }
+        // Viewport overflow propagation (CSS Overflow 3 §3.3).
+        let (vo, from) = viewport_overflow(doc, ctx.styles);
+        if from != self.propagated_overflow {
+            // Scroll-container status of the root/body changes: drop caches.
+            for c in &mut self.caches {
+                *c = BoxCache::default();
+            }
+        }
+        self.viewport_overflow = vo;
+        self.propagated_overflow = from;
+        let vw = clean(ctx.viewport.width);
+        let vh = clean(ctx.viewport.height);
+        let root_frag = {
+            let mut l = Layouter::new(&self.boxes, &mut self.caches, doc, ctx, &mut self.text);
+            l.propagated_overflow = from;
+            let r = self.boxes.root.map(|r| l.layout_root(r));
+            stats.boxes_laid_out = l.stats.boxes_laid_out;
+            stats.boxes_reused = l.stats.boxes_reused;
+            stats.text_runs_shaped = l.stats.text_runs_shaped;
+            r
+        };
+        let icb = Rect::new(0.0, 0.0, vw, vh);
+        let mut content = Size::new(vw, vh);
+        if let Some(r) = &root_frag {
+            let ov = r
+                .scrollable_overflow
+                .translate(r.border_box.min_x(), r.border_box.min_y())
+                .union(&r.border_box);
+            content.width = content.width.max(clean(ov.max_x()));
+            content.height = content.height.max(clean(ov.max_y()));
+        }
+        self.content_size = content;
+        self.fragments = fragment::FragmentTree {
+            root: root_frag,
+            initial_containing_block: icb,
+            canvas_background: canvas_background(doc, ctx.styles),
+        };
+        clear_layout_bits(doc, full);
+        stats
     }
 
     /// The current fragment tree (paint input).
@@ -101,16 +237,143 @@ impl LayoutTree {
         self.content_size
     }
 
+    /// The `overflow-x`/`overflow-y` values that apply to the viewport after
+    /// propagation from the root or `<body>` (CSS Overflow 3 §3.3).
+    pub fn viewport_overflow(&self) -> (Overflow, Overflow) {
+        self.viewport_overflow
+    }
+
     /// Topmost box at `point` (page coordinates), honouring z-order,
-    /// `visibility`, `pointer-events` and clipping.
-    pub fn hit_test(&self, _point: Point) -> Option<HitTestResult> {
-        None
+    /// `visibility`, `pointer-events` and clipping. Nested scroll
+    /// containers are assumed unscrolled; see
+    /// [`LayoutTree::hit_test_scrolled`].
+    pub fn hit_test(&self, point: Point) -> Option<HitTestResult> {
+        hit::hit_test(
+            &self.fragments,
+            point,
+            &HashMap::new(),
+            self.propagated_overflow,
+        )
+    }
+
+    /// [`LayoutTree::hit_test`] with the scroll offsets of nested scroll
+    /// containers, keyed by `BoxFragment::scroll_id` (the same map paint
+    /// uses). `point` is in page coordinates (viewport point plus the root
+    /// scroll offset).
+    pub fn hit_test_scrolled(
+        &self,
+        point: Point,
+        scroll_offsets: &HashMap<u64, Point>,
+    ) -> Option<HitTestResult> {
+        hit::hit_test(
+            &self.fragments,
+            point,
+            scroll_offsets,
+            self.propagated_overflow,
+        )
     }
 
     /// Border-box rectangles (page coordinates) of the boxes generated by
     /// `node` (several for split inlines). Used by devtools, `scrollIntoView`
     /// and `getBoundingClientRect`.
-    pub fn border_boxes(&self, _node: NodeId) -> Vec<Rect> {
-        Vec::new()
+    pub fn border_boxes(&self, node: NodeId) -> Vec<Rect> {
+        hit::border_boxes(&self.fragments, node)
+    }
+}
+
+fn clean(v: f32) -> f32 {
+    style::non_neg(v)
+}
+
+/// The viewport's overflow values and the element they came from.
+fn viewport_overflow(doc: &Document, styles: &StyleMap) -> ((Overflow, Overflow), Option<NodeId>) {
+    let visible = (Overflow::Visible, Overflow::Visible);
+    let Some(root) = doc.document_element() else {
+        return (visible, None);
+    };
+    let pick = |n: NodeId| {
+        styles
+            .get(n)
+            .map(|s| (s.box_.overflow_x, s.box_.overflow_y))
+            .filter(|&o| o != visible)
+    };
+    if let Some(o) = pick(root) {
+        return (normalize(o), Some(root));
+    }
+    if doc.is_html_element(root, &ferrite_dom::atoms::HTML)
+        && let Some(body) = doc.body()
+        && doc.parent(body) == Some(root)
+        && let Some(o) = pick(body)
+    {
+        return (normalize(o), Some(body));
+    }
+    (visible, None)
+}
+
+/// `clip` propagates as `hidden` to the viewport (Overflow 3 §3.3).
+fn normalize((x, y): (Overflow, Overflow)) -> (Overflow, Overflow) {
+    let f = |o| {
+        if o == Overflow::Clip {
+            Overflow::Hidden
+        } else {
+            o
+        }
+    };
+    (f(x), f(y))
+}
+
+/// The element whose background paints the canvas (CSS Backgrounds 3
+/// §2.11.2): the root, or the HTML `<body>` when the root's background is
+/// transparent with no image.
+fn canvas_background(
+    doc: &Document,
+    styles: &StyleMap,
+) -> Option<(NodeId, Arc<ferrite_css::ComputedStyle>)> {
+    let root = doc.document_element()?;
+    let rs = styles.get(root)?;
+    if rs.display().is_none() {
+        return None;
+    }
+    let transparent = |s: &ferrite_css::ComputedStyle| {
+        s.background_color().a <= 0.0 && s.background.layers.iter().all(|l| l.image.is_none())
+    };
+    if transparent(rs)
+        && doc.is_html_element(root, &ferrite_dom::atoms::HTML)
+        && let Some(body) = doc.body()
+        && doc.parent(body) == Some(root)
+        && let Some(bs) = styles.get(body)
+        && !bs.display().is_none()
+    {
+        return Some((body, bs.clone()));
+    }
+    Some((root, rs.clone()))
+}
+
+/// Clear the layout dirty bits: everything after a full build, otherwise
+/// only along dirty paths.
+fn clear_layout_bits(doc: &mut Document, full: bool) {
+    let flags =
+        NodeFlags::LAYOUT_DIRTY | NodeFlags::DESCENDANT_LAYOUT_DIRTY | NodeFlags::CHILDREN_DIRTY;
+    let root = doc.root();
+    if full {
+        doc.clear_dirty(root, flags);
+        return;
+    }
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let f = doc.node(n).flags;
+        if !f.intersects(flags) && n != root {
+            continue;
+        }
+        let descend = f.intersects(NodeFlags::DESCENDANT_LAYOUT_DIRTY | NodeFlags::CHILDREN_DIRTY)
+            || n == root;
+        doc.node_mut(n).flags.remove(flags);
+        if descend {
+            let mut c = doc.first_child(n);
+            while let Some(ch) = c {
+                stack.push(ch);
+                c = doc.next_sibling(ch);
+            }
+        }
     }
 }

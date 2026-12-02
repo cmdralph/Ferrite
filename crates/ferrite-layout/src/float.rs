@@ -1,0 +1,239 @@
+//! Float placement and exclusions (CSS 2.1 §9.5, §9.5.1 rules 1–9, §9.5.2).
+//!
+//! One [`FloatContext`] exists per block formatting context. Coordinates
+//! are the BFC root's border-box coordinates. The inline layout asks
+//! [`FloatContext::available_inline_space`] how wide a line box at a given
+//! block position may be; block layout asks [`FloatContext::clear_position`]
+//! for clearance and [`FloatContext::place`] to position a float.
+
+use ferrite_css::values::{Clear, Direction};
+
+use crate::fragment::Fragment;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloatSide {
+    Left,
+    Right,
+}
+
+/// A placed float's margin box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlacedFloat {
+    pub side: FloatSide,
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct FloatContext {
+    floats: Vec<PlacedFloat>,
+    /// Lowest bottom edge of any float (fast path for "no floats here").
+    max_bottom: f32,
+    /// Rule 5: a float's top may not be above an earlier float's top.
+    last_top: f32,
+    /// Fragments of the placed floats, in BFC-root border-box coordinates,
+    /// collected by the BFC root (fragment.rs: floats are children of the
+    /// BFC root's fragment).
+    pub fragments: Vec<Fragment>,
+}
+
+impl FloatContext {
+    pub(crate) fn new() -> Self {
+        Self {
+            floats: Vec::new(),
+            max_bottom: f32::NEG_INFINITY,
+            last_top: f32::NEG_INFINITY,
+            fragments: Vec::new(),
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.floats.len()
+    }
+
+    /// Lowest float bottom edge (`-inf` without floats).
+    pub(crate) fn max_bottom(&self) -> f32 {
+        self.max_bottom
+    }
+
+    /// True if no float can intrude at or below `y`.
+    pub(crate) fn clear_below(&self, y: f32) -> bool {
+        self.max_bottom <= y
+    }
+
+    /// The horizontal band `[left, right]` available between `left_limit`
+    /// and `right_limit` for content occupying `[y, y + height)` (the
+    /// exclusion API used by line layout, CSS 2.1 §9.5: line boxes next to
+    /// a float are shortened). A zero `height` probes a single position.
+    pub(crate) fn available_inline_space(
+        &self,
+        y: f32,
+        height: f32,
+        left_limit: f32,
+        right_limit: f32,
+    ) -> (f32, f32) {
+        if self.max_bottom <= y {
+            return (left_limit, right_limit);
+        }
+        let h = height.max(0.0);
+        let mut left = left_limit;
+        let mut right = right_limit;
+        for f in &self.floats {
+            if !overlaps(f, y, h) {
+                continue;
+            }
+            match f.side {
+                FloatSide::Left => left = left.max(f.right),
+                FloatSide::Right => right = right.min(f.left),
+            }
+        }
+        (left, right)
+    }
+
+    /// Smallest float bottom edge below `y` among floats overlapping
+    /// `[y, y + height)`; where to retry when content does not fit.
+    pub(crate) fn next_bottom(&self, y: f32, height: f32) -> Option<f32> {
+        let h = height.max(0.0);
+        self.floats
+            .iter()
+            .filter(|f| overlaps(f, y, h) && f.bottom > y)
+            .map(|f| f.bottom)
+            .fold(None, |acc: Option<f32>, b| {
+                Some(acc.map_or(b, |a| a.min(b)))
+            })
+    }
+
+    /// Bottom outer edge of the floats that `clear` clears (CSS 2.1 §9.5.2),
+    /// or `None` when there are none.
+    pub(crate) fn clear_position(&self, clear: Clear, direction: Direction) -> Option<f32> {
+        let (l, r) = clear_sides(clear, direction);
+        if !l && !r {
+            return None;
+        }
+        self.floats
+            .iter()
+            .filter(|f| (l && f.side == FloatSide::Left) || (r && f.side == FloatSide::Right))
+            .map(|f| f.bottom)
+            .fold(None, |acc: Option<f32>, b| {
+                Some(acc.map_or(b, |a| a.max(b)))
+            })
+    }
+
+    /// Place a float with margin box `width` × `height` (CSS 2.1 §9.5.1).
+    /// `min_y` encodes rules 4 and 6 (not above the containing block's top
+    /// or the current line box), the caller's `clear` rule 10 of §9.5.2.
+    /// Returns the margin box's top-left corner.
+    pub(crate) fn place(
+        &mut self,
+        side: FloatSide,
+        width: f32,
+        height: f32,
+        min_y: f32,
+        left_limit: f32,
+        right_limit: f32,
+    ) -> (f32, f32) {
+        // Rule 5: not above the top of any earlier float.
+        let mut y = min_y.max(self.last_top);
+        let w = width.max(0.0);
+        let h = height.max(0.0);
+        // Rules 2, 3, 7, 8, 9: highest position where it fits beside the
+        // floats already there; a float wider than the containing block is
+        // placed where no other float is beside it.
+        let mut guard = self.floats.len() + 2;
+        let (x, y) = loop {
+            let (left, right) = self.available_inline_space(y, h.max(0.0), left_limit, right_limit);
+            let fits = left + w <= right + 0.001 || (left <= left_limit && right >= right_limit);
+            if fits || guard == 0 {
+                let x = match side {
+                    FloatSide::Left => left,
+                    FloatSide::Right => right - w,
+                };
+                break (x, y);
+            }
+            guard -= 1;
+            match self.next_bottom(y, h.max(0.0)) {
+                Some(b) if b > y => y = b,
+                _ => {
+                    let x = match side {
+                        FloatSide::Left => left,
+                        FloatSide::Right => right - w,
+                    };
+                    break (x, y);
+                }
+            }
+        };
+        let pf = PlacedFloat {
+            side,
+            left: x,
+            right: x + w,
+            top: y,
+            bottom: y + h,
+        };
+        self.floats.push(pf);
+        self.max_bottom = self.max_bottom.max(pf.bottom);
+        self.last_top = self.last_top.max(y);
+        (x, y)
+    }
+}
+
+fn overlaps(f: &PlacedFloat, y: f32, h: f32) -> bool {
+    // A zero-height probe at y intersects floats with top <= y < bottom.
+    if h <= 0.0 {
+        f.top <= y && y < f.bottom
+    } else {
+        f.top < y + h && y < f.bottom
+    }
+}
+
+/// Which float sides `clear` clears, with logical values mapped through
+/// `direction` (CSS Logical 1 §3).
+pub(crate) fn clear_sides(clear: Clear, direction: Direction) -> (bool, bool) {
+    let rtl = direction == Direction::Rtl;
+    match clear {
+        Clear::None => (false, false),
+        Clear::Left => (true, false),
+        Clear::Right => (false, true),
+        Clear::Both => (true, true),
+        Clear::InlineStart => (!rtl, rtl),
+        Clear::InlineEnd => (rtl, !rtl),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floats_stack_and_wrap() {
+        let mut fc = FloatContext::new();
+        assert_eq!(
+            fc.place(FloatSide::Left, 50.0, 20.0, 0.0, 0.0, 100.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            fc.place(FloatSide::Left, 40.0, 10.0, 0.0, 0.0, 100.0),
+            (50.0, 0.0)
+        );
+        // Does not fit beside: moves below the shorter float.
+        assert_eq!(
+            fc.place(FloatSide::Left, 30.0, 10.0, 0.0, 0.0, 100.0),
+            (50.0, 10.0)
+        );
+        // Rule 5: not above the previous float's top.
+        assert_eq!(
+            fc.place(FloatSide::Right, 10.0, 10.0, 0.0, 0.0, 100.0),
+            (90.0, 10.0)
+        );
+        assert_eq!(
+            fc.available_inline_space(5.0, 1.0, 0.0, 100.0),
+            (90.0, 100.0)
+        );
+        assert_eq!(
+            fc.available_inline_space(15.0, 1.0, 0.0, 100.0),
+            (80.0, 90.0)
+        );
+        assert_eq!(fc.clear_position(Clear::Left, Direction::Ltr), Some(20.0));
+    }
+}
