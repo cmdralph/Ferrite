@@ -11,11 +11,9 @@ When the owner returns, start Milestone 3 directly. No re-planning or
 confirmation is needed.
 
 State of the repository:
-- `main` holds everything; `git status` is clean. The Milestone 2 build and
-  integration branches (`worktree-wf_3f8f3bfc-*`, `worktree-wf_38e4f881-*`)
-  are fully merged. Their worktrees under `.claude/worktrees/` can be removed
-  with `git worktree remove` (they hold only build output beyond the merged
-  commits).
+- `main` holds everything; `git status` is clean. The agent branches
+  (`worktree-wf_*`) are fully merged; their worktrees were removed on
+  2026-12-02, and the branches remain only as history.
 - Test status: TESTING.md (1185 workspace tests pass; WPT reftests 5890 /
   9127 with a baseline in `tests/baselines/wpt-reftests.txt`).
 
