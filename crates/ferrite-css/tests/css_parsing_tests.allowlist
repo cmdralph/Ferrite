@@ -1,0 +1,46 @@
+// css-parsing-tests cases where the current CSS Syntax 3 Editor's Draft and
+// the (2021-era) suite disagree. We follow the spec. Format: one
+// `<file>#<pair index>` (0-based) per line, then the reason. The harness
+// fails if a listed test starts passing or no longer exists.
+//
+// Non-ASCII ident code points are now restricted to the HTML custom element
+// name ranges (§4.2 "non-ASCII ident code point"): U+0080 and U+0081 are
+// delims, not ident code points.
+component_value_list.json#6   U+0080/U+0081 are no longer ident code points (§4.2)
+//
+// <unicode-range-token> is only produced when tokenizing a unicode-range
+// descriptor value (§4.3.1 "unicode ranges allowed", §5.5.11); ordinary
+// tokenization yields ident/number/delim tokens. These cases run in the
+// `urange` suite instead, where they pass.
+component_value_list.json#38  unicode-range tokens only with "unicode ranges allowed" (§4.3.1)
+component_value_list.json#39  unicode-range tokens only with "unicode ranges allowed" (§4.3.1)
+component_value_list.json#40  unicode-range tokens only with "unicode ranges allowed" (§4.3.1)
+component_value_list.json#41  unicode-range tokens only with "unicode ranges allowed" (§4.3.1)
+component_value_list.json#42  unicode-range tokens only with "unicode ranges allowed" (§4.3.1)
+component_value_list.json#43  unicode-range tokens only with "unicode ranges allowed" (§4.3.1)
+component_value_list.json#44  unicode-range tokens only with "unicode ranges allowed" (§4.3.1)
+component_value_list.json#45  unicode-range tokens only with "unicode ranges allowed" (§4.3.1)
+component_value_list.json#46  unicode-range tokens only with "unicode ranges allowed" (§4.3.1)
+//
+// The match tokens (<include-match-token> `~=`, `|=`, `^=`, `$=`, `*=` and
+// <column-token> `||`) no longer exist (§4: two <delim-token>s each).
+component_value_list.json#47  match/column tokens removed from the tokenizer (§4)
+component_value_list.json#48  match tokens removed from the tokenizer (§4): `^=` is two delims
+//
+// "Consume a declaration" (§5.5.6) discards whitespace after the colon and
+// removes trailing whitespace (step 7), also before `!important`.
+one_declaration.json#11       declaration values are whitespace-trimmed (§5.5.6 steps 4, 7)
+one_declaration.json#15       declaration values are whitespace-trimmed (§5.5.6 steps 4, 7)
+one_declaration.json#16       declaration values are whitespace-trimmed (§5.5.6 steps 4, 7)
+one_declaration.json#17       declaration values are whitespace-trimmed (§5.5.6 steps 4, 7)
+one_declaration.json#18       declaration values are whitespace-trimmed (§5.5.6 steps 4, 7)
+one_declaration.json#19       declaration values are whitespace-trimmed (§5.5.6 steps 4, 7)
+//
+// "Consume a declaration" stops at `;` (the stop token of §5.5.6 step 5),
+// and "parse a declaration" (§5.4.7) then requires the input to be empty.
+one_declaration.json#12       the value ends at `;`; "parse a declaration" then sees extra input (§5.4.7)
+one_declaration.json#14       the value ends at `;`; "parse a declaration" then sees extra input (§5.4.7)
+//
+// "Parse a list of rules" became "parse a stylesheet's contents" (§5.4.4),
+// which discards top-level <CDO-token>/<CDC-token> like "parse a stylesheet".
+rule_list.json#10             top-level CDO/CDC are discarded by "consume a stylesheet's contents" (§5.5.1)

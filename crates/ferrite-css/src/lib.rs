@@ -1,22 +1,94 @@
 //! Ferrite's style system.
 //!
-//! - [`syntax`]: CSS Syntax 3 tokens and component values
+//! - [`syntax`]: CSS Syntax 3 tokens and component values, serialization
+//! - [`tokenizer`]: CSS Syntax 3 §3.3/§4 tokenizer
+//! - [`parser`]: CSS Syntax 3 §5 parser (rules, declarations, component
+//!   values), An+B (§6), `unicode-range` values
+//! - [`encoding`]: decoding stylesheet bytes (CSS Syntax 3 §3.2)
 //! - [`stylist`]: public entry point ([`Stylist`], [`StyleMap`], [`Stylesheet`], [`Device`])
 //! - [`properties`]: property tables, value parsing, computation
 //! - [`html_rules`]: HTML §15 rendering rules (UA sheet, quirks sheet, presentational hints)
 //! - [`values`]: computed-value types
 //! - [`computed`]: [`ComputedStyle`], the contract consumed by layout and paint
 //!
-//! Milestone 2 adds the tokenizer and parser (CSS Syntax 3), selectors
-//! (Selectors 4), the cascade (Cascade 5), media queries and style
-//! invalidation.
+//! # CSS syntax API
+//!
+//! Everything follows the current CSS Syntax 3 Editor's Draft
+//! (<https://drafts.csswg.org/css-syntax-3/>), including the CSS Nesting
+//! changes to block parsing. Every function takes hostile input: none of
+//! them fails or panics, nesting is bounded by
+//! [`parser::MAX_NESTING_DEPTH`] (deeper content is consumed and dropped,
+//! with a compat-log entry), and all work is linear in the input.
+//!
+//! | Need | Function | Spec |
+//! |---|---|---|
+//! | Bytes of a `<link>`/`@import` sheet to text | [`decode_stylesheet_bytes`] | §3.2 |
+//! | Tokens of a string | [`tokenize`] (or [`tokenizer::Tokenizer`], [`tokenizer::TokenStream`] for positions) | §3.3, §4 |
+//! | A whole stylesheet (`<style>`, `<link>`) | [`parse_stylesheet`] → `Vec<`[`RawRule`]`>` | §5.4.3 |
+//! | `CSSStyleSheet.replace()` | [`parse_rule_list`] | §5.4.4 |
+//! | The `style` attribute, `cssText` | [`parse_declaration_list`] → `Vec<`[`RawDeclaration`]`>` | §5.4.5 |
+//! | A style rule body (mixed declarations and nested rules) | [`parse_block_contents`] → [`BlockContents`] | §5.5.5 |
+//! | `insertRule()` | [`parse_rule`] | §5.4.6 |
+//! | `@supports (prop: value)` | [`parse_declaration`] | §5.4.7 |
+//! | One value (`attr()`) | [`parse_component_value`] | §5.4.8 |
+//! | A property value, selector list, media query list | [`parse_component_values`] → `Vec<`[`ComponentValue`]`>` | §5.4.9 |
+//! | Comma-separated groups | [`parse_comma_separated_component_values`], or [`parser::split_on_commas`] on parsed values | §5.4.10 |
+//! | `:nth-child(An+B)` | [`parse_anb`] on component values → `(A, B)` | §6 |
+//! | `@font-face { unicode-range }` | [`parse_unicode_ranges`] on the declaration value | §5.5.11, CSS Fonts 4 §4.5 |
+//! | Back to text (custom properties, `var()`, devtools) | [`syntax::serialize_component_values`], [`syntax::serialize_tokens`] | §9 |
+//!
+//! ## The rule tree
+//!
+//! A [`RawRule`] is either `Qualified { prelude, block, line }` or
+//! `At { name, prelude, block: Option<BlockContents>, line }`. Preludes are
+//! raw component values (selectors and at-rule preludes are parsed by their
+//! own grammars). A [`BlockContents`] holds, in source order, runs of
+//! declarations ([`BlockItem::Declarations`]) and nested rules
+//! ([`BlockItem::Rule`]):
+//!
+//! - For a **style rule**, [`BlockContents::leading_declarations`] are the
+//!   rule's own declarations and [`BlockContents::child_items`] its child
+//!   rules, where each later declaration run is a *nested declarations
+//!   rule* (CSS Nesting §3.3) and keeps its place among the rules.
+//! - For **`@media`/`@supports`/`@layer`/`@container`** at top level, use
+//!   [`BlockContents::rules`] (declarations are invalid there); nested
+//!   inside a style rule their declaration runs are nested declarations
+//!   rules, as above.
+//! - For **descriptor blocks** (`@font-face`, `@page`'s own declarations,
+//!   `@property`), use [`BlockContents::declarations`].
+//!
+//! The parser is grammar-agnostic: it returns every well-formed rule and
+//! declaration and leaves "valid in the current context" to the consumer.
+//! Declaration names are ASCII-lowercased except custom properties;
+//! values have surrounding whitespace and `!important` removed
+//! ([`RawDeclaration::important`]). Lines are 1-based.
+//!
+//! `unicode-range` declarations are special-cased by the parser (§5.5.6
+//! step 8): their value holds [`syntax::Token::UnicodeRange`] tokens,
+//! which ordinary tokenization never produces.
+//!
+//! Compare at-rule names, idents and function names with
+//! `eq_ignore_ascii_case` ([`syntax::Token::is_ident`]); they keep the case
+//! the author wrote.
 
 pub mod computed;
+pub mod encoding;
 pub mod html_rules;
+pub mod parser;
 pub mod properties;
 pub mod stylist;
 pub mod syntax;
+pub mod tokenizer;
 pub mod values;
 
 pub use computed::{ComputedStyle, PseudoElement};
+pub use encoding::decode_stylesheet_bytes;
+pub use parser::{
+    BlockContents, BlockItem, RawRule, SyntaxError, parse_anb, parse_block_contents,
+    parse_comma_separated_component_values, parse_component_value, parse_component_values,
+    parse_declaration, parse_declaration_list, parse_rule, parse_rule_list, parse_stylesheet,
+    parse_unicode_ranges,
+};
 pub use stylist::{Device, FontFaceRule, RestyleStats, StyleMap, Stylesheet, Stylist};
+pub use syntax::{ComponentValue, RawDeclaration, Token};
+pub use tokenizer::tokenize;
