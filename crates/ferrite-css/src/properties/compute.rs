@@ -292,8 +292,10 @@ type ShorthandResult = Option<Result<Expanded, CssWideKeyword>>;
 /// the result. Entries hold both `Arc`s, so their addresses stay unique
 /// while cached.
 struct VarCacheEntry {
-    unparsed: Arc<UnparsedValue>,
-    custom: Arc<crate::computed::CustomProperties>,
+    /// Weak references keep the allocations (so the addresses in the key
+    /// stay unique) without keeping custom property maps alive.
+    unparsed: std::sync::Weak<UnparsedValue>,
+    custom: std::sync::Weak<crate::computed::CustomProperties>,
     result: ShorthandResult,
 }
 
@@ -1366,8 +1368,9 @@ impl<'a> Computer<'a> {
         );
         let hit = VAR_CACHE.with(|c| {
             c.borrow().get(&key).and_then(|e| {
-                (Arc::ptr_eq(&e.unparsed, u) && Arc::ptr_eq(&e.custom, &self.style.custom))
-                    .then(|| pick(&e.result, l))
+                (std::ptr::eq(e.unparsed.as_ptr(), Arc::as_ptr(u))
+                    && std::ptr::eq(e.custom.as_ptr(), Arc::as_ptr(&self.style.custom)))
+                .then(|| pick(&e.result, l))
             })
         });
         if let Some(r) = hit {
@@ -1401,8 +1404,8 @@ impl<'a> Computer<'a> {
             c.insert(
                 key,
                 VarCacheEntry {
-                    unparsed: Arc::clone(u),
-                    custom: Arc::clone(&self.style.custom),
+                    unparsed: Arc::downgrade(u),
+                    custom: Arc::downgrade(&self.style.custom),
                     result,
                 },
             );
@@ -1410,11 +1413,14 @@ impl<'a> Computer<'a> {
         picked
     }
 
-    fn apply_declared(&mut self, l: L, value: &DeclaredValue) {
+    /// Apply a declared value to longhand `l`. `declared` is the longhand
+    /// the declaration was for: a logical property's value is parsed with
+    /// its own grammar and applied to the physical property it maps to.
+    fn apply_declared(&mut self, l: L, declared: L, value: &DeclaredValue) {
         match value {
             DeclaredValue::Value(v) => self.apply_value(l, &v.value),
             DeclaredValue::CssWide(kw) => self.apply_keyword(l, *kw),
-            DeclaredValue::WithVariables(u) => match self.substituted(l, u) {
+            DeclaredValue::WithVariables(u) => match self.substituted(declared, u) {
                 Some(Ok(v)) => self.apply_value(l, &v),
                 Some(Err(kw)) => self.apply_keyword(l, kw),
                 // Invalid at computed-value time: behaves as `unset`.
@@ -1832,12 +1838,12 @@ impl Computer<'_> {
         idx: usize,
         mapping: Option<(WritingMode, Direction)>,
     ) {
-        let Some(PropertyDeclaration::Longhand { value, .. }) = decls.get(idx).map(|d| d.decl)
+        let Some(PropertyDeclaration::Longhand { id, value }) = decls.get(idx).map(|d| d.decl)
         else {
             return;
         };
         if revert_keyword(value).is_none() {
-            self.apply_declared(l, value);
+            self.apply_declared(l, L::from_index(id.0).unwrap_or(l), value);
             return;
         }
         let same_property = |d: &PropertyDeclaration| -> Option<Option<CssWideKeyword>> {
@@ -1853,10 +1859,10 @@ impl Computer<'_> {
         };
         match rollback(decls, idx, &same_property) {
             Some(j) => {
-                if let Some(PropertyDeclaration::Longhand { value, .. }) =
+                if let Some(PropertyDeclaration::Longhand { id, value }) =
                     decls.get(j).map(|d| d.decl)
                 {
-                    self.apply_declared(l, value);
+                    self.apply_declared(l, L::from_index(id.0).unwrap_or(l), value);
                 }
             }
             None => self.apply_keyword(l, CssWideKeyword::Unset),

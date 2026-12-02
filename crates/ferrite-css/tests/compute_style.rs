@@ -479,6 +479,30 @@ fn logical_properties_follow_writing_mode_and_direction() {
     let s = child("writing-mode: vertical-rl; inline-size: 10px; padding-block-start: 3px");
     assert_eq!(s.box_.height, Size::Length(LengthPercentage::Px(10.0)));
     assert_eq!(s.spacing.padding[1], LengthPercentage::Px(3.0));
+    // var() in logical properties and their shorthands.
+    let root = style_with(None, "--m: 7px");
+    let s = style_with(
+        Some(&root),
+        "margin-inline: var(--m) 1px; padding-inline-start: var(--m)",
+    );
+    assert_eq!(
+        s.spacing.margin[3],
+        LengthPercentageOrAuto::Length(LengthPercentage::Px(7.0))
+    );
+    assert_eq!(
+        s.spacing.margin[1],
+        LengthPercentageOrAuto::Length(LengthPercentage::Px(1.0))
+    );
+    assert_eq!(s.spacing.padding[3], LengthPercentage::Px(7.0));
+    let s = style_with(
+        Some(&root),
+        "direction: rtl; padding-inline-start: var(--m)",
+    );
+    assert_eq!(
+        s.spacing.padding[1],
+        LengthPercentage::Px(7.0),
+        "same value, other direction"
+    );
     let s = child("inset-inline: 1px 2px; border-block-end: 4px solid");
     assert_eq!(
         s.box_.inset[1],

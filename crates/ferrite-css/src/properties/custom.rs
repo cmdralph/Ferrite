@@ -68,6 +68,34 @@ thread_local! {
 }
 
 pub(crate) const PARSED_CACHE_MAX: usize = 4096;
+/// Values longer than this are not cached, and the caches are cleared once
+/// they hold this many bytes of text in all, so a page with huge custom
+/// property values cannot pin unbounded memory.
+const CACHE_MAX_VALUE_BYTES: usize = 64 * 1024;
+const CACHE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static PARSED_BYTES: Cell<usize> = const { Cell::new(0) };
+    static SERIALIZED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Account for an insertion of `len` bytes; true when the cache must be
+/// cleared first.
+fn over_budget(
+    total: &'static std::thread::LocalKey<Cell<usize>>,
+    len: usize,
+    entries: usize,
+) -> bool {
+    total.with(|t| {
+        if t.get() + len > CACHE_MAX_TOTAL_BYTES || entries >= PARSED_CACHE_MAX {
+            t.set(len);
+            true
+        } else {
+            t.set(t.get() + len);
+            false
+        }
+    })
+}
 
 /// The component values of a stored custom property value.
 pub(crate) fn parsed_custom(text: &Arc<str>) -> Arc<[ComponentValue]> {
@@ -80,7 +108,10 @@ pub(crate) fn parsed_custom(text: &Arc<str>) -> Arc<[ComponentValue]> {
             return Arc::clone(v);
         }
         let v: Arc<[ComponentValue]> = Arc::from(parse_component_values(text));
-        if c.len() >= PARSED_CACHE_MAX {
+        if text.len() > CACHE_MAX_VALUE_BYTES {
+            return v;
+        }
+        if over_budget(&PARSED_BYTES, text.len(), c.len()) {
             c.clear();
         }
         c.insert(key, (Arc::clone(text), Arc::clone(&v)));
@@ -365,7 +396,10 @@ fn serialized(tokens: &Arc<[ComponentValue]>) -> Arc<str> {
             return Arc::clone(s);
         }
         let s: Arc<str> = Arc::from(serialize_component_values(tokens));
-        if c.len() >= PARSED_CACHE_MAX {
+        if s.len() > CACHE_MAX_VALUE_BYTES {
+            return s;
+        }
+        if over_budget(&SERIALIZED_BYTES, s.len(), c.len()) {
             c.clear();
         }
         c.insert(key, (Arc::clone(tokens), Arc::clone(&s)));
