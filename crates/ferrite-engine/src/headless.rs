@@ -1,0 +1,596 @@
+//! [`HeadlessPage`]: the synchronous page used by reftests and `ferrite
+//! --screenshot`. It drives the same [`Engine`] as a tab, on the calling
+//! thread, and blocks until every subresource has loaded or failed.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use ferrite_css::StyleMap;
+use ferrite_dom::Document;
+use ferrite_gfx::{CompatLog, ImageData, ImageKey, Size, TextMeasurer};
+use ferrite_layout::{ImageResources, LayoutTree};
+use ferrite_net::NetService;
+use ferrite_paint::DisplayList;
+use url::Url;
+
+use crate::engine::{Engine, EngineSetup, about_blank};
+use crate::fixup::{InputKind, fixup_input};
+use crate::loader::Msg;
+use crate::messages::{EngineCommand, EngineEvent, TabId};
+use crate::page::PageTimings;
+use crate::tab::guarded;
+use crate::{EventSink, dump};
+
+/// Default limit for [`HeadlessPage::load_html`] / [`HeadlessPage::load_url`].
+pub const DEFAULT_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Events kept by a headless page (the newest ones).
+const MAX_EVENTS: usize = 4096;
+
+#[derive(Default)]
+struct CollectingSink {
+    events: Mutex<Vec<EngineEvent>>,
+}
+
+impl EventSink for CollectingSink {
+    fn send(&self, _tab: TabId, event: EngineEvent) {
+        let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        if events.len() >= MAX_EVENTS {
+            events.remove(0);
+        }
+        events.push(event);
+    }
+}
+
+impl CollectingSink {
+    fn take(&self) -> Vec<EngineEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Synchronous, single-threaded page for headless rendering, reftests and
+/// the CLI `--screenshot` mode: load → (subresources) → style → layout →
+/// paint. Deterministic: the same input renders the same display list.
+pub struct HeadlessPage {
+    engine: Engine,
+    rx: Mutex<Receiver<Msg>>,
+    sink: Arc<CollectingSink>,
+    compat: CompatLog,
+    timeout: Duration,
+    dpr: f32,
+    viewport: Size,
+    last_list: Option<Arc<DisplayList>>,
+}
+
+impl HeadlessPage {
+    /// `net` is used for subresources (file: URLs for reftests); `None` =
+    /// offline (only `data:` URLs load).
+    pub fn new(text: Arc<dyn TextMeasurer>, net: Option<Arc<NetService>>, viewport: Size) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let compat = CompatLog::new();
+        let sink = Arc::new(CollectingSink::default());
+        let setup = EngineSetup {
+            net,
+            text,
+            search_url: String::new(),
+            viewport,
+            device_pixel_ratio: 1.0,
+            compat: compat.clone(),
+            headless: true,
+        };
+        let engine = Engine::new(TabId(0), setup, sink.clone(), tx);
+        Self {
+            engine,
+            rx: Mutex::new(rx),
+            sink,
+            compat,
+            timeout: DEFAULT_LOAD_TIMEOUT,
+            dpr: 1.0,
+            viewport,
+            last_list: None,
+        }
+    }
+
+    /// Load an HTML string as if fetched from `base_url`; blocks until all
+    /// stylesheets and images it references have loaded (or failed).
+    pub fn load_html(&mut self, html: &str, base_url: &str) {
+        let url = Url::parse(base_url).unwrap_or_else(|_| about_blank());
+        self.sink.take();
+        let html = html.to_string();
+        guarded(&mut self.engine, |e| e.load_html_document(&html, url));
+        self.wait_until_loaded();
+    }
+
+    /// Fetch and load a URL (blocking). Accepts absolute URLs and, as a
+    /// convenience for the CLI, host names and file paths (address-bar
+    /// fixup without search). Returns an error for network failures and
+    /// for content that cannot be displayed; HTTP error pages load.
+    pub fn load_url(&mut self, url: &str) -> Result<(), String> {
+        let parsed = match Url::parse(url) {
+            Ok(u) => u,
+            Err(_) => match fixup_input(url, "about:blank?%s") {
+                Some(f) if f.kind != InputKind::Search => f.url,
+                _ => return Err(format!("not a URL: {url}")),
+            },
+        };
+        self.sink.take();
+        guarded(&mut self.engine, |e| e.navigate_url(parsed));
+        self.wait_until_loaded();
+        for event in self.sink.take() {
+            match event {
+                EngineEvent::LoadFailed { error, .. } => return Err(error),
+                EngineEvent::Crashed { reason } => return Err(format!("crashed: {reason}")),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_viewport(&mut self, viewport: Size) {
+        self.viewport = viewport;
+        self.resize();
+    }
+
+    /// Device pixel ratio for media queries and `srcset` selection
+    /// (default 1).
+    pub fn set_device_pixel_ratio(&mut self, dpr: f32) {
+        self.dpr = dpr;
+        self.resize();
+    }
+
+    fn resize(&mut self) {
+        let cmd = EngineCommand::Resize {
+            viewport: self.viewport,
+            device_pixel_ratio: self.dpr,
+        };
+        guarded(&mut self.engine, |e| e.handle(Msg::Command(cmd)));
+        // A new viewport can select other image sources.
+        self.wait_until_loaded();
+    }
+
+    /// Maximum time `load_*` waits for subresources (default 30 s).
+    pub fn set_load_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    /// Run style → layout → paint and return the display list (the whole
+    /// canvas).
+    pub fn render(&mut self) -> Arc<DisplayList> {
+        let mut list = None;
+        guarded(&mut self.engine, |e| list = Some(e.render_now()));
+        let list = match list {
+            Some(l) => l,
+            // The engine crashed and recovered: render the crash page.
+            None => {
+                let mut again = None;
+                guarded(&mut self.engine, |e| again = Some(e.render_now()));
+                again.unwrap_or_else(|| {
+                    Arc::new(DisplayList::new(self.viewport, ferrite_gfx::Color::WHITE))
+                })
+            }
+        };
+        self.last_list = Some(list.clone());
+        list
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.engine.page.title.clone()
+    }
+
+    /// The compatibility log of this page (`ferrite://compat` entries).
+    pub fn compat(&self) -> &CompatLog {
+        &self.compat
+    }
+
+    /// The document URL.
+    pub fn url(&self) -> String {
+        self.engine.page.url.to_string()
+    }
+
+    /// The document.
+    pub fn document(&self) -> &Document {
+        &self.engine.page.doc
+    }
+
+    /// Computed styles (after [`HeadlessPage::render`]).
+    pub fn styles(&self) -> &StyleMap {
+        self.engine.page.styles()
+    }
+
+    /// The layout tree (after [`HeadlessPage::render`]).
+    pub fn layout(&self) -> &LayoutTree {
+        self.engine.page.layout_tree()
+    }
+
+    /// Decoded images known to layout (`<img>` by element, CSS images by
+    /// URL), with density-corrected sizes.
+    pub fn image_resources(&self) -> &ImageResources {
+        self.engine.page.resources()
+    }
+
+    /// A decoded image by key.
+    pub fn image(&self, key: ImageKey) -> Option<Arc<ImageData>> {
+        self.engine.page.decoded_images().get(&key).cloned()
+    }
+
+    /// The style sheets applied to the document, in order (linked sheets
+    /// by URL, `<style>` elements as `inline`).
+    pub fn stylesheets(&self) -> Vec<String> {
+        self.engine.page.applied_stylesheets()
+    }
+
+    /// `@import`ed sheets that loaded (sorted URLs).
+    pub fn imported_stylesheets(&self) -> Vec<String> {
+        self.engine.page.loaded_imports()
+    }
+
+    /// Canvas size from the last layout.
+    pub fn content_size(&self) -> Size {
+        self.engine.page.content_size()
+    }
+
+    /// Per-stage timings of the last load and render.
+    pub fn timings(&self) -> PageTimings {
+        self.engine.page.timings
+    }
+
+    /// The DOM in html5lib test format.
+    pub fn dump_dom(&self) -> String {
+        dump::dump_dom(&self.engine.page.doc)
+    }
+
+    /// Every element's main computed values (run [`HeadlessPage::render`]
+    /// first).
+    pub fn dump_styles(&self) -> String {
+        dump::dump_styles(&self.engine.page.doc, self.engine.page.styles())
+    }
+
+    /// The fragment tree (run [`HeadlessPage::render`] first).
+    pub fn dump_layout(&self) -> String {
+        dump::dump_layout(&self.engine.page.doc, self.engine.page.layout_tree())
+    }
+
+    /// The last rendered display list.
+    pub fn dump_display_list(&self) -> String {
+        match &self.last_list {
+            Some(list) => dump::dump_display_list(list),
+            None => "(not rendered)\n".into(),
+        }
+    }
+
+    /// Process messages until the navigation, every subresource and every
+    /// decode has finished (or the timeout expires; then what is still
+    /// loading is cancelled and reported).
+    fn wait_until_loaded(&mut self) {
+        let deadline = Instant::now() + self.timeout;
+        let rx = self.rx.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => {
+                        guarded(&mut self.engine, |e| e.handle(msg));
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            guarded(&mut self.engine, Engine::after_messages);
+            if !self.engine.is_navigating() && !self.engine.page.has_outstanding_work() {
+                // Restyle to discover CSS images; done when none appear.
+                guarded(&mut self.engine, Engine::discover_css_images);
+                if !self.engine.page.has_outstanding_work() {
+                    guarded(&mut self.engine, Engine::after_messages);
+                    return;
+                }
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let url = self.engine.page.url_arc();
+                self.compat.record(
+                    ferrite_gfx::CompatArea::Net,
+                    "headless load timeout (unfinished loads cancelled)",
+                    &url,
+                    Some(url.clone()),
+                );
+                let cmd = EngineCommand::Stop;
+                guarded(&mut self.engine, |e| e.handle(Msg::Command(cmd)));
+                return;
+            }
+            match rx.recv_timeout(deadline - now) {
+                Ok(msg) => {
+                    guarded(&mut self.engine, |e| e.handle(msg));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+impl Engine {
+    /// Parse and commit an HTML string as the document at `url` (headless).
+    pub(crate) fn load_html_document(&mut self, html: &str, url: Url) {
+        let log = self.compat().clone();
+        log.scope(Some(Arc::from(url.as_str())), || {
+            let start = Instant::now();
+            let doc = ferrite_html::parse_document(html, &crate::documents::parse_options());
+            let parse = start.elapsed();
+            self.commit_parsed_html(doc, url);
+            self.page.timings.parse = parse;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Engine behaviour that needs hit testing in the full pipeline,
+    //! exercised directly on the engine (the layout placeholder hit-tests
+    //! nothing yet): links, `:hover`/`:active`, cursors, `:target`.
+
+    use super::*;
+    use crate::messages::{CursorKind, Modifiers, MouseButton};
+    use ferrite_dom::{ElementState, NodeId};
+    use ferrite_gfx::test_font::AhemFont;
+
+    fn page(html: &str) -> HeadlessPage {
+        let mut p = HeadlessPage::new(Arc::new(AhemFont), None, Size::new(800.0, 600.0));
+        p.load_html(html, "https://example.test/dir/page");
+        p.sink.take();
+        p
+    }
+
+    fn id(p: &HeadlessPage, id: &str) -> NodeId {
+        let doc = &p.engine.page.doc;
+        doc.get_element_by_id(doc.root(), id).unwrap()
+    }
+
+    fn has_state(p: &HeadlessPage, node: NodeId, bit: ElementState) -> bool {
+        p.engine.page.doc.element(node).unwrap().state.contains(bit)
+    }
+
+    fn click(p: &mut HeadlessPage, link_id: &str) {
+        let node = id(p, link_id);
+        let (link, url) = p.engine.page.link_for(node).unwrap();
+        // As `Engine::handle` would: inside the document's compat scope.
+        let log = p.compat.clone();
+        log.scope(Some(p.engine.page.url_arc()), || {
+            p.engine
+                .follow_link(link, url, MouseButton::Left, Modifiers::default())
+        });
+        p.wait_until_loaded();
+    }
+
+    const LINKS: &str = "<base target=_self>\
+        <p id=target>t</p><a id=named name=n>n</a>\
+        <a id=frag href='#target'><span id=inner>x</span></a>\
+        <a id=totop href='#top'>top</a>\
+        <a id=name href='#n'>n</a>\
+        <a id=internal href='ferrite://compat'>c</a>\
+        <a id=file href='file:///etc/passwd'>f</a>\
+        <a id=data href='data:text/html,hi'>d</a>\
+        <a id=js href='javascript:alert(1)'>j</a>\
+        <a id=blank href='other' target=_blank>b</a>\
+        <svg><a id=svg href='#target'><text>s</text></a></svg>";
+
+    #[test]
+    fn link_resolution() {
+        let p = page(LINKS);
+        let inner = id(&p, "inner");
+        let (link, url) = p.engine.page.link_for(inner).unwrap();
+        assert_eq!(link, id(&p, "frag"));
+        assert_eq!(url.as_str(), "https://example.test/dir/page#target");
+        let (_, svg) = p.engine.page.link_for(id(&p, "svg")).unwrap();
+        assert_eq!(svg.as_str(), "https://example.test/dir/page#target");
+        assert!(p.engine.page.link_for(id(&p, "target")).is_none());
+    }
+
+    #[test]
+    fn fragment_links_set_target_and_history() {
+        let mut p = page(LINKS);
+        click(&mut p, "frag");
+        assert_eq!(p.url(), "https://example.test/dir/page#target");
+        let target = id(&p, "target");
+        assert!(has_state(&p, target, ElementState::TARGET));
+        let events = p.sink.take();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            EngineEvent::HistoryChanged {
+                can_go_back: true,
+                ..
+            }
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::NavigationStarted { .. }))
+        );
+        // `#n` finds <a name=n>; :target moves.
+        click(&mut p, "name");
+        assert!(!has_state(&p, target, ElementState::TARGET));
+        let named = id(&p, "named");
+        assert!(has_state(&p, named, ElementState::TARGET));
+        // `#top` scrolls to the top and clears :target.
+        click(&mut p, "totop");
+        assert!(!has_state(&p, named, ElementState::TARGET));
+        assert!(
+            p.sink
+                .take()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::ScrolledTo(_)))
+        );
+    }
+
+    #[test]
+    fn web_content_cannot_open_privileged_urls() {
+        for link in ["internal", "file", "data"] {
+            let mut p = page(LINKS);
+            click(&mut p, link);
+            let events = p.sink.take();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, EngineEvent::NavigationStarted { .. })),
+                "{link}: {events:?}"
+            );
+            assert_eq!(p.url(), "https://example.test/dir/page");
+        }
+    }
+
+    #[test]
+    fn javascript_links_and_blank_targets_are_reported() {
+        let mut p = page(LINKS);
+        click(&mut p, "js");
+        assert_eq!(p.url(), "https://example.test/dir/page");
+        click(&mut p, "blank");
+        let features: Vec<String> = p
+            .compat()
+            .entries()
+            .iter()
+            .map(|e| e.feature.to_string())
+            .collect();
+        assert!(
+            features.iter().any(|f| f.contains("javascript: URL")),
+            "{features:?}"
+        );
+        assert!(
+            features.iter().any(|f| f.contains("link target")),
+            "{features:?}"
+        );
+        // The _blank link navigated this tab (offline: an error page).
+        assert_eq!(p.url(), "https://example.test/dir/other");
+    }
+
+    #[test]
+    fn hover_and_active_chains() {
+        let mut p = page(LINKS);
+        let inner = id(&p, "inner");
+        let chain = p.engine.page.element_chain(Some(inner));
+        assert_eq!(chain.len(), 4, "span, a, body, html");
+        p.engine.page.move_state(&[], &chain, ElementState::HOVER);
+        for &n in &chain {
+            assert!(has_state(&p, n, ElementState::HOVER));
+        }
+        let target = id(&p, "target");
+        let other = p.engine.page.element_chain(Some(target));
+        p.engine
+            .page
+            .move_state(&chain, &other, ElementState::HOVER);
+        assert!(!has_state(&p, inner, ElementState::HOVER));
+        assert!(has_state(&p, target, ElementState::HOVER));
+        let body = p.engine.page.doc.body().unwrap();
+        assert!(has_state(&p, body, ElementState::HOVER));
+        // State changes invalidate style and repaint.
+        assert!(p.engine.page.needs_update());
+        let _ = p.render();
+        assert!(!p.engine.page.needs_update());
+    }
+
+    #[test]
+    fn cursors() {
+        let p = page(LINKS);
+        let inner = Some(id(&p, "inner"));
+        let page = &p.engine.page;
+        assert_eq!(page.cursor_for(inner, true, true), CursorKind::Pointer);
+        assert_eq!(page.cursor_for(inner, true, false), CursorKind::Text);
+        assert_eq!(page.cursor_for(inner, false, false), CursorKind::Default);
+        assert_eq!(page.cursor_for(None, false, false), CursorKind::Default);
+    }
+
+    /// A data: URL for a solid PNG.
+    fn png_url(w: u32, h: u32) -> String {
+        let bytes = crate::images::tests::png(w, h, [1, 2, 3, 255]);
+        let mut s = String::from("data:image/png;base64,");
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for c in bytes.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+                if i <= c.len() {
+                    s.push(A[(n >> shift) as usize & 63] as char);
+                } else {
+                    s.push('=');
+                }
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn css_images_from_computed_styles() {
+        use ferrite_css::ComputedStyle;
+        use ferrite_css::values::{BackgroundLayer, Display, ImageValue};
+        let mut p = page("<div id=bg></div><div id=hidden><span id=inside></span></div>");
+        let bg = id(&p, "bg");
+        let hidden = id(&p, "hidden");
+        let inside = id(&p, "inside");
+        let shown_url = png_url(3, 2);
+        let hidden_url = png_url(5, 5);
+        let with_image = |url: &str| {
+            let mut s = ComputedStyle::initial();
+            Arc::make_mut(&mut s.background).layers = Arc::from(vec![BackgroundLayer {
+                image: Some(ImageValue::Url(Arc::from(url))),
+                ..BackgroundLayer::default()
+            }]);
+            Arc::make_mut(&mut s.box_).display = Display::BLOCK;
+            s
+        };
+        let shown = Arc::new(with_image(&shown_url));
+        let inside_style = Arc::new(with_image(&hidden_url));
+        p.engine.page.test_set_styles_and_scan(|styles| {
+            let doc_root = ComputedStyle::initial();
+            let mut none = doc_root.clone();
+            Arc::make_mut(&mut none.box_).display = Display::None;
+            for n in [bg, hidden, inside] {
+                styles.set(n, Arc::new(doc_root.clone()));
+            }
+            styles.set(bg, shown);
+            styles.set(hidden, Arc::new(none));
+            styles.set(inside, inside_style);
+        });
+        p.wait_until_loaded();
+        let by_url = &p.engine.page.resources().by_url;
+        let loaded = by_url.get(&*shown_url).copied().unwrap();
+        assert_eq!((loaded.width, loaded.height), (3, 2));
+        assert!(
+            !by_url.contains_key(&*hidden_url),
+            "display: none subtrees are not fetched"
+        );
+    }
+
+    #[test]
+    fn device_changes_reselect_image_sources() {
+        let html = format!(
+            "<img id=i srcset='{} 1x, {} 2x'>",
+            png_url(4, 4),
+            png_url(8, 8)
+        );
+        let mut p = page(&html);
+        let img = id(&p, "i");
+        let at_1x = p.image_resources().by_node.get(&img).copied().unwrap();
+        assert_eq!((at_1x.width, at_1x.height), (4, 4));
+        p.set_device_pixel_ratio(2.0);
+        let at_2x = p.image_resources().by_node.get(&img).copied().unwrap();
+        assert_ne!(at_1x.key, at_2x.key, "the 2x candidate is used");
+        // 8×8 at 2x: the same 4×4 CSS size.
+        assert_eq!((at_2x.width, at_2x.height), (4, 4));
+    }
+
+    #[test]
+    fn zoom_scales_the_layout_viewport() {
+        let mut p = page("<p>x</p>");
+        p.engine.handle(Msg::Command(EngineCommand::SetZoom(2.0)));
+        let d = p.engine.page.device().clone();
+        assert_eq!(d.viewport, Size::new(400.0, 300.0));
+        assert_eq!(d.device_pixel_ratio, 2.0);
+        p.engine.handle(Msg::Command(EngineCommand::Resize {
+            viewport: Size::new(1000.0, 500.0),
+            device_pixel_ratio: 1.5,
+        }));
+        let d = p.engine.page.device().clone();
+        assert_eq!(d.viewport, Size::new(500.0, 250.0));
+        assert_eq!(d.device_pixel_ratio, 3.0);
+    }
+}

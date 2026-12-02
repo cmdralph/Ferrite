@@ -148,8 +148,11 @@ impl PublicSuffixList {
                     // Step 5: an exception rule drops its leftmost label.
                     exception_labels = Some((labels_here - 1, s));
                 }
+                // `>=`: a listed one-label rule (`com`) matches as many
+                // labels as the implicit `*` rule but still sets the
+                // section (it is not an unlisted TLD).
                 if let Some(s) = set.normal
-                    && labels_here > suffix_labels
+                    && labels_here >= suffix_labels
                 {
                     suffix_labels = labels_here;
                     section = Some(s);
@@ -311,6 +314,14 @@ mod tests {
         assert!(list.is_public_suffix("blogspot.com"));
         assert!(list.is_public_suffix("localhost"));
         assert!(!list.is_public_suffix("example.com"));
+        // A listed one-label rule reports its section; an unlisted TLD
+        // (implicit `*` rule) reports none.
+        assert_eq!(
+            list.lookup("example.com").map(|m| m.section),
+            Some(Some(Section::Icann))
+        );
+        assert_eq!(list.lookup("example.zz").map(|m| m.section), Some(None));
+        assert_eq!(list.public_suffix("example.com").as_deref(), Some("com"));
     }
 
     #[test]

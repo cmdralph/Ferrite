@@ -1,6 +1,39 @@
 //! The UI ↔ engine message boundary. Everything here is plain data
 //! (serde-serializable except the shared display list `Arc`, whose image
 //! table becomes shared memory when tabs move out of process).
+//!
+//! # Coordinates, zoom and scrolling
+//!
+//! - **Window points**: the UI's device-independent pixels; equal to CSS
+//!   px at 100% page zoom. [`EngineCommand::Resize`] carries the page
+//!   viewport in window points and the screen's device pixel ratio.
+//! - **Page zoom** ([`EngineCommand::SetZoom`]) is applied by the engine:
+//!   the layout viewport in CSS px is `viewport / zoom`, and media queries
+//!   and image selection see a device pixel ratio of
+//!   `device_pixel_ratio × zoom` (the rasterization scale). Display lists
+//!   are always in CSS px; the UI draws them scaled by `zoom`.
+//! - **Page coordinates**: CSS px from the top-left of the canvas (the
+//!   root scroller's content). Every [`InputEvent`] position is in page
+//!   coordinates: `window point relative to the page viewport / zoom +
+//!   root scroll offset`. Frames, damage and [`EngineEvent::ScrolledTo`]
+//!   use page coordinates too.
+//! - **Root scrolling is UI-side**: the UI scrolls the root for wheel and
+//!   trackpad input without a round trip and reports the result with
+//!   [`EngineCommand::ScrollTo`], so the engine can paint the right region,
+//!   save the position in session history and scroll by keyboard from it.
+//!   The engine scrolls the root itself for fragment navigation, history
+//!   traversal and keyboard scrolling, and reports it with
+//!   [`EngineEvent::ScrolledTo`]; the UI applies that position (echoing it
+//!   back with `ScrollTo` is harmless).
+//! - **Nested scroll containers are engine-side**: the UI forwards every
+//!   wheel event as [`InputEvent::Wheel`]; the engine scrolls the innermost
+//!   user-scrollable container under the pointer (chaining outward while a
+//!   container is at its limit) and sends a new frame with updated
+//!   `PushScrollFrame` offsets. Known Milestone 2 limitation: there is no
+//!   arbitration with root scrolling yet, so a wheel over a vertically
+//!   scrollable nested box may scroll both.
+//! - **Frames** are coalesced to at most one per ~16 ms while things change,
+//!   and none are sent while the tab is hidden ([`EngineCommand::SetVisible`]).
 
 use std::sync::Arc;
 
@@ -29,7 +62,9 @@ pub enum MouseButton {
     Forward,
 }
 
-/// Input in CSS px relative to the top-left of the page viewport.
+/// Input events. Positions are in page coordinates (CSS px from the
+/// top-left of the canvas: viewport-relative window point / zoom + root
+/// scroll offset; see the module docs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
     MouseDown {
@@ -49,6 +84,8 @@ pub enum InputEvent {
     },
     MouseLeave,
     /// Scroll delta in CSS px (positive = content moves up / reveals below).
+    /// The root is scrolled by the UI; the engine scrolls nested scroll
+    /// containers under `position` (see the module docs).
     Wheel {
         position: Point,
         delta: Point,
@@ -83,14 +120,20 @@ pub enum EngineCommand {
     Stop,
     GoBack,
     GoForward,
-    /// Viewport size in CSS px and device pixel ratio (DPI × zoom).
+    /// Page viewport size in window points (CSS px at 100% zoom) and the
+    /// screen's device pixel ratio. The engine applies the page zoom:
+    /// layout viewport = `viewport / zoom`, effective DPR =
+    /// `device_pixel_ratio × zoom` (see the module docs).
     Resize {
         viewport: Size,
         device_pixel_ratio: f32,
     },
-    /// Page zoom factor (1.0 = 100%).
+    /// Page zoom factor (1.0 = 100%; clamped to 0.25–5). Changes the layout
+    /// viewport (`viewport / zoom`) and the effective DPR (`dpr × zoom`).
     SetZoom(f32),
-    /// The UI scrolled the root scroller to this position (UI-driven smooth scrolling).
+    /// The UI scrolled the root scroller to this position (page
+    /// coordinates, CSS px; UI-driven smooth scrolling). Keeps the engine's
+    /// root scroll offset, painted region and history entry up to date.
     ScrollTo(Point),
     Input(InputEvent),
     /// Tab became visible/hidden (hidden tabs throttle timers and rendering).
@@ -150,14 +193,20 @@ pub enum EngineEvent {
     NavigationStarted {
         url: String,
     },
-    /// The new document was committed (URL bar and security indicator update).
+    /// The new document was committed (URL bar and security indicator
+    /// update). Also sent for same-document navigations (fragments, history
+    /// traversal between fragments), which keep the document.
     Committed {
         url: String,
         security: SecurityState,
     },
+    /// The document title (`<title>` with whitespace collapsed; the file
+    /// name for text and image documents; the URL when there is none).
     TitleChanged(String),
     /// 0.0–1.0.
     LoadProgress(f32),
+    /// Loading ended: the document and its subresources (style sheets,
+    /// imports, images) loaded or failed, or the user pressed Stop.
     LoadFinished,
     LoadFailed {
         url: String,
@@ -172,7 +221,8 @@ pub enum EngineEvent {
     HoveredLink(Option<String>),
     /// Canvas size and root scroll limits changed.
     ContentSizeChanged(Size),
-    /// The engine scrolled the root (e.g. fragment navigation, keyboard).
+    /// The engine scrolled the root (e.g. fragment navigation, keyboard,
+    /// history traversal); page coordinates.
     ScrolledTo(Point),
     Favicon(Option<Arc<ferrite_gfx::ImageData>>),
     /// The engine thread panicked or failed; the UI shows a crash page.

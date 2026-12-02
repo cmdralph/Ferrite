@@ -1,0 +1,322 @@
+//! Integration tests for `HeadlessPage`: blocking loads of HTML strings,
+//! `file:` and `data:` URLs, subresources, image decoding and density,
+//! determinism, timeouts, internal pages and debug dumps.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::{Resp, Server, net, png, png_data_url};
+use ferrite_dom::Document;
+use ferrite_engine::HeadlessPage;
+use ferrite_gfx::Size;
+use ferrite_gfx::test_font::AhemFont;
+use url::Url;
+
+fn offline() -> HeadlessPage {
+    HeadlessPage::new(Arc::new(AhemFont), None, Size::new(800.0, 600.0))
+}
+
+fn online() -> HeadlessPage {
+    HeadlessPage::new(Arc::new(AhemFont), Some(net()), Size::new(800.0, 600.0))
+}
+
+fn by_id(doc: &Document, id: &str) -> ferrite_dom::NodeId {
+    doc.get_element_by_id(doc.root(), id)
+        .unwrap_or_else(|| panic!("no #{id}"))
+}
+
+/// A fresh directory under the system temp dir.
+fn temp_dir() -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ferrite-engine-test-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn offline_html_with_data_images_and_density() {
+    let mut page = offline();
+    let html = format!(
+        "<title> Data  images </title>\
+         <img id=a src='{}'>\
+         <img id=b srcset='{} 2x'>\
+         <img id=c src='{}' width=10>\
+         <img id=bad src='data:image/png;base64,AAAA'>",
+        png_data_url(4, 2),
+        png_data_url(8, 4),
+        png_data_url(4, 2),
+    );
+    page.load_html(&html, "https://example.test/dir/page.html");
+    assert_eq!(page.title().as_deref(), Some("Data images"));
+    let doc = page.document();
+    let res = page.image_resources();
+    let a = res.by_node.get(&by_id(doc, "a")).copied().unwrap();
+    assert_eq!((a.width, a.height), (4, 2));
+    // 8×4 at 2x has a density-corrected natural size of 4×2.
+    let b = res.by_node.get(&by_id(doc, "b")).copied().unwrap();
+    assert_eq!((b.width, b.height), (4, 2));
+    // The same URL shares one decoded image.
+    let c = res.by_node.get(&by_id(doc, "c")).copied().unwrap();
+    assert_eq!(a.key, c.key);
+    assert!(!res.by_node.contains_key(&by_id(doc, "bad")));
+    let decoded = page.image(b.key).unwrap();
+    assert_eq!((decoded.width, decoded.height), (8, 4));
+    assert_eq!(page.url(), "https://example.test/dir/page.html");
+    assert_eq!(
+        page.document().base_url.as_deref(),
+        Some("https://example.test/dir/page.html")
+    );
+}
+
+#[test]
+fn rendering_is_deterministic() {
+    let html = format!(
+        "<style>p {{ color: red }}</style><p>Hello <b>world</b></p><img src='{}'>",
+        png_data_url(3, 3)
+    );
+    let mut one = offline();
+    one.load_html(&html, "https://example.test/");
+    let first = one.render();
+    let again = one.render();
+    assert_eq!(*first, *again);
+    let mut two = offline();
+    two.load_html(&html, "https://example.test/");
+    assert_eq!(*first, *two.render());
+    assert!(first.validate().is_ok());
+}
+
+#[test]
+fn base_url_follows_the_first_base_element() {
+    let mut page = offline();
+    page.load_html(
+        "<base target=_blank><base href='https://cdn.test/assets/'><base href='https://ignored.test/'>",
+        "https://example.test/page",
+    );
+    assert_eq!(
+        page.document().base_url.as_deref(),
+        Some("https://cdn.test/assets/")
+    );
+    let mut page = offline();
+    page.load_html(
+        "<base href='data:text/html,evil'>",
+        "https://example.test/page",
+    );
+    assert_eq!(
+        page.document().base_url.as_deref(),
+        Some("https://example.test/page"),
+        "data: base URLs fall back (HTML §4.2.3)"
+    );
+}
+
+#[test]
+fn file_urls_load_stylesheets_and_images() {
+    let dir = temp_dir();
+    std::fs::write(
+        dir.join("page.html"),
+        "<!DOCTYPE html><html><head><title>File page</title>\
+         <link rel=stylesheet href=style.css>\
+         <link rel=stylesheet href=print.css media=print>\
+         <link rel='alternate stylesheet' href=alt.css title=Alt>\
+         <style title=Main>p{}</style><style title=Other>p{}</style><style>q{}</style>\
+         </head><body><img id=pic src=pic.png><img id=missing src=missing.png></body></html>",
+    )
+    .unwrap();
+    std::fs::write(dir.join("style.css"), "p { color: green }").unwrap();
+    std::fs::write(dir.join("print.css"), "p { color: black }").unwrap();
+    std::fs::write(dir.join("alt.css"), "p { color: blue }").unwrap();
+    std::fs::write(dir.join("pic.png"), png(6, 5)).unwrap();
+    let url = Url::from_file_path(dir.join("page.html")).unwrap();
+    let mut page = online();
+    page.load_url(url.as_str()).unwrap();
+    assert_eq!(page.title().as_deref(), Some("File page"));
+    let css = Url::from_file_path(dir.join("style.css")).unwrap();
+    // Document order; print media and the alternate and non-preferred
+    // titled sheets are not applied.
+    assert_eq!(
+        page.stylesheets(),
+        vec![css.to_string(), "inline".to_string(), "inline".to_string()]
+    );
+    let doc = page.document();
+    let pic = page
+        .image_resources()
+        .by_node
+        .get(&by_id(doc, "pic"))
+        .copied()
+        .unwrap();
+    assert_eq!((pic.width, pic.height), (6, 5));
+    assert!(
+        !page
+            .image_resources()
+            .by_node
+            .contains_key(&by_id(doc, "missing"))
+    );
+    // Resizing to print-like widths does not lose state; rendering works.
+    page.set_viewport(Size::new(320.0, 480.0));
+    assert!(page.render().validate().is_ok());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn http_subresources_and_errors() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/" => {
+            Resp::html("<title>Web</title><link rel=stylesheet href=/s.css><img id=i src=/i.png>")
+        }
+        "/s.css" => Resp::new(200, "text/css", "p{}"),
+        "/wrong-type.css" => Resp::new(200, "text/plain", "p{}"),
+        "/i.png" => Resp::new(200, "image/png", png(2, 2)),
+        "/typed" => Resp::html("<link rel=stylesheet href=/wrong-type.css>"),
+        "/zip" => Resp::new(200, "application/zip", vec![1, 2, 3]),
+        _ => Resp::not_found(),
+    });
+    let mut page = online();
+    page.load_url(&server.url("/")).unwrap();
+    assert_eq!(page.stylesheets(), vec![server.url("/s.css")]);
+    assert_eq!(page.image_resources().by_node.len(), 1);
+    // A non-CSS Content-Type: accepted for a same-origin sheet in quirks
+    // mode (no doctype), refused in no-quirks mode.
+    let mut typed = online();
+    typed.load_url(&server.url("/typed")).unwrap();
+    assert_eq!(typed.stylesheets(), vec![server.url("/wrong-type.css")]);
+    let mut strict = online();
+    strict.load_html(
+        &format!(
+            "<!DOCTYPE html><link rel=stylesheet href='{}'>",
+            server.url("/wrong-type.css")
+        ),
+        &server.url("/strict"),
+    );
+    assert!(strict.stylesheets().is_empty());
+    assert!(
+        strict
+            .compat()
+            .entries()
+            .iter()
+            .any(|e| e.feature.contains("non-CSS Content-Type"))
+    );
+    let err = online().load_url(&server.url("/zip")).unwrap_err();
+    assert!(err.contains("Milestone 6"), "{err}");
+}
+
+#[test]
+fn offline_loads_fail_cleanly() {
+    let mut page = offline();
+    let err = page.load_url("https://example.test/").unwrap_err();
+    assert!(err.contains("offline") || err.contains("blocked"), "{err}");
+    assert_eq!(page.title().as_deref(), Some("Blocked"));
+    assert!(page.load_url("two words").is_err());
+    page.load_url("data:text/plain,hello%20text").unwrap();
+    assert!(page.dump_dom().contains("hello text"));
+}
+
+#[test]
+fn compat_page_lists_reports() {
+    let mut page = offline();
+    page.load_html(
+        "<script>alert(1)</script><iframe src=x></iframe><img src=data:image/svg+xml,%3Csvg%3E%3C/svg%3E>",
+        "https://example.test/",
+    );
+    page.load_url("ferrite://compat").unwrap();
+    assert_eq!(page.title().as_deref(), Some("Compatibility log"));
+    let text = page.dump_dom();
+    assert!(text.contains("script (not executed"), "{text}");
+    assert!(text.contains("embedded content"), "{text}");
+    assert!(text.contains("image format: SVG"), "{text}");
+    assert!(text.contains("https://example.test/"), "{text}");
+}
+
+#[test]
+fn load_timeout_cancels_unfinished_loads() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/" => Resp::html("<title>Slow</title><img src=/hang.png>"),
+        "/hang.png" => Resp::hang(),
+        _ => Resp::not_found(),
+    });
+    let mut page = online();
+    page.set_load_timeout(Duration::from_millis(300));
+    let start = Instant::now();
+    page.load_url(&server.url("/")).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(page.title().as_deref(), Some("Slow"));
+    assert!(
+        page.compat()
+            .entries()
+            .iter()
+            .any(|e| e.feature.contains("headless load timeout"))
+    );
+}
+
+#[test]
+fn dumps() {
+    let mut page = offline();
+    page.load_html(
+        "<div id=x class='a b'><p>text</p></div>",
+        "https://example.test/",
+    );
+    let list = page.render();
+    assert!(page.dump_dom().contains("<html>"));
+    let styles = page.dump_styles();
+    assert!(styles.contains("div#x.a.b: display="), "{styles}");
+    assert!(page.dump_layout().contains("content size"));
+    assert!(page.dump_display_list().contains("canvas"));
+    assert!(list.validate().is_ok());
+}
+
+#[test]
+fn hostile_documents() {
+    // Deep nesting, many images of one URL, absurd srcset and sizes.
+    let mut html = String::new();
+    for _ in 0..20_000 {
+        html.push_str("<div>");
+    }
+    let img = png_data_url(1, 1);
+    for _ in 0..2_000 {
+        html.push_str(&format!("<img src='{img}'>"));
+    }
+    html.push_str(&format!(
+        "<img srcset='{} 99999999999999999999w, x 1e400x, y -1x' sizes='(((((((( 1px'>",
+        img
+    ));
+    let mut page = offline();
+    let start = Instant::now();
+    page.load_html(&html, "https://example.test/");
+    let list = page.render();
+    assert!(list.validate().is_ok());
+    assert!(start.elapsed() < Duration::from_secs(20));
+    let keys: std::collections::HashSet<_> = page
+        .image_resources()
+        .by_node
+        .values()
+        .map(|i| i.key)
+        .collect();
+    assert_eq!(keys.len(), 1, "one decode for one URL");
+}
+
+#[test]
+fn text_and_image_documents_from_data_urls() {
+    let mut page = offline();
+    page.load_url("data:text/plain;charset=utf-8,a%0D%0Ab%3Cp%3E")
+        .unwrap();
+    let dom = page.dump_dom();
+    assert!(dom.contains("<pre>"), "{dom}");
+    assert!(dom.contains("\"a\nb<p>\""), "{dom}");
+    page.load_url(&png_data_url(5, 7)).unwrap();
+    let img = page
+        .image_resources()
+        .by_node
+        .values()
+        .next()
+        .copied()
+        .unwrap();
+    assert_eq!((img.width, img.height), (5, 7));
+}
