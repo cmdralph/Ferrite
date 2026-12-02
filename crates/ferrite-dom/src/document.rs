@@ -390,7 +390,12 @@ impl Document {
         id: NodeId,
         state: crate::ElementState,
     ) -> Option<crate::ElementState> {
-        let element = self.element_mut(id)?;
+        // Not `element_mut`: that marks the element style-dirty, which is
+        // exactly what state changes must not do unconditionally.
+        let element = self
+            .nodes
+            .get_mut(id.index())
+            .and_then(Node::as_element_mut)?;
         let old = element.state;
         element.state = state;
         if old != state {

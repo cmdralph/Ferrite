@@ -23,7 +23,27 @@ use std::collections::HashMap;
 
 use ferrite_dom::{Atom, Document, ElementState, NodeFlags, NodeId, atoms};
 
-use crate::selectors::{Combinator, ComplexSelector, PseudoClass, Simple};
+use crate::matching::{MatchCaches, MatchingContext, matches_compound};
+use crate::selectors::{Combinator, ComplexSelector, Compound, PseudoClass, Simple};
+
+/// The state bits of the user-action and element-state pseudo-classes
+/// whose dependencies are checked per compound.
+fn user_state_mask(pc: PseudoClass) -> Option<ElementState> {
+    Some(match pc {
+        PseudoClass::Hover => ElementState::HOVER,
+        PseudoClass::Active => ElementState::ACTIVE,
+        PseudoClass::Focus => ElementState::FOCUS,
+        PseudoClass::FocusVisible => ElementState::FOCUS_VISIBLE,
+        PseudoClass::FocusWithin => ElementState::FOCUS_WITHIN | ElementState::FOCUS,
+        PseudoClass::Target => ElementState::TARGET,
+        PseudoClass::Autofill => ElementState::AUTOFILL,
+        PseudoClass::UserValid => ElementState::USER_VALID,
+        PseudoClass::UserInvalid => ElementState::USER_INVALID,
+        PseudoClass::Modal => ElementState::MODAL,
+        PseudoClass::PopoverOpen => ElementState::POPOVER_OPEN,
+        _ => return None,
+    })
+}
 
 /// Where dependent elements are, relative to the changed element.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -168,12 +188,26 @@ impl DepMap {
     }
 }
 
+/// A dependency on user-action/element state bits, kept with its compound
+/// so a state change only invalidates when the element can match the rest
+/// of the compound (with its old or new state): hovering an element that
+/// no `X:hover` rule can select restyles nothing.
+#[derive(Debug)]
+struct StateDep {
+    mask: ElementState,
+    compound: Compound,
+    scope: Scope,
+}
+
 /// Invalidation maps built from every selector of a cascade.
 #[derive(Debug, Default)]
 pub struct InvalidationMap {
     direct: DepMap,
     has: DepMap,
     has_any: bool,
+    state_deps: Vec<StateDep>,
+    /// Union of every state mask in `state_deps`.
+    state_dep_mask: ElementState,
 }
 
 fn atom(s: &str) -> Atom {
@@ -204,7 +238,7 @@ impl InvalidationMap {
                 self.target(has).structural |= scope;
             }
             for s in compound.simples.iter() {
-                self.simple(s, scope, has, quirks);
+                self.simple(s, scope, has, quirks, compound);
             }
         }
     }
@@ -217,7 +251,14 @@ impl InvalidationMap {
         }
     }
 
-    fn simple(&mut self, s: &Simple, scope: Scope, has: Option<Scope>, quirks: bool) {
+    fn simple(
+        &mut self,
+        s: &Simple,
+        scope: Scope,
+        has: Option<Scope>,
+        quirks: bool,
+        compound: &Compound,
+    ) {
         // Inside :has(), every dependency invalidates the anchors with the
         // :has() compound's scope.
         let eff = has.unwrap_or(scope);
@@ -232,7 +273,20 @@ impl InvalidationMap {
             Simple::Id(a) => DepMap::add(&mut self.target(has).ids, fold(a), eff),
             Simple::Class(a) => DepMap::add(&mut self.target(has).classes, fold(a), eff),
             Simple::Attr(a) => self.target(has).attr(&a.lower, eff),
-            Simple::PseudoClass(pc) => self.pseudo_class(*pc, eff, has),
+            Simple::PseudoClass(pc) => {
+                if has.is_none()
+                    && let Some(mask) = user_state_mask(*pc)
+                {
+                    self.state_dep_mask = self.state_dep_mask | mask;
+                    self.state_deps.push(StateDep {
+                        mask,
+                        compound: compound.clone(),
+                        scope,
+                    });
+                } else {
+                    self.pseudo_class(*pc, eff, has);
+                }
+            }
             Simple::Nth(nth) => {
                 self.target(has).structural |= eff;
                 if let Some(of) = &nth.of {
@@ -387,12 +441,33 @@ impl InvalidationMap {
         }
     }
 
-    /// Scopes (direct, `:has()`) for a state change.
-    pub fn state_change(&self, changed: ElementState) -> (Scope, Scope) {
-        (
-            self.direct.state_scope(changed),
-            self.has.state_scope(changed),
-        )
+    /// Scopes (direct, `:has()`) for a state change of `element` from
+    /// `old` to `new` (the document already holds `new`).
+    pub fn state_change(
+        &self,
+        doc: &Document,
+        element: NodeId,
+        old: ElementState,
+        new: ElementState,
+    ) -> (Scope, Scope) {
+        let changed = old ^ new;
+        let mut direct = self.direct.state_scope(changed);
+        if self.state_dep_mask.intersects(changed) {
+            let mut caches = MatchCaches::new();
+            let mut cx = MatchingContext::new(doc, &mut caches);
+            for dep in &self.state_deps {
+                if !dep.mask.intersects(changed) || direct.contains(dep.scope) {
+                    continue;
+                }
+                cx.state_override = Some((element, old));
+                let was = matches_compound(&dep.compound, element, &mut cx);
+                cx.state_override = None;
+                if was || matches_compound(&dep.compound, element, &mut cx) {
+                    direct |= dep.scope;
+                }
+            }
+        }
+        (direct, self.has.state_scope(changed))
     }
 
     /// Scopes for an attribute change. `class` and `id` changes look up
@@ -583,10 +658,28 @@ mod tests {
         assert_eq!(class_scope(&m, "g").0, Scope::SIBLINGS);
         assert_eq!(class_scope(&m, "j").0, Scope::SIBLING_DESCENDANTS);
         assert_eq!(class_scope(&m, "zzz").0, Scope::NONE);
-        let (s, h) = m.state_change(ElementState::HOVER);
+        let mut doc = Document::new();
+        let i = doc.create_html_element("div", &[("class", "i")]);
+        let other = doc.create_html_element("div", &[]);
+        let root = doc.root();
+        doc.append_child(root, i).unwrap();
+        doc.append_child(i, other).unwrap();
+        doc.set_element_state(i, ElementState::HOVER);
+        doc.set_element_state(other, ElementState::HOVER);
+        let (s, h) = m.state_change(&doc, i, ElementState::default(), ElementState::HOVER);
         assert_eq!(s, Scope::SELF);
         assert!(h.is_empty());
-        assert!(m.state_change(ElementState::FOCUS).0.is_empty());
+        // No rule can select `other` with :hover.
+        let (s, _) = m.state_change(&doc, other, ElementState::default(), ElementState::HOVER);
+        assert!(s.is_empty());
+        doc.set_element_state(i, ElementState::HOVER | ElementState::FOCUS);
+        let (s, _) = m.state_change(
+            &doc,
+            i,
+            ElementState::HOVER,
+            ElementState::HOVER | ElementState::FOCUS,
+        );
+        assert!(s.is_empty());
         assert_eq!(m.children_change().0, Scope::SELF | Scope::DESCENDANTS);
     }
 
@@ -597,7 +690,12 @@ mod tests {
         assert_eq!(class_scope(&m, "b").1, Scope::DESCENDANTS);
         assert_eq!(class_scope(&m, "y").1, Scope::SELF);
         assert_eq!(class_scope(&m, "a").0, Scope::DESCENDANTS);
-        assert_eq!(m.state_change(ElementState::HOVER).1, Scope::DESCENDANTS);
+        let mut doc = Document::new();
+        let e = doc.create_html_element("div", &[]);
+        let root = doc.root();
+        doc.append_child(root, e).unwrap();
+        let (_, h) = m.state_change(&doc, e, ElementState::default(), ElementState::HOVER);
+        assert_eq!(h, Scope::DESCENDANTS);
     }
 
     #[test]

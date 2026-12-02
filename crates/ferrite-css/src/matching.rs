@@ -68,6 +68,9 @@ pub struct MatchingContext<'a> {
     pub quirks: bool,
     /// The `:scope` element (`None`: the root element).
     pub scope: Option<NodeId>,
+    /// Match `.0` as if its state were `.1` (state invalidation compares
+    /// the old and new state).
+    pub(crate) state_override: Option<(NodeId, ElementState)>,
     has_anchor: Option<NodeId>,
     caches: &'a mut MatchCaches,
 }
@@ -79,6 +82,7 @@ impl<'a> MatchingContext<'a> {
             doc,
             quirks,
             scope: None,
+            state_override: None,
             has_anchor: None,
             caches,
         }
@@ -1213,7 +1217,10 @@ fn matches_pseudo_class(
 ) -> bool {
     use PseudoClass::*;
     let doc = cx.doc;
-    let state = d.state;
+    let state = match cx.state_override {
+        Some((n, s)) if n == e => s,
+        _ => d.state,
+    };
     match pc {
         Root => doc
             .parent(e)

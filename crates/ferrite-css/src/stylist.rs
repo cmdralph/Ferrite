@@ -469,7 +469,7 @@ impl Stylist {
         }
         // Without compiled rules the next restyle is a full one anyway.
         let Some(c) = &self.cascade else { return };
-        let (direct, has) = c.invalidation.state_change(old ^ new);
+        let (direct, has) = c.invalidation.state_change(doc, element, old, new);
         invalidation::apply(doc, element, direct);
         invalidation::apply_has(doc, element, has);
     }
