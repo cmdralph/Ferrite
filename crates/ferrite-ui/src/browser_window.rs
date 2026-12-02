@@ -11,18 +11,23 @@
 //! shut down without joining it.
 //!
 //! Coordinates sent to the engine follow `ferrite_engine::messages`: input
-//! events are in CSS px relative to the top-left of the page viewport, i.e.
-//! `(window point − content origin) / zoom` (the root scroll offset is not
-//! added; the engine knows its scroll position from `ScrollTo`). Wheel
-//! scrolling stays UI-side in the `DisplayListElement`; the window reports
-//! the resulting root scroll position with `EngineCommand::ScrollTo`.
+//! events are in page coordinates (CSS px from the canvas origin), i.e.
+//! `(window point − content origin) / zoom + root scroll position`. Root
+//! scrolling by wheel and trackpad stays UI-side in the
+//! `DisplayListElement`; the window reports the resulting root scroll
+//! position with `EngineCommand::ScrollTo`, and forwards every wheel event
+//! as `InputEvent::Wheel` so the engine can scroll nested scroll
+//! containers.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferrite_compositor::gpui_backend::{DisplayListElement, GpuiTextSystem, SurfaceState};
+use ferrite_compositor::CompositeStats;
+use ferrite_compositor::gpui_backend::{
+    DisplayListElement, GpuiTextSystem, SurfaceState, WheelInput,
+};
 use ferrite_engine::messages::{CursorKind, Modifiers as PageModifiers, MouseButton as PageButton};
 use ferrite_engine::{EngineCommand, EngineEvent, InputEvent, TabId};
 use ferrite_gfx::compat::{CompatArea, report};
@@ -121,6 +126,11 @@ pub struct BrowserWindow {
     /// starts a native window drag (macOS, where the strip is the titlebar).
     drag_pending: bool,
     frame_stats: Rc<RefCell<FrameStats>>,
+    /// When the last batch of engine events was applied.
+    last_engine_event: Instant,
+    /// Where the pointer is over the content area (window coordinates),
+    /// with the modifiers of its last move; `None` while it is elsewhere.
+    pointer: Option<(gpui::Point<Pixels>, Modifiers)>,
     renders: u64,
     /// Favicon textures to drop from GPUI's atlas once no frame shows them.
     retired_images: Vec<(u64, Arc<RenderImage>)>,
@@ -197,21 +207,40 @@ pub fn page_button(button: MouseButton) -> PageButton {
     }
 }
 
-/// A window point in CSS px relative to the page viewport (see the module
-/// docs). `None` for non-finite results.
+/// A window point in page coordinates: CSS px from the canvas origin, for a
+/// page scrolled to `scroll` (see the module docs). `None` for non-finite
+/// results.
 pub fn page_point(
     position: gpui::Point<Pixels>,
     content_origin: gpui::Point<Pixels>,
     zoom: f32,
+    scroll: ferrite_gfx::Point,
 ) -> Option<ferrite_gfx::Point> {
     let zoom = if zoom.is_finite() && zoom > 0.0 {
         zoom
     } else {
         1.0
     };
-    let x = f32::from(position.x - content_origin.x) / zoom;
-    let y = f32::from(position.y - content_origin.y) / zoom;
+    let x = f32::from(position.x - content_origin.x) / zoom + scroll.x;
+    let y = f32::from(position.y - content_origin.y) / zoom + scroll.y;
     (x.is_finite() && y.is_finite()).then(|| ferrite_gfx::Point::new(x, y))
+}
+
+/// The `Resize` command for a content area showing `viewport` CSS px at
+/// page zoom `zoom` on a screen with `scale` device px per window point.
+/// Following `ferrite_engine::messages`, the engine gets the viewport in
+/// window points (CSS px at 100% zoom) and the screen's scale, and applies
+/// the zoom itself (it was told with `SetZoom`).
+pub fn resize_command(viewport: ferrite_gfx::Size, zoom: f32, scale: f32) -> EngineCommand {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    EngineCommand::Resize {
+        viewport: ferrite_gfx::Size::new(viewport.width * zoom, viewport.height * zoom),
+        device_pixel_ratio: scale,
+    }
 }
 
 /// Tab width for `count` tabs in `available` logical px.
@@ -274,6 +303,8 @@ impl BrowserWindow {
             window_title: String::new(),
             drag_pending: false,
             frame_stats: Rc::new(RefCell::new(FrameStats::default())),
+            last_engine_event: Instant::now(),
+            pointer: None,
             renders: 0,
             retired_images: Vec::new(),
             _events: events,
@@ -311,8 +342,29 @@ impl BrowserWindow {
             .all(|t| t.page.crashed.is_some() || (t.page.display_list.is_some() && !t.page.loading))
     }
 
+    /// [`Self::is_settled`], and every live tab has painted a frame since its
+    /// load ended (the engine paints on its own schedule, so the frame that
+    /// shows a finished load arrives after `LoadFinished`).
+    pub fn is_painted_after_load(&self) -> bool {
+        self.is_settled()
+            && self
+                .tabs
+                .iter()
+                .all(|t| t.page.crashed.is_some() || t.page.frame_after_load)
+    }
+
+    /// Time since the last engine event arrived.
+    pub fn engine_idle_for(&self) -> Duration {
+        self.last_engine_event.elapsed()
+    }
+
     pub fn frame_summary(&self) -> FrameSummary {
         self.frame_stats.borrow().summary()
+    }
+
+    /// Build time of the most recent frame.
+    pub fn last_frame_time(&self) -> Option<Duration> {
+        self.frame_stats.borrow().last()
     }
 
     /// Start frame-time statistics afresh (e.g. once loading settled).
@@ -324,11 +376,43 @@ impl BrowserWindow {
         &self.address_bar
     }
 
+    /// Compositing statistics of the active tab's last frame.
+    pub fn active_composite_stats(&self) -> Option<CompositeStats> {
+        let tab = self.tabs.active()?;
+        tab.surface.try_borrow().ok().map(|s| s.last_stats())
+    }
+
+    /// Scroll the active tab's page down by `dy` CSS px (up when negative),
+    /// back to the top once the bottom was reached (`ferrite --capture
+    /// --scroll-by`, scrolling benchmarks).
+    pub fn scroll_active_by(&mut self, dy: f32, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let (Some(viewport), Some(list)) = (tab.viewport, tab.page.display_list.as_ref()) else {
+            return;
+        };
+        let max = (list.canvas_size.height - viewport.height).max(0.0);
+        let Ok(mut surface) = tab.surface.try_borrow_mut() else {
+            return;
+        };
+        let current = surface.scroll_position();
+        let y = if dy > 0.0 && current.y >= max - 0.5 {
+            0.0
+        } else {
+            (current.y + dy).clamp(0.0, max)
+        };
+        if y.is_finite() {
+            surface.set_scroll_position(ferrite_gfx::Point::new(current.x, y));
+        }
+        cx.notify();
+    }
+
     // --- tabs -----------------------------------------------------------
 
-    /// The viewport (CSS px at `zoom`) a new tab starts with: the content
-    /// area if it was laid out, else an estimate from the window size.
-    fn current_viewport(&self, window: &Window, zoom: f32) -> ferrite_gfx::Size {
+    /// The viewport (window points) a new tab starts with: the content area
+    /// if it was laid out, else an estimate from the window size.
+    fn current_viewport(&self, window: &Window) -> ferrite_gfx::Size {
         let (width, height) = match self.content_bounds.get() {
             Some(b) => (f32::from(b.size.width), f32::from(b.size.height)),
             None => {
@@ -337,22 +421,22 @@ impl BrowserWindow {
                 (f32::from(v.width), f32::from(v.height - chrome))
             }
         };
-        ferrite_gfx::Size::new((width / zoom).max(1.0), (height / zoom).max(1.0))
+        ferrite_gfx::Size::new(width.max(1.0), height.max(1.0))
     }
 
-    /// Start an engine for tab `id` at page zoom `zoom`.
+    /// Start an engine for tab `id` (at 100% zoom; a zoomed tab is sent
+    /// `SetZoom` next).
     fn spawn_engine(
         &self,
         id: TabId,
         initial: Option<String>,
-        zoom: f32,
         window: &Window,
     ) -> Result<Box<dyn TabEngine>, String> {
         let request = SpawnRequest {
             id,
             initial,
-            viewport: self.current_viewport(window, zoom),
-            device_pixel_ratio: window.scale_factor() * zoom,
+            viewport: self.current_viewport(window),
+            device_pixel_ratio: window.scale_factor(),
         };
         let sink: Arc<dyn ferrite_engine::EventSink> = self.sink.clone();
         self.engine.spawn(request, sink).map_err(|err| {
@@ -373,18 +457,20 @@ impl BrowserWindow {
     ) -> usize {
         let id = next_tab_id();
         let mut page = PageState::new(initial.as_deref().unwrap_or(""));
-        let engine = match self.spawn_engine(id, initial.clone(), 1.0, window) {
+        let engine = match self.spawn_engine(id, initial.clone(), window) {
             Ok(engine) => Some(engine),
             Err(reason) => {
                 page.crashed = Some(reason);
                 None
             }
         };
+        let mut surface = SurfaceState::new(self.text_system.clone());
+        surface.set_compat_scope(self.compat_scope(&page.url));
         let tab = Tab {
             id,
             page,
             engine,
-            surface: SurfaceState::new(self.text_system.clone()).shared(),
+            surface: surface.shared(),
             zoom: 1.0,
             viewport: None,
             sent_scroll: ferrite_gfx::Point::ZERO,
@@ -421,11 +507,10 @@ impl BrowserWindow {
         };
         let input = input.or_else(|| (!tab.page.url.is_empty()).then(|| tab.page.url.clone()));
         let old_id = tab.id;
-        let zoom = tab.zoom;
         let id = next_tab_id();
-        // The zoom is part of the initial viewport and device pixel ratio;
-        // `SetZoom` below tells the engine the factor itself.
-        let engine = self.spawn_engine(id, input.clone(), zoom, window);
+        // The engine starts at 100%; `SetZoom` below restores the tab's zoom
+        // (the engine applies it to the viewport and device pixel ratio).
+        let engine = self.spawn_engine(id, input.clone(), window);
         self.sink.forget(old_id);
         let active = self.tabs.active_index() == Some(index);
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -433,6 +518,13 @@ impl BrowserWindow {
         };
         tab.id = id;
         tab.page = PageState::new(input.as_deref().unwrap_or(""));
+        let scope = self
+            .compat
+            .clone()
+            .map(|log| (log, input.as_deref().map(Arc::from)));
+        if let Ok(mut surface) = tab.surface.try_borrow_mut() {
+            surface.set_compat_scope(scope);
+        }
         tab.sent_scroll = ferrite_gfx::Point::ZERO;
         tab.viewport = None;
         tab.pressed = None;
@@ -526,6 +618,13 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    /// The compat scope a tab's surface composites in: the window's log,
+    /// tagged with the tab's URL.
+    fn compat_scope(&self, url: &str) -> Option<(CompatLog, Option<Arc<str>>)> {
+        let document = (!url.is_empty()).then(|| Arc::from(url));
+        self.compat.clone().map(|log| (log, document))
+    }
+
     fn index_of(&self, id: TabId) -> Option<usize> {
         self.tabs.position(|t| t.id == id)
     }
@@ -570,6 +669,7 @@ impl BrowserWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_engine_event = Instant::now();
         let active = self.tabs.active().map(|t| t.id);
         let mut notify = false;
         let mut address_bar = false;
@@ -581,6 +681,9 @@ impl BrowserWindow {
             let changes = self.apply_to_tab(index, event);
             notify |= changes.chrome || changes.title || (is_active && changes.any());
             address_bar |= is_active && (changes.url || changes.committed);
+            if is_active && changes.scroll_to.is_some() {
+                self.hover_after_scroll();
+            }
         }
         if address_bar {
             self.update_address_bar(cx);
@@ -596,6 +699,15 @@ impl BrowserWindow {
             return Changes::default();
         };
         let changes = tab.page.apply(event);
+        if changes.url || changes.committed {
+            let scope = self
+                .compat
+                .clone()
+                .map(|log| (log, Some(Arc::from(tab.page.url.as_str()))));
+            if let Ok(mut surface) = tab.surface.try_borrow_mut() {
+                surface.set_compat_scope(scope);
+            }
+        }
         if changes.committed {
             // A new document starts at the top unless the engine scrolls it
             // (history restoration, fragments) with `ScrolledTo`.
@@ -650,7 +762,8 @@ impl BrowserWindow {
         changes
     }
 
-    /// The content area's viewport changed (CSS px); tell the engine.
+    /// The content area's viewport changed (`viewport` in CSS px at the
+    /// tab's zoom); tell the engine.
     fn viewport_resized(&mut self, id: TabId, viewport: ferrite_gfx::Size, scale: f32) {
         let Some(index) = self.index_of(id) else {
             return;
@@ -659,14 +772,8 @@ impl BrowserWindow {
             return;
         };
         tab.viewport = Some(viewport);
-        let device_pixel_ratio = scale * tab.zoom;
-        self.send(
-            index,
-            EngineCommand::Resize {
-                viewport,
-                device_pixel_ratio,
-            },
-        );
+        let command = resize_command(viewport, tab.zoom, scale);
+        self.send(index, command);
     }
 
     /// Per-frame bookkeeping: propagate scale factor changes, report
@@ -680,14 +787,8 @@ impl BrowserWindow {
                     continue;
                 };
                 if let Some(viewport) = tab.viewport {
-                    let device_pixel_ratio = scale * tab.zoom;
-                    self.send(
-                        index,
-                        EngineCommand::Resize {
-                            viewport,
-                            device_pixel_ratio,
-                        },
-                    );
+                    let command = resize_command(viewport, tab.zoom, scale);
+                    self.send(index, command);
                 }
             }
         }
@@ -702,6 +803,7 @@ impl BrowserWindow {
             if scroll != tab.sent_scroll {
                 tab.sent_scroll = scroll;
                 self.send(index, EngineCommand::ScrollTo(scroll));
+                self.hover_after_scroll();
             }
         }
         let title = self
@@ -918,8 +1020,26 @@ impl BrowserWindow {
 
     fn content_point(&self, position: gpui::Point<Pixels>) -> Option<ferrite_gfx::Point> {
         let bounds = self.content_bounds.get()?;
-        let zoom = self.tabs.active().map_or(1.0, |t| t.zoom);
-        page_point(position, bounds.origin, zoom)
+        let tab = self.tabs.active()?;
+        let scroll = tab
+            .surface
+            .try_borrow()
+            .map(|s| s.scroll_position())
+            .unwrap_or(tab.sent_scroll);
+        page_point(position, bounds.origin, tab.zoom, scroll)
+    }
+
+    /// A wheel or trackpad scroll over the page: the engine scrolls nested
+    /// scroll containers under the pointer (the surface scrolls the root).
+    fn content_wheel(&mut self, id: TabId, input: WheelInput) {
+        if self.tabs.active().map(|t| t.id) != Some(id) {
+            return;
+        }
+        self.send_active(EngineCommand::Input(InputEvent::Wheel {
+            position: input.position,
+            delta: input.delta,
+            modifiers: page_modifiers(&input.modifiers),
+        }));
     }
 
     fn content_mouse_move(
@@ -928,10 +1048,26 @@ impl BrowserWindow {
         _w: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        self.pointer = Some((event.position, event.modifiers));
         if let Some(position) = self.content_point(event.position) {
             self.send_active(EngineCommand::Input(InputEvent::MouseMove {
                 position,
                 modifiers: page_modifiers(&event.modifiers),
+            }));
+        }
+    }
+
+    /// The page moved under a resting pointer: send the engine a mouse move
+    /// at the pointer's new page position, so hover state, the cursor and
+    /// the status bubble follow the content (as browsers do after scrolling).
+    fn hover_after_scroll(&mut self) {
+        let Some((at, modifiers)) = self.pointer else {
+            return;
+        };
+        if let Some(position) = self.content_point(at) {
+            self.send_active(EngineCommand::Input(InputEvent::MouseMove {
+                position,
+                modifiers: page_modifiers(&modifiers),
             }));
         }
     }
@@ -1264,6 +1400,7 @@ impl BrowserWindow {
             .when_some(progress, |d, progress| {
                 d.child(
                     div()
+                        .debug_selector(|| "load-progress".to_owned())
                         .absolute()
                         .left_0()
                         .bottom(px(-1.))
@@ -1277,23 +1414,18 @@ impl BrowserWindow {
 
     fn render_overlay(&self, tab: &Tab, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = self.theme;
-        let (heading, detail, button) = if let Some(reason) = &tab.page.crashed {
-            ("This tab crashed", reason.clone(), "Reload")
-        } else if let Some(error) = &tab.page.load_error {
-            (
-                "This page could not be opened",
-                format!("{}\n{}", error.url, error.error),
-                "Try again",
-            )
-        } else {
-            return None;
-        };
+        // Only crashes get an overlay: for a failed load the engine commits
+        // and paints its own error document (with the URL and the reason),
+        // which stays scrollable, selectable and reloadable like any page.
+        let reason = tab.page.crashed.as_ref()?;
+        let (heading, detail, button) = ("This tab crashed", reason.clone(), "Reload");
         let detail: SharedString = crate::tab_model::truncate_bytes(&detail, 1024)
             .to_owned()
             .into();
         Some(
             div()
                 .id("page-overlay")
+                .debug_selector(|| "page-overlay".to_owned())
                 .absolute()
                 .top_0()
                 .left_0()
@@ -1362,15 +1494,18 @@ impl BrowserWindow {
             .unwrap_or_else(|| self.blank.clone());
         let id = tab.id;
         let entity = cx.entity().downgrade();
-        let element = DisplayListElement::new(list, tab.surface.clone()).on_viewport_resize(
-            move |viewport, window, cx| {
+        let wheel_entity = entity.clone();
+        let element = DisplayListElement::new(list, tab.surface.clone())
+            .on_viewport_resize(move |viewport, window, cx| {
                 let scale = window.scale_factor();
                 let _ = entity.update(cx, |this, cx| {
                     this.viewport_resized(id, viewport, scale);
                     cx.notify();
                 });
-            },
-        );
+            })
+            .on_wheel(move |input, _window, cx| {
+                let _ = wheel_entity.update(cx, |this, _cx| this.content_wheel(id, input));
+            });
         let bounds_cell = self.content_bounds.clone();
         let (cursor, _) = cursor_style(tab.page.cursor);
         let status = tab.page.hovered_link.clone();
@@ -1416,6 +1551,7 @@ impl BrowserWindow {
             })
             .on_hover(cx.listener(|this, hovered: &bool, _window, _cx| {
                 if !*hovered {
+                    this.pointer = None;
                     this.send_active(EngineCommand::Input(InputEvent::MouseLeave));
                 }
             }))
@@ -1569,33 +1705,80 @@ fn icon_button(
 mod gui_tests;
 
 #[cfg(test)]
+#[path = "engine_gui_tests.rs"]
+mod engine_gui_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn input_coordinates_are_css_px_in_the_viewport() {
+    fn input_coordinates_are_page_css_px() {
         let origin = point(px(0.), px(84.));
+        let top = ferrite_gfx::Point::ZERO;
         assert_eq!(
-            page_point(point(px(100.), px(184.)), origin, 1.0),
+            page_point(point(px(100.), px(184.)), origin, 1.0, top),
             Some(ferrite_gfx::Point::new(100.0, 100.0))
         );
         assert_eq!(
-            page_point(point(px(100.), px(184.)), origin, 2.0),
+            page_point(point(px(100.), px(184.)), origin, 2.0, top),
             Some(ferrite_gfx::Point::new(50.0, 50.0))
+        );
+        // Page coordinates include the root scroll position (CSS px, added
+        // after dividing by the zoom).
+        assert_eq!(
+            page_point(
+                point(px(100.), px(184.)),
+                origin,
+                2.0,
+                ferrite_gfx::Point::new(5.0, 1000.0)
+            ),
+            Some(ferrite_gfx::Point::new(55.0, 1050.0))
         );
         // Bad zoom values fall back to 1.
         assert_eq!(
-            page_point(point(px(10.), px(94.)), origin, f32::NAN),
+            page_point(point(px(10.), px(94.)), origin, f32::NAN, top),
             Some(ferrite_gfx::Point::new(10.0, 10.0))
         );
         assert_eq!(
-            page_point(point(px(10.), px(94.)), origin, 0.0),
+            page_point(point(px(10.), px(94.)), origin, 0.0, top),
             Some(ferrite_gfx::Point::new(10.0, 10.0))
         );
         // Above the content area: negative, still delivered.
         assert_eq!(
-            page_point(point(px(10.), px(80.)), origin, 1.0),
+            page_point(point(px(10.), px(80.)), origin, 1.0, top),
             Some(ferrite_gfx::Point::new(10.0, -4.0))
+        );
+        assert_eq!(
+            page_point(
+                point(px(10.), px(94.)),
+                origin,
+                1.0,
+                ferrite_gfx::Point::new(f32::NAN, 0.0)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resize_commands_carry_window_points_and_the_screen_scale() {
+        // Regression: the viewport was sent in zoomed CSS px and the DPR
+        // multiplied by the zoom, which the engine applies again (it laid
+        // a 200% page out for a quarter of the width).
+        let css = ferrite_gfx::Size::new(500.0, 300.0);
+        assert_eq!(
+            resize_command(css, 2.0, 2.0),
+            EngineCommand::Resize {
+                viewport: ferrite_gfx::Size::new(1000.0, 600.0),
+                device_pixel_ratio: 2.0
+            }
+        );
+        assert_eq!(
+            resize_command(css, f32::NAN, 1.0),
+            EngineCommand::Resize {
+                viewport: css,
+                device_pixel_ratio: 1.0
+            }
         );
     }
 

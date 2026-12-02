@@ -18,7 +18,7 @@ use ferrite_gfx::{Color, CompatLog, ImageData, Point};
 use ferrite_paint::DisplayList;
 use gpui::{
     ClipboardItem, Entity, Modifiers, MouseButton, NavigationDirection, NoopTextSystem,
-    TestAppContext, VisualTestContext, point, px, size,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 
 use super::{BrowserWindow, BrowserWindowOptions};
@@ -332,7 +332,16 @@ fn engine_events_update_the_chrome() {
     cx.update(|_, app| {
         let page = view.read(app).active_page().cloned();
         assert!(page.is_some_and(|p| p.loading && p.progress == 0.6));
+        let security = view.read(app).address_bar().read(app).security().cloned();
+        assert!(matches!(security, Some(SecurityState::Secure { .. })));
     });
+    // The progress bar spans 60% of the toolbar's width while loading.
+    let width = cx.update(|window, _| f32::from(window.viewport_size().width));
+    let bar = cx.debug_bounds("load-progress");
+    assert!(
+        bar.is_some_and(|b| (f32::from(b.size.width) - 0.6 * width).abs() < 1.0),
+        "{bar:?} in a window {width} wide"
+    );
 
     // Back is enabled by HistoryChanged.
     drain(&log, id);
@@ -404,6 +413,8 @@ fn a_crashed_tab_restarts_on_reload() {
         let crashed = view.read(app).active_page().and_then(|p| p.crashed.clone());
         assert_eq!(crashed.as_deref(), Some("engine panicked"));
     });
+    // The crash overlay covers the content area.
+    assert!(cx.debug_bounds("page-overlay").is_some());
     assert_eq!(log.borrow().dropped, vec![id]);
     cx.simulate_keystrokes("f5");
     let log = log.borrow();
@@ -413,6 +424,123 @@ fn a_crashed_tab_restarts_on_reload() {
         Some("https://a.test/page")
     );
     assert_ne!(log.spawned[1].id, id);
+}
+
+#[test]
+fn failed_loads_show_the_engine_error_page_without_an_overlay() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &["https://unreachable.test/"]);
+    let id = tab_id(&log, 0);
+    send(
+        &log,
+        id,
+        EngineEvent::NavigationStarted {
+            url: "https://unreachable.test/".into(),
+        },
+        cx,
+    );
+    send(
+        &log,
+        id,
+        EngineEvent::LoadFailed {
+            url: "https://unreachable.test/".into(),
+            error: "connection refused".into(),
+        },
+        cx,
+    );
+    // The engine commits and paints its own error document.
+    send(&log, id, frame(600.0, 1), cx);
+    cx.update(|_, app| {
+        let page = view.read(app).active_page().cloned();
+        assert!(page.is_some_and(|p| p.load_error.is_some() && !p.loading));
+    });
+    assert_eq!(cx.debug_bounds("page-overlay"), None);
+    // The status bubble is not hidden behind an overlay either.
+    send(
+        &log,
+        id,
+        EngineEvent::HoveredLink(Some("https://unreachable.test/retry".into())),
+        cx,
+    );
+    assert_eq!(cx.debug_bounds("page-overlay"), None);
+}
+
+/// A fallback rasterizer that reports an unsupported feature whenever it
+/// is asked for a layer (standing in for the software backend's reports).
+struct ReportingFallback;
+
+impl ferrite_compositor::FallbackRasterizer for ReportingFallback {
+    fn rasterize(
+        &mut self,
+        _items: &[ferrite_paint::DisplayItem],
+        _images: &std::collections::BTreeMap<ferrite_paint::ImageKey, Arc<ImageData>>,
+        _transform: &ferrite_gfx::Transform2D,
+        _bounds: ferrite_gfx::Rect,
+        _scale: f32,
+    ) -> Option<ferrite_compositor::RasterLayer> {
+        ferrite_gfx::compat::report(ferrite_gfx::CompatArea::Paint, "test: fallback layer", "");
+        None
+    }
+}
+
+#[test]
+fn compositor_reports_reach_ferrite_compat_with_the_tab_url() {
+    use ferrite_paint::{Border, BorderSide, BorderStyle, DisplayItem};
+    let mut cx = TestAppContext::single();
+    let compat = CompatLog::new();
+    let (view, cx, log) = open_with(&mut cx, &["https://a.test/"], Some(compat.clone()));
+    let id = tab_id(&log, 0);
+    send(
+        &log,
+        id,
+        EngineEvent::Committed {
+            url: "https://a.test/page".into(),
+            security: SecurityState::Insecure,
+        },
+        cx,
+    );
+    cx.update(|_, app| {
+        if let Some(tab) = view.read(app).tabs.active() {
+            tab.surface
+                .borrow_mut()
+                .set_fallback(Box::new(ReportingFallback));
+        }
+    });
+    // A dashed border is drawn through a fallback layer.
+    let mut list = DisplayList::new(ferrite_gfx::Size::new(1000.0, 600.0), Color::WHITE);
+    let dashed = BorderSide {
+        width: 4.0,
+        color: Color::BLACK,
+        style: BorderStyle::Dashed,
+    };
+    list.push(DisplayItem::Border(Border {
+        rect: ferrite_gfx::Rect::new(10.0, 10.0, 200.0, 100.0),
+        radii: Default::default(),
+        top: dashed,
+        right: dashed,
+        bottom: dashed,
+        left: dashed,
+    }));
+    send(
+        &log,
+        id,
+        EngineEvent::Frame(Frame {
+            display_list: Arc::new(list),
+            damage: None,
+            epoch: 1,
+            scroll: Point::ZERO,
+        }),
+        cx,
+    );
+    cx.run_until_parked();
+    let entries = compat.entries();
+    let entry = entries
+        .iter()
+        .find(|e| &*e.feature == "test: fallback layer");
+    assert!(
+        entry.is_some_and(|e| e.document.as_deref() == Some("https://a.test/page")),
+        "{entries:?}"
+    );
 }
 
 #[test]
@@ -444,11 +572,12 @@ fn viewport_zoom_and_scale_factor_reach_the_engine() {
     cx.run_until_parked();
     let commands = drain(&log, id);
     assert!(commands.contains(&EngineCommand::SetZoom(1.1)));
-    let Some(&(zoomed, zoomed_dpr)) = resizes(&commands).last() else {
-        panic!("no Resize after zooming");
-    };
-    assert!((zoomed.width - viewport.width / 1.1).abs() < 0.01);
-    assert!((zoomed_dpr - scale * 1.1).abs() < 1e-5);
+    // The engine applies the zoom: Resize keeps carrying window points and
+    // the screen's scale (`ferrite_engine::messages`).
+    for (zoomed, zoomed_dpr) in resizes(&commands) {
+        assert!((zoomed.width - viewport.width).abs() < 0.01, "{zoomed:?}");
+        assert_eq!(zoomed_dpr, scale);
+    }
     cx.simulate_keystrokes(&format!("{P}-0"));
     assert!(drain(&log, id).contains(&EngineCommand::SetZoom(1.0)));
 
@@ -549,6 +678,91 @@ fn mouse_input_is_sent_in_viewport_css_px() {
                 if (position.x - 60.0).abs() < 0.01 && (position.y - 15.5).abs() < 0.01
         )),
         "{commands:?}"
+    );
+
+    // Page coordinates include the root scroll position (regression: they
+    // were viewport-relative, so clicks after scrolling hit the wrong
+    // element).
+    cx.simulate_keystrokes(&format!("{P}-0"));
+    cx.run_until_parked();
+    send(
+        &log,
+        id,
+        EngineEvent::ScrolledTo(Point::new(0.0, 700.0)),
+        cx,
+    );
+    cx.run_until_parked();
+    drain(&log, id);
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    let scrolled = Point::new(120.0, 730.0);
+    let commands = drain(&log, id);
+    assert!(
+        commands.iter().any(|c| matches!(
+            c,
+            EngineCommand::Input(InputEvent::MouseDown { position, .. }) if *position == scrolled
+        )),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn wheel_events_scroll_the_root_and_reach_the_engine() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &["a.test"]);
+    let id = tab_id(&log, 0);
+    send(&log, id, frame(3000.0, 1), cx);
+    let origin = cx.update(|_, app| view.read(app).content_bounds.get().map(|b| b.origin));
+    let Some(origin) = origin else {
+        panic!("content area was not laid out");
+    };
+    drain(&log, id);
+    let at = point(origin.x + px(50.), origin.y + px(20.));
+    let wheel = |dy: f32| ScrollEvent {
+        position: at,
+        // GPUI: a negative delta moves the content up (scrolls down).
+        delta: ScrollDelta::Pixels(point(px(0.), px(-dy))),
+        ..Default::default()
+    };
+    cx.simulate_event(wheel(250.0));
+    cx.run_until_parked();
+    let commands = drain(&log, id);
+    // The engine is told about the wheel (for nested scroll containers), at
+    // the page position before the root scrolled, and about the new root
+    // scroll position.
+    assert!(
+        commands.contains(&EngineCommand::Input(InputEvent::Wheel {
+            position: Point::new(50.0, 20.0),
+            delta: Point::new(0.0, 250.0),
+            modifiers: Default::default(),
+        })),
+        "{commands:?}"
+    );
+    assert!(
+        commands.contains(&EngineCommand::ScrollTo(Point::new(0.0, 250.0))),
+        "{commands:?}"
+    );
+    cx.simulate_event(wheel(100.0));
+    cx.run_until_parked();
+    let commands = drain(&log, id);
+    assert!(
+        commands.contains(&EngineCommand::Input(InputEvent::Wheel {
+            position: Point::new(50.0, 270.0),
+            delta: Point::new(0.0, 100.0),
+            modifiers: Default::default(),
+        })),
+        "{commands:?}"
+    );
+    assert!(commands.contains(&EngineCommand::ScrollTo(Point::new(0.0, 350.0))));
+    // Wheeling up past the top clamps at 0; the engine still gets the wheel.
+    cx.simulate_event(wheel(-1000.0));
+    cx.run_until_parked();
+    let commands = drain(&log, id);
+    assert!(commands.contains(&EngineCommand::ScrollTo(Point::ZERO)));
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::Input(InputEvent::Wheel { .. })))
     );
 }
 

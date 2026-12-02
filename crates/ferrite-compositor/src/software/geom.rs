@@ -155,6 +155,82 @@ pub(crate) fn map_point(ts: &Transform, x: f32, y: f32) -> (f32, f32) {
     (ts.sx * x + ts.kx * y + ts.tx, ts.ky * x + ts.sy * y + ts.ty)
 }
 
+/// Rounds to the nearest integer, halves toward zero: the rounding GPUI
+/// snaps quads and sprites to device pixels with (`round_half_toward_zero`
+/// in GPUI's `util.rs`).
+pub(crate) fn round_half_toward_zero(v: f32) -> f32 {
+    (v.abs() - 0.5).ceil().copysign(v)
+}
+
+/// Device-space distance below which a coordinate counts as on the pixel
+/// grid when rounding outward.
+const SNAP_EPSILON: f32 = 1.0 / 256.0;
+
+/// How [`snap_rect`] moves edges onto the device pixel grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Snap {
+    /// Each edge to the nearest device pixel (halves toward zero), as GPUI
+    /// snaps quads and image sprites (and browsers snap box backgrounds and
+    /// borders).
+    Nearest,
+    /// Near edges down and far edges up: the smallest pixel-aligned rect
+    /// covering the input, as GPUI snaps content masks.
+    Cover,
+}
+
+/// `rect` (local space) with the edges of its device image under `ts`
+/// moved onto whole device pixels, so that both compositor backends put
+/// axis-aligned edges on the same pixels: the GPUI backend's quads, sprites
+/// and content masks are snapped by GPUI, and fractional edges anti-aliased
+/// here would differ from them by up to a pixel of partial coverage.
+/// Unchanged when `ts` rotates or skews, or anything is not finite.
+pub(crate) fn snap_rect(rect: &Rect, ts: &Transform, mode: Snap) -> Rect {
+    if !is_axis_aligned(ts) || !rect.is_finite() || ts.sx == 0.0 || ts.sy == 0.0 {
+        return *rect;
+    }
+    let (ax, ay) = map_point(ts, rect.min_x(), rect.min_y());
+    let (bx, by) = map_point(ts, rect.max_x(), rect.max_y());
+    let snap = |a: f32, b: f32| {
+        let (lo, hi) = (a.min(b), a.max(b));
+        match mode {
+            Snap::Nearest => {
+                let lo = round_half_toward_zero(lo);
+                (lo, round_half_toward_zero(hi).max(lo))
+            }
+            // Float noise (20.000002 from 10.000001 × 2) must not grow the
+            // rect by a whole pixel.
+            Snap::Cover => (
+                (lo + SNAP_EPSILON).floor(),
+                (hi - SNAP_EPSILON).ceil().max(lo.floor()),
+            ),
+        }
+    };
+    let (x0, x1) = snap(ax, bx);
+    let (y0, y1) = snap(ay, by);
+    // Back to local space (axis-aligned: per-axis affine).
+    let (lx0, lx1) = ((x0 - ts.tx) / ts.sx, (x1 - ts.tx) / ts.sx);
+    let (ly0, ly1) = ((y0 - ts.ty) / ts.sy, (y1 - ts.ty) / ts.sy);
+    let snapped = Rect::new(
+        lx0.min(lx1),
+        ly0.min(ly1),
+        (lx1 - lx0).abs(),
+        (ly1 - ly0).abs(),
+    );
+    if snapped.is_finite() { snapped } else { *rect }
+}
+
+/// A stroke width (local units along an axis whose device scale is
+/// `scale`) rounded to whole device pixels, at least one pixel unless it is
+/// zero: GPUI's rule for border widths (`round_stroke_to_device_pixel`), so
+/// thin borders neither vanish nor blur.
+pub(crate) fn snap_stroke(width: f32, scale: f32) -> f32 {
+    let scale = scale.abs();
+    if !(width.is_finite() && width > 0.0 && scale.is_finite() && scale > 0.0) {
+        return width;
+    }
+    round_half_toward_zero(width * scale).max(1.0) / scale
+}
+
 /// Pixel bounds of `rect` mapped through `ts` (its transformed bounding box).
 pub(crate) fn device_bounds(ts: &Transform, rect: &Rect) -> Option<IRect> {
     if !rect.is_finite() {

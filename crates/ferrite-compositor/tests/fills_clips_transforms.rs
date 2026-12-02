@@ -23,14 +23,89 @@ fn rect_inside_outside_and_exclusive_edges() {
 }
 
 #[test]
-fn fractional_edge_is_antialiased() {
+fn fractional_edges_snap_to_device_pixels() {
+    // Axis-aligned edges land on whole device pixels (rounded to nearest,
+    // halves toward zero), as GPUI snaps its quads: no half-covered columns
+    // that the GPUI backend would not have.
     let mut dl = list(50.0, 20.0);
     dl.push(rect(Rect::new(10.5, 0.0, 10.0, 20.0), BLACK));
+    dl.push(rect(Rect::new(30.6, 2.4, 5.2, 10.0), RED));
     let img = draw(&dl);
-    // Half-covered columns at both ends.
-    assert_px(&img, 10, 10, [128, 128, 128, 255], 4);
-    assert_px(&img, 20, 10, [128, 128, 128, 255], 4);
-    assert_px(&img, 15, 10, BLACK, 0);
+    assert_px(&img, 9, 10, WHITE, 0);
+    assert_px(&img, 10, 10, BLACK, 0);
+    assert_px(&img, 19, 10, BLACK, 0);
+    assert_px(&img, 20, 10, WHITE, 0);
+    // 30.6..35.8 → 31..36, 2.4..12.4 → 2..12.
+    assert_px(&img, 30, 5, WHITE, 0);
+    assert_px(&img, 31, 5, RED, 0);
+    assert_px(&img, 35, 5, RED, 0);
+    assert_px(&img, 36, 5, WHITE, 0);
+    assert_px(&img, 33, 1, WHITE, 0);
+    assert_px(&img, 33, 2, RED, 0);
+    assert_px(&img, 33, 11, RED, 0);
+    assert_px(&img, 33, 12, WHITE, 0);
+}
+
+#[test]
+fn snapping_happens_in_device_pixels() {
+    // At scale 2 a 0.25px offset is half a device pixel: 20.5 → 20.
+    let mut dl = list(30.0, 30.0);
+    dl.push(rect(Rect::new(10.25, 10.25, 5.0, 5.0), BLACK));
+    let p = FrameParams {
+        viewport: Rect::new(0.0, 0.0, 30.0, 30.0),
+        scale: 2.0,
+        clear_color: Color::WHITE,
+    };
+    let img = draw_with(&dl, &p);
+    assert_px(&img, 19, 25, WHITE, 0);
+    assert_px(&img, 20, 25, BLACK, 0);
+    assert_px(&img, 29, 25, BLACK, 0);
+    assert_px(&img, 30, 25, WHITE, 0);
+}
+
+#[test]
+fn rotated_edges_are_still_antialiased() {
+    // Snapping only applies to axis-aligned geometry.
+    let t = Transform2D::translation(-25.0, -25.0)
+        .then(&Transform2D::rotation(std::f32::consts::FRAC_PI_4))
+        .then(&Transform2D::translation(25.0, 25.0));
+    let mut dl = list(50.0, 50.0);
+    dl.push(context(
+        Rect::new(0.0, 0.0, 50.0, 50.0),
+        t,
+        1.0,
+        BlendMode::Normal,
+        vec![],
+    ));
+    dl.push(rect(Rect::new(15.0, 15.0, 20.0, 20.0), BLACK));
+    dl.push(DisplayItem::PopStackingContext);
+    let img = draw(&dl);
+    let partial = (0..50)
+        .flat_map(|y| (0..50).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let p = px(&img, x, y);
+            p[0] > 16 && p[0] < 240
+        })
+        .count();
+    assert!(partial > 20, "{partial} partially covered pixels");
+}
+
+#[test]
+fn fractional_rect_clips_cover_whole_pixels() {
+    // GPUI content masks round outward: the pixel a clip edge cuts through
+    // is shown entirely, not blended.
+    let mut dl = list(50.0, 20.0);
+    dl.push(DisplayItem::PushClip {
+        rect: Rect::new(10.3, 0.0, 9.4, 20.0),
+        radii: CornerRadii::ZERO,
+    });
+    dl.push(rect(Rect::new(0.0, 0.0, 50.0, 20.0), BLACK));
+    dl.push(DisplayItem::PopClip);
+    let img = draw(&dl);
+    assert_px(&img, 9, 10, WHITE, 0);
+    assert_px(&img, 10, 10, BLACK, 0);
+    assert_px(&img, 19, 10, BLACK, 0);
+    assert_px(&img, 20, 10, WHITE, 0);
 }
 
 #[test]

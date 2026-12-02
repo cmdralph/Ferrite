@@ -46,9 +46,11 @@ pub struct SpawnRequest {
     pub id: TabId,
     /// Address-bar input to load first (`None` for a blank tab).
     pub initial: Option<String>,
-    /// Initial viewport in CSS px.
+    /// Initial page viewport in window points (CSS px at 100% zoom; see
+    /// `ferrite_engine::messages` and [`EngineConfig::viewport`]).
     pub viewport: Size,
-    /// Device pixels per CSS px (window scale factor × zoom).
+    /// The screen's device pixels per window point (the engine multiplies
+    /// it by the page zoom).
     pub device_pixel_ratio: f32,
 }
 

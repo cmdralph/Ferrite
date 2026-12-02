@@ -364,28 +364,39 @@ pub fn clamped_bgra(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, V
         [mean(0), mean(1), mean(2), 0]
     };
     let (out_w, out_h) = (w.checked_add(2)?, h.checked_add(2)?);
-    let mut out = vec![0u8; out_w.checked_mul(out_h)?.checked_mul(4)?];
+    let out_stride = out_w.checked_mul(4)?;
+    let mut out = vec![0u8; out_h.checked_mul(out_stride)?];
     // Every output texel copies its nearest interior texel, so the border
-    // repeats the edges. Border rows repeat a source row: bleed it once.
-    let mut row = vec![[0u8; 4]; w];
-    let mut row_y = None;
-    for oy in 0..out_h {
-        let sy = oy.saturating_sub(1).min(h - 1);
-        if row_y != Some(sy) {
-            for (x, px) in row.iter_mut().enumerate() {
-                *px = bled(x, sy);
+    // repeats the edges. Each source row is converted once, into its output
+    // row; the border rows are copies of the first and last.
+    let swizzle = |p: &[u8; 4]| [p[2], p[1], p[0], p[3]];
+    for (sy, line) in rgba.chunks_exact(w * 4).enumerate() {
+        let Some(dst) = out.get_mut((sy + 1) * out_stride..(sy + 2) * out_stride) else {
+            continue;
+        };
+        let interior = &mut dst[4..out_stride - 4];
+        let texels = line.as_chunks::<4>().0;
+        if texels.iter().all(|p| p[3] != 0) {
+            // Common case (opaque photos): a plain channel swizzle.
+            for (d, p) in interior.as_chunks_mut::<4>().0.iter_mut().zip(texels) {
+                *d = swizzle(p);
             }
-            row_y = Some(sy);
-        }
-        for ox in 0..out_w {
-            let sx = ox.saturating_sub(1).min(w - 1);
-            let p = row[sx];
-            let o = (oy * out_w + ox) * 4;
-            if let Some(dst) = out.get_mut(o..o + 4) {
-                dst.copy_from_slice(&[p[2], p[1], p[0], p[3]]);
+        } else {
+            for (x, d) in interior.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *d = swizzle(&bled(x, sy));
             }
         }
+        let first: [u8; 4] = [dst[4], dst[5], dst[6], dst[7]];
+        dst[..4].copy_from_slice(&first);
+        let n = out_stride;
+        let last: [u8; 4] = [dst[n - 8], dst[n - 7], dst[n - 6], dst[n - 5]];
+        dst[n - 4..].copy_from_slice(&last);
     }
+    let (top, rest) = out.split_at_mut(out_stride);
+    top.copy_from_slice(rest.get(..out_stride)?);
+    let bottom = (out_h - 1) * out_stride;
+    let (rest, last) = out.split_at_mut(bottom);
+    last.copy_from_slice(rest.get(bottom - out_stride..)?);
     Some((u32::try_from(out_w).ok()?, u32::try_from(out_h).ok()?, out))
 }
 
@@ -635,6 +646,67 @@ mod tests {
         // Malformed input.
         assert!(clamped_bgra(2, 2, &[0; 15]).is_none());
         assert!(clamped_bgra(0, 2, &[]).is_none());
+    }
+
+    #[test]
+    fn clamped_conversion_matches_the_texel_by_texel_definition() {
+        // Every output texel is the bled nearest interior texel, swizzled
+        // (the definition the row-wise conversion must keep).
+        let (w, h) = (7usize, 5usize);
+        let mut seed = 0x2545_f491u32;
+        let rgba: Vec<u8> = (0..w * h * 4)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let v = (seed >> 16) as u8;
+                // Rows 1 and 3 have transparent texels; the rest are opaque.
+                match (i % 4, (i / 4) / w) {
+                    (3, 1 | 3) if v.is_multiple_of(3) => 0,
+                    (3, _) => v.max(1),
+                    _ => v,
+                }
+            })
+            .collect();
+        let (ow, oh, out) = clamped_bgra(w as u32, h as u32, &rgba).unwrap();
+        assert_eq!((ow, oh), (w as u32 + 2, h as u32 + 2));
+        let texel = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let bled = |x: usize, y: usize| {
+            let p = texel(x, y);
+            if p[3] != 0 {
+                return p;
+            }
+            let (mut acc, mut weight) = ([0u32; 3], 0u32);
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let q = texel(nx, ny);
+                    for c in 0..3 {
+                        acc[c] += u32::from(q[c]) * u32::from(q[3]);
+                    }
+                    weight += u32::from(q[3]);
+                }
+            }
+            if weight == 0 {
+                return p;
+            }
+            let mean = |c: usize| ((acc[c] + weight / 2) / weight).min(255) as u8;
+            [mean(0), mean(1), mean(2), 0]
+        };
+        for oy in 0..h + 2 {
+            for ox in 0..w + 2 {
+                let p = bled(
+                    ox.saturating_sub(1).min(w - 1),
+                    oy.saturating_sub(1).min(h - 1),
+                );
+                let o = (oy * (w + 2) + ox) * 4;
+                assert_eq!(
+                    out[o..o + 4],
+                    [p[2], p[1], p[0], p[3]],
+                    "texel ({ox}, {oy})"
+                );
+            }
+        }
     }
 
     #[test]

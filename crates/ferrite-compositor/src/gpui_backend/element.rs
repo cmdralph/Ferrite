@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ferrite_gfx::{Point, Rect, Size, Transform2D};
+use ferrite_gfx::{CompatLog, Point, Rect, Size, Transform2D};
 use ferrite_paint::{DisplayItem, DisplayList, ImageData, ImageKey, ScrollId};
 use gpui::{
     App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
@@ -76,6 +76,9 @@ pub struct SurfaceState {
     /// Last viewport size (CSS px) reported to the resize callback.
     viewport: Option<Size>,
     last_stats: CompositeStats,
+    /// Where compositing reports unsupported features (`ferrite://compat`),
+    /// and the document URL entries are tagged with.
+    compat: Option<(CompatLog, Option<Arc<str>>)>,
 }
 
 impl std::fmt::Debug for SurfaceState {
@@ -108,7 +111,16 @@ impl SurfaceState {
             zoom: 1.0,
             viewport: None,
             last_stats: CompositeStats::default(),
+            compat: None,
         }
+    }
+
+    /// Report unsupported features met while compositing (approximated
+    /// filters, `image-rendering: pixelated` drawn smooth, ...) to `log`,
+    /// tagged with `document` (the URL of the page the surface shows). `None`
+    /// stops reporting.
+    pub fn set_compat_scope(&mut self, scope: Option<(CompatLog, Option<Arc<str>>)>) {
+        self.compat = scope;
     }
 
     /// Wrap in the shared handle [`DisplayListElement`] takes.
@@ -176,6 +188,15 @@ impl SurfaceState {
     }
 
     fn composite(&mut self, list: &Arc<DisplayList>, element: Rect, window: &mut Window) {
+        match self.compat.clone() {
+            Some((log, document)) => {
+                log.scope(document, || self.composite_unscoped(list, element, window));
+            }
+            None => self.composite_unscoped(list, element, window),
+        }
+    }
+
+    fn composite_unscoped(&mut self, list: &Arc<DisplayList>, element: Rect, window: &mut Window) {
         let viewport_size = viewport_size(&element, self.zoom);
         self.scroll = clamp_scroll(self.scroll, list.canvas_size, viewport_size);
         let params = FrameParams {
@@ -214,12 +235,29 @@ impl SurfaceState {
 }
 
 type ResizeCallback = Rc<dyn Fn(Size, &mut Window, &mut App)>;
+type WheelCallback = Rc<dyn Fn(WheelInput, &mut Window, &mut App)>;
+
+/// A wheel or trackpad scroll over the surface, for the page: nested scroll
+/// containers are scrolled by the engine (`ferrite_engine::messages`,
+/// "Nested scroll containers are engine-side").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelInput {
+    /// Pointer position in page coordinates (CSS px from the canvas origin:
+    /// the position in the surface divided by the zoom, plus the root scroll
+    /// position before this event).
+    pub position: Point,
+    /// Scroll delta in CSS px, positive when the content moves up or left
+    /// (revealing what is below or to the right).
+    pub delta: Point,
+    pub modifiers: gpui::Modifiers,
+}
 
 /// Paints a display list. Fills its container (100% × 100%, flex-grow 1).
 pub struct DisplayListElement {
     list: Arc<DisplayList>,
     surface: Rc<RefCell<SurfaceState>>,
     on_viewport_resize: Option<ResizeCallback>,
+    on_wheel: Option<WheelCallback>,
 }
 
 impl DisplayListElement {
@@ -228,7 +266,19 @@ impl DisplayListElement {
             list,
             surface,
             on_viewport_resize: None,
+            on_wheel: None,
         }
+    }
+
+    /// Called for every wheel or trackpad scroll event over the surface,
+    /// before the surface scrolls its root scroller (whether or not the root
+    /// can scroll further).
+    pub fn on_wheel(
+        mut self,
+        callback: impl Fn(WheelInput, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_wheel = Some(Rc::new(callback));
+        self
     }
 
     /// Called (deferred, after the current frame) whenever the viewport size
@@ -320,14 +370,23 @@ impl Element for DisplayListElement {
         let hitbox = hitbox.clone();
         let canvas = self.list.canvas_size;
         let view = window.current_view();
+        let on_wheel = self.on_wheel.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                 return;
             }
+            let delta = event.delta.pixel_delta(px(SCROLL_LINE_PX));
+            if let Some(on_wheel) = &on_wheel
+                && let Some(input) = surface
+                    .try_borrow()
+                    .ok()
+                    .and_then(|s| wheel_input(event, delta, hitbox.bounds, s.zoom, s.scroll))
+            {
+                on_wheel(input, window, cx);
+            }
             let Ok(mut surface) = surface.try_borrow_mut() else {
                 return;
             };
-            let delta = event.delta.pixel_delta(px(SCROLL_LINE_PX));
             let zoom = surface.zoom;
             let viewport = viewport_size(&element_rect(hitbox.bounds), zoom);
             let before = surface.scroll;
@@ -342,4 +401,35 @@ impl Element for DisplayListElement {
             }
         });
     }
+}
+
+/// The [`WheelInput`] for `event` over a surface at `bounds` with `zoom` and
+/// root `scroll`. `None` for non-finite values.
+fn wheel_input(
+    event: &ScrollEvent,
+    delta: gpui::Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    zoom: f32,
+    scroll: Point,
+) -> Option<WheelInput> {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let position = Point::new(
+        f32::from(event.position.x - bounds.origin.x) / zoom + scroll.x,
+        f32::from(event.position.y - bounds.origin.y) / zoom + scroll.y,
+    );
+    // GPUI's delta is positive when the content should move down/right.
+    let delta = Point::new(-f32::from(delta.x) / zoom, -f32::from(delta.y) / zoom);
+    let finite = position.x.is_finite()
+        && position.y.is_finite()
+        && delta.x.is_finite()
+        && delta.y.is_finite();
+    finite.then_some(WheelInput {
+        position,
+        delta,
+        modifiers: event.modifiers,
+    })
 }

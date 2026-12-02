@@ -623,23 +623,32 @@ impl Compositor for GpuiCompositor<'_> {
         let font_size = px(size);
         let is_color = run.is_color;
         let glyphs = &run.glyphs;
+        // One GPUI layer per run, as GPUI paints its own text lines: the
+        // run's glyphs share one draw order, found with a single query of the
+        // scene's bounds tree. Inserting every glyph into the tree on its own
+        // was three quarters of a text-heavy frame's CPU time (Wikipedia,
+        // scrolling). Glyphs of one run in one color may overlap in any
+        // order, and the layer is ordered above everything painted before it
+        // that it overlaps, and below everything painted after.
         self.paint_clipped(extent, |window| {
-            for g in glyphs {
-                if !(g.origin.x.is_finite() && g.origin.y.is_finite()) {
-                    continue;
+            window.paint_layer(|window| {
+                for g in glyphs {
+                    if !(g.origin.x.is_finite() && g.origin.y.is_finite()) {
+                        continue;
+                    }
+                    let p = t.map_point(g.origin);
+                    let origin = point(px(p.x), px(p.y));
+                    let glyph = gpui::GlyphId(g.id.0);
+                    let painted = if is_color {
+                        window.paint_emoji(origin, font_id, glyph, font_size)
+                    } else {
+                        window.paint_glyph(origin, font_id, glyph, font_size, color)
+                    };
+                    if let Err(err) = painted {
+                        tracing::trace!(glyph = glyph.0, "glyph not painted: {err:#}");
+                    }
                 }
-                let p = t.map_point(g.origin);
-                let origin = point(px(p.x), px(p.y));
-                let glyph = gpui::GlyphId(g.id.0);
-                let painted = if is_color {
-                    window.paint_emoji(origin, font_id, glyph, font_size)
-                } else {
-                    window.paint_glyph(origin, font_id, glyph, font_size, color)
-                };
-                if let Err(err) = painted {
-                    tracing::trace!(glyph = glyph.0, "glyph not painted: {err:#}");
-                }
-            }
+            });
         });
     }
 

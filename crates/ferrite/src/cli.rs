@@ -22,14 +22,16 @@ Modes (at most one; without one, the browser window opens):
                             the image as PNG, print frame-time statistics to
                             stderr and quit. Requires a build with
                             `--features gpui-capture`.
-  --compare-backends <DIR>  Render the demo page with the GPUI backend (a
-                            window holding only the page, captured offscreen
-                            at the window's scale factor) and with the
-                            software backend at the same scale, then write
-                            gpui.png, software.png, diff.png and stats.txt to
-                            DIR. The whole page is covered by scrolling the
-                            window one viewport at a time. Requires a build
-                            with `--features gpui-capture`.
+  --compare-backends <DIR>  Render a page with the GPUI backend (a window
+                            holding only the page, captured offscreen at the
+                            window's scale factor) and with the software
+                            backend at the same scale, then write gpui.png,
+                            software.png, diff.png and stats.txt to DIR. The
+                            page is the URL if one is given (loaded headlessly
+                            like --screenshot), else the built-in demo page
+                            plus compositor checks. It is covered by scrolling
+                            the window one viewport at a time. Requires a
+                            build with `--features gpui-capture`.
 
 Options:
   --url <URL>               The URL to load (same as a positional URL).
@@ -47,6 +49,13 @@ Options:
   --frames <N>              --capture only: frames to render after the tabs
                             settle, before capturing (default 8); frame-time
                             statistics cover these frames.
+  --scroll-by <PX>          --capture only: scroll the active tab down by PX
+                            CSS px before each of the --frames frames
+                            (wrapping to the top at the end of the page), so
+                            the frame-time statistics cover scrolling.
+  --viewports <N>           --compare-backends only: compare at most N
+                            viewports from the top of the page (default: the
+                            whole demo page; 4 for a URL).
   -h, --help                Print this help and exit.
 
 Exit status:
@@ -72,6 +81,12 @@ const MIN_SCALE: f32 = 0.25;
 const MAX_SCALE: f32 = 8.0;
 /// Most tabs the command line may open.
 pub const MAX_URLS: usize = 100;
+/// Viewports `--compare-backends` compares for a URL unless `--viewports`
+/// says otherwise (real pages can be dozens of viewports tall).
+pub const DEFAULT_URL_VIEWPORTS: u32 = 4;
+/// Most viewports `--compare-backends` compares (bounds the stitched
+/// images: 64 viewports of 1024x768 at scale 2 are 400 MB of RGBA each).
+pub const MAX_VIEWPORTS: u32 = 64;
 const MAX_FRAMES: u32 = 10_000;
 
 /// Options for the interactive browser window (and `--capture`).
@@ -85,6 +100,8 @@ pub struct Options {
     pub demo: bool,
     /// `--capture`: frames to render after the tabs settle.
     pub frames: u32,
+    /// `--capture`: CSS px to scroll the active tab by before each frame.
+    pub scroll_by: Option<f32>,
 }
 
 impl Default for Options {
@@ -95,6 +112,7 @@ impl Default for Options {
             urls: vec![DEFAULT_URL.to_owned()],
             demo: false,
             frames: DEFAULT_CAPTURE_FRAMES,
+            scroll_by: None,
         }
     }
 }
@@ -120,6 +138,10 @@ pub struct CompareOptions {
     pub out_dir: PathBuf,
     /// Window content size in logical px (= CSS px; no page zoom).
     pub size: (f32, f32),
+    /// The page to load; `None` compares the built-in demo page.
+    pub url: Option<String>,
+    /// Most viewports to compare, from the top (`None`: the whole page).
+    pub viewports: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -203,6 +225,8 @@ struct Flags {
     urls: Vec<String>,
     demo: bool,
     frames: Option<u32>,
+    viewports: Option<u32>,
+    scroll_by: Option<f32>,
 }
 
 impl Flags {
@@ -229,6 +253,16 @@ impl Flags {
                 max: MAX_URLS,
             });
         }
+        if self.compare.is_none() {
+            only(
+                "--viewports",
+                "--compare-backends",
+                self.viewports.is_some(),
+            )?;
+        }
+        if self.capture.is_none() {
+            only("--scroll-by", "--capture", self.scroll_by.is_some())?;
+        }
         if let Some(out) = self.screenshot {
             only("--demo", "the browser window", self.demo)?;
             only("--frames", "--capture", self.frames.is_some())?;
@@ -253,15 +287,21 @@ impl Flags {
         if let Some(out_dir) = self.compare {
             only("--demo", "the browser window", self.demo)?;
             only("--frames", "--capture", self.frames.is_some())?;
-            if !self.urls.is_empty() {
+            if self.urls.len() > 1 {
                 return Err(CliError::TooManyUrls {
-                    mode: "--compare-backends (it renders the demo page)",
-                    max: 0,
+                    mode: "--compare-backends",
+                    max: 1,
                 });
             }
+            let url = self.urls.into_iter().next();
+            let viewports = self
+                .viewports
+                .or_else(|| url.is_some().then_some(DEFAULT_URL_VIEWPORTS));
             return Ok(Command::CompareBackends(CompareOptions {
                 out_dir,
                 size: self.size.unwrap_or(DEFAULT_COMPARE_SIZE),
+                url,
+                viewports,
             }));
         }
         if self.capture.is_none() {
@@ -278,6 +318,7 @@ impl Flags {
             },
             demo: self.demo,
             frames: self.frames.unwrap_or(DEFAULT_CAPTURE_FRAMES),
+            scroll_by: self.scroll_by,
         }))
     }
 }
@@ -387,6 +428,30 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, CliErr
                 )?;
                 flags.frames = Some(n);
             }
+            "--scroll-by" => {
+                let v = value("--scroll-by")?;
+                let px = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|px| px.is_finite() && px.abs() <= MAX_SIZE)
+                    .ok_or(CliError::InvalidValue {
+                        flag: "--scroll-by",
+                        value: v,
+                    })?;
+                flags.scroll_by = Some(px);
+            }
+            "--viewports" => {
+                let v = value("--viewports")?;
+                let n = v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=MAX_VIEWPORTS).contains(n))
+                    .ok_or(CliError::InvalidValue {
+                        flag: "--viewports",
+                        value: v,
+                    })?;
+                flags.viewports = Some(n);
+            }
             "--scroll-y" => {
                 let v = value("--scroll-y")?;
                 let y = v
@@ -429,6 +494,7 @@ mod tests {
             urls: vec!["wikipedia.org".into(), "https://example.com/".into()],
             demo: true,
             frames: 60,
+            scroll_by: Some(40.0),
         };
         assert_eq!(
             run(&[
@@ -439,6 +505,8 @@ mod tests {
                 "--demo",
                 "--frames",
                 "60",
+                "--scroll-by",
+                "40",
                 "--url",
                 "https://example.com/",
             ]),
@@ -509,6 +577,8 @@ mod tests {
             Ok(Command::CompareBackends(CompareOptions {
                 out_dir: PathBuf::from("out"),
                 size: DEFAULT_COMPARE_SIZE,
+                url: None,
+                viewports: None,
             }))
         );
         assert_eq!(
@@ -516,12 +586,44 @@ mod tests {
             Ok(Command::CompareBackends(CompareOptions {
                 out_dir: PathBuf::from("out"),
                 size: (640.0, 480.0),
+                url: None,
+                viewports: None,
+            }))
+        );
+        // A real page: a few viewports from the top by default.
+        assert_eq!(
+            run(&["--compare-backends", "out", "--url", "https://a.test/"]),
+            Ok(Command::CompareBackends(CompareOptions {
+                out_dir: PathBuf::from("out"),
+                size: DEFAULT_COMPARE_SIZE,
+                url: Some("https://a.test/".into()),
+                viewports: Some(DEFAULT_URL_VIEWPORTS),
             }))
         );
         assert!(matches!(
-            run(&["--compare-backends", "out", "https://a.test/"]),
-            Err(CliError::TooManyUrls { max: 0, .. })
+            run(&["--compare-backends", "out", "a.test", "--viewports", "9"]),
+            Ok(Command::CompareBackends(CompareOptions {
+                url: Some(_),
+                viewports: Some(9),
+                ..
+            }))
         ));
+        assert!(matches!(
+            run(&["--compare-backends", "out", "a.test", "b.test"]),
+            Err(CliError::TooManyUrls { max: 1, .. })
+        ));
+        for bad in ["0", "65", "-1", "x"] {
+            assert!(
+                matches!(
+                    run(&["--compare-backends", "out", "--viewports", bad]),
+                    Err(CliError::InvalidValue {
+                        flag: "--viewports",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -549,6 +651,16 @@ mod tests {
             (&["--compare-backends", "d", "--demo"][..], "--demo"),
             (&["--frames", "5"][..], "--frames"),
             (&["--screenshot", "s.png", "--frames", "5"][..], "--frames"),
+            (&["--viewports", "2"][..], "--viewports"),
+            (&["--scroll-by", "2"][..], "--scroll-by"),
+            (
+                &["--screenshot", "s.png", "--scroll-by", "2"][..],
+                "--scroll-by",
+            ),
+            (
+                &["--screenshot", "s.png", "--viewports", "2"][..],
+                "--viewports",
+            ),
         ] {
             assert!(
                 matches!(run(args), Err(CliError::NotApplicable { flag: f, .. }) if f == flag),

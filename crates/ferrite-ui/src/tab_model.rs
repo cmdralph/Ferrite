@@ -241,6 +241,11 @@ pub struct PageState {
     pub display_list: Option<Arc<DisplayList>>,
     /// Epoch of `display_list` (frames with older epochs are ignored).
     pub epoch: Option<u64>,
+    /// Whether a frame arrived after the last load ended. The engine paints
+    /// on its own schedule, so the frame showing a finished load usually
+    /// arrives shortly *after* `LoadFinished` (`ferrite --capture` waits for
+    /// it).
+    pub frame_after_load: bool,
     pub load_error: Option<LoadError>,
     /// Why the engine crashed, while the crash overlay is shown.
     pub crashed: Option<String>,
@@ -262,6 +267,7 @@ impl Default for PageState {
             favicon: None,
             display_list: None,
             epoch: None,
+            frame_after_load: false,
             load_error: None,
             crashed: None,
         }
@@ -307,10 +313,12 @@ impl PageState {
                 }
                 self.epoch = Some(frame.epoch);
                 self.display_list = Some(frame.display_list);
+                self.frame_after_load = !self.loading;
                 changes.frame = true;
             }
             EngineEvent::NavigationStarted { url } => {
                 self.loading = true;
+                self.frame_after_load = false;
                 self.progress = INITIAL_PROGRESS;
                 self.load_error = None;
                 if self.url != url {
@@ -353,6 +361,7 @@ impl PageState {
                     };
                     if p < 1.0 {
                         self.loading = true;
+                        self.frame_after_load = false;
                     }
                     if p != self.progress {
                         self.progress = p;
@@ -772,6 +781,31 @@ mod tests {
         assert!(p.apply(frame(3)).frame);
         assert!(p.apply(frame(9)).frame);
         assert!(p.display_list.is_some());
+    }
+
+    #[test]
+    fn frames_after_the_load_are_tracked() {
+        let mut p = PageState::default();
+        p.apply(EngineEvent::NavigationStarted {
+            url: "https://a.test/".into(),
+        });
+        p.apply(frame(1));
+        assert!(!p.frame_after_load);
+        p.apply(EngineEvent::LoadFinished);
+        assert!(!p.frame_after_load, "LoadFinished precedes the final frame");
+        p.apply(frame(2));
+        assert!(p.frame_after_load);
+        // A new load starts over.
+        p.apply(EngineEvent::NavigationStarted {
+            url: "https://b.test/".into(),
+        });
+        assert!(!p.frame_after_load);
+        p.apply(EngineEvent::LoadFailed {
+            url: "https://b.test/".into(),
+            error: "refused".into(),
+        });
+        p.apply(frame(3));
+        assert!(p.frame_after_load);
     }
 
     #[test]

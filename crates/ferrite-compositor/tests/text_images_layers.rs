@@ -261,6 +261,28 @@ fn smooth_image_scaling_is_bilinear() {
 }
 
 #[test]
+fn image_destinations_snap_to_device_pixels() {
+    // GPUI draws images as sprites snapped to device pixels: a destination
+    // at 5.4..25.4 is drawn exactly over pixels 5..25, the source stretched
+    // over them (no blended edge columns, no sub-pixel shift).
+    let r = Rect::new(5.4, 5.6, 20.0, 20.0);
+    let img = draw(&image_list(
+        image_item(r, r, CornerRadii::ZERO, ImageRendering::Pixelated),
+        quad_image(),
+    ));
+    assert_px(&img, 4, 10, BLACK, 0);
+    assert_px(&img, 5, 10, RED, 0);
+    assert_px(&img, 14, 10, RED, 0);
+    assert_px(&img, 15, 10, GREEN, 0);
+    assert_px(&img, 24, 10, GREEN, 0);
+    assert_px(&img, 25, 10, BLACK, 0);
+    // 5.6 → 6.
+    assert_px(&img, 10, 5, BLACK, 0);
+    assert_px(&img, 10, 6, RED, 0);
+    assert_px(&img, 10, 16, BLUE, 0);
+}
+
+#[test]
 fn image_is_clipped_to_its_clip_rect_and_radii() {
     let r = Rect::new(0.0, 0.0, 20.0, 20.0);
     let img = draw(&image_list(
@@ -734,5 +756,70 @@ fn indexed_composites_match_plain_ones() {
         assert_eq!(sa, sb);
         assert!(sa.items_drawn > 0 && sa.items_drawn < 40, "{sa:?}");
         assert_eq!(a.pixmap().map(|p| p.data()), b.pixmap().map(|p| p.data()));
+    }
+}
+
+/// Timing of large image draws (run with `--ignored --nocapture` in a
+/// release build; prints milliseconds, asserts nothing about time).
+#[test]
+#[ignore = "timing; run manually"]
+fn large_image_draw_timing() {
+    let (sw, sh) = (1200u32, 800u32);
+    let rgba: Vec<u8> = (0..sw * sh)
+        .flat_map(|i| {
+            let v = (i % 251) as u8;
+            [v, 255 - v, v / 2, 255]
+        })
+        .collect();
+    let data = Arc::new(ImageData {
+        width: sw,
+        height: sh,
+        rgba,
+    });
+    let p = FrameParams {
+        viewport: Rect::new(0.0, 0.0, 1280.0, 900.0),
+        scale: 2.0,
+        clear_color: Color::WHITE,
+    };
+    let glyphs: Arc<dyn GlyphRasterizer> = Arc::new(AhemFont);
+    let mut compositor = SoftwareCompositor::new(glyphs.clone());
+    let mut fallback = SoftwareRasterizer::new(glyphs);
+    let mut driver = Driver::new();
+    let mut time = |dl: &DisplayList| {
+        let mut frame = || {
+            driver.composite(dl, &p, &HashMap::new(), &mut compositor, &mut fallback);
+        };
+        frame();
+        let runs = 10;
+        let started = std::time::Instant::now();
+        for _ in 0..runs {
+            frame();
+        }
+        started.elapsed().as_secs_f64() * 1000.0 / f64::from(runs)
+    };
+    let empty = time(&list(1280.0, 900.0));
+    for (label, r) in [
+        (
+            "magnified 1280x853 CSS px at 2x",
+            Rect::new(0.0, 0.0, 1280.0, 853.0),
+        ),
+        (
+            "1:1 600x400 CSS px at 2x",
+            Rect::new(10.0, 10.0, 600.0, 400.0),
+        ),
+        (
+            "minified 300x200 CSS px at 2x",
+            Rect::new(10.0, 10.0, 300.0, 200.0),
+        ),
+    ] {
+        let mut dl = list(1280.0, 900.0);
+        dl.images.insert(ImageKey(7), data.clone());
+        dl.push(image_item(r, r, CornerRadii::ZERO, ImageRendering::Auto));
+        let ms = time(&dl);
+        println!(
+            "{label}: {:.2} ms for the image ({:.2} ms per frame)",
+            ms - empty,
+            ms
+        );
     }
 }

@@ -1,10 +1,13 @@
-//! `--compare-backends` (feature `gpui-capture`): renders the demo display
-//! list with both compositor backends and diffs the results
-//! (ARCHITECTURE.md §5, "Cross-backend check").
+//! `--compare-backends` (feature `gpui-capture`): renders a display list
+//! with both compositor backends and diffs the results (ARCHITECTURE.md §5,
+//! "Cross-backend check").
 //!
 //! 1. The GPUI platform is created and its text system wrapped in a
 //!    [`GpuiTextSystem`] before GPUI owns the platform, exactly as the browser
-//!    does, and the demo is laid out with it. A strip of compositor checks
+//!    does. With a URL, the page is loaded, laid out and painted with it by
+//!    `ferrite_engine::HeadlessPage` (as `--screenshot` does), and the first
+//!    `--viewports` viewports are compared. Without one, the demo is laid
+//!    out with it and a strip of compositor checks
 //!    ([`backend_diff::append_compositor_checks`]: per-side borders,
 //!    pixelated images, a fixed-position badge) is appended below it.
 //! 2. A window holding only a [`DisplayListElement`] (no chrome) is opened at
@@ -41,7 +44,7 @@ use gpui::{
 
 use crate::backend_diff::{self, DEFAULT_THRESHOLDS};
 use crate::cli::CompareOptions;
-use crate::headless::{clamp_scroll, frame_params, write_file};
+use crate::headless::{clamp_scroll, frame_params, load_page, write_file};
 use crate::{EXIT_ERROR, EXIT_THRESHOLD, EXIT_UNAVAILABLE};
 
 /// Frames drawn after each scroll before capturing (the first frame after a
@@ -76,9 +79,53 @@ struct Capture {
     image: Rgba8Image,
 }
 
+/// The page being compared.
+struct Source {
+    list: Arc<DisplayList>,
+    /// What the list shows, for `stats.txt`.
+    description: String,
+    /// The demo with [`backend_diff::append_compositor_checks`] (which has
+    /// the fixed badge the captures are probed for).
+    demo: bool,
+}
+
+/// Lay out the demo, or load the URL, with `text`.
+fn source(options: &CompareOptions, text: &Arc<GpuiTextSystem>) -> anyhow::Result<Source> {
+    let width = options.size.0;
+    let Some(input) = &options.url else {
+        let mut list = demo_display_list(&**text, width);
+        backend_diff::append_compositor_checks(&mut list);
+        let description = format!(
+            "ferrite://demo laid out for {width} CSS px plus the compositor checks (per-side borders, \
+             pixelated images, a fixed badge)"
+        );
+        return Ok(Source {
+            list: Arc::new(list),
+            description,
+            demo: true,
+        });
+    };
+    let page = load_page(input, text.clone(), options.size)?;
+    let description = format!(
+        "{} ({}) laid out for {width} CSS px by HeadlessPage, device pixel ratio 1; loaded in {:.0} ms, \
+         styled, laid out and painted in {:.0} ms",
+        page.url,
+        page.title.as_deref().unwrap_or("untitled"),
+        page.load_time.as_secs_f64() * 1000.0,
+        page.render_time.as_secs_f64() * 1000.0,
+    );
+    Ok(Source {
+        list: page.list,
+        description,
+        demo: false,
+    })
+}
+
 /// State shared by the capture steps.
 struct Job {
     options: CompareOptions,
+    source_description: String,
+    demo: bool,
     list: Arc<DisplayList>,
     text: Arc<GpuiTextSystem>,
     surface: Rc<RefCell<SurfaceState>>,
@@ -91,9 +138,12 @@ struct Job {
 
 /// Vertical scroll offsets that cover a `canvas`-tall page with a
 /// `viewport`-tall window: one per viewport, the last one aligned with the
-/// page bottom (the clamped maximum).
+/// page bottom (the clamped maximum, rounded down to a whole CSS px: a
+/// fractional scroll offset would move every edge off the device pixel grid
+/// it has at offset 0, and GPUI snaps such edges where the software backend
+/// anti-aliases them, which is a difference the page itself does not have).
 pub fn tile_offsets(canvas: f32, viewport: f32) -> Vec<f32> {
-    let max = clamp_scroll(f32::MAX, canvas, viewport);
+    let max = clamp_scroll(f32::MAX, canvas, viewport).floor();
     let mut offsets = vec![0.0];
     if !(viewport.is_finite() && viewport > 0.0) {
         return offsets;
@@ -126,9 +176,14 @@ pub fn run(options: CompareOptions) -> ExitCode {
     let platform = gpui_platform::current_platform(false);
     // Take the text system before GPUI owns the platform (main.rs docs).
     let text = Arc::new(GpuiTextSystem::new(platform.text_system()));
-    let mut list = demo_display_list(&*text, options.size.0);
-    backend_diff::append_compositor_checks(&mut list);
-    let list = Arc::new(list);
+    let source = match source(&options, &text) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!("ferrite: --compare-backends: {err:#}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
+    let list = source.list.clone();
 
     Application::with_platform(platform).run(move |cx: &mut App| {
         let surface = SurfaceState::new(text.clone()).shared();
@@ -172,9 +227,15 @@ pub fn run(options: CompareOptions) -> ExitCode {
         })
         .detach();
 
+        let mut tiles = tile_offsets(list.canvas_size.height, h);
+        if let Some(n) = options.viewports {
+            tiles.truncate(usize::try_from(n).unwrap_or(usize::MAX).max(1));
+        }
         let job = Rc::new(RefCell::new(Job {
-            tiles: tile_offsets(list.canvas_size.height, h),
+            tiles,
             options: options.clone(),
+            source_description: source.description.clone(),
+            demo: source.demo,
             list: list.clone(),
             text: text.clone(),
             surface,
@@ -314,8 +375,8 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
     let diff = backend_diff::diff_image(&gpui, &software).context("building the diff image")?;
     let header = vec![
         format!(
-            "Display list: ferrite://demo laid out for {w} CSS px plus the compositor checks (per-side borders, \
-             pixelated images, a fixed badge); canvas {}x{} CSS px; {} items, {} images.",
+            "Display list: {}; canvas {}x{} CSS px; {} items, {} images.",
+            job.source_description,
             job.list.canvas_size.width,
             job.list.canvas_size.height,
             job.list.items.len(),
@@ -347,8 +408,9 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
         "  - Corners: where two border colors meet, GPUI's path rasterizer and tiny-skia anti-alias the \
          diagonal slightly differently; rounded corners differ in coverage by a few units."
             .to_owned(),
-        "  - Fractional edges: GPUI snaps quads, sprites and content masks to whole device pixels; the \
-         software backend anti-aliases them. The demo is pixel-aligned, except inside the scale(1.25) context."
+        "  - Fractional edges: both backends snap axis-aligned fills, borders, images and rectangular clips \
+         to whole device pixels (GPUI's rules); shadows and rounded-corner coverage are not snapped and can \
+         differ by a fraction of a pixel."
             .to_owned(),
         "  - Filtering: magnified images and 2-stop gradients interpolate in slightly different \
          precision (deltas of a few units)."
@@ -360,7 +422,8 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
     // capture (CSS Position 3 §2.3), whatever the scroll offset.
     let (probe, expected) = backend_diff::fixed_badge_probe(w);
     let expected = expected.to_rgba8();
-    for capture in &job.captures {
+    let probed = if job.demo { &job.captures[..] } else { &[] };
+    for capture in probed {
         let at = (
             (probe.x * scale).round().max(0.0) as u32,
             (probe.y * scale).round().max(0.0) as u32,
@@ -444,6 +507,8 @@ mod tests {
         assert_eq!(tile_offsets(768.0, 768.0), vec![0.0]);
         assert_eq!(tile_offsets(1000.0, 400.0), vec![0.0, 400.0, 600.0]);
         assert_eq!(tile_offsets(1200.0, 400.0), vec![0.0, 400.0, 800.0]);
+        assert_eq!(tile_offsets(1239.45, 768.0), vec![0.0, 471.0]);
+        assert_eq!(tile_offsets(768.5, 768.0), vec![0.0]);
         assert_eq!(tile_offsets(f32::NAN, 400.0), vec![0.0]);
         assert_eq!(tile_offsets(1000.0, 0.0), vec![0.0]);
         assert!(tile_offsets(1.0e9, 200.0).len() <= 1025);

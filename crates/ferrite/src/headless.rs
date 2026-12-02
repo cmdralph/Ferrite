@@ -9,7 +9,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use ferrite_compositor::FrameParams;
@@ -47,33 +47,53 @@ pub fn resolve_input(input: &str) -> String {
     format!("https://{input}")
 }
 
-/// Load `input` with a [`HeadlessPage`] whose viewport is `options.size`
-/// and paint it.
-fn load_page(
+/// A page loaded and painted by [`load_page`].
+pub struct LoadedPage {
+    /// The absolute URL loaded.
+    pub url: String,
+    pub title: Option<String>,
+    /// The whole canvas.
+    pub list: Arc<DisplayList>,
+    /// Time to load the document and its subresources.
+    pub load_time: Duration,
+    /// Time for style, layout and paint.
+    pub render_time: Duration,
+}
+
+/// Load `input` (see [`resolve_input`]) with a [`HeadlessPage`] whose
+/// viewport is `size` CSS px, and paint the whole canvas.
+pub fn load_page(
     input: &str,
     text: Arc<dyn TextMeasurer>,
-    options: &ScreenshotOptions,
-) -> anyhow::Result<Arc<DisplayList>> {
+    size: (f32, f32),
+) -> anyhow::Result<LoadedPage> {
     let url = resolve_input(input);
     let net = NetService::new(NetConfig::default())
         .map_err(|err| anyhow::anyhow!("cannot start the network service: {err}"))?;
-    let (width, height) = options.size;
+    let (width, height) = size;
     let mut page = HeadlessPage::new(text, Some(net), Size::new(width, height));
     let started = Instant::now();
     page.load_url(&url)
         .map_err(|err| anyhow::anyhow!("loading {url}: {err}"))?;
-    let loaded = started.elapsed();
+    let load_time = started.elapsed();
     let list = page.render();
+    let render_time = started.elapsed().saturating_sub(load_time);
     tracing::info!(
         %url,
         title = ?page.title(),
-        load_ms = loaded.as_secs_f64() * 1000.0,
-        render_ms = (started.elapsed() - loaded).as_secs_f64() * 1000.0,
+        load_ms = load_time.as_secs_f64() * 1000.0,
+        render_ms = render_time.as_secs_f64() * 1000.0,
         items = list.items.len(),
         canvas_height = list.canvas_size.height,
         "page rendered"
     );
-    Ok(list)
+    Ok(LoadedPage {
+        url,
+        title: page.title(),
+        list,
+        load_time,
+        render_time,
+    })
 }
 
 /// Frame parameters for rendering `viewport` (CSS px, page space) of `list`
@@ -131,12 +151,19 @@ pub fn screenshot(options: &ScreenshotOptions) -> anyhow::Result<(u32, u32)> {
     let platform = gpui_platform::current_platform(true);
     let text = Arc::new(GpuiTextSystem::new(platform.text_system()));
     let list = match &options.url {
-        Some(input) => load_page(input, text.clone(), options)?,
+        Some(input) => load_page(input, text.clone(), options.size)?.list,
         None => Arc::new(demo_display_list(&*text, options.size.0)),
     };
     let params = frame_params(&list, screenshot_viewport(&list, options), options.scale);
     let glyphs: Arc<dyn GlyphRasterizer> = text;
+    let started = Instant::now();
     let image = software::render(&list, &params, glyphs);
+    tracing::info!(
+        composite_ms = started.elapsed().as_secs_f64() * 1000.0,
+        width = image.width,
+        height = image.height,
+        "software render"
+    );
     let png = image.encode_png().context("encoding the screenshot")?;
     write_file(&options.out, &png)?;
     Ok((image.width, image.height))

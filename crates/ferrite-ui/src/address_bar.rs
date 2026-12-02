@@ -152,6 +152,11 @@ impl AddressBar {
         self.last_bounds
     }
 
+    /// The security state the indicator shows.
+    pub fn security(&self) -> Option<&SecurityState> {
+        self.security.as_ref()
+    }
+
     /// Show the tab's URL and security state. Edits in progress are kept;
     /// otherwise the text follows the URL (a focused field with everything
     /// selected stays fully selected).
