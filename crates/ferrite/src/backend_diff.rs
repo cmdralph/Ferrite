@@ -17,11 +17,16 @@ use std::fmt::Write as _;
 
 use ferrite_compositor::Capabilities;
 use ferrite_compositor::driver::{
-    is_clip_native, is_leaf_native, is_stacking_context_native, stacking_context_extent,
+    fold_rounded_clip, is_clip_native, is_leaf_native, is_stacking_context_native,
+    stacking_context_extent,
 };
 use ferrite_compositor::software::Rgba8Image;
-use ferrite_gfx::{Color, Rect, Transform2D};
-use ferrite_paint::{BorderStyle, DisplayItem, DisplayList};
+use ferrite_gfx::{Color, CornerRadii, Point, Rect, Size, Transform2D};
+use ferrite_paint::demo::{CHECKER_IMAGE, GRADIENT_IMAGE, SPOT_IMAGE};
+use ferrite_paint::{
+    BlendMode, Border, BorderSide, BorderStyle, DisplayItem, DisplayList, ImageRendering,
+    StackingContext,
+};
 
 /// Per-channel tolerances the statistics count pixels beyond.
 pub const TOLERANCES: [u8; 3] = [2, 8, 32];
@@ -214,25 +219,62 @@ struct Space {
     clip: Rect,
 }
 
+/// No clip.
+const UNBOUNDED: Rect = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
+
 /// The regions of `list` in paint order, for a GPUI backend with `caps`.
 /// Structural items are followed the way the compositor driver follows them
 /// (stacking-context transforms, scroll-frame offsets, clips); a range the
-/// driver turns into one fallback layer is one region.
+/// driver turns into one fallback layer is one region. Fixed-position
+/// contexts are placed for scroll position (0, 0); see [`regions_at`].
 pub fn regions(list: &DisplayList, caps: &Capabilities) -> Vec<Region> {
-    const UNBOUNDED: Rect = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
-    let items = &list.items;
-    let pops = match_pops(items);
+    regions_at(list, caps, &[Point::ZERO])
+}
+
+/// [`regions`] for a page captured at several root scroll positions (one
+/// viewport per position, stitched into one page image): top-level fixed
+/// contexts (`StackingContext::fixed`) do not move with the scroll, so their
+/// regions are repeated once per position, at the page position each
+/// viewport shows them at.
+pub fn regions_at(list: &DisplayList, caps: &Capabilities, scrolls: &[Point]) -> Vec<Region> {
+    let pops = match_pops(&list.items);
     let mut out = Vec::new();
-    let mut stack = vec![Space {
+    let root = Space {
         transform: Transform2D::IDENTITY,
         clip: UNBOUNDED,
-    }];
-    let mut i = 0;
-    while i < items.len() {
-        let space = *stack.last().unwrap_or(&Space {
-            transform: Transform2D::IDENTITY,
-            clip: UNBOUNDED,
-        });
+    };
+    walk_regions(
+        list,
+        &pops,
+        0..list.items.len(),
+        root,
+        caps,
+        Some(scrolls),
+        &mut out,
+    );
+    out
+}
+
+/// Walk `range` of `list` starting in `base`. `scrolls` is `Some` at the top
+/// level, where fixed contexts are expanded once per scroll position.
+fn walk_regions(
+    list: &DisplayList,
+    pops: &[usize],
+    range: std::ops::Range<usize>,
+    base: Space,
+    caps: &Capabilities,
+    scrolls: Option<&[Point]>,
+    out: &mut Vec<Region>,
+) {
+    let items = &list.items;
+    let end_of_range = range.end.min(items.len());
+    let mut stack = vec![base];
+    // Open stacking contexts and scroll frames (fixed contexts are only
+    // honoured outside of them, as in the driver).
+    let mut contexts: Vec<bool> = Vec::new();
+    let mut i = range.start;
+    while i < end_of_range {
+        let space = *stack.last().unwrap_or(&base);
         let to_page = |r: &Rect| {
             let mapped = space.transform.outer_rect(r);
             mapped
@@ -240,6 +282,7 @@ pub fn regions(list: &DisplayList, caps: &Capabilities) -> Vec<Region> {
                 .then(|| mapped.intersection(&space.clip))
                 .flatten()
         };
+        let end = pops.get(i).copied().unwrap_or(items.len());
         let mut fallback_range = |kind: &'static str, detail: String, extent: &Rect| {
             if let Some(bounds) = to_page(extent) {
                 out.push(Region {
@@ -250,11 +293,42 @@ pub fn regions(list: &DisplayList, caps: &Capabilities) -> Vec<Region> {
                     bounds,
                 });
             }
-            pops.get(i).copied().unwrap_or(items.len())
+            end
         };
         match &items[i] {
+            DisplayItem::PushStackingContext(sc)
+                if sc.fixed && !contexts.contains(&true) && scrolls.is_some() =>
+            {
+                for scroll in scrolls.unwrap_or(&[]) {
+                    let fixed = Space {
+                        transform: Transform2D::translation(scroll.x, scroll.y),
+                        ..space
+                    };
+                    walk_regions(list, pops, i..end.saturating_add(1), fixed, caps, None, out);
+                }
+                i = end;
+            }
             DisplayItem::PushClip { rect, radii } => {
-                if !is_clip_native(radii, caps) {
+                // A rounded clip around one image or fill is drawn as that
+                // item with rounded corners (see `fold_rounded_clip`).
+                let folded = (!is_clip_native(radii, caps))
+                    .then(|| items.get(i..=end.min(items.len().saturating_sub(1))))
+                    .flatten()
+                    .and_then(fold_rounded_clip)
+                    .filter(|leaf| is_leaf_native(leaf, caps));
+                if let Some(leaf) = folded {
+                    if let Some(bounds) = leaf.paint_bounds().as_ref().and_then(to_page) {
+                        let (kind, detail) = describe(&leaf, list);
+                        out.push(Region {
+                            item: i,
+                            kind,
+                            detail: format!("{detail} (in a rounded clip)"),
+                            path: PaintPath::Native,
+                            bounds,
+                        });
+                    }
+                    i = end;
+                } else if !is_clip_native(radii, caps) {
                     i = fallback_range(
                         "Clip",
                         format!("rounded clip, radius {}", radii.top_left.width),
@@ -263,6 +337,7 @@ pub fn regions(list: &DisplayList, caps: &Capabilities) -> Vec<Region> {
                 } else {
                     let clip = to_page(rect).unwrap_or(Rect::ZERO);
                     stack.push(Space { clip, ..space });
+                    contexts.push(false);
                 }
             }
             DisplayItem::PushStackingContext(sc) => {
@@ -290,6 +365,7 @@ pub fn regions(list: &DisplayList, caps: &Capabilities) -> Vec<Region> {
                         transform: sc.transform.then(&space.transform),
                         ..space
                     });
+                    contexts.push(true);
                 }
             }
             DisplayItem::PushScrollFrame { clip, offset, .. } => {
@@ -299,12 +375,14 @@ pub fn regions(list: &DisplayList, caps: &Capabilities) -> Vec<Region> {
                         .then(&space.transform),
                     clip,
                 });
+                contexts.push(true);
             }
             DisplayItem::PopClip
             | DisplayItem::PopStackingContext
             | DisplayItem::PopScrollFrame => {
                 if stack.len() > 1 {
                     stack.pop();
+                    contexts.pop();
                 }
             }
             leaf => {
@@ -328,7 +406,6 @@ pub fn regions(list: &DisplayList, caps: &Capabilities) -> Vec<Region> {
         }
         i += 1;
     }
-    out
 }
 
 /// Largest per-channel difference between two straight-alpha pixels. Two
@@ -399,10 +476,12 @@ pub struct Thresholds {
     /// Of any one non-text region's pixels, the share allowed to differ by
     /// more than 32. Catches a broken item that is small next to the page.
     pub max_region_share_over_32: f64,
-    /// The same for text regions, which are looser: on macOS GPUI thickens
-    /// glyphs whose color is light (font-smoothing dilation, chosen from
-    /// the text color), and the engine's glyph interface cannot request
-    /// that yet, so light text rendered by the software backend is thinner.
+    /// The same for text regions. Both backends rasterize glyphs with the
+    /// platform text system, at the same sub-pixel positions and with the
+    /// same font-smoothing dilation for the text color (on macOS GPUI
+    /// thickens light glyphs; the software backend requests the same level
+    /// through `GlyphRasterizer::dilation_for_color`), so text is held to
+    /// the same limit as everything else.
     pub max_text_region_share_over_32: f64,
     /// Regions with fewer pixels are exempt from the per-region limits (a
     /// few edge pixels of a tiny item are all anti-aliasing).
@@ -420,18 +499,247 @@ impl Thresholds {
     }
 }
 
-/// The documented `--compare-backends` thresholds (see `stats.txt`). They
-/// leave roughly 4-8x headroom over what the demo measures on macOS at
-/// scale factor 2 once the known differences are accounted for (see the
-/// report's notes), and are tight enough that, for example, images losing
-/// their clamped edges or a missing item fail the comparison.
+/// The documented `--compare-backends` thresholds (see `stats.txt`). The
+/// demo plus [`append_compositor_checks`] measures, on macOS at scale factor
+/// 2 (800x600 window): 0.002% of pixels over 32, 0.02% over 8, worst
+/// non-text region 0.08% (corner diagonals and rounded-corner coverage),
+/// worst text region 0%. The limits leave 25x or more headroom on the
+/// whole-image shares for other machines and font versions, and are tight
+/// enough that, for example, images losing their clamped edges, text without
+/// dilation (11% of a light text run) or a missing item fail the comparison.
 pub const DEFAULT_THRESHOLDS: Thresholds = Thresholds {
-    max_share_over_32: 0.0025,
-    max_share_over_8: 0.015,
+    max_share_over_32: 0.0005,
+    max_share_over_8: 0.005,
     max_region_share_over_32: 0.02,
-    max_text_region_share_over_32: 0.25,
+    max_text_region_share_over_32: 0.02,
     min_region_pixels: 400,
 };
+
+/// The fixed badge of [`append_compositor_checks`], in viewport CSS px, for
+/// a page `width` CSS px wide.
+fn fixed_badge(width: f32) -> Rect {
+    Rect::new((width - 152.0).max(0.0), 12.0, 136.0, 40.0)
+}
+
+/// Where every viewport capture of a page with [`append_compositor_checks`]
+/// must show the fixed badge's green dot (viewport CSS px), and its color:
+/// a capture that does not shows fixed content moving with the scroll.
+pub fn fixed_badge_probe(width: f32) -> (Point, Color) {
+    let badge = fixed_badge(width);
+    (
+        Point::new(badge.x() + 20.0, badge.y() + 20.0),
+        rgb(0x46a758),
+    )
+}
+
+/// Height (CSS px) of the strip [`append_compositor_checks`] adds.
+pub const CHECKS_HEIGHT: f32 = 320.0;
+
+fn rgb(hex: u32) -> Color {
+    Color::from_rgba8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8, 255)
+}
+
+fn solid_side(width: f32, color: Color) -> BorderSide {
+    BorderSide {
+        width,
+        color,
+        style: BorderStyle::Solid,
+    }
+}
+
+/// Append compositor paths the demo does not exercise, below its content
+/// (the canvas grows by [`CHECKS_HEIGHT`]), for `--compare-backends`:
+/// - solid borders with per-side widths and colors (one color with radii,
+///   several colors with square corners, a collapsed-table grid whose cell
+///   borders meet in two colors), which the GPUI backend draws natively;
+/// - `image-rendering: pixelated` at integer and fractional magnifications
+///   and minified (CSS Images 3 §5.2);
+/// - a rounded clip around a single image (folded into a rounded image);
+/// - a fixed-position badge (`StackingContext::fixed`) in the viewport's
+///   top-right corner, which must stay put in every scrolled capture.
+///
+/// Everything sits on whole CSS px, so both backends see the same edges.
+pub fn append_compositor_checks(list: &mut DisplayList) {
+    let width = list.canvas_size.width;
+    let top = list.canvas_size.height.ceil();
+    let white = rgb(0xffffff);
+    let ink = rgb(0x1d2b44);
+    let mut y = top + 16.0;
+    let col = |i: f32| 32.0 + i * 184.0;
+    let rect = |list: &mut DisplayList, r: Rect, radius: f32, color: Color| {
+        list.push(DisplayItem::Rect {
+            rect: r,
+            radii: CornerRadii::uniform(radius),
+            color,
+        });
+    };
+    let border = |list: &mut DisplayList, r: Rect, radius: f32, sides: [BorderSide; 4]| {
+        let [top, right, bottom, left] = sides;
+        list.push(DisplayItem::Border(Border {
+            rect: r,
+            radii: CornerRadii::uniform(radius),
+            top,
+            right,
+            bottom,
+            left,
+        }));
+    };
+    let none = BorderSide::default();
+
+    // Borders.
+    let a = Rect::new(col(0.0), y, 160.0, 80.0);
+    rect(list, a, 12.0, white);
+    let purple = rgb(0x8e4ec6);
+    border(
+        list,
+        a,
+        12.0,
+        [
+            solid_side(2.0, purple),
+            solid_side(6.0, purple),
+            solid_side(10.0, purple),
+            none,
+        ],
+    );
+    let b = Rect::new(col(1.0), y, 160.0, 80.0);
+    rect(list, b, 0.0, white);
+    border(
+        list,
+        b,
+        0.0,
+        [
+            solid_side(1.0, rgb(0xe5484d)),
+            solid_side(3.0, rgb(0x46a758)),
+            solid_side(5.0, rgb(0x0090ff)),
+            solid_side(2.0, rgb(0xf76b15)),
+        ],
+    );
+    // A collapsed table: every cell owns its bottom and right border, in
+    // two grays, plus the table's top and left edge.
+    let grid = Rect::new(col(2.0), y, 160.0, 80.0);
+    rect(list, grid, 0.0, white);
+    let (cols, rows) = (4, 4);
+    let (cw, ch) = (grid.width() / cols as f32, grid.height() / rows as f32);
+    for r in 0..rows {
+        for c in 0..cols {
+            let cell = Rect::new(grid.x() + c as f32 * cw, grid.y() + r as f32 * ch, cw, ch);
+            if (r + c) % 3 == 0 {
+                rect(list, cell, 0.0, rgb(0xeaecf0));
+            }
+            border(
+                list,
+                cell,
+                0.0,
+                [
+                    if r == 0 {
+                        solid_side(1.0, rgb(0xa2a9b1))
+                    } else {
+                        none
+                    },
+                    solid_side(1.0, rgb(0xc8ccd1)),
+                    solid_side(1.0, rgb(0xa2a9b1)),
+                    if c == 0 {
+                        solid_side(1.0, rgb(0xc8ccd1))
+                    } else {
+                        none
+                    },
+                ],
+            );
+        }
+    }
+    let d = Rect::new(col(3.0), y, 160.0, 80.0);
+    rect(list, d, 8.0, rgb(0xfff7e0));
+    border(
+        list,
+        d,
+        8.0,
+        [none, none, solid_side(4.0, rgb(0xffc53d)), none],
+    );
+    y += 80.0 + 24.0;
+
+    // Images.
+    let image = |list: &mut DisplayList, r: Rect, key, rendering| {
+        if list.images.contains_key(&key) {
+            list.push(DisplayItem::Image {
+                rect: r,
+                clip: r,
+                radii: CornerRadii::ZERO,
+                image: key,
+                rendering,
+            });
+        }
+    };
+    image(
+        list,
+        Rect::new(col(0.0), y, 64.0, 64.0),
+        CHECKER_IMAGE,
+        ImageRendering::Pixelated,
+    );
+    image(
+        list,
+        Rect::new(col(0.0) + 80.0, y, 75.0, 45.0),
+        CHECKER_IMAGE,
+        ImageRendering::Pixelated,
+    );
+    image(
+        list,
+        Rect::new(col(1.0), y, 160.0, 96.0),
+        GRADIENT_IMAGE,
+        ImageRendering::Pixelated,
+    );
+    image(
+        list,
+        Rect::new(col(2.0), y, 96.0, 96.0),
+        SPOT_IMAGE,
+        ImageRendering::Pixelated,
+    );
+    image(
+        list,
+        Rect::new(col(2.0) + 112.0, y, 12.0, 12.0),
+        GRADIENT_IMAGE,
+        ImageRendering::Pixelated,
+    );
+    image(
+        list,
+        Rect::new(col(3.0), y, 64.0, 64.0),
+        CHECKER_IMAGE,
+        ImageRendering::Auto,
+    );
+    // A rounded clip around one image (an avatar), which the GPUI backend
+    // draws as a rounded image instead of a fallback layer.
+    let avatar = Rect::new(col(3.0) + 80.0, y, 64.0, 64.0);
+    list.push(DisplayItem::PushClip {
+        rect: avatar,
+        radii: CornerRadii::uniform(32.0),
+    });
+    image(list, avatar, GRADIENT_IMAGE, ImageRendering::Auto);
+    list.push(DisplayItem::PopClip);
+    y += 96.0 + 24.0;
+    let _ = y;
+
+    // The fixed badge, painted last (on top), at the viewport's top right.
+    let badge = fixed_badge(width);
+    list.push(DisplayItem::PushStackingContext(StackingContext {
+        bounds: badge,
+        transform: Transform2D::IDENTITY,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        filters: Vec::new(),
+        id: 0xf1_0ed,
+        fixed: true,
+    }));
+    rect(list, badge, 8.0, ink);
+    border(list, badge, 8.0, [solid_side(2.0, rgb(0xffc53d)); 4]);
+    rect(
+        list,
+        Rect::new(badge.x() + 12.0, badge.y() + 12.0, 16.0, 16.0),
+        8.0,
+        rgb(0x46a758),
+    );
+    list.push(DisplayItem::PopStackingContext);
+
+    list.canvas_size = Size::new(width, top + CHECKS_HEIGHT);
+}
 
 /// Device-pixel span `[lo, hi)` of `lo..hi` CSS px at `scale`, grown by one
 /// pixel for anti-aliased edges and clamped to `0..=limit`.
@@ -904,6 +1212,71 @@ mod tests {
     }
 
     #[test]
+    fn fixed_contexts_repeat_per_scroll_position() {
+        let mut list = DisplayList::new(Size::new(100.0, 1000.0), Color::WHITE);
+        list.push(rect(0.0, 500.0, 10.0, 10.0));
+        list.push(DisplayItem::PushStackingContext(StackingContext {
+            bounds: Rect::new(80.0, 0.0, 10.0, 10.0),
+            transform: Transform2D::IDENTITY,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            filters: Vec::new(),
+            id: 9,
+            fixed: true,
+        }));
+        list.push(rect(80.0, 0.0, 10.0, 10.0));
+        list.push(DisplayItem::PopStackingContext);
+        let r = regions_at(
+            &list,
+            &GPUI_CAPABILITIES,
+            &[Point::ZERO, Point::new(0.0, 400.0)],
+        );
+        let bounds: Vec<(usize, Rect)> = r.iter().map(|r| (r.item, r.bounds)).collect();
+        assert_eq!(
+            bounds,
+            vec![
+                (0, Rect::new(0.0, 500.0, 10.0, 10.0)),
+                (2, Rect::new(80.0, 0.0, 10.0, 10.0)),
+                (2, Rect::new(80.0, 400.0, 10.0, 10.0)),
+            ]
+        );
+        // Nested in another context, `fixed` is ignored (as in the driver).
+        let mut nested = DisplayList::new(Size::new(100.0, 1000.0), Color::WHITE);
+        nested.push(DisplayItem::PushStackingContext(StackingContext {
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            transform: Transform2D::IDENTITY,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            filters: Vec::new(),
+            id: 8,
+            fixed: false,
+        }));
+        nested.items.extend(list.items[1..].iter().cloned());
+        nested.push(DisplayItem::PopStackingContext);
+        let r = regions_at(&nested, &GPUI_CAPABILITIES, &[Point::new(0.0, 400.0)]);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].bounds, Rect::new(80.0, 0.0, 10.0, 10.0));
+    }
+
+    #[test]
+    fn compositor_checks_are_valid_and_native_on_gpui() {
+        let mut list = DisplayList::new(Size::new(800.0, 100.0), Color::WHITE);
+        for key in [CHECKER_IMAGE, GRADIENT_IMAGE, SPOT_IMAGE] {
+            let image = ferrite_paint::ImageData::new(2, 2, vec![255; 16]).unwrap();
+            list.images.insert(key, std::sync::Arc::new(image));
+        }
+        append_compositor_checks(&mut list);
+        assert_eq!(list.validate(), Ok(()));
+        assert_eq!(list.canvas_size.height, 100.0 + CHECKS_HEIGHT);
+        let r = regions(&list, &GPUI_CAPABILITIES);
+        assert!(r.iter().all(|r| r.path == PaintPath::Native), "{r:#?}");
+        assert!(
+            r.iter()
+                .any(|r| r.kind == "Image" && r.detail.contains("Pixelated"))
+        );
+    }
+
+    #[test]
     fn hostile_lists_do_not_break_region_walks() {
         let mut list = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
         list.push(DisplayItem::PopClip);
@@ -982,9 +1355,12 @@ mod tests {
             path: PaintPath::Native,
             bounds: Rect::new(x, 0.0, 49.0, 100.0),
         };
+        // Text allowed 25% of its pixels, everything else 2%.
         let loose = Thresholds {
             max_share_over_32: 1.0,
             max_share_over_8: 1.0,
+            max_region_share_over_32: 0.02,
+            max_text_region_share_over_32: 0.25,
             ..DEFAULT_THRESHOLDS
         };
         let text = [region("Text", 0.0)];

@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use ferrite_gfx::{Color, CornerRadii, Rect, Transform2D};
+use ferrite_gfx::{Color, CornerRadii, Point, Rect, Transform2D};
 use ferrite_paint::{
     BlendMode, Border, BoxShadow, ConicGradient, Filter, GlyphRun, ImageData, ImageKey,
     ImageRendering, LinearGradient, RadialGradient,
@@ -38,6 +38,16 @@ pub struct Capabilities {
     pub complex_borders: bool,
     /// Elliptical (non-circular) corner radii on fills, borders and shadows.
     pub elliptical_radii: bool,
+    /// Solid borders whose painted sides differ in width or color (CSS
+    /// Backgrounds 3 §4.4 "Color and Style Transitions"): with square
+    /// corners, or with rounded corners when every painted side has the same
+    /// color. Uniform solid borders are always native; other styles need
+    /// [`complex_borders`](Self::complex_borders).
+    pub per_side_solid_borders: bool,
+    /// `image-rendering: pixelated` (CSS Images 3 §5.2): magnify to the
+    /// nearest integer multiple of the natural size with nearest-neighbour
+    /// sampling, then scale smoothly to the target size.
+    pub pixelated_images: bool,
 }
 
 impl Capabilities {
@@ -53,6 +63,28 @@ impl Capabilities {
         conic_gradients: true,
         complex_borders: true,
         elliptical_radii: true,
+        per_side_solid_borders: true,
+        pixelated_images: true,
+    };
+
+    /// Nothing beyond the always-native primitives (solid rects with
+    /// circular radii, uniform solid borders, 2-stop linear gradients,
+    /// shadows, glyphs, smooth images, rectangular clips, translations).
+    /// Useful as a base: `Capabilities { radial_gradients: true, ..Capabilities::NONE }`.
+    pub const NONE: Capabilities = Capabilities {
+        rounded_clips: false,
+        non_axis_aligned_transforms: false,
+        scale_transforms: false,
+        group_opacity: false,
+        blend_modes: false,
+        filters: false,
+        multi_stop_linear_gradients: false,
+        radial_gradients: false,
+        conic_gradients: false,
+        complex_borders: false,
+        elliptical_radii: false,
+        per_side_solid_borders: false,
+        pixelated_images: false,
     };
 }
 
@@ -115,6 +147,20 @@ pub trait Compositor {
     /// the backend's capabilities allow.
     fn push_transform(&mut self, transform: &Transform2D);
     fn pop_transform(&mut self);
+
+    /// Enter the viewport space of fixed-position content (CSS Position 3
+    /// §2.3, `StackingContext::fixed`): undo the root scroll offset `scroll`
+    /// (= `FrameParams::viewport.origin`), so that point (0,0) is the top-left
+    /// of the viewport. Only called at the top level of a frame (no
+    /// transform pushed) and closed with [`pop_transform`](Self::pop_transform).
+    ///
+    /// The default pushes `translation(scroll)`; backends override it to set
+    /// the viewport transform exactly (no rounding from cancelling the scroll
+    /// offset), so fixed content does not jitter by sub-pixel amounts while
+    /// the page scrolls.
+    fn push_viewport_transform(&mut self, scroll: Point) {
+        self.push_transform(&Transform2D::translation(scroll.x, scroll.y));
+    }
 
     /// Begin a compositing group. Only called when the backend supports every
     /// requested effect (`group_opacity` / `blend_modes` / `filters`).

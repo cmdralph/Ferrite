@@ -4,7 +4,9 @@
 //!
 //! 1. The GPUI platform is created and its text system wrapped in a
 //!    [`GpuiTextSystem`] before GPUI owns the platform, exactly as the browser
-//!    does, and the demo is laid out with it.
+//!    does, and the demo is laid out with it. A strip of compositor checks
+//!    ([`backend_diff::append_compositor_checks`]: per-side borders,
+//!    pixelated images, a fixed-position badge) is appended below it.
 //! 2. A window holding only a [`DisplayListElement`] (no chrome) is opened at
 //!    the requested size. The page is captured one viewport at a time with
 //!    `Window::render_to_image` (GPUI test-support API; the scene is rendered
@@ -124,7 +126,9 @@ pub fn run(options: CompareOptions) -> ExitCode {
     let platform = gpui_platform::current_platform(false);
     // Take the text system before GPUI owns the platform (main.rs docs).
     let text = Arc::new(GpuiTextSystem::new(platform.text_system()));
-    let list = Arc::new(demo_display_list(&*text, options.size.0));
+    let mut list = demo_display_list(&*text, options.size.0);
+    backend_diff::append_compositor_checks(&mut list);
+    let list = Arc::new(list);
 
     Application::with_platform(platform).run(move |cx: &mut App| {
         let surface = SurfaceState::new(text.clone()).shared();
@@ -301,14 +305,17 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
     let software =
         backend_diff::stitch(width, &software_refs).context("stitching the software tiles")?;
 
-    let mut regions = backend_diff::regions(&job.list, &GPUI_CAPABILITIES);
+    // Fixed content appears in every capture, at each capture's scroll.
+    let scrolls: Vec<Point> = job.captures.iter().map(|c| c.scroll).collect();
+    let mut regions = backend_diff::regions_at(&job.list, &GPUI_CAPABILITIES, &scrolls);
     annotate_dilation(&mut regions, &job.list, &job.text);
     let report = backend_diff::compare(&gpui, &software, &regions, scale)
         .context("the stitched images differ in size")?;
     let diff = backend_diff::diff_image(&gpui, &software).context("building the diff image")?;
     let header = vec![
         format!(
-            "Display list: ferrite://demo laid out for {w} CSS px; canvas {}x{} CSS px; {} items, {} images.",
+            "Display list: ferrite://demo laid out for {w} CSS px plus the compositor checks (per-side borders, \
+             pixelated images, a fixed badge); canvas {}x{} CSS px; {} items, {} images.",
             job.list.canvas_size.width,
             job.list.canvas_size.height,
             job.list.items.len(),
@@ -331,11 +338,14 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
             backend_diff::DIFF_AMPLIFICATION
         ),
         String::new(),
+        "Light text: on macOS GPUI thickens glyphs by a dilation level derived from the text color \
+         (\"GPUI dilation N\" in the region list); the software backend requests the same level \
+         (GlyphRasterizer::dilation_for_color), so both rasterize identical glyphs."
+            .to_owned(),
+        String::new(),
         "Known differences (not bugs in either backend; see ferrite::backend_diff):".to_owned(),
-        "  - Light text: on macOS GPUI thickens glyphs by a dilation level derived from the text color \
-         (\"GPUI dilation N\" in the region list; levels 0 and 1 render alike). The software backend's glyph \
-         source cannot request dilation (ferrite_gfx::GlyphRasterRequest carries no color), so light \
-         text differs at glyph edges."
+        "  - Corners: where two border colors meet, GPUI's path rasterizer and tiny-skia anti-alias the \
+         diagonal slightly differently; rounded corners differ in coverage by a few units."
             .to_owned(),
         "  - Fractional edges: GPUI snaps quads, sprites and content masks to whole device pixels; the \
          software backend anti-aliases them. The demo is pixel-aligned, except inside the scale(1.25) context."
@@ -345,7 +355,26 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
             .to_owned(),
     ];
     let text = report.to_text(&regions, &DEFAULT_THRESHOLDS, &header);
-    let failures = report.failures(&regions, &DEFAULT_THRESHOLDS);
+    let mut failures = report.failures(&regions, &DEFAULT_THRESHOLDS);
+    // Fixed content must sit at the same viewport position in every GPUI
+    // capture (CSS Position 3 §2.3), whatever the scroll offset.
+    let (probe, expected) = backend_diff::fixed_badge_probe(w);
+    let expected = expected.to_rgba8();
+    for capture in &job.captures {
+        let at = (
+            (probe.x * scale).round().max(0.0) as u32,
+            (probe.y * scale).round().max(0.0) as u32,
+        );
+        let got = capture.image.pixel(at.0, at.1);
+        let close = got.is_some_and(|p| (0..3).all(|c| p[c].abs_diff(expected[c]) <= 8));
+        if !close {
+            failures.push(format!(
+                "the GPUI capture at scroll y = {} shows {got:?} at the fixed badge's dot \
+                 (viewport {probe:?}), not {expected:?}",
+                capture.scroll.y
+            ));
+        }
+    }
 
     let dir = &job.options.out_dir;
     write_png(&dir.join("gpui.png"), &gpui)?;

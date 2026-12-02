@@ -169,7 +169,7 @@ impl SoftwareRasterizer {
     pub fn new(glyphs: Arc<dyn GlyphRasterizer>) -> Self {
         Self {
             compositor: SoftwareCompositor::new(glyphs),
-            driver: Driver::new(),
+            driver: Driver::for_layers(),
         }
     }
 

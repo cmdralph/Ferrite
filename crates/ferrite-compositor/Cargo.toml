@@ -21,5 +21,10 @@ image.workspace = true
 tracing.workspace = true
 gpui = { workspace = true, optional = true }
 
+[dev-dependencies]
+# `examples/composite_bench.rs` opens a real window to measure GPUI scene
+# building (same platform features as the `ferrite` binary).
+gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
+
 [lints]
 workspace = true

@@ -44,6 +44,107 @@ pub(crate) fn blur_rgba(
     blur_plane(data, w, h, 4, sigma_x, sigma_y, edge);
 }
 
+/// Above this σ (device px) [`blur_large`] blurs a downsampled copy.
+pub(crate) const DOWNSAMPLE_SIGMA: f32 = 8.0;
+
+/// Blur a `w × h` plane of `channels` (1 or 4, premultiplied) by a large
+/// σ on a downsampled copy: average k×k blocks, blur that with the σ that
+/// makes the three steps add up to σ (box downsample variance (k²−1)/12,
+/// bilinear upsample about k²/6, so σ′² ≈ σ²/k² − 1/4 at low resolution),
+/// and upsample bilinearly. Blocks are chosen so that σ′ ≈ 6, where the
+/// box-blur approximation is still within a few percent of a Gaussian; the
+/// result is a smooth image whose error is a few units at most, at a cost
+/// independent of σ (Filter Effects 1 §9.14 allows approximations of the
+/// Gaussian; browsers downsample large blurs the same way). Smaller σ use
+/// the full-resolution blur.
+pub(crate) fn blur_large(
+    data: &mut [u8],
+    w: usize,
+    h: usize,
+    channels: usize,
+    sigma: f32,
+    edge: Edge,
+) {
+    let full = |data: &mut [u8], w: usize, h: usize, sigma: f32| match channels {
+        1 => blur_a8(data, w, h, sigma, sigma, edge),
+        _ => blur_rgba(data, w, h, sigma, sigma, edge),
+    };
+    if !(sigma.is_finite() && sigma > DOWNSAMPLE_SIGMA) {
+        full(data, w, h, sigma);
+        return;
+    }
+    if w == 0 || h == 0 || !(channels == 1 || channels == 4) {
+        return;
+    }
+    let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(channels)) else {
+        return;
+    };
+    let Some(data) = data.get_mut(..len) else {
+        return;
+    };
+    let k = ((sigma / 6.0).floor() as usize).clamp(2, 64);
+    let (lw, lh) = (w.div_ceil(k), h.div_ceil(k));
+    // Downsample: block averages (outside pixels count as transparent for
+    // `Edge::Zero`; for `Edge::Clamp` partial blocks average what they hold).
+    let mut low = vec![0u8; lw * lh * channels];
+    let mut sums = vec![0u32; lw * channels];
+    let mut counts = vec![0u32; lw];
+    for by in 0..lh {
+        sums.fill(0);
+        counts.fill(0);
+        for y in by * k..((by + 1) * k).min(h) {
+            let row = &data[y * w * channels..(y + 1) * w * channels];
+            for (x, px) in row.chunks_exact(channels).enumerate() {
+                let bx = x / k;
+                counts[bx] += 1;
+                for (c, &v) in px.iter().enumerate() {
+                    sums[bx * channels + c] += u32::from(v);
+                }
+            }
+        }
+        for bx in 0..lw {
+            let n = match edge {
+                Edge::Zero => (k * k) as u32,
+                Edge::Clamp => counts[bx].max(1),
+            };
+            for c in 0..channels {
+                low[(by * lw + bx) * channels + c] =
+                    ((sums[bx * channels + c] + n / 2) / n).min(255) as u8;
+            }
+        }
+    }
+    let kf = k as f32;
+    let low_sigma = ((sigma / kf).powi(2) - 0.25).max(0.25).sqrt();
+    full(&mut low, lw, lh, low_sigma);
+    // Upsample bilinearly (8-bit fixed-point weights), sampling the low
+    // texel grid at (x + 0.5) / k − 0.5.
+    let coords = |n: usize, ln: usize| -> Vec<(usize, usize, u32)> {
+        (0..n)
+            .map(|i| {
+                let f = ((i as f32 + 0.5) / kf - 0.5).max(0.0);
+                let i0 = (f.floor() as usize).min(ln - 1);
+                let i1 = (i0 + 1).min(ln - 1);
+                let t = ((f - i0 as f32).clamp(0.0, 1.0) * 256.0).round() as u32;
+                (i0, i1, t)
+            })
+            .collect()
+    };
+    let xs = coords(w, lw);
+    let ys = coords(h, lh);
+    for (y, &(y0, y1, ty)) in ys.iter().enumerate() {
+        let row = &mut data[y * w * channels..(y + 1) * w * channels];
+        for (x, &(x0, x1, tx)) in xs.iter().enumerate() {
+            for c in 0..channels {
+                let at = |yy: usize, xx: usize| u32::from(low[(yy * lw + xx) * channels + c]);
+                let top = at(y0, x0) * (256 - tx) + at(y0, x1) * tx;
+                let bottom = at(y1, x0) * (256 - tx) + at(y1, x1) * tx;
+                let v = (top * (256 - ty) + bottom * ty + (1 << 15)) >> 16;
+                row[x * channels + c] = v.min(255) as u8;
+            }
+        }
+    }
+}
+
 fn blur_plane(
     data: &mut [u8],
     w: usize,
@@ -396,6 +497,38 @@ mod tests {
                 assert_eq!(d.div(x), x / n, "{x} / {n}");
             }
         }
+    }
+
+    #[test]
+    fn large_blurs_downsample_and_stay_close_to_the_full_blur() {
+        // A bright square blurred with σ = 24: the downsampled blur stays
+        // within a few units of the full-resolution one everywhere.
+        let n = 200;
+        let mut full = vec![0u8; n * n * 4];
+        for y in 80..120 {
+            for x in 60..140 {
+                full[(y * n + x) * 4..(y * n + x) * 4 + 4].copy_from_slice(&[200, 100, 50, 255]);
+            }
+        }
+        let mut fast = full.clone();
+        blur_rgba(&mut full, n, n, 24.0, 24.0, Edge::Zero);
+        blur_large(&mut fast, n, n, 4, 24.0, Edge::Zero);
+        let worst = full
+            .iter()
+            .zip(&fast)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 6, "max difference {worst}");
+        // Premultiplication survives (color ≤ alpha).
+        for px in fast.as_chunks::<4>().0 {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "{px:?}");
+        }
+        // Hostile sizes and σ are harmless.
+        let mut tiny = vec![255u8; 4];
+        blur_large(&mut tiny, 1, 1, 4, 400.0, Edge::Zero);
+        blur_large(&mut tiny, 1, 1, 4, f32::NAN, Edge::Zero);
+        blur_large(&mut tiny, 3, 3, 4, 400.0, Edge::Zero);
     }
 
     #[test]

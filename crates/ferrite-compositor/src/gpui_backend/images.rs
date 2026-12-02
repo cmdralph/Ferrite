@@ -3,6 +3,9 @@
 //! hash), both converted once to GPUI's straight-alpha BGRA `RenderImage`.
 //! Page images get a one-texel clamp border and color-bled transparency
 //! ([`clamped_bgra`]) so GPUI's bilinear sampling filters them like CSS.
+//! Magnified `image-rendering: pixelated` images are uploaded once more,
+//! upscaled by their integer factors with nearest neighbour
+//! ([`crate::pixelated`]), cached per image and factors.
 //!
 //! GPUI uploads a `RenderImage` into its sprite atlas the first time it is
 //! painted and keeps it there until `Window::drop_image` is called, so this
@@ -60,6 +63,8 @@ struct CachedLayer {
 #[derive(Default)]
 pub struct ImageResources {
     images: HashMap<ImageKey, CachedImage>,
+    /// Integer-upscaled copies for `pixelated` draws, by image and factors.
+    pixelated: HashMap<(ImageKey, u32, u32), CachedImage>,
     layers: HashMap<u64, CachedLayer>,
     /// Images to drop from the atlas, with the frame they were retired in.
     retired: Vec<(u64, Arc<RenderImage>)>,
@@ -72,19 +77,67 @@ fn render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImag
 }
 
 impl ImageResources {
-    /// Number of cached page images and layers.
+    /// Number of cached page images (and pixelated copies) and layers.
     pub fn len(&self) -> usize {
-        self.images.len() + self.layers.len()
+        self.images.len() + self.pixelated.len() + self.layers.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.images.is_empty() && self.layers.is_empty()
+        self.len() == 0
     }
 
     /// BGRA bytes currently held.
     pub fn bytes(&self) -> usize {
         self.images.values().map(|e| e.bytes).sum::<usize>()
+            + self.pixelated.values().map(|e| e.bytes).sum::<usize>()
             + self.layers.values().map(|e| e.bytes).sum::<usize>()
+    }
+
+    /// The GPUI image for a `pixelated` draw of a page image magnified by the
+    /// integer factors `(kx, ky)` (see [`crate::pixelated`]): the image
+    /// upscaled with nearest neighbour, with the same clamp border as
+    /// [`image`](Self::image). `width`/`height` are the upscaled size.
+    pub fn pixelated_image(
+        &mut self,
+        key: ImageKey,
+        data: &Arc<ImageData>,
+        kx: u32,
+        ky: u32,
+    ) -> Option<UploadedImage> {
+        let frame = self.frame;
+        let id = (key, kx, ky);
+        if let Some(entry) = self.pixelated.get_mut(&id) {
+            if Arc::ptr_eq(&entry.source, data) {
+                entry.last_used = frame;
+                return Some(entry.uploaded.clone());
+            }
+            if let Some(old) = self.pixelated.remove(&id) {
+                self.retired.push((frame, old.uploaded.image));
+            }
+        }
+        let width = data.width.checked_mul(kx)?;
+        let height = data.height.checked_mul(ky)?;
+        if width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE {
+            return None;
+        }
+        let rgba = crate::pixelated::upscale_nearest(&data.rgba, data.width, data.height, kx, ky)?;
+        let (padded_w, padded_h, bgra) = clamped_bgra(width, height, &rgba)?;
+        let bytes = bgra.len();
+        let uploaded = UploadedImage {
+            image: render_image(padded_w, padded_h, bgra)?,
+            width,
+            height,
+        };
+        self.pixelated.insert(
+            id,
+            CachedImage {
+                source: data.clone(),
+                uploaded: uploaded.clone(),
+                bytes,
+                last_used: frame,
+            },
+        );
+        Some(uploaded)
     }
 
     /// The GPUI image for a page image, converting (and, if it exceeds
@@ -218,6 +271,13 @@ impl ImageResources {
             }
             !stale
         });
+        self.pixelated.retain(|_, e| {
+            let stale = idle(e.last_used);
+            if stale {
+                retire.push(e.uploaded.image.clone());
+            }
+            !stale
+        });
         self.layers.retain(|_, e| {
             let stale = idle(e.last_used);
             if stale {
@@ -229,25 +289,35 @@ impl ImageResources {
         let mut total = self.bytes();
         if total > MAX_BYTES {
             // Least recently used first; entries used this frame are kept.
-            let mut by_age: Vec<(u64, bool, u64, usize)> = self
+            enum Entry {
+                Image(ImageKey),
+                Pixelated((ImageKey, u32, u32)),
+                Layer(u64),
+            }
+            let mut by_age: Vec<(u64, Entry, usize)> = self
                 .images
                 .iter()
-                .map(|(k, e)| (e.last_used, true, k.0, e.bytes))
+                .map(|(k, e)| (e.last_used, Entry::Image(*k), e.bytes))
+                .chain(
+                    self.pixelated
+                        .iter()
+                        .map(|(k, e)| (e.last_used, Entry::Pixelated(*k), e.bytes)),
+                )
                 .chain(
                     self.layers
                         .iter()
-                        .map(|(k, e)| (e.last_used, false, *k, e.bytes)),
+                        .map(|(k, e)| (e.last_used, Entry::Layer(*k), e.bytes)),
                 )
                 .collect();
-            by_age.sort_unstable();
-            for (last_used, is_image, key, bytes) in by_age {
+            by_age.sort_unstable_by_key(|(last_used, _, _)| *last_used);
+            for (last_used, entry, bytes) in by_age {
                 if total <= MAX_BYTES || last_used == frame {
                     break;
                 }
-                let removed = if is_image {
-                    self.images.remove(&ImageKey(key)).map(|e| e.uploaded.image)
-                } else {
-                    self.layers.remove(&key).map(|e| e.image)
+                let removed = match entry {
+                    Entry::Image(key) => self.images.remove(&key).map(|e| e.uploaded.image),
+                    Entry::Pixelated(id) => self.pixelated.remove(&id).map(|e| e.uploaded.image),
+                    Entry::Layer(id) => self.layers.remove(&id).map(|e| e.image),
                 };
                 if let Some(image) = removed {
                     retire.push(image);
@@ -267,6 +337,7 @@ impl ImageResources {
             .images
             .drain()
             .map(|(_, e)| e.uploaded.image)
+            .chain(self.pixelated.drain().map(|(_, e)| e.uploaded.image))
             .chain(self.layers.drain().map(|(_, e)| e.image))
             .chain(self.retired.drain(..).map(|(_, image)| image))
             .collect::<Vec<_>>();

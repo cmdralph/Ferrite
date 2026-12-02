@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use ferrite_compositor::driver::is_leaf_native;
 use ferrite_compositor::software::{
     MAX_SURFACE_EDGE, MAX_SURFACE_PIXELS, SoftwareCompositor, SoftwareRasterizer, render,
 };
@@ -229,18 +230,26 @@ impl Gen<'_, '_> {
 
     fn stacking_context(&mut self) -> StackingContext {
         let filters = (0..self.r.below(4)).map(|_| self.filter()).collect();
+        let bounds = self.rect();
+        let transform = self.transform();
+        let opacity = if self.r.bool() {
+            1.0
+        } else {
+            self.r.unit_f32()
+        };
+        let blend_mode = self.r.pick(&BLEND_MODES).copied().unwrap_or_default();
+        let id = u64::from(self.r.u8());
         StackingContext {
-            bounds: self.rect(),
-            transform: self.transform(),
-            opacity: if self.r.bool() {
-                1.0
-            } else {
-                self.r.unit_f32()
-            },
-            blend_mode: self.r.pick(&BLEND_MODES).copied().unwrap_or_default(),
+            bounds,
+            transform,
+            opacity,
+            blend_mode,
             filters,
-            id: u64::from(self.r.u8()),
-            fixed: false,
+            id,
+            // Ids 0xf0.. are fixed contexts (honoured at the top level,
+            // ignored when nested). Derived from the id byte so that existing
+            // corpora decode to the same lists.
+            fixed: id >= 0xf0,
         }
     }
 
@@ -382,6 +391,8 @@ fn capabilities(bits: u16) -> Capabilities {
         conic_gradients: bit(8),
         complex_borders: bit(9),
         elliptical_radii: bit(10),
+        per_side_solid_borders: bit(11),
+        pixelated_images: bit(12),
     }
 }
 
@@ -391,6 +402,8 @@ pub struct Limited {
     pub inner: SoftwareCompositor,
     pub caps: Capabilities,
     pub layers_drawn: usize,
+    /// Transforms currently pushed (viewport transforms included).
+    transforms: usize,
 }
 
 impl Limited {
@@ -399,6 +412,7 @@ impl Limited {
             inner: SoftwareCompositor::new(glyphs),
             caps,
             layers_drawn: 0,
+            transforms: 0,
         }
     }
 }
@@ -408,6 +422,7 @@ impl Compositor for Limited {
         self.caps
     }
     fn begin_frame(&mut self, params: &FrameParams) {
+        self.transforms = 0;
         self.inner.begin_frame(params);
     }
     fn end_frame(&mut self) {
@@ -417,6 +432,11 @@ impl Compositor for Limited {
         self.inner.fill_rect(rect, radii, color);
     }
     fn draw_border(&mut self, border: &Border) {
+        assert!(
+            is_leaf_native(&DisplayItem::Border(*border), &self.caps),
+            "driver drew {border:?} natively on a backend with {:?}",
+            self.caps
+        );
         self.inner.draw_border(border);
     }
     fn draw_linear_gradient(&mut self, g: &LinearGradient) {
@@ -443,6 +463,10 @@ impl Compositor for Limited {
         radii: &CornerRadii,
         rendering: ImageRendering,
     ) {
+        assert!(
+            rendering != ImageRendering::Pixelated || self.caps.pixelated_images,
+            "driver drew a pixelated image on a backend without pixelated_images"
+        );
         self.inner
             .draw_image(key, image, rect, clip, radii, rendering);
     }
@@ -466,10 +490,22 @@ impl Compositor for Limited {
             "driver pushed {t:?} on a backend with {:?}",
             self.caps
         );
+        self.transforms += 1;
         self.inner.push_transform(t);
     }
     fn pop_transform(&mut self) {
+        self.transforms = self.transforms.saturating_sub(1);
         self.inner.pop_transform();
+    }
+    fn push_viewport_transform(&mut self, scroll: Point) {
+        // Compositor::push_viewport_transform: "Only called at the top level
+        // of a frame (no transform pushed)".
+        assert_eq!(
+            self.transforms, 0,
+            "driver entered viewport space with transforms pushed"
+        );
+        self.transforms += 1;
+        self.inner.push_viewport_transform(scroll);
     }
     fn push_group(&mut self, bounds: Rect, opacity: f32, blend: BlendMode, filters: &[Filter]) {
         assert!(
@@ -634,7 +670,7 @@ pub fn display_list(data: &[u8]) {
     // The driver with a capability-limited backend: fallback layers, the
     // layer cache (second frame) and scroll offsets.
     let mut backend = Limited::new(glyphs.clone(), caps);
-    let mut fallback = SoftwareRasterizer::new(glyphs);
+    let mut fallback = SoftwareRasterizer::new(glyphs.clone());
     let mut driver = Driver::new();
     let first = driver.composite(&list, &params, &scroll, &mut backend, &mut fallback);
     let _ = backend.inner.take_pixmap();
@@ -662,4 +698,30 @@ pub fn display_list(data: &[u8]) {
     if let Some(pm) = backend.inner.take_pixmap() {
         assert!(u64::from(pm.width()) * u64::from(pm.height()) <= MAX_SURFACE_PIXELS);
     }
+
+    // The indexed walk (`Driver::composite_shared`, which skips whole runs
+    // of off-screen items through a `ListIndex`) must draw exactly what the
+    // plain walk draws.
+    let shared = Arc::new(list);
+    let walk = |indexed: bool| {
+        let mut backend = Limited::new(glyphs.clone(), caps);
+        let mut fallback = SoftwareRasterizer::new(glyphs.clone());
+        let mut driver = Driver::new();
+        let stats = if indexed {
+            driver.composite_shared(&shared, &params, &scroll, &mut backend, &mut fallback)
+        } else {
+            driver.composite(&shared, &params, &scroll, &mut backend, &mut fallback)
+        };
+        (stats, backend.inner.take_pixmap())
+    };
+    let (plain_stats, plain) = walk(false);
+    let (indexed_stats, indexed) = walk(true);
+    assert_eq!(
+        plain_stats, indexed_stats,
+        "the indexed walk composited differently"
+    );
+    assert!(
+        plain.as_ref().map(|p| p.data()) == indexed.as_ref().map(|p| p.data()),
+        "the indexed walk rendered different pixels"
+    );
 }

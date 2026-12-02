@@ -225,6 +225,7 @@ fn glyphs_rasterize(t: &GpuiTextSystem) -> Result<(), String> {
         scale: 2.0,
         subpixel_x: 0.3,
         is_color: false,
+        dilation: 0,
     };
     let bitmap = t.rasterize(&req).ok_or("no bitmap for H")?;
     ensure(!bitmap.is_color, || "H rasterized as color".into())?;
@@ -295,6 +296,7 @@ fn color_glyphs_rasterize_premultiplied(t: &GpuiTextSystem) -> Result<(), String
             scale: 2.0,
             subpixel_x: 0.0,
             is_color: true,
+            dilation: 0,
         })
         .ok_or("no bitmap for emoji")?;
     ensure(bitmap.is_color, || "emoji not color".into())?;

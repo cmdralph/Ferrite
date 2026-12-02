@@ -1,7 +1,11 @@
 //! Decoded-image cache: straight-alpha RGBA8 from the display list's image
 //! table → premultiplied tiny-skia pixmaps, cached per [`ImageKey`] (and
 //! invalidated when the key is rebound to different data). Minified smooth
-//! draws use box-filtered mip levels so downscaled images do not alias.
+//! draws use box-filtered mip levels so downscaled images do not alias;
+//! magnified `image-rendering: pixelated` draws use a nearest-neighbour
+//! integer upscale ([`crate::pixelated`]), kept per image for the last few
+//! factors it was drawn with (an image shown at two sizes does not
+//! re-upscale every frame).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,18 +25,28 @@ const IMAGE_CACHE_BUDGET: usize = 256 * 1024 * 1024;
 /// Entries unused for this many frames are dropped.
 const MAX_IDLE_FRAMES: u64 = 120;
 const MAX_MIP_LEVELS: usize = 16;
+/// Integer-upscaled copies kept per image (most recently used).
+const MAX_PIXELATED_VARIANTS: usize = 4;
 
 struct CachedImage {
     source: Arc<ImageData>,
     /// Level 0 is full resolution (or the upload-downsampled base), each
     /// further level halves both dimensions.
     levels: Vec<Pixmap>,
+    /// Integer-upscaled copies of level 0 for `pixelated`, with their
+    /// factors, least recently used first.
+    pixelated: Vec<((u32, u32), Pixmap)>,
     last_used: u64,
 }
 
 impl CachedImage {
     fn bytes(&self) -> usize {
-        self.levels.iter().map(|p| p.data().len()).sum()
+        self.levels.iter().map(|p| p.data().len()).sum::<usize>()
+            + self
+                .pixelated
+                .iter()
+                .map(|(_, p)| p.data().len())
+                .sum::<usize>()
     }
 }
 
@@ -81,17 +95,8 @@ impl ImageCache {
         }
     }
 
-    /// The pixmap to sample for drawing `image` with a device/source scale
-    /// ratio of `ratio` (≤ 1 minifies). `mipmap` selects a box-filtered level
-    /// whose remaining ratio is in `(0.5, 1]`.
-    pub fn get(
-        &mut self,
-        key: ImageKey,
-        image: &Arc<ImageData>,
-        ratio: f32,
-        mipmap: bool,
-    ) -> Option<&Pixmap> {
-        let frame = self.frame;
+    /// Ensure `key` holds the current upload of `image`.
+    fn ensure(&mut self, key: ImageKey, image: &Arc<ImageData>) -> Option<()> {
         let stale = self
             .entries
             .get(&key)
@@ -104,10 +109,84 @@ impl ImageCache {
                 CachedImage {
                     source: Arc::clone(image),
                     levels: vec![base],
-                    last_used: frame,
+                    pixelated: Vec::new(),
+                    last_used: self.frame,
                 },
             );
         }
+        Some(())
+    }
+
+    /// The pixmap to sample for a `pixelated` draw of `image` magnified by
+    /// the integer factors `(kx, ky)`: the base level upscaled with nearest
+    /// neighbour (CSS Images 3 §5.2). Falls back to the base level when the
+    /// copy would be too large.
+    pub fn get_pixelated(
+        &mut self,
+        key: ImageKey,
+        image: &Arc<ImageData>,
+        kx: u32,
+        ky: u32,
+    ) -> Option<&Pixmap> {
+        self.ensure(key, image)?;
+        let frame = self.frame;
+        let have = self
+            .entries
+            .get(&key)
+            .is_some_and(|e| e.pixelated.iter().any(|(k, _)| *k == (kx, ky)));
+        if !have {
+            let upscaled = {
+                let base = self.entries.get(&key)?.levels.first()?;
+                crate::pixelated::upscale_nearest(base.data(), base.width(), base.height(), kx, ky)
+                    .and_then(|data| {
+                        let size = tiny_skia::IntSize::from_wh(
+                            base.width().checked_mul(kx)?,
+                            base.height().checked_mul(ky)?,
+                        )?;
+                        Pixmap::from_vec(data, size)
+                    })
+            };
+            match &upscaled {
+                Some(pm) => self.make_room(pm.data().len(), key),
+                None => ferrite_gfx::compat::report(
+                    ferrite_gfx::CompatArea::Image,
+                    "image-rendering: pixelated (drawn smooth)",
+                    &format!("{}x{} image magnified {kx}x{ky}", image.width, image.height),
+                ),
+            }
+            let e = self.entries.get_mut(&key)?;
+            if let Some(pm) = upscaled {
+                if e.pixelated.len() >= MAX_PIXELATED_VARIANTS {
+                    e.pixelated.remove(0);
+                }
+                e.pixelated.push(((kx, ky), pm));
+            }
+        }
+        let e = self.entries.get_mut(&key)?;
+        e.last_used = frame;
+        // Most recently used last.
+        if let Some(i) = e.pixelated.iter().position(|(k, _)| *k == (kx, ky)) {
+            let variant = e.pixelated.remove(i);
+            e.pixelated.push(variant);
+        }
+        match e.pixelated.last() {
+            Some((k, pm)) if *k == (kx, ky) => Some(pm),
+            _ => e.levels.first(),
+        }
+    }
+
+    /// The pixmap to sample for drawing `image` with a device/source scale
+    /// ratio of `ratio` (≤ 1 minifies). `mipmap` selects a box-filtered level
+    /// whose remaining ratio is in `(0.5, 1]`.
+    pub fn get(
+        &mut self,
+        key: ImageKey,
+        image: &Arc<ImageData>,
+        ratio: f32,
+        mipmap: bool,
+    ) -> Option<&Pixmap> {
+        let frame = self.frame;
+        self.ensure(key, image)?;
         let want = if mipmap && ratio.is_finite() && ratio > 0.0 && ratio < 0.5 {
             ((1.0 / ratio).log2().floor() as usize).min(MAX_MIP_LEVELS)
         } else {
@@ -241,6 +320,27 @@ mod tests {
         let b = Arc::new(ImageData::new(1, 1, vec![0, 255, 0, 255]).unwrap());
         let p = c.get(ImageKey(1), &b, 1.0, true).unwrap();
         assert_eq!(p.data(), &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn pixelated_copies_are_nearest_and_cached_per_factor() {
+        let mut c = ImageCache::default();
+        let img = Arc::new(ImageData::new(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]).unwrap());
+        let p = c.get_pixelated(ImageKey(1), &img, 3, 2).unwrap();
+        assert_eq!((p.width(), p.height()), (6, 2));
+        let row: Vec<[u8; 4]> = p.data().as_chunks::<4>().0[..6].to_vec();
+        assert_eq!(
+            row,
+            [[255, 0, 0, 255]; 3]
+                .into_iter()
+                .chain([[0, 0, 255, 255]; 3])
+                .collect::<Vec<_>>()
+        );
+        let p = c.get_pixelated(ImageKey(1), &img, 2, 2).unwrap();
+        assert_eq!(p.width(), 4);
+        // Too large to upscale: the base level.
+        let p = c.get_pixelated(ImageKey(1), &img, 1 << 20, 1).unwrap();
+        assert_eq!(p.width(), 2);
     }
 
     #[test]
