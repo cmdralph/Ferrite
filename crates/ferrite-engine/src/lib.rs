@@ -1,4 +1,4 @@
-//! The engine: one [`Page`](page) per tab, running on its own thread, owning
+//! The engine: one page per tab, running on its own thread, owning
 //! the DOM, style, layout, paint and (Milestone 4) script. It talks to the
 //! UI only through [`messages`].
 //!

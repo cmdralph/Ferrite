@@ -1574,7 +1574,12 @@ impl Engine {
         self.page = Page::new(init, self.env.clone());
         self.reset_document_state();
         self.history.retain_doc(self.page.id);
-        self.load_finished_sent = true;
+        self.send(EngineEvent::TitleChanged(self.display_title()));
+        if !self.load_finished_sent {
+            // End the UI's loading indicator.
+            self.load_finished_sent = true;
+            self.send(EngineEvent::LoadFinished);
+        }
         self.frame.page_id = 0;
     }
 

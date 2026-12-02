@@ -912,7 +912,15 @@ impl Page {
             self.publish_img(img);
             return;
         }
-        self.unbind_img(img);
+        // Switching sources (a new DPR or viewport selected another
+        // candidate): keep showing the current image until the new one is
+        // ready (HTML §4.8.4.3.? "update the image data" keeps the current
+        // request while the pending request loads).
+        if let Some(old) = self.img_bindings.remove(&img)
+            && let Some(entry) = self.images.get_mut(&old.url)
+        {
+            entry.imgs.retain(|&n| n != img);
+        }
         self.img_bindings.insert(
             img,
             ImgBinding {

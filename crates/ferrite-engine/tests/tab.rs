@@ -510,6 +510,9 @@ fn crash_recovery() {
             |e| matches!(e, EngineEvent::Crashed { reason } if reason.contains("test-triggered")),
         )
     });
+    // The crash page replaces the content and ends the load.
+    sink.wait_finished();
+    assert!(sink.titles().contains(&"This page crashed".to_string()));
     // The tab keeps working.
     sink.clear();
     navigate(&t, &server.url("/b"));
