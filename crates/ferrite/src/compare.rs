@@ -408,9 +408,9 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
         "  - Corners: where two border colors meet, GPUI's path rasterizer and tiny-skia anti-alias the \
          diagonal slightly differently; rounded corners differ in coverage by a few units."
             .to_owned(),
-        "  - Fractional edges: GPUI snaps quads, sprites and content masks to whole device pixels; the \
-         software backend anti-aliases them. The demo is pixel-aligned, except inside the scale(1.25) context; \
-         real pages are not."
+        "  - Fractional edges: both backends snap axis-aligned fills, borders, images and rectangular clips \
+         to whole device pixels (GPUI's rules); shadows and rounded-corner coverage are not snapped and can \
+         differ by a fraction of a pixel."
             .to_owned(),
         "  - Filtering: magnified images and 2-stop gradients interpolate in slightly different \
          precision (deltas of a few units)."

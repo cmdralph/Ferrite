@@ -27,8 +27,8 @@ use super::border::{
 };
 use super::filter::{apply_filters, group_extent};
 use super::geom::{
-    IRect, device_bounds, is_axis_aligned, is_usable, map_point, rrect_path, safe_device_path,
-    to_ts, uniform_scale, used_radii,
+    IRect, Snap, device_bounds, is_axis_aligned, is_usable, map_point, rrect_path,
+    safe_device_path, snap_rect, snap_stroke, to_ts, uniform_scale, used_radii,
 };
 use super::gradient::{self, Geometry, Ramp, premul, to_u8};
 use super::image_cache::ImageCache;
@@ -326,6 +326,32 @@ fn glyph_device_origin(
     inside.then_some((dx, dy))
 }
 
+/// `b` snapped to device pixels under `ts` the way GPUI snaps a bordered
+/// quad: the border box's edges to the nearest device pixel, each painted
+/// width to whole device pixels (at least one). Unchanged when `ts` rotates
+/// or skews.
+fn snap_border(b: &Border, ts: &Transform) -> Border {
+    if !is_axis_aligned(ts) {
+        return *b;
+    }
+    let side = |s: &ferrite_paint::BorderSide, scale: f32| ferrite_paint::BorderSide {
+        width: if s.style.is_visible() {
+            snap_stroke(s.width, scale)
+        } else {
+            s.width
+        },
+        ..*s
+    };
+    Border {
+        rect: snap_rect(&b.rect, ts, Snap::Nearest),
+        radii: b.radii,
+        top: side(&b.top, ts.sy),
+        right: side(&b.right, ts.sx),
+        bottom: side(&b.bottom, ts.sy),
+        left: side(&b.left, ts.sx),
+    }
+}
+
 fn solid_paint(c: Color) -> Option<Paint<'static>> {
     let c = c.sanitized();
     if c.a <= 0.0 {
@@ -482,6 +508,7 @@ impl SoftwareCompositor {
     ) {
         let Some(ts) = self.draw_ts() else { return };
         let Some(ramp) = ramp else { return };
+        let rect = snap_rect(&rect, &ts, Snap::Nearest);
         let Some(dev) = rrect_path(&rect, radii).and_then(|p| p.transform(ts)) else {
             return;
         };
@@ -519,6 +546,8 @@ impl SoftwareCompositor {
 
     fn draw_border_impl(&mut self, b: &Border) {
         let Some(ts) = self.draw_ts() else { return };
+        let snapped = snap_border(b, &ts);
+        let b = &snapped;
         let Some(g) = BorderGeometry::new(b) else {
             return;
         };
@@ -815,15 +844,16 @@ impl SoftwareCompositor {
             let radii = used_radii(radii, rect.size);
             let mut shape = None;
             if radii.is_zero() && is_axis_aligned(&ts) {
-                let (ax, ay) = map_point(&ts, rect.min_x(), rect.min_y());
-                let (bx, by) = map_point(&ts, rect.max_x(), rect.max_y());
+                // Rectangular clips cover whole device pixels, as GPUI's
+                // content masks do: a fractional clip edge shows the pixel
+                // it cuts through, unblended.
+                let covered = snap_rect(&rect, &ts, Snap::Cover);
+                let (ax, ay) = map_point(&ts, covered.min_x(), covered.min_y());
+                let (bx, by) = map_point(&ts, covered.max_x(), covered.max_y());
                 let (x0, x1) = (ax.min(bx), ax.max(bx));
                 let (y0, y1) = (ay.min(by), ay.max(by));
-                let aligned = |v: f32| (v - v.round()).abs() < 1.0 / 256.0;
-                if aligned(x0) && aligned(x1) && aligned(y0) && aligned(y1) {
-                    shape = IRect::round_out(x0.round(), y0.round(), x1.round(), y1.round())
-                        .map(ClipShape::Rect);
-                }
+                shape = IRect::round_out(x0.round(), y0.round(), x1.round(), y1.round())
+                    .map(ClipShape::Rect);
             }
             match shape {
                 Some(s) => s,
@@ -1021,6 +1051,12 @@ impl SoftwareCompositor {
         if !rect.is_finite() || !clip.is_finite() || rect.is_empty() {
             return;
         }
+        // GPUI draws an image as a sprite snapped to device pixels, clipped
+        // by a content mask covering whole pixels; rounded corners belong to
+        // the (snapped) sprite.
+        let rounded_clip = snap_rect(&clip, &ts, Snap::Nearest);
+        let rect = snap_rect(&rect, &ts, Snap::Nearest);
+        let clip = snap_rect(&clip, &ts, Snap::Cover);
         let Some(region) = rect.intersection(&clip) else {
             return;
         };
@@ -1041,9 +1077,9 @@ impl SoftwareCompositor {
         } else {
             (1, 1)
         };
-        let rounded = !used_radii(radii, clip.size).is_zero();
+        let rounded = !used_radii(radii, rounded_clip.size).is_zero();
         if rounded {
-            self.push_clip_impl(clip, radii);
+            self.push_clip_impl(rounded_clip, radii);
         }
         let source = if kx > 1 || ky > 1 {
             self.images.get_pixelated(key, image, kx, ky)
@@ -1148,6 +1184,7 @@ impl Compositor for SoftwareCompositor {
         let Some(paint) = solid_paint(color) else {
             return;
         };
+        let rect = snap_rect(&rect, &ts, Snap::Nearest);
         if let Some(path) = rrect_path(&rect, radii) {
             self.fill_local(path, &paint, FillRule::Winding, ts);
         }

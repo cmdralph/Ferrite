@@ -261,6 +261,28 @@ fn smooth_image_scaling_is_bilinear() {
 }
 
 #[test]
+fn image_destinations_snap_to_device_pixels() {
+    // GPUI draws images as sprites snapped to device pixels: a destination
+    // at 5.4..25.4 is drawn exactly over pixels 5..25, the source stretched
+    // over them (no blended edge columns, no sub-pixel shift).
+    let r = Rect::new(5.4, 5.6, 20.0, 20.0);
+    let img = draw(&image_list(
+        image_item(r, r, CornerRadii::ZERO, ImageRendering::Pixelated),
+        quad_image(),
+    ));
+    assert_px(&img, 4, 10, BLACK, 0);
+    assert_px(&img, 5, 10, RED, 0);
+    assert_px(&img, 14, 10, RED, 0);
+    assert_px(&img, 15, 10, GREEN, 0);
+    assert_px(&img, 24, 10, GREEN, 0);
+    assert_px(&img, 25, 10, BLACK, 0);
+    // 5.6 → 6.
+    assert_px(&img, 10, 5, BLACK, 0);
+    assert_px(&img, 10, 6, RED, 0);
+    assert_px(&img, 10, 16, BLUE, 0);
+}
+
+#[test]
 fn image_is_clipped_to_its_clip_rect_and_radii() {
     let r = Rect::new(0.0, 0.0, 20.0, 20.0);
     let img = draw(&image_list(

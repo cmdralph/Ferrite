@@ -38,6 +38,33 @@ fn per_side_colors_at_mid_edges() {
 }
 
 #[test]
+fn fractional_borders_snap_to_device_pixels() {
+    // The border box snaps to the nearest device pixels and each width to
+    // whole device pixels (at least one), as GPUI snaps bordered quads:
+    // 10.4..50.4 → 10..50 and 0.4px → 1px, so no blurred hairlines.
+    let mut dl = list(60.0, 40.0);
+    let s = side(0.4, BLACK, BorderStyle::Solid);
+    dl.push(border(
+        Rect::new(10.4, 10.6, 40.0, 20.0),
+        CornerRadii::ZERO,
+        [s, s, s, s],
+    ));
+    let img = draw(&dl);
+    // Top edge 10.6 → 11 (one pixel row), bottom 30.6 → 31.
+    assert_px(&img, 30, 10, WHITE, 0);
+    assert_px(&img, 30, 11, BLACK, 0);
+    assert_px(&img, 30, 12, WHITE, 0);
+    assert_px(&img, 30, 30, BLACK, 0);
+    assert_px(&img, 30, 31, WHITE, 0);
+    // Left 10.4 → 10, right 50.4 → 50.
+    assert_px(&img, 9, 20, WHITE, 0);
+    assert_px(&img, 10, 20, BLACK, 0);
+    assert_px(&img, 11, 20, WHITE, 0);
+    assert_px(&img, 49, 20, BLACK, 0);
+    assert_px(&img, 50, 20, WHITE, 0);
+}
+
+#[test]
 fn square_corners_split_diagonally_without_seams() {
     let mut dl = list(100.0, 80.0);
     dl.push(border(
