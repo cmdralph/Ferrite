@@ -190,6 +190,12 @@ mod capture {
     const TIMEOUT: Duration = Duration::from_secs(60);
     /// Capture anyway (with a warning) if the tabs have not settled by then.
     const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Settled tabs must also have been quiet (no engine events) this long,
+    /// so late frames (decoded images, the frame after `LoadFinished`) land.
+    const QUIET: Duration = Duration::from_millis(250);
+    /// A tab that painted nothing after its load ended (nothing changed)
+    /// counts as settled after this much quiet.
+    const QUIET_WITHOUT_FRAME: Duration = Duration::from_secs(2);
     /// Frames drawn after settling, at least: the first frame after the last
     /// event paints it, the rest let image and glyph uploads settle.
     const MIN_FRAMES: u32 = 4;
@@ -237,7 +243,13 @@ mod capture {
             };
             match job.remaining {
                 None => {
-                    let settled = view.read(cx).is_settled();
+                    let settled = {
+                        let view = view.read(cx);
+                        let idle = view.engine_idle_for();
+                        view.is_settled()
+                            && ((view.is_painted_after_load() && idle >= QUIET)
+                                || idle >= QUIET_WITHOUT_FRAME)
+                    };
                     let late = job.started.elapsed() > SETTLE_TIMEOUT;
                     if settled || late {
                         if late && !settled {

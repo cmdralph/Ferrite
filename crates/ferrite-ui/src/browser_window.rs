@@ -11,18 +11,22 @@
 //! shut down without joining it.
 //!
 //! Coordinates sent to the engine follow `ferrite_engine::messages`: input
-//! events are in CSS px relative to the top-left of the page viewport, i.e.
-//! `(window point − content origin) / zoom` (the root scroll offset is not
-//! added; the engine knows its scroll position from `ScrollTo`). Wheel
-//! scrolling stays UI-side in the `DisplayListElement`; the window reports
-//! the resulting root scroll position with `EngineCommand::ScrollTo`.
+//! events are in page coordinates (CSS px from the canvas origin), i.e.
+//! `(window point − content origin) / zoom + root scroll position`. Root
+//! scrolling by wheel and trackpad stays UI-side in the
+//! `DisplayListElement`; the window reports the resulting root scroll
+//! position with `EngineCommand::ScrollTo`, and forwards every wheel event
+//! as `InputEvent::Wheel` so the engine can scroll nested scroll
+//! containers.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferrite_compositor::gpui_backend::{DisplayListElement, GpuiTextSystem, SurfaceState};
+use ferrite_compositor::gpui_backend::{
+    DisplayListElement, GpuiTextSystem, SurfaceState, WheelInput,
+};
 use ferrite_engine::messages::{CursorKind, Modifiers as PageModifiers, MouseButton as PageButton};
 use ferrite_engine::{EngineCommand, EngineEvent, InputEvent, TabId};
 use ferrite_gfx::compat::{CompatArea, report};
@@ -121,6 +125,8 @@ pub struct BrowserWindow {
     /// starts a native window drag (macOS, where the strip is the titlebar).
     drag_pending: bool,
     frame_stats: Rc<RefCell<FrameStats>>,
+    /// When the last batch of engine events was applied.
+    last_engine_event: Instant,
     renders: u64,
     /// Favicon textures to drop from GPUI's atlas once no frame shows them.
     retired_images: Vec<(u64, Arc<RenderImage>)>,
@@ -197,20 +203,22 @@ pub fn page_button(button: MouseButton) -> PageButton {
     }
 }
 
-/// A window point in CSS px relative to the page viewport (see the module
-/// docs). `None` for non-finite results.
+/// A window point in page coordinates: CSS px from the canvas origin, for a
+/// page scrolled to `scroll` (see the module docs). `None` for non-finite
+/// results.
 pub fn page_point(
     position: gpui::Point<Pixels>,
     content_origin: gpui::Point<Pixels>,
     zoom: f32,
+    scroll: ferrite_gfx::Point,
 ) -> Option<ferrite_gfx::Point> {
     let zoom = if zoom.is_finite() && zoom > 0.0 {
         zoom
     } else {
         1.0
     };
-    let x = f32::from(position.x - content_origin.x) / zoom;
-    let y = f32::from(position.y - content_origin.y) / zoom;
+    let x = f32::from(position.x - content_origin.x) / zoom + scroll.x;
+    let y = f32::from(position.y - content_origin.y) / zoom + scroll.y;
     (x.is_finite() && y.is_finite()).then(|| ferrite_gfx::Point::new(x, y))
 }
 
@@ -274,6 +282,7 @@ impl BrowserWindow {
             window_title: String::new(),
             drag_pending: false,
             frame_stats: Rc::new(RefCell::new(FrameStats::default())),
+            last_engine_event: Instant::now(),
             renders: 0,
             retired_images: Vec::new(),
             _events: events,
@@ -309,6 +318,22 @@ impl BrowserWindow {
         self.tabs
             .iter()
             .all(|t| t.page.crashed.is_some() || (t.page.display_list.is_some() && !t.page.loading))
+    }
+
+    /// [`Self::is_settled`], and every live tab has painted a frame since its
+    /// load ended (the engine paints on its own schedule, so the frame that
+    /// shows a finished load arrives after `LoadFinished`).
+    pub fn is_painted_after_load(&self) -> bool {
+        self.is_settled()
+            && self
+                .tabs
+                .iter()
+                .all(|t| t.page.crashed.is_some() || t.page.frame_after_load)
+    }
+
+    /// Time since the last engine event arrived.
+    pub fn engine_idle_for(&self) -> Duration {
+        self.last_engine_event.elapsed()
     }
 
     pub fn frame_summary(&self) -> FrameSummary {
@@ -570,6 +595,7 @@ impl BrowserWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_engine_event = Instant::now();
         let active = self.tabs.active().map(|t| t.id);
         let mut notify = false;
         let mut address_bar = false;
@@ -918,8 +944,26 @@ impl BrowserWindow {
 
     fn content_point(&self, position: gpui::Point<Pixels>) -> Option<ferrite_gfx::Point> {
         let bounds = self.content_bounds.get()?;
-        let zoom = self.tabs.active().map_or(1.0, |t| t.zoom);
-        page_point(position, bounds.origin, zoom)
+        let tab = self.tabs.active()?;
+        let scroll = tab
+            .surface
+            .try_borrow()
+            .map(|s| s.scroll_position())
+            .unwrap_or(tab.sent_scroll);
+        page_point(position, bounds.origin, tab.zoom, scroll)
+    }
+
+    /// A wheel or trackpad scroll over the page: the engine scrolls nested
+    /// scroll containers under the pointer (the surface scrolls the root).
+    fn content_wheel(&mut self, id: TabId, input: WheelInput) {
+        if self.tabs.active().map(|t| t.id) != Some(id) {
+            return;
+        }
+        self.send_active(EngineCommand::Input(InputEvent::Wheel {
+            position: input.position,
+            delta: input.delta,
+            modifiers: page_modifiers(&input.modifiers),
+        }));
     }
 
     fn content_mouse_move(
@@ -1362,15 +1406,18 @@ impl BrowserWindow {
             .unwrap_or_else(|| self.blank.clone());
         let id = tab.id;
         let entity = cx.entity().downgrade();
-        let element = DisplayListElement::new(list, tab.surface.clone()).on_viewport_resize(
-            move |viewport, window, cx| {
+        let wheel_entity = entity.clone();
+        let element = DisplayListElement::new(list, tab.surface.clone())
+            .on_viewport_resize(move |viewport, window, cx| {
                 let scale = window.scale_factor();
                 let _ = entity.update(cx, |this, cx| {
                     this.viewport_resized(id, viewport, scale);
                     cx.notify();
                 });
-            },
-        );
+            })
+            .on_wheel(move |input, _window, cx| {
+                let _ = wheel_entity.update(cx, |this, _cx| this.content_wheel(id, input));
+            });
         let bounds_cell = self.content_bounds.clone();
         let (cursor, _) = cursor_style(tab.page.cursor);
         let status = tab.page.hovered_link.clone();
@@ -1573,29 +1620,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_coordinates_are_css_px_in_the_viewport() {
+    fn input_coordinates_are_page_css_px() {
         let origin = point(px(0.), px(84.));
+        let top = ferrite_gfx::Point::ZERO;
         assert_eq!(
-            page_point(point(px(100.), px(184.)), origin, 1.0),
+            page_point(point(px(100.), px(184.)), origin, 1.0, top),
             Some(ferrite_gfx::Point::new(100.0, 100.0))
         );
         assert_eq!(
-            page_point(point(px(100.), px(184.)), origin, 2.0),
+            page_point(point(px(100.), px(184.)), origin, 2.0, top),
             Some(ferrite_gfx::Point::new(50.0, 50.0))
+        );
+        // Page coordinates include the root scroll position (CSS px, added
+        // after dividing by the zoom).
+        assert_eq!(
+            page_point(
+                point(px(100.), px(184.)),
+                origin,
+                2.0,
+                ferrite_gfx::Point::new(5.0, 1000.0)
+            ),
+            Some(ferrite_gfx::Point::new(55.0, 1050.0))
         );
         // Bad zoom values fall back to 1.
         assert_eq!(
-            page_point(point(px(10.), px(94.)), origin, f32::NAN),
+            page_point(point(px(10.), px(94.)), origin, f32::NAN, top),
             Some(ferrite_gfx::Point::new(10.0, 10.0))
         );
         assert_eq!(
-            page_point(point(px(10.), px(94.)), origin, 0.0),
+            page_point(point(px(10.), px(94.)), origin, 0.0, top),
             Some(ferrite_gfx::Point::new(10.0, 10.0))
         );
         // Above the content area: negative, still delivered.
         assert_eq!(
-            page_point(point(px(10.), px(80.)), origin, 1.0),
+            page_point(point(px(10.), px(80.)), origin, 1.0, top),
             Some(ferrite_gfx::Point::new(10.0, -4.0))
+        );
+        assert_eq!(
+            page_point(
+                point(px(10.), px(94.)),
+                origin,
+                1.0,
+                ferrite_gfx::Point::new(f32::NAN, 0.0)
+            ),
+            None
         );
     }
 

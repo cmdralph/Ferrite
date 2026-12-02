@@ -18,7 +18,7 @@ use ferrite_gfx::{Color, CompatLog, ImageData, Point};
 use ferrite_paint::DisplayList;
 use gpui::{
     ClipboardItem, Entity, Modifiers, MouseButton, NavigationDirection, NoopTextSystem,
-    TestAppContext, VisualTestContext, point, px, size,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 
 use super::{BrowserWindow, BrowserWindowOptions};
@@ -549,6 +549,91 @@ fn mouse_input_is_sent_in_viewport_css_px() {
                 if (position.x - 60.0).abs() < 0.01 && (position.y - 15.5).abs() < 0.01
         )),
         "{commands:?}"
+    );
+
+    // Page coordinates include the root scroll position (regression: they
+    // were viewport-relative, so clicks after scrolling hit the wrong
+    // element).
+    cx.simulate_keystrokes(&format!("{P}-0"));
+    cx.run_until_parked();
+    send(
+        &log,
+        id,
+        EngineEvent::ScrolledTo(Point::new(0.0, 700.0)),
+        cx,
+    );
+    cx.run_until_parked();
+    drain(&log, id);
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    let scrolled = Point::new(120.0, 730.0);
+    let commands = drain(&log, id);
+    assert!(
+        commands.iter().any(|c| matches!(
+            c,
+            EngineCommand::Input(InputEvent::MouseDown { position, .. }) if *position == scrolled
+        )),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn wheel_events_scroll_the_root_and_reach_the_engine() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &["a.test"]);
+    let id = tab_id(&log, 0);
+    send(&log, id, frame(3000.0, 1), cx);
+    let origin = cx.update(|_, app| view.read(app).content_bounds.get().map(|b| b.origin));
+    let Some(origin) = origin else {
+        panic!("content area was not laid out");
+    };
+    drain(&log, id);
+    let at = point(origin.x + px(50.), origin.y + px(20.));
+    let wheel = |dy: f32| ScrollEvent {
+        position: at,
+        // GPUI: a negative delta moves the content up (scrolls down).
+        delta: ScrollDelta::Pixels(point(px(0.), px(-dy))),
+        ..Default::default()
+    };
+    cx.simulate_event(wheel(250.0));
+    cx.run_until_parked();
+    let commands = drain(&log, id);
+    // The engine is told about the wheel (for nested scroll containers), at
+    // the page position before the root scrolled, and about the new root
+    // scroll position.
+    assert!(
+        commands.contains(&EngineCommand::Input(InputEvent::Wheel {
+            position: Point::new(50.0, 20.0),
+            delta: Point::new(0.0, 250.0),
+            modifiers: Default::default(),
+        })),
+        "{commands:?}"
+    );
+    assert!(
+        commands.contains(&EngineCommand::ScrollTo(Point::new(0.0, 250.0))),
+        "{commands:?}"
+    );
+    cx.simulate_event(wheel(100.0));
+    cx.run_until_parked();
+    let commands = drain(&log, id);
+    assert!(
+        commands.contains(&EngineCommand::Input(InputEvent::Wheel {
+            position: Point::new(50.0, 270.0),
+            delta: Point::new(0.0, 100.0),
+            modifiers: Default::default(),
+        })),
+        "{commands:?}"
+    );
+    assert!(commands.contains(&EngineCommand::ScrollTo(Point::new(0.0, 350.0))));
+    // Wheeling up past the top clamps at 0; the engine still gets the wheel.
+    cx.simulate_event(wheel(-1000.0));
+    cx.run_until_parked();
+    let commands = drain(&log, id);
+    assert!(commands.contains(&EngineCommand::ScrollTo(Point::ZERO)));
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::Input(InputEvent::Wheel { .. })))
     );
 }
 

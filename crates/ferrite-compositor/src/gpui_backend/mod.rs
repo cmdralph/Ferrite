@@ -23,6 +23,6 @@ mod images;
 pub mod text;
 
 pub use compositor::{GPUI_CAPABILITIES, GpuiCompositor};
-pub use element::{DisplayListElement, NoopFallback, SurfaceState};
+pub use element::{DisplayListElement, NoopFallback, SurfaceState, WheelInput};
 pub use images::ImageResources;
 pub use text::GpuiTextSystem;

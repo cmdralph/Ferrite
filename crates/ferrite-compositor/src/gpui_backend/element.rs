@@ -214,12 +214,29 @@ impl SurfaceState {
 }
 
 type ResizeCallback = Rc<dyn Fn(Size, &mut Window, &mut App)>;
+type WheelCallback = Rc<dyn Fn(WheelInput, &mut Window, &mut App)>;
+
+/// A wheel or trackpad scroll over the surface, for the page: nested scroll
+/// containers are scrolled by the engine (`ferrite_engine::messages`,
+/// "Nested scroll containers are engine-side").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelInput {
+    /// Pointer position in page coordinates (CSS px from the canvas origin:
+    /// the position in the surface divided by the zoom, plus the root scroll
+    /// position before this event).
+    pub position: Point,
+    /// Scroll delta in CSS px, positive when the content moves up or left
+    /// (revealing what is below or to the right).
+    pub delta: Point,
+    pub modifiers: gpui::Modifiers,
+}
 
 /// Paints a display list. Fills its container (100% × 100%, flex-grow 1).
 pub struct DisplayListElement {
     list: Arc<DisplayList>,
     surface: Rc<RefCell<SurfaceState>>,
     on_viewport_resize: Option<ResizeCallback>,
+    on_wheel: Option<WheelCallback>,
 }
 
 impl DisplayListElement {
@@ -228,7 +245,19 @@ impl DisplayListElement {
             list,
             surface,
             on_viewport_resize: None,
+            on_wheel: None,
         }
+    }
+
+    /// Called for every wheel or trackpad scroll event over the surface,
+    /// before the surface scrolls its root scroller (whether or not the root
+    /// can scroll further).
+    pub fn on_wheel(
+        mut self,
+        callback: impl Fn(WheelInput, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_wheel = Some(Rc::new(callback));
+        self
     }
 
     /// Called (deferred, after the current frame) whenever the viewport size
@@ -320,14 +349,23 @@ impl Element for DisplayListElement {
         let hitbox = hitbox.clone();
         let canvas = self.list.canvas_size;
         let view = window.current_view();
+        let on_wheel = self.on_wheel.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                 return;
             }
+            let delta = event.delta.pixel_delta(px(SCROLL_LINE_PX));
+            if let Some(on_wheel) = &on_wheel
+                && let Some(input) = surface
+                    .try_borrow()
+                    .ok()
+                    .and_then(|s| wheel_input(event, delta, hitbox.bounds, s.zoom, s.scroll))
+            {
+                on_wheel(input, window, cx);
+            }
             let Ok(mut surface) = surface.try_borrow_mut() else {
                 return;
             };
-            let delta = event.delta.pixel_delta(px(SCROLL_LINE_PX));
             let zoom = surface.zoom;
             let viewport = viewport_size(&element_rect(hitbox.bounds), zoom);
             let before = surface.scroll;
@@ -342,4 +380,35 @@ impl Element for DisplayListElement {
             }
         });
     }
+}
+
+/// The [`WheelInput`] for `event` over a surface at `bounds` with `zoom` and
+/// root `scroll`. `None` for non-finite values.
+fn wheel_input(
+    event: &ScrollEvent,
+    delta: gpui::Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    zoom: f32,
+    scroll: Point,
+) -> Option<WheelInput> {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let position = Point::new(
+        f32::from(event.position.x - bounds.origin.x) / zoom + scroll.x,
+        f32::from(event.position.y - bounds.origin.y) / zoom + scroll.y,
+    );
+    // GPUI's delta is positive when the content should move down/right.
+    let delta = Point::new(-f32::from(delta.x) / zoom, -f32::from(delta.y) / zoom);
+    let finite = position.x.is_finite()
+        && position.y.is_finite()
+        && delta.x.is_finite()
+        && delta.y.is_finite();
+    finite.then_some(WheelInput {
+        position,
+        delta,
+        modifiers: event.modifiers,
+    })
 }
