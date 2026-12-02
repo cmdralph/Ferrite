@@ -40,6 +40,8 @@ enum Fake {
     Panic,
     Hang,
     Error,
+    /// The engine caught its own panic and reports a crashed load.
+    Crashed,
 }
 
 struct FakeRenderer {
@@ -64,6 +66,7 @@ impl Renderer for FakeRenderer {
             Fake::Panic => panic!("fake engine panic in {}", doc.id),
             Fake::Hang => std::thread::sleep(Duration::from_secs(30)),
             Fake::Error => return Err("cannot load".into()),
+            Fake::Crashed => return Err("crashed: layout panicked".into()),
         }
         Ok(Rendered {
             compat: vec!["css: fake-feature".into()],
@@ -122,6 +125,7 @@ fn fake_docs() -> HashMap<String, Fake> {
     d.insert("panic".into(), Fake::Panic);
     d.insert("hang".into(), Fake::Hang);
     d.insert("error".into(), Fake::Error);
+    d.insert("crashed".into(), Fake::Crashed);
     d
 }
 
@@ -202,6 +206,10 @@ fn harness_verdicts() {
     let r = runner.run(&entry("green", vec![reference("error", Match)]), false);
     assert_eq!(r.status, Status::Fail);
     assert!(r.message.unwrap().contains("cannot load"));
+    // A load the engine reports as crashed is CRASH.
+    let r = runner.run(&entry("crashed", vec![reference("green", Match)]), false);
+    assert_eq!(r.status, Status::Crash);
+    assert!(r.message.unwrap().contains("layout panicked"));
     // Engine panics are CRASH, and the runner keeps going.
     let r = runner.run(&entry("panic", vec![reference("green", Match)]), false);
     assert_eq!(r.status, Status::Crash);

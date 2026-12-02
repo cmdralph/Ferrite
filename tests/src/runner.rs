@@ -273,8 +273,16 @@ impl<R: Renderer> Runner<R> {
             Ok(passed) => {
                 result.status = if passed { Status::Pass } else { Status::Fail };
                 if let Some(e) = &eval.error {
-                    result.status = Status::Fail;
-                    result.message = Some(format!("load error: {e}"));
+                    // The engine catches its own panics and reports them
+                    // as a crashed load ("crashed: …"): that is a CRASH,
+                    // not a rendering difference.
+                    if e.contains("crashed:") {
+                        result.status = Status::Crash;
+                        result.message = Some(e.clone());
+                    } else {
+                        result.status = Status::Fail;
+                        result.message = Some(format!("load error: {e}"));
+                    }
                 }
             }
         }
