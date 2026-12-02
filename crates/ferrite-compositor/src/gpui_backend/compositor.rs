@@ -226,13 +226,39 @@ impl<'a> GpuiCompositor<'a> {
         let opacity = self.opacity();
         let [ct, cr, cb, cl] = colors.map(|c| (!c.is_transparent()).then(|| hsla(c, opacity)));
         // A corner needs a diagonal when both of its sides have width and
-        // their colors differ.
+        // their colors differ. When the vertical side's color is opaque, the
+        // horizontal side's quad covers the whole corner square and only the
+        // vertical side's triangle is drawn over it: the anti-aliased
+        // diagonal then blends the two colors (as the software backend's
+        // coverage-summing side masks do) instead of letting the background
+        // show through between two anti-aliased triangles.
         let split = |w0: f32, c0: Color, w1: f32, c1: Color| w0 > 0.0 && w1 > 0.0 && c0 != c1;
-        let tl = split(t, colors[0], l, colors[3]);
-        let tr = split(t, colors[0], r, colors[1]);
-        let br = split(b, colors[2], r, colors[1]);
-        let bl = split(b, colors[2], l, colors[3]);
-        let pick = |split: bool, inner: f32, outer: f32| if split { inner } else { outer };
+        let under = |horizontal: Color, vertical: Color| {
+            !horizontal.is_transparent() && vertical.sanitized().a * opacity >= 1.0
+        };
+        let corner_spec = [
+            (
+                split(t, colors[0], l, colors[3]),
+                under(colors[0], colors[3]),
+            ),
+            (
+                split(t, colors[0], r, colors[1]),
+                under(colors[0], colors[1]),
+            ),
+            (
+                split(b, colors[2], r, colors[1]),
+                under(colors[2], colors[1]),
+            ),
+            (
+                split(b, colors[2], l, colors[3]),
+                under(colors[2], colors[3]),
+            ),
+        ];
+        let [tl, tr, br, bl] = corner_spec;
+        // The horizontal quad stops at the inner corner only where the
+        // corner is split into two triangles.
+        let inset = |(split, under): (bool, bool)| split && !under;
+        let pick = |c: (bool, bool), inner: f32, outer: f32| if inset(c) { inner } else { outer };
         let quads = [
             (ct, [pick(tl, ix0, x0), y0, pick(tr, ix1, x1), iy0]),
             (cb, [pick(bl, ix0, x0), iy1, pick(br, ix1, x1), y1]),
@@ -249,7 +275,7 @@ impl<'a> GpuiCompositor<'a> {
                 window.paint_quad(fill(bounds(rect), color));
             });
         }
-        // Corner triangles: (split, horizontal side color, vertical side
+        // Corner triangles: (corner, horizontal side color, vertical side
         // color, outer corner, corner point on the horizontal side, on the
         // vertical side, inner corner).
         let corner_parts = [
@@ -258,10 +284,11 @@ impl<'a> GpuiCompositor<'a> {
             (br, cb, cr, (x1, y1), (ix1, y1), (x1, iy1), (ix1, iy1)),
             (bl, cb, cl, (x0, y1), (ix0, y1), (x0, iy1), (ix0, iy1)),
         ];
-        for (split, horizontal, vertical, corner, h, v, inner) in corner_parts {
+        for ((split, under), horizontal, vertical, corner, h, v, inner) in corner_parts {
             if !split {
                 continue;
             }
+            let horizontal = if under { None } else { horizontal };
             for (color, mid) in [(horizontal, h), (vertical, v)] {
                 let Some(color) = color else { continue };
                 let mut builder = PathBuilder::fill();

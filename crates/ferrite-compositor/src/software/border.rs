@@ -203,22 +203,40 @@ impl BorderGeometry {
     }
 
     /// The region of the plane owned by `side`: a quad between the two
-    /// corner split lines, pushed `bleed` units outside the border box so
-    /// anti-aliasing at the box edge is not applied twice.
+    /// corner split lines, pushed at least `bleed` units outside the border
+    /// box so anti-aliasing at the box edge is not applied twice. Each split
+    /// line is extended beyond its outer corner along its own direction, so
+    /// the color transition stays on the line from the outer corner to the
+    /// split point however unequal the adjoining widths are (CSS
+    /// Backgrounds 3 §4.4); only an axis-parallel split (one side without
+    /// width) is pushed out diagonally instead.
     pub fn side_region(&self, side: Side, bleed: f32) -> Option<Path> {
         let inner = self.split_points();
         let (x0, y0, x1, y1) = (
-            self.rect.min_x() - bleed,
-            self.rect.min_y() - bleed,
-            self.rect.max_x() + bleed,
-            self.rect.max_y() + bleed,
+            self.rect.min_x(),
+            self.rect.min_y(),
+            self.rect.max_x(),
+            self.rect.max_y(),
         );
-        let o = [
-            Point::new(x0, y0),
-            Point::new(x1, y0),
-            Point::new(x1, y1),
-            Point::new(x0, y1),
+        let corners = [
+            (Point::new(x0, y0), (-1.0, -1.0)),
+            (Point::new(x1, y0), (1.0, -1.0)),
+            (Point::new(x1, y1), (1.0, 1.0)),
+            (Point::new(x0, y1), (-1.0, 1.0)),
         ];
+        let o: [Point; 4] = std::array::from_fn(|i| {
+            let (corner, (sx, sy)) = corners[i];
+            let (dx, dy) = (corner.x - inner[i].x, corner.y - inner[i].y);
+            let shortest = dx.abs().min(dy.abs());
+            if shortest > 1e-6 && (dx * sx) > 0.0 && (dy * sy) > 0.0 {
+                let k = (bleed / shortest).min(1000.0);
+                let p = Point::new(corner.x + dx * k, corner.y + dy * k);
+                if p.x.is_finite() && p.y.is_finite() {
+                    return p;
+                }
+            }
+            Point::new(corner.x + sx * bleed, corner.y + sy * bleed)
+        });
         let quad = match side {
             Side::Top => [o[0], o[1], inner[1], inner[0]],
             Side::Right => [o[1], o[2], inner[2], inner[1]],
