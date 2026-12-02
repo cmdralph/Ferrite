@@ -78,7 +78,7 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
 
 | Crate | Responsibility |
 |---|---|
-| `ferrite` | Binary (plus a small library target for its testable CLI pieces). Creates the GPUI platform, shares its text system with the engine, opens windows, and wires channels. CLI: headless `--screenshot` (software backend), and `--compare-backends` (feature `gpui-capture`) for the GPUI-vs-software diff. |
+| `ferrite` | Binary (plus a small library target for its testable CLI pieces). Creates the GPUI platform, shares its text system with the engine, opens windows, and wires channels. CLI: `ferrite [URL...]` (one tab per URL), headless `--screenshot OUT.png [--url URL]` (via `HeadlessPage` and the software backend), and with feature `gpui-capture` `--capture` (offscreen window capture with frame stats) and `--compare-backends` (GPUI-vs-software diff). |
 | `ferrite-gfx` | Shared vocabulary with no dependencies: geometry (`Rect`, `Transform2D`, `CornerRadii`), `Color`, the font interfaces (`TextMeasurer`, `GlyphRasterizer`, `FontId`, `GlyphId`), and the deterministic Ahem-style test font. Added so layout, paint and the compositors share types without depending on each other. |
 | `ferrite-net` | HTTP/1.1 + HTTP/2 (hyper + h2, ALPN), TLS (rustls + webpki-roots), connection pooling, redirects (Fetch §4.4), decompression (gzip/deflate/br), cookies (RFC 6265bis, stored per registrable domain), HTTP cache (RFC 9111 subset, keyed by credentials mode), `data:`/`file:`/`ferrite:` schemes, and a request interception hook for the blocker. Connection pools and TLS session caches are partitioned by top-level site; only requests with `Request::local_access` (browser-initiated, or from `file:`/app documents) may load `file:`/`ferrite:`. It owns the shared tokio runtime. |
 | `ferrite-html` | Tokenizer (§13.2.5) and tree builder (§13.2.6: every insertion mode, adoption agency, foster parenting, templates, foreign content), fragment parsing (§13.4), encoding sniffing (§13.2.3) and `parse_document_bytes` (meta-driven change-the-encoding restart, §13.2.3.4), and the serializer (§13.3). Hostile-input bounds: depth limit 512, a clone budget for formatting reconstruction / adoption agency / `selectedcontent` copies, capped error lists. |
@@ -136,6 +136,19 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
   `FontId`/`GlyphId` values it produces are the ones the window paints with
   (`Window::paint_glyph`), so no translation table is needed.
 
+## 3a. Coordinate conventions (UI ↔ engine)
+
+Documented in `crates/ferrite-engine/src/messages.rs`:
+- `EngineCommand::Resize` carries the viewport in window points (CSS px at
+  100% zoom) plus the raw screen DPR; the engine applies `SetZoom` (layout
+  viewport = viewport / zoom, effective DPR = DPR × zoom). The UI never
+  divides by zoom itself for Resize.
+- `InputEvent` positions are page coordinates: (window point − viewport
+  origin) / zoom + root scroll.
+- The UI scrolls the root itself (wheel, keyboard) and reports it with
+  `ScrollTo`; the engine scrolls nested scroll containers and reports
+  fragment navigations with `ScrolledTo`.
+
 ## 4. Data flow
 
 ```
@@ -172,15 +185,16 @@ implements the same trait with every capability set.
 |---|---|---|
 | Solid rects, circular radii | native | `paint_quad` |
 | Uniform solid border (one color, width and style) | native | `paint_quad` with border |
-| Per-side widths/colors | fallback (for now) | the backend has a `paint_border_sides` path, but the driver only routes uniform solid borders natively; a `per_side_solid_borders` capability is planned (Milestone 2) |
+| Per-side widths/colors (solid) | native (`per_side_solid_borders`) | one color: a `paint_quad` with per-side edge widths (radii included); several colors with square corners: quads plus corner triangles; several colors with radii stay on fallback |
 | Dashed/dotted/double/groove/ridge/inset/outset borders | fallback | software layer |
 | 2-stop linear gradient | native | GPUI `linear_gradient` background |
 | Multi-stop linear, radial, conic | fallback | software layer |
 | Outer and inset box shadows with blur | native | `paint_drop_shadows`, `paint_inset_shadows` (spread by inflating bounds) |
 | Glyph runs | native | `paint_glyph`; color glyphs via `paint_emoji` |
-| Images | native | `paint_image` with `RenderImage` (BGRA), cached per `ImageKey`. Uploads get a one-texel clamp border and alpha-bled transparent texels (GPUI's atlas sampling neither clamps nor premultiplies); `image-rendering: pixelated` is still drawn smooth |
+| Images | native | `paint_image` with `RenderImage` (BGRA), cached per `ImageKey`. Uploads get a one-texel clamp border and alpha-bled transparent texels (GPUI's atlas sampling neither clamps nor premultiplies). `image-rendering: pixelated` (`pixelated_images`): an integer nearest-neighbour upscale on upload, then GPUI's bilinear sampling (CSS Images 3 §5.2) |
 | Rectangular clips, scroll frames | native | `with_content_mask` plus an offset |
-| Rounded clips | fallback | software layer clipped by a mask |
+| Rounded clips | fallback, except a rounded clip around a single filling image or fill, drawn as a rounded image/quad (`driver::fold_rounded_clip`) | software layer clipped by a mask |
+| Fixed-position content (`StackingContext.fixed`) | native | `push_viewport_transform`: placed against the viewport, not moved by the root scroll |
 | Translation, axis-aligned scale | native | offset and scale folded into geometry |
 | Rotation, skew | fallback | layer rasterized in parent space |
 | Group opacity, blend modes, filters | fallback | layer, unless the group is a single leaf (opacity folded into its color) |
@@ -202,9 +216,17 @@ under `cargo test` with thresholds in `ferrite::backend_diff`
 (see TESTING.md); it skips where there is no GUI session.
 
 Known GPUI differences: GPUI snaps quads, sprites and content masks to whole
-device pixels (the software backend anti-aliases fractional edges), and on
-macOS it dilates light-coloured glyphs (`glyph_dilation_for_color`), which
-our `GlyphRasterRequest` does not yet carry.
+device pixels (the software backend anti-aliases fractional edges). On
+macOS GPUI dilates light-coloured glyphs; `GlyphRasterRequest.dilation`
+carries the level (`GlyphRasterizer::dilation_for_color`) so the software
+glyph path matches.
+
+**Culling.** `Driver::composite_shared` indexes a list once (`ListIndex`:
+per-range bounds) and skips whole structural ranges outside the viewport;
+fallback layer bounds snap to a 256 px grid so small scrolls reuse cached
+layers. A scroll container's content may be split into several
+`PushScrollFrame` ranges with the same `ScrollId` (descendants painting in
+different Appendix E phases); the same offset applies to all of them.
 
 ## 6. Incremental update strategy
 
@@ -275,6 +297,60 @@ Every layer keeps dirty state, so work is proportional to what changed:
   bounded amplification; `crates/ferrite-net/tests/adversarial.rs` and
   `tls.rs` run a scripted malicious server (decompression bombs, smuggling,
   slowloris, header floods, bad certificates, ...).
+
+## 8a. Implementation map (Milestone 2)
+
+Each crate's `lib.rs` documents its internal architecture in detail; this
+is the overview.
+
+- **ferrite-css.** `tokenizer` and `parser` implement CSS Syntax 3 (current
+  Editor's Draft, including nesting; nesting depth capped at 256). `rules`
+  builds the typed rule tree (`@media`, `@supports`, `@layer`, `@import`,
+  `@font-face`, nesting). `selectors` parses Selectors 4, and `matching`
+  matches right to left with an ancestor Bloom filter (`bloom`) and rule
+  buckets by id, class and tag. `cascade` orders declarations by origin,
+  importance, layer, specificity and order (Cascade 5).
+  `properties::compute_style` performs value processing (`var()` with cycle
+  detection, CSS-wide keywords including `revert` and `revert-layer`, and
+  computed values), producing `Arc`-grouped `ComputedStyle`s whose unchanged
+  groups stay pointer-equal. `html_rules` holds the HTML §15 UA and quirks
+  sheets and the presentational hints. `Stylist::restyle` walks only dirty
+  paths, shares styles between siblings, and marks `LAYOUT_DIRTY` or
+  `PAINT_DIRTY` by comparing style groups. `invalidation` maps attribute,
+  class, id, state and structural changes to the elements that must
+  restyle.
+- **ferrite-layout.** A persistent box tree (`box_tree`: an arena of boxes
+  rebuilt only under dirty nodes) feeds `flow::Layouter`. The Layouter
+  handles block formatting contexts with margin collapsing,
+  `float::FloatContext`, absolute/fixed positioning, replaced elements,
+  overflow and scroll containers. It delegates to `inline/` (white space,
+  UAX #14 line breaking, UAX #9 bidi, shaping with an LRU cache,
+  vertical-align, justification, `::first-line`/`::first-letter`), `table/`
+  (CSS 2.1 §17 / Tables 3: anonymous objects, automatic and fixed layout,
+  separated and collapsed borders), and `generated/` (counters, quotes,
+  markers, `::before`/`::after`). Fragments are cached per box, keyed by
+  their inputs. Flex and grid containers are laid out as blocks until
+  Milestone 3 (reported to `ferrite://compat`).
+- **ferrite-paint.** The builder walks the fragment tree in CSS 2.1
+  Appendix E order and emits stacking contexts, clips, scroll frames,
+  backgrounds (layers, gradients, tiling), borders, shadows, outlines, text
+  with decorations, images and markers. Fixed-position boxes become
+  top-level `StackingContext { fixed: true }`.
+- **ferrite-engine.** Each tab is a thread running an event loop over one
+  channel, which receives commands, network completions and off-thread
+  (rayon) image decodes. A `Page` owns the document, Stylist, StyleMap,
+  LayoutTree and images, and coalesces restyle → layout → paint into at
+  most one `Frame` per tick. Panics are caught per command and turn into
+  `Crashed` plus a fresh page. `HeadlessPage` is the synchronous variant
+  used by reftests and `--screenshot`.
+- **ferrite-ui.** Thin GPUI views over pure, unit-tested models
+  (`line_editor`, `tab_model`, `engine_bridge`). Engine events arrive
+  through a non-blocking channel, with frames coalesced per tab.
+- **tests (ferrite-tests).** The WPT reftest runner (`wpt` binary) uses
+  worker subprocesses (for timeout and crash isolation), fuzzy matching,
+  baselines in `tests/baselines/`, and failure PNGs in `tests/output/`.
+  `.xht` files are converted to HTML by the harness until an XML parser
+  exists.
 
 ## 9. Planned seams
 
