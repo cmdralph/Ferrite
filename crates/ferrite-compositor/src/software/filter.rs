@@ -9,6 +9,7 @@ use ferrite_paint::Filter;
 use tiny_skia::{Pixmap, Transform};
 
 use super::blur::{Edge, blur_a8, blur_extent, blur_rgba};
+use super::geom::IRect;
 use super::gradient::premul;
 use super::target::mul255;
 
@@ -25,26 +26,138 @@ pub(crate) fn device_sigma(sigma: f32, scale: f32) -> f32 {
     }
 }
 
-/// How far (local units) a filter list can move painted pixels: 3σ for blurs
-/// plus the drop-shadow offsets. Matches the driver's `filter_outset`.
-pub(crate) fn filter_outset(filters: &[Filter]) -> (f32, f32) {
-    let mut ox: f32 = 0.0;
-    let mut oy: f32 = 0.0;
-    let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
-    for f in filters {
-        match f {
-            Filter::Blur(r) => {
-                ox += 3.0 * fin(*r).max(0.0);
-                oy += 3.0 * fin(*r).max(0.0);
+/// What one filter does to pixel regions, in device pixels of its group's
+/// layer (the same quantities [`apply_filters`] uses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Color functions: every output pixel depends only on the same input pixel.
+    Same,
+    /// `blur()`: the kernel's half-extent.
+    Blur(i32),
+    /// `drop-shadow()`: the source, plus the blurred source shifted by `(dx, dy)`.
+    Shadow { dx: i32, dy: i32, r: i32 },
+}
+
+/// Most rectangles a region is tracked as before it is merged into its
+/// bounding box (each drop-shadow doubles the count).
+const MAX_REGION_RECTS: usize = 8;
+
+fn device_reach(f: &Filter, scale: f32, linear: &Transform) -> Reach {
+    match *f {
+        Filter::Blur(sigma) => Reach::Blur(blur_extent(device_sigma(sigma, scale))),
+        Filter::DropShadow { offset, blur, .. } => {
+            let (ox, oy) = shadow_shift(offset, linear);
+            // Far beyond any layer (MAX_SURFACE_EDGE), and safe to add.
+            let lim = (1 << 24) as f32;
+            Reach::Shadow {
+                dx: ox.round().clamp(-lim, lim) as i32,
+                dy: oy.round().clamp(-lim, lim) as i32,
+                r: blur_extent(device_sigma(blur, scale)),
             }
-            Filter::DropShadow { offset, blur, .. } => {
-                ox += 3.0 * fin(*blur).max(0.0) + fin(offset.x).abs();
-                oy += 3.0 * fin(*blur).max(0.0) + fin(offset.y).abs();
+        }
+        _ => Reach::Same,
+    }
+}
+
+fn translate(r: &IRect, dx: i32, dy: i32) -> IRect {
+    if r.is_empty() {
+        return *r;
+    }
+    IRect::new(
+        r.x0.saturating_add(dx),
+        r.y0.saturating_add(dy),
+        r.x1.saturating_add(dx),
+        r.y1.saturating_add(dy),
+    )
+}
+
+fn bbox(rects: &[IRect]) -> IRect {
+    rects.iter().fold(IRect::EMPTY, |acc, r| acc.union(r))
+}
+
+/// Device-pixel extents of a filtered group (see [`group_extent`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GroupExtent {
+    /// The layer the group must be rendered into for its visible output to
+    /// be exact.
+    pub layer: IRect,
+    /// The visible output alone (`clip` ∩ where the filters can paint): the
+    /// degraded layer used when `layer` exceeds the memory limits.
+    pub visible: IRect,
+}
+
+/// The offscreen layer a group with `filters` needs (Filter Effects 1
+/// §13.1.9 `blur()`, §13.1.10 `drop-shadow()`), given its content's device
+/// bounds `content` (`None`: unknown) and the visible `clip`.
+///
+/// Filters run in place on one pixmap, so every intermediate result that a
+/// later filter reads must lie inside it. Going backwards from the clip,
+/// `R[k]` is where the result of the first `k` filters is read: a blur needs
+/// its output region grown by its kernel reach, a drop-shadow needs its
+/// output region plus that region shifted back by the offset and grown by
+/// the shadow blur. Going forwards from the content, `F[k]` is where that
+/// result can be non-transparent. The layer is the bounding box of every
+/// `R[k] ∩ F[k]`: a large drop-shadow offset then costs the two areas it
+/// connects, not the clip grown by the offset in every direction.
+pub(crate) fn group_extent(
+    content: Option<IRect>,
+    clip: IRect,
+    filters: &[Filter],
+    scale: f32,
+    linear: &Transform,
+) -> GroupExtent {
+    let ops: Vec<Reach> = filters
+        .iter()
+        .map(|f| device_reach(f, scale, linear))
+        .collect();
+    // One filter applied to a region (rect list); `back` runs it in reverse.
+    let step = |region: &[IRect], op: Reach, back: bool| -> Vec<IRect> {
+        let mut out: Vec<IRect> = match op {
+            Reach::Same => region.to_vec(),
+            Reach::Blur(r) => region.iter().map(|p| p.inflate(r)).collect(),
+            Reach::Shadow { dx, dy, r } => {
+                let (dx, dy) = if back { (-dx, -dy) } else { (dx, dy) };
+                region
+                    .iter()
+                    .copied()
+                    .chain(region.iter().map(|p| translate(p, dx, dy).inflate(r)))
+                    .collect()
             }
-            _ => {}
+        };
+        out.retain(|p| !p.is_empty());
+        if out.len() > MAX_REGION_RECTS {
+            out = vec![bbox(&out)];
+        }
+        out
+    };
+    // Backwards from the clip: where each intermediate result is read.
+    let mut needed: Vec<Vec<IRect>> = vec![vec![clip]];
+    for op in ops.iter().rev() {
+        let before = step(needed.last().map_or(&[][..], Vec::as_slice), *op, true);
+        needed.push(before);
+    }
+    needed.reverse();
+    // Forwards from the content: where each result can be non-transparent.
+    let source = content.unwrap_or_else(|| needed.first().map_or(clip, |r| bbox(r)));
+    let mut reach: Vec<Vec<IRect>> = vec![vec![source]];
+    for op in &ops {
+        let after = step(reach.last().map_or(&[][..], Vec::as_slice), *op, false);
+        reach.push(after);
+    }
+    let mut layer = IRect::EMPTY;
+    for (pieces, regions) in needed.iter().zip(&reach) {
+        for p in pieces {
+            for f in regions {
+                layer = layer.union(&p.intersect(f));
+            }
         }
     }
-    (ox.min(1e7), oy.min(1e7))
+    let visible = reach.last().map_or(IRect::EMPTY, |regions| {
+        regions
+            .iter()
+            .fold(IRect::EMPTY, |acc, f| acc.union(&f.intersect(&clip)))
+    });
+    GroupExtent { layer, visible }
 }
 
 /// A 3×3 color matrix plus offset applied to straight-alpha sRGB.
@@ -230,6 +343,18 @@ pub(crate) fn apply_filters(pm: &mut Pixmap, filters: &[Filter], scale: f32, lin
     }
 }
 
+/// A drop-shadow offset (local units) in device pixels.
+fn shadow_shift(offset: Point, linear: &Transform) -> (f32, f32) {
+    if offset.x.is_finite() && offset.y.is_finite() {
+        (
+            linear.sx * offset.x + linear.kx * offset.y,
+            linear.ky * offset.x + linear.sy * offset.y,
+        )
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 fn drop_shadow(
     pm: &mut Pixmap,
     offset: Point,
@@ -243,14 +368,7 @@ fn drop_shadow(
     if c8[3] == 0 {
         return;
     }
-    let (ox, oy) = if offset.x.is_finite() && offset.y.is_finite() {
-        (
-            linear.sx * offset.x + linear.kx * offset.y,
-            linear.ky * offset.x + linear.sy * offset.y,
-        )
-    } else {
-        (0.0, 0.0)
-    };
+    let (ox, oy) = shadow_shift(offset, linear);
     let dx = ox.round().clamp(-(w as f32), w as f32) as i64;
     let dy = oy.round().clamp(-(h as f32), h as f32) as i64;
     let mut alpha: Vec<u8> = pm.data().as_chunks::<4>().0.iter().map(|p| p[3]).collect();
@@ -321,6 +439,45 @@ mod tests {
             &Transform::identity(),
         );
         assert_eq!(pm.data(), &[100, 50, 0, 128]);
+    }
+
+    #[test]
+    fn group_extent_follows_drop_shadow_offsets() {
+        let id = Transform::identity();
+        let clip = IRect::new(0, 0, 100, 100);
+        let content = Some(IRect::new(10, 10, 30, 30));
+        let shadow = |x: f32, y: f32| Filter::DropShadow {
+            offset: Point::new(x, y),
+            blur: 0.0,
+            color: ferrite_gfx::Color::BLACK,
+        };
+        // Offset within the clip: content plus its shadow.
+        let e = group_extent(content, clip, &[shadow(40.0, 0.0)], 1.0, &id);
+        assert_eq!(e.layer, IRect::new(10, 10, 70, 30));
+        assert_eq!(e.visible, e.layer);
+        // A huge offset moves the shadow out of view: only the content is
+        // needed (the old symmetric outset made this 20000 px wide).
+        let e = group_extent(content, clip, &[shadow(10_000.0, 0.0)], 1.0, &id);
+        assert_eq!(e.layer, IRect::new(10, 10, 30, 30));
+        // Content far off-screen whose shadow lands in view: the layer spans
+        // the source and the visible shadow.
+        let far = Some(IRect::new(-500, 10, -480, 30));
+        let e = group_extent(far, clip, &[shadow(500.0, 0.0)], 1.0, &id);
+        assert_eq!(e.layer, IRect::new(-500, 10, 20, 30));
+        assert_eq!(e.visible, IRect::new(0, 10, 20, 30));
+        // A blur before the shadow reads around the shadow's source too.
+        let e = group_extent(
+            content,
+            clip,
+            &[Filter::Blur(2.0), shadow(10_000.0, 0.0)],
+            1.0,
+            &id,
+        );
+        let r = blur_extent(2.0);
+        assert_eq!(e.layer, IRect::new(10, 10, 30, 30).inflate(r));
+        // Unknown content: whatever the clip depends on.
+        let e = group_extent(None, clip, &[Filter::Blur(1.0)], 1.0, &id);
+        assert_eq!(e.layer, clip.inflate(blur_extent(1.0)));
     }
 
     #[test]

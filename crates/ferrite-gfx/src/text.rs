@@ -9,6 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Color;
+
 /// Opaque handle to a concrete font face, allocated by the [`TextMeasurer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FontId(pub u32);
@@ -171,6 +173,12 @@ pub struct GlyphRasterRequest {
     /// Sub-pixel x offset of the glyph origin in `[0, 1)` device px.
     pub subpixel_x: f32,
     pub is_color: bool,
+    /// Stroke dilation level for the glyph's color, as chosen by
+    /// [`GlyphRasterizer::dilation_for_color`] (0: none). Rasterizers that do
+    /// not dilate ignore it. Requesting the level a window would paint the
+    /// same color with makes software-rasterized text match it.
+    #[serde(default)]
+    pub dilation: u8,
 }
 
 /// Rasterized glyph. Pixel (0,0) sits at `(origin.x + left, origin.y + top)` in
@@ -190,4 +198,15 @@ pub struct GlyphBitmap {
 /// Glyph rasterization service used by the software compositor.
 pub trait GlyphRasterizer: Send + Sync {
     fn rasterize(&self, req: &GlyphRasterRequest) -> Option<GlyphBitmap>;
+
+    /// The dilation level to rasterize monochrome glyphs painted in `color`
+    /// with ([`GlyphRasterRequest::dilation`]). Platform text renderers
+    /// thicken light-colored glyphs (macOS font smoothing picks one of five
+    /// levels from the color's luminance); a rasterizer backed by such a
+    /// renderer reports its level here so that text rasterized for the
+    /// software compositor looks like text the platform draws. The default is
+    /// 0 (no dilation).
+    fn dilation_for_color(&self, _color: Color) -> u8 {
+        0
+    }
 }

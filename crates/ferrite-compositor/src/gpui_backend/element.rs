@@ -175,7 +175,7 @@ impl SurfaceState {
         self.driver.cache.clear();
     }
 
-    fn composite(&mut self, list: &DisplayList, element: Rect, window: &mut Window) {
+    fn composite(&mut self, list: &Arc<DisplayList>, element: Rect, window: &mut Window) {
         let viewport_size = viewport_size(&element, self.zoom);
         self.scroll = clamp_scroll(self.scroll, list.canvas_size, viewport_size);
         let params = FrameParams {
@@ -201,7 +201,9 @@ impl SurfaceState {
             ..
         } = self;
         let mut backend = GpuiCompositor::new(window, text, resources, element, *zoom);
-        *last_stats = driver.composite(
+        // The shared variant keeps the list's index across frames, so a
+        // scroll frame only visits the items near the viewport.
+        *last_stats = driver.composite_shared(
             list,
             &params,
             scroll_offsets,

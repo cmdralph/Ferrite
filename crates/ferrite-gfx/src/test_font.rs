@@ -130,6 +130,7 @@ mod tests {
             scale: 1.0,
             subpixel_x: 0.0,
             is_color: false,
+            dilation: 0,
         };
         let full = AhemFont
             .rasterize(&req('X'))

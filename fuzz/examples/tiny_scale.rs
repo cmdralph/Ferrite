@@ -26,6 +26,7 @@ fn list(outer_scale: f32) -> DisplayList {
             blend_mode: BlendMode::Normal,
             filters,
             id: 1,
+            fixed: false,
         })
     };
     let big = Rect::new(0.0, 0.0, 64.0 / outer_scale, 64.0 / outer_scale);
@@ -63,6 +64,8 @@ fn main() {
         conic_gradients: false,
         complex_borders: false,
         elliptical_radii: false,
+        per_side_solid_borders: false,
+        pixelated_images: false,
     };
     for (frame_scale, outer) in [
         (1.0, 1.0),

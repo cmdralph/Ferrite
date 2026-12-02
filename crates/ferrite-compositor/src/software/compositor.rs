@@ -25,7 +25,7 @@ use crate::backend::{Capabilities, Compositor, FrameParams, RasterLayer};
 use super::border::{
     BAND_RULE, BorderGeometry, SIDES, SidePaint, dash_outline, dot_outline, side_paint,
 };
-use super::filter::{apply_filters, filter_outset};
+use super::filter::{apply_filters, group_extent};
 use super::geom::{
     IRect, device_bounds, is_axis_aligned, is_usable, map_point, rrect_path, safe_device_path,
     to_ts, uniform_scale, used_radii,
@@ -642,8 +642,14 @@ impl SoftwareCompositor {
         }
         let margin = (em * 2.0).min(1e6) as i32 + 4;
         let cull = clip.inflate(margin);
+        // Color glyphs are bitmaps; only monochrome glyphs are dilated.
+        let dilation = if run.is_color {
+            0
+        } else {
+            self.glyphs.dilation_for_color(run.color)
+        };
         if !axis {
-            self.draw_transformed_run(run, &ts, scale, color, &cull);
+            self.draw_transformed_run(run, &ts, scale, color, &cull, dilation);
             return;
         }
         for g in &run.glyphs {
@@ -653,10 +659,15 @@ impl SoftwareCompositor {
             {
                 let (xi, variant) = quantize_glyph_x(dx, run.is_color);
                 let yi = quantize_y(dy);
-                let Some(bm) =
-                    self.glyphs
-                        .get(run.font, g.id, run.size, scale, variant, run.is_color)
-                else {
+                let Some(bm) = self.glyphs.get(
+                    run.font,
+                    g.id,
+                    run.size,
+                    scale,
+                    variant,
+                    run.is_color,
+                    dilation,
+                ) else {
                     continue;
                 };
                 let x0 = xi.saturating_add(bm.left);
@@ -690,6 +701,7 @@ impl SoftwareCompositor {
         scale: f32,
         color: [u8; 4],
         cull: &IRect,
+        dilation: u8,
     ) {
         let mut batch: Vec<(Arc<CachedGlyph>, i32, i32)> = Vec::new();
         let mut union = IRect::EMPTY;
@@ -703,10 +715,15 @@ impl SoftwareCompositor {
             }
             let (xi, variant) = quantize_glyph_x(gx, run.is_color);
             let yi = quantize_y(gy);
-            let Some(bm) = self
-                .glyphs
-                .get(run.font, g.id, run.size, scale, variant, run.is_color)
-            else {
+            let Some(bm) = self.glyphs.get(
+                run.font,
+                g.id,
+                run.size,
+                scale,
+                variant,
+                run.is_color,
+                dilation,
+            ) else {
                 continue;
             };
             let x0 = xi.saturating_add(bm.left);
@@ -867,17 +884,17 @@ impl SoftwareCompositor {
             return;
         }
         let scale = uniform_scale(&ts);
-        let (ox, oy) = filter_outset(&filters);
-        let outset = ((ox.max(oy) * scale).ceil().min(1e6) as i32).saturating_add(2);
+        let linear = Transform::from_row(ts.sx, ts.ky, ts.kx, ts.sy, 0.0, 0.0);
         let clip = self.surface.clip_bounds();
-        let reach = clip.inflate(outset);
+        // The content's device bounds (+1 px for anti-aliasing), then the
+        // layer its filters need to produce the visible output exactly.
         let content = if bounds.is_finite() {
-            device_bounds(&ts, &bounds.inflate(ox, oy)).map(|b| b.inflate(1))
+            device_bounds(&ts, &bounds).map(|b| b.inflate(1))
         } else {
             None
-        }
-        .unwrap_or(reach);
-        let mut extent = content.intersect(&reach);
+        };
+        let needs = group_extent(content, clip, &filters, scale, &linear);
+        let mut extent = needs.layer;
         if extent.is_empty() {
             self.surface.discard_depth += 1;
             self.groups.push(GroupEntry::Discard);
@@ -890,7 +907,9 @@ impl SoftwareCompositor {
                 && used + e.area() as usize * 4 <= GROUP_MEMORY_BUDGET
         };
         if !fits(&extent, self.group_bytes) {
-            extent = content.intersect(&clip);
+            // Degrade: filter only the visible output (edges near the clip
+            // lose what lies outside it).
+            extent = needs.visible;
             if extent.is_empty() || !fits(&extent, self.group_bytes) {
                 tracing::warn!("compositing group exceeds memory limits; effect dropped");
                 self.groups.push(GroupEntry::Passthrough);
@@ -914,7 +933,7 @@ impl SoftwareCompositor {
             blend,
             filters,
             filter_scale: scale,
-            linear: Transform::from_row(ts.sx, ts.ky, ts.kx, ts.sy, 0.0, 0.0),
+            linear,
             bytes,
         }));
     }
@@ -986,28 +1005,42 @@ impl SoftwareCompositor {
         if image.width == 0 || image.height == 0 {
             return;
         }
-        // Device pixels per source pixel along each axis (for mip selection).
+        // Device length of the destination along each axis, and device
+        // pixels per source pixel (for mip selection).
         let col = |x: f32, y: f32| (x * x + y * y).sqrt();
-        let rx = rect.width() * col(ts.sx, ts.ky) / image.width as f32;
-        let ry = rect.height() * col(ts.kx, ts.sy) / image.height as f32;
-        let ratio = rx.min(ry);
-        let smooth = rendering != ImageRendering::Pixelated;
+        let device_w = rect.width() * col(ts.sx, ts.ky);
+        let device_h = rect.height() * col(ts.kx, ts.sy);
+        let ratio = (device_w / image.width as f32).min(device_h / image.height as f32);
+        // CSS Images 3 §5.2 `pixelated`: nearest-neighbour to the closest
+        // integer multiple, then smooth the rest of the way. At 1× on both
+        // axes (minified or barely magnified) that is the smooth path.
+        let (kx, ky) = if rendering == ImageRendering::Pixelated {
+            crate::pixelated::factors(image.width, image.height, device_w, device_h)
+        } else {
+            (1, 1)
+        };
         let rounded = !used_radii(radii, clip.size).is_zero();
         if rounded {
             self.push_clip_impl(clip, radii);
         }
-        if let Some(pm) = self.images.get(key, image, ratio, smooth) {
+        let source = if kx > 1 || ky > 1 {
+            self.images.get_pixelated(key, image, kx, ky)
+        } else {
+            self.images.get(key, image, ratio, true)
+        };
+        if let Some(pm) = source {
             let (pw, ph) = (pm.width() as f32, pm.height() as f32);
             let t = ts
                 .pre_translate(rect.x(), rect.y())
                 .pre_scale(rect.width() / pw, rect.height() / ph);
-            let quality = if smooth {
-                FilterQuality::Bilinear
-            } else {
-                FilterQuality::Nearest
-            };
             let paint = Paint {
-                shader: Pattern::new(pm.as_ref(), SpreadMode::Pad, quality, 1.0, t),
+                shader: Pattern::new(
+                    pm.as_ref(),
+                    SpreadMode::Pad,
+                    FilterQuality::Bilinear,
+                    1.0,
+                    t,
+                ),
                 anti_alias: true,
                 ..Paint::default()
             };
@@ -1184,6 +1217,16 @@ impl Compositor for SoftwareCompositor {
         if self.transforms.len() > 1 {
             self.transforms.pop();
         }
+    }
+
+    /// The frame's base transform without the scroll translation: the device
+    /// scale alone (frames started by `begin_frame` map the viewport origin
+    /// to device (0,0)).
+    fn push_viewport_transform(&mut self, _scroll: ferrite_gfx::Point) {
+        let base = self.frame.base;
+        self.transforms.push(Transform::from_row(
+            base.sx, base.ky, base.kx, base.sy, 0.0, 0.0,
+        ));
     }
 
     fn push_group(&mut self, bounds: Rect, opacity: f32, blend: BlendMode, filters: &[Filter]) {

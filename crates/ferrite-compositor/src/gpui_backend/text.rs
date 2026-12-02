@@ -34,6 +34,10 @@ use gpui::{
     SUBPIXEL_VARIANTS_X, SharedString, point, px,
 };
 
+/// Highest glyph dilation level GPUI's platform text systems define (macOS
+/// uses `level × 0.25` as the font-smoothing luminance).
+const MAX_DILATION: u8 = 4;
+
 /// Largest font size (CSS px) the adapter shapes at. Larger requests are
 /// clamped. Shaping cost does not depend on size, but platform shapers become
 /// numerically unreliable at absurd sizes.
@@ -540,6 +544,15 @@ impl TextMeasurer for GpuiTextSystem {
 }
 
 impl GlyphRasterizer for GpuiTextSystem {
+    /// The level `Window::paint_glyph` rasterizes glyphs of this color with
+    /// (`PlatformTextSystem::glyph_dilation_for_color`), from the same color
+    /// conversion the GPUI compositor paints runs with.
+    fn dilation_for_color(&self, color: ferrite_gfx::Color) -> u8 {
+        self.platform
+            .glyph_dilation_for_color(super::convert::hsla(color, 1.0))
+            .min(MAX_DILATION)
+    }
+
     fn rasterize(&self, req: &GlyphRasterRequest) -> Option<GlyphBitmap> {
         let font_id = self.gpui_font_id(req.font)?;
         let em = req.size * req.scale;
@@ -573,7 +586,14 @@ impl GlyphRasterizer for GpuiTextSystem {
             scale_factor: req.scale,
             is_emoji: req.is_color,
             subpixel_rendering: false,
-            dilation: 0,
+            // The platform's stroke dilation for light text (macOS font
+            // smoothing, levels 0..=4); color glyphs are never dilated, as in
+            // `Window::paint_emoji`.
+            dilation: if req.is_color {
+                0
+            } else {
+                req.dilation.min(MAX_DILATION)
+            },
         };
         let bounds = self.platform.glyph_raster_bounds(&params).ok()?;
         let in_range = |v: DevicePixels| v.0 > 0 && v.0 <= MAX_BITMAP_EDGE;

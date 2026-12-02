@@ -55,10 +55,18 @@ pub const GPUI_CAPABILITIES: Capabilities = Capabilities {
     multi_stop_linear_gradients: false,
     radial_gradients: false,
     conic_gradients: false,
-    // Per-side colors and non-solid styles. Uniform solid borders are native.
+    // Non-solid styles. Uniform solid borders are native.
     complex_borders: false,
     // GPUI quads have one radius per corner.
     elliptical_radii: false,
+    // One color: a bordered quad with per-side widths (radii included).
+    // Several colors, square corners: quads for the straight parts and
+    // triangles where two colors meet (`paint_border_sides`).
+    per_side_solid_borders: true,
+    // GPUI samples sprites bilinearly; pixelated images are uploaded
+    // upscaled by their integer factors with nearest neighbour, which is
+    // CSS Images 3 §5.2's algorithm (see `crate::pixelated`).
+    pixelated_images: true,
 };
 
 /// Paints display items into a GPUI window. Created for one composite (one
@@ -196,11 +204,18 @@ impl<'a> GpuiCompositor<'a> {
         self.fill_rect(*rect, radii, avg);
     }
 
-    /// Four mitred trapezoids for borders whose sides differ in color. The
-    /// color transition at each corner runs from the outer corner to the
-    /// inner corner, which satisfies CSS Backgrounds 3 §4.4 "Color and Style
-    /// Transitions" (the transition point is a monotonic function of the
-    /// ratio of the adjoining border widths).
+    /// A solid border with square corners whose sides differ in color: each
+    /// side is a mitred trapezoid whose color transition runs from the outer
+    /// to the inner corner, which satisfies CSS Backgrounds 3 §4.4 "Color and
+    /// Style Transitions" (the transition point is a monotonic function of
+    /// the ratio of the adjoining border widths), and matches the software
+    /// backend's side regions.
+    ///
+    /// The straight part of every side is a quad. A corner square goes to the
+    /// horizontal side as part of its quad when its two sides share a color
+    /// (or one of them has no width); only corners where two colors meet are
+    /// split into two triangles (paths). Tables, whose cell borders usually
+    /// differ only in width, therefore cost a handful of quads per border.
     fn paint_border_sides(&mut self, outer: Rect, widths: [f32; 4], colors: [Color; 4]) {
         let [t, r, b, l] = widths;
         let (x0, y0, x1, y1) = (outer.min_x(), outer.min_y(), outer.max_x(), outer.max_y());
@@ -209,27 +224,56 @@ impl<'a> GpuiCompositor<'a> {
         let iy0 = (y0 + t).min(y1);
         let iy1 = (y1 - b).max(iy0);
         let opacity = self.opacity();
-        let sides = [
-            (t, colors[0], [(x0, y0), (x1, y0), (ix1, iy0), (ix0, iy0)]),
-            (r, colors[1], [(x1, y0), (x1, y1), (ix1, iy1), (ix1, iy0)]),
-            (b, colors[2], [(x1, y1), (x0, y1), (ix0, iy1), (ix1, iy1)]),
-            (l, colors[3], [(x0, y1), (x0, y0), (ix0, iy0), (ix0, iy1)]),
+        let [ct, cr, cb, cl] = colors.map(|c| (!c.is_transparent()).then(|| hsla(c, opacity)));
+        // A corner needs a diagonal when both of its sides have width and
+        // their colors differ.
+        let split = |w0: f32, c0: Color, w1: f32, c1: Color| w0 > 0.0 && w1 > 0.0 && c0 != c1;
+        let tl = split(t, colors[0], l, colors[3]);
+        let tr = split(t, colors[0], r, colors[1]);
+        let br = split(b, colors[2], r, colors[1]);
+        let bl = split(b, colors[2], l, colors[3]);
+        let pick = |split: bool, inner: f32, outer: f32| if split { inner } else { outer };
+        let quads = [
+            (ct, [pick(tl, ix0, x0), y0, pick(tr, ix1, x1), iy0]),
+            (cb, [pick(bl, ix0, x0), iy1, pick(br, ix1, x1), y1]),
+            (cl, [x0, iy0, ix0, iy1]),
+            (cr, [ix1, iy0, x1, iy1]),
         ];
-        for (width, color, pts) in sides {
-            if width <= 0.0 || color.is_transparent() {
+        for (color, [qx0, qy0, qx1, qy1]) in quads {
+            let Some(color) = color else { continue };
+            if qx1 <= qx0 || qy1 <= qy0 {
                 continue;
             }
-            let mut builder = PathBuilder::fill();
-            builder.move_to(point(px(pts[0].0), px(pts[0].1)));
-            for &(x, y) in &pts[1..] {
-                builder.line_to(point(px(x), px(y)));
-            }
-            builder.close();
-            let Ok(path) = builder.build() else {
+            let rect = Rect::from_points(Point::new(qx0, qy0), Point::new(qx1, qy1));
+            self.paint_clipped(Some(rect), |window| {
+                window.paint_quad(fill(bounds(rect), color));
+            });
+        }
+        // Corner triangles: (split, horizontal side color, vertical side
+        // color, outer corner, corner point on the horizontal side, on the
+        // vertical side, inner corner).
+        let corner_parts = [
+            (tl, ct, cl, (x0, y0), (ix0, y0), (x0, iy0), (ix0, iy0)),
+            (tr, ct, cr, (x1, y0), (ix1, y0), (x1, iy0), (ix1, iy0)),
+            (br, cb, cr, (x1, y1), (ix1, y1), (x1, iy1), (ix1, iy1)),
+            (bl, cb, cl, (x0, y1), (ix0, y1), (x0, iy1), (ix0, iy1)),
+        ];
+        for (split, horizontal, vertical, corner, h, v, inner) in corner_parts {
+            if !split {
                 continue;
-            };
-            let color = hsla(color, opacity);
-            self.paint_clipped(Some(outer), |window| window.paint_path(path, color));
+            }
+            for (color, mid) in [(horizontal, h), (vertical, v)] {
+                let Some(color) = color else { continue };
+                let mut builder = PathBuilder::fill();
+                builder.move_to(point(px(corner.0), px(corner.1)));
+                builder.line_to(point(px(mid.0), px(mid.1)));
+                builder.line_to(point(px(inner.0), px(inner.1)));
+                builder.close();
+                let Ok(path) = builder.build() else {
+                    continue;
+                };
+                self.paint_clipped(Some(outer), |window| window.paint_path(path, color));
+            }
         }
     }
 }
@@ -551,17 +595,15 @@ impl Compositor for GpuiCompositor<'_> {
         let color = hsla(run.color, self.opacity());
         let font_size = px(size);
         let is_color = run.is_color;
-        let glyphs: Vec<(gpui::Point<gpui::Pixels>, gpui::GlyphId)> = run
-            .glyphs
-            .iter()
-            .filter(|g| g.origin.x.is_finite() && g.origin.y.is_finite())
-            .map(|g| {
-                let p = t.map_point(g.origin);
-                (point(px(p.x), px(p.y)), gpui::GlyphId(g.id.0))
-            })
-            .collect();
+        let glyphs = &run.glyphs;
         self.paint_clipped(extent, |window| {
-            for (origin, glyph) in glyphs {
+            for g in glyphs {
+                if !(g.origin.x.is_finite() && g.origin.y.is_finite()) {
+                    continue;
+                }
+                let p = t.map_point(g.origin);
+                let origin = point(px(p.x), px(p.y));
+                let glyph = gpui::GlyphId(g.id.0);
                 let painted = if is_color {
                     window.paint_emoji(origin, font_id, glyph, font_size)
                 } else {
@@ -586,11 +628,6 @@ impl Compositor for GpuiCompositor<'_> {
         if !(rect.is_finite() && clip.is_finite()) || rect.is_empty() {
             return;
         }
-        if rendering == ImageRendering::Pixelated {
-            // GPUI samples sprites bilinearly; there is no nearest-neighbor
-            // mode, so pixelated images are drawn smooth.
-            tracing::trace!("image-rendering: pixelated drawn smooth");
-        }
         let t = self.transform();
         let dest = t.map_rect(&rect);
         let clip_rect = t.map_rect(&clip);
@@ -598,7 +635,26 @@ impl Compositor for GpuiCompositor<'_> {
             return;
         };
         let c = corners(radii, clip.size, t.uniform_scale());
-        let Some(uploaded) = self.resources.image(key, image) else {
+        // CSS Images 3 §5.2 `pixelated`: GPUI only samples bilinearly, so
+        // the nearest-neighbour step is done on upload (an integer upscale
+        // for the device size), and GPUI's bilinear sampling scales the rest
+        // of the way, as the spec describes. At 1x it is the smooth image.
+        let (kx, ky) = if rendering == ImageRendering::Pixelated {
+            crate::pixelated::factors(
+                image.width,
+                image.height,
+                dest.width() * self.device_scale,
+                dest.height() * self.device_scale,
+            )
+        } else {
+            (1, 1)
+        };
+        let uploaded = if kx > 1 || ky > 1 {
+            self.resources.pixelated_image(key, image, kx, ky)
+        } else {
+            self.resources.image(key, image)
+        };
+        let Some(uploaded) = uploaded else {
             return;
         };
         // The upload carries a one-texel clamp border (`clamped_bgra`): its
@@ -670,6 +726,19 @@ impl Compositor for GpuiCompositor<'_> {
         if self.transforms.len() > 1 {
             self.transforms.pop();
         }
+    }
+
+    /// The frame's base transform without the scroll offset, computed
+    /// directly (not by cancelling the offset), so fixed content keeps
+    /// exactly the same window coordinates at every scroll position.
+    fn push_viewport_transform(&mut self, _scroll: Point) {
+        self.transforms
+            .push(
+                Transform2D::scaling(self.zoom, self.zoom).then(&Transform2D::translation(
+                    self.element.x(),
+                    self.element.y(),
+                )),
+            );
     }
 
     fn push_group(&mut self, _bounds: Rect, opacity: f32, blend: BlendMode, filters: &[Filter]) {
@@ -767,6 +836,7 @@ mod tests {
         assert!(!caps.group_opacity && !caps.blend_modes && !caps.filters);
         assert!(!caps.multi_stop_linear_gradients && !caps.radial_gradients);
         assert!(!caps.conic_gradients && !caps.complex_borders && !caps.elliptical_radii);
+        assert!(caps.per_side_solid_borders && caps.pixelated_images);
     }
 
     #[test]

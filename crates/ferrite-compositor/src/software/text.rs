@@ -3,12 +3,15 @@
 //! Bitmaps come from the injected [`GlyphRasterizer`] (GPUI's platform text
 //! system in the app, the Ahem box font in tests). Horizontal sub-pixel
 //! positioning is quantized to four variants per pixel; bitmaps are cached by
-//! `(font, glyph, size, scale, variant, color)` under a byte budget.
+//! `(font, glyph, size, scale, variant, color, dilation)` under a byte
+//! budget. The dilation level comes from the rasterizer
+//! ([`GlyphRasterizer::dilation_for_color`]), so light text is thickened
+//! exactly as the platform thickens the glyphs GPUI paints.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ferrite_gfx::{FontId, GlyphBitmap, GlyphId, GlyphRasterRequest, GlyphRasterizer};
+use ferrite_gfx::{Color, FontId, GlyphBitmap, GlyphId, GlyphRasterRequest, GlyphRasterizer};
 
 /// Sub-pixel x positions per device pixel.
 pub(crate) const SUBPIXEL_VARIANTS: u8 = 4;
@@ -28,6 +31,7 @@ struct GlyphKey {
     scale_bits: u32,
     variant: u8,
     is_color: bool,
+    dilation: u8,
 }
 
 /// A validated glyph bitmap.
@@ -97,8 +101,15 @@ impl GlyphCache {
         self.bytes = 0;
     }
 
+    /// The dilation level monochrome glyphs painted in `color` are
+    /// rasterized with (0 for rasterizers that do not dilate).
+    pub fn dilation_for_color(&self, color: Color) -> u8 {
+        self.rasterizer.dilation_for_color(color)
+    }
+
     /// The bitmap for a glyph at `size` CSS px rasterized at `scale` device px
-    /// per CSS px with sub-pixel `variant` (0..4).
+    /// per CSS px with sub-pixel `variant` (0..4) and `dilation` level.
+    #[allow(clippy::too_many_arguments)]
     pub fn get(
         &mut self,
         font: FontId,
@@ -107,6 +118,7 @@ impl GlyphCache {
         scale: f32,
         variant: u8,
         is_color: bool,
+        dilation: u8,
     ) -> Option<Arc<CachedGlyph>> {
         let key = GlyphKey {
             font,
@@ -115,6 +127,7 @@ impl GlyphCache {
             scale_bits: scale.to_bits(),
             variant,
             is_color,
+            dilation,
         };
         if let Some(hit) = self.entries.get(&key) {
             return hit.clone();
@@ -126,6 +139,7 @@ impl GlyphCache {
             scale,
             subpixel_x: f32::from(variant) / f32::from(SUBPIXEL_VARIANTS),
             is_color,
+            dilation,
         };
         let glyph = self
             .rasterizer

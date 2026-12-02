@@ -442,17 +442,8 @@ struct Limited(SoftwareCompositor);
 impl Compositor for Limited {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            rounded_clips: false,
-            non_axis_aligned_transforms: false,
             scale_transforms: true,
-            group_opacity: false,
-            blend_modes: false,
-            filters: false,
-            multi_stop_linear_gradients: false,
-            radial_gradients: false,
-            conic_gradients: false,
-            complex_borders: false,
-            elliptical_radii: false,
+            ..Capabilities::NONE
         }
     }
     fn begin_frame(&mut self, p: &FrameParams) {
