@@ -52,7 +52,8 @@ mod counters;
 use std::sync::Arc;
 
 use ferrite_css::values::{
-    Display, DisplayInside, ListStylePosition, TextTransform, TextWrapMode, WhiteSpaceCollapse,
+    Display, DisplayInside, DisplayInternal, ListStylePosition, TextTransform, TextWrapMode,
+    WhiteSpaceCollapse,
 };
 use ferrite_css::{ComputedStyle, PseudoElement, StyleMap};
 use ferrite_dom::{Document, NodeData, NodeFlags, NodeId};
@@ -263,16 +264,23 @@ impl Builder<'_> {
                 "no marker is generated",
             ),
             Display::Normal {
-                inside: DisplayInside::Table | DisplayInside::Flex | DisplayInside::Grid,
+                inside: DisplayInside::Flex | DisplayInside::Grid,
                 ..
             }
             | Display::Internal(_) => compat::report(
                 CompatArea::Layout,
-                "table/flex/grid display on ::before/::after",
+                "flex/grid/table-internal display on ::before/::after",
                 "laid out as a block container",
             ),
             _ => {}
         }
+        let table = matches!(
+            style.display(),
+            Display::Normal {
+                inside: DisplayInside::Table,
+                ..
+            }
+        );
         let inline_flow = outer == Outer::Inline
             && matches!(
                 style.display(),
@@ -281,7 +289,9 @@ impl Builder<'_> {
                     ..
                 }
             );
-        let kind = if inline_flow {
+        let kind = if table {
+            BoxKind::Table
+        } else if inline_flow {
             BoxKind::Inline {
                 first: true,
                 last: true,
@@ -299,7 +309,42 @@ impl Builder<'_> {
         };
         let b = self.new_box(Some(element), Some(pseudo), style.clone(), kind, outer);
         let kids = self.piece_boxes(element, pseudo, &style, &pieces);
-        self.set_children(b, kids);
+        if table {
+            // A table pseudo-element: its content goes into an anonymous
+            // row and cell (CSS 2.1 §17.2.1 rules 2.1, 2.3); an empty one
+            // (the "clearfix" idiom) is an empty table.
+            if !kids.is_empty() {
+                let rs = Arc::new(ComputedStyle::anonymous(
+                    &style,
+                    Display::Internal(DisplayInternal::TableRow),
+                ));
+                let row = self.new_box(
+                    None,
+                    None,
+                    rs.clone(),
+                    BoxKind::TableRow,
+                    Outer::TableInternal,
+                );
+                let cs = Arc::new(ComputedStyle::anonymous(
+                    &rs,
+                    Display::Internal(DisplayInternal::TableCell),
+                ));
+                let cell = self.new_box(
+                    None,
+                    None,
+                    cs,
+                    BoxKind::Block {
+                        inline_content: true,
+                    },
+                    Outer::TableInternal,
+                );
+                self.set_children(cell, kids);
+                self.set_children(row, vec![cell]);
+                self.set_children(b, vec![row]);
+            }
+        } else {
+            self.set_children(b, kids);
+        }
         match outer {
             Outer::Inline => self.push_inline(cont, b),
             Outer::Float | Outer::Abspos => self.push_out_of_flow(cont, b),

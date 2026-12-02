@@ -17,8 +17,8 @@
 
 use std::sync::Arc;
 
-use ferrite_css::ComputedStyle;
 use ferrite_css::values::{Display, DisplayInside, DisplayInternal, DisplayOutside};
+use ferrite_css::{ComputedStyle, PseudoElement};
 use ferrite_dom::{NodeData, NodeId};
 
 use crate::box_tree::build::{Builder, Container, is_collapsible_ws};
@@ -37,6 +37,13 @@ impl Builder<'_> {
         let mut anon_row: Option<BoxId> = None;
         let mut anon_cell: Option<(BoxId, Container)> = None;
         let doc = self.doc;
+        // ::before of a table part: content of an anonymous cell.
+        if self.tree.generated.before.contains_key(&element) {
+            self.open_anon_cell(&mut anon_cell, &mut anon_row, &mut out, kind, style);
+            if let Some((_, cc)) = anon_cell.as_mut() {
+                self.build_pseudo(cc, element, PseudoElement::Before, depth + 1);
+            }
+        }
         let mut child = doc.first_child(element);
         while let Some(c) = child {
             child = doc.next_sibling(c);
@@ -108,36 +115,56 @@ impl Builder<'_> {
             // Anything else goes into an anonymous cell (rules 2.1–2.3);
             // misparented table parts inside it get an anonymous table
             // from `handle` (rule 3.2).
-            if anon_cell.is_none() {
-                let cell_style = Arc::new(ComputedStyle::anonymous(
-                    style,
-                    Display::Internal(DisplayInternal::TableCell),
-                ));
-                let cell = self.new_box(
-                    None,
-                    None,
-                    cell_style.clone(),
-                    BoxKind::Block {
-                        inline_content: true,
-                    },
-                    Outer::TableInternal,
-                );
-                match kind {
-                    BoxKind::TableRow => out.push(cell),
-                    _ => {
-                        let row = self.table_anon_row(&mut anon_row, &mut out, style);
-                        self.push_child(row, cell);
-                    }
-                }
-                anon_cell = Some((cell, Container::new(cell_style, false)));
-            }
+            self.open_anon_cell(&mut anon_cell, &mut anon_row, &mut out, kind, style);
             if let Some((_, cc)) = anon_cell.as_mut() {
                 let parent_style = cc.style.clone();
                 self.handle(cc, c, &parent_style, depth + 2);
             }
         }
+        if self.tree.generated.after.contains_key(&element) {
+            self.open_anon_cell(&mut anon_cell, &mut anon_row, &mut out, kind, style);
+            if let Some((_, cc)) = anon_cell.as_mut() {
+                self.build_pseudo(cc, element, PseudoElement::After, depth + 1);
+            }
+        }
         self.close_anon_cell(&mut anon_cell);
         out
+    }
+
+    /// Open an anonymous cell (in an anonymous row unless `kind` is a row)
+    /// for non-table content, unless one is open already.
+    fn open_anon_cell(
+        &mut self,
+        anon_cell: &mut Option<(BoxId, Container)>,
+        anon_row: &mut Option<BoxId>,
+        out: &mut Vec<BoxId>,
+        kind: &BoxKind,
+        style: &Arc<ComputedStyle>,
+    ) {
+        if anon_cell.is_some() {
+            return;
+        }
+        let cell_style = Arc::new(ComputedStyle::anonymous(
+            style,
+            Display::Internal(DisplayInternal::TableCell),
+        ));
+        let cell = self.new_box(
+            None,
+            None,
+            cell_style.clone(),
+            BoxKind::Block {
+                inline_content: true,
+            },
+            Outer::TableInternal,
+        );
+        match kind {
+            BoxKind::TableRow => out.push(cell),
+            _ => {
+                let row = self.table_anon_row(anon_row, out, style);
+                self.push_child(row, cell);
+            }
+        }
+        *anon_cell = Some((cell, Container::new(cell_style, false)));
     }
 
     fn close_anon_cell(&mut self, anon_cell: &mut Option<(BoxId, Container)>) {

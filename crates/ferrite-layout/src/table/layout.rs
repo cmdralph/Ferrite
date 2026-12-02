@@ -149,6 +149,10 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
         Some(c) => (c.table_half, SideOffsets::ZERO),
         None => (border(&st), padding(&st, cb_width.unwrap_or(0.0))),
     };
+    // Fixed table layout (CSS Tables 3 §3.5.1): `table-layout: fixed` and
+    // a non-auto width. Cell contents do not matter then.
+    let fixed_mode =
+        st.content.table_layout == TableLayout::Fixed && matches!(st.box_.width, Size::Length(_));
     // Cell frames and measures.
     let mut frames = Vec::with_capacity(g.cells.len());
     let mut cell_measures = Vec::with_capacity(g.cells.len());
@@ -173,9 +177,16 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
             slot_border,
             frag_border,
         });
-        let i = l.intrinsic(c.id);
         let cpd = padding(&cst, 0.0);
         let style_pbh = cpd.left + cpd.right + style_border.left + style_border.right;
+        let i = if fixed_mode {
+            IntrinsicSizes {
+                min: style_pbh,
+                max: style_pbh,
+            }
+        } else {
+            l.intrinsic(c.id)
+        };
         let offs = cpd.left + cpd.right + slot_border.left + slot_border.right;
         let content_min = non_neg(i.min - style_pbh);
         let content_max = non_neg(i.max - style_pbh).max(content_min);
@@ -245,11 +256,7 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
         };
     }
     let cols = columns::measure(ncols, &col_measures, &cell_measures, hs);
-    // Fixed table layout (CSS Tables 3 §3.5.1): `table-layout: fixed` and
-    // a non-auto width.
-    let fixed = (st.content.table_layout == TableLayout::Fixed
-        && matches!(st.box_.width, Size::Length(_)))
-    .then(|| fixed_columns(l, &g, &col_measures, &cell_measures));
+    let fixed = fixed_mode.then(|| fixed_columns(l, &g, &col_measures, &cell_measures));
     let mut capmin = 0.0f32;
     for &c in &g.captions {
         capmin = capmin.max(l.contribution(c).min);

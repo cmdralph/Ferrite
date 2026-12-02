@@ -300,6 +300,73 @@ fn table_heavy_page() {
     }
 }
 
+/// One big collapsed-border table on its own: full layout and a one-cell
+/// text change (`--ignored`, prints timings).
+#[test]
+#[ignore]
+fn big_table_only() {
+    for collapse in [false, true] {
+        let mut html = String::from("<body><table><tbody>");
+        for i in 0..2000 {
+            html.push_str(&format!(
+                "<tr><td>{i}</td><td>Entry number {i}</td><td>Country {c}</td><td>{v}</td><td>Some notes {i}</td></tr>",
+                c = i % 50,
+                v = i * 37 % 1000
+            ));
+        }
+        html.push_str("</tbody></table></body>");
+        let rules = vec![
+            rule("table", move |s| {
+                if collapse {
+                    inh(s).border_collapse = BorderCollapse::Collapse;
+                }
+                border(s, 1.0);
+            }),
+            rule("td", |s| {
+                border(s, 1.0);
+                padding(s, 2.0);
+            }),
+        ];
+        let mut doc = parse(&html);
+        let styles = style(&doc, &rules);
+        let root = doc.root();
+        doc.clear_dirty(
+            root,
+            ferrite_dom::NodeFlags::STYLE_DIRTY | ferrite_dom::NodeFlags::DESCENDANT_STYLE_DIRTY,
+        );
+        let images = Default::default();
+        let c = LayoutContext {
+            styles: &styles,
+            text: &AhemFont,
+            images: &images,
+            viewport: GSize::new(1200.0, 800.0),
+        };
+        let full = best_of(5, || {
+            let mut d = doc.clone();
+            let mut t = LayoutTree::new();
+            let t0 = Instant::now();
+            t.layout(&mut d, &c);
+            t0.elapsed()
+        });
+        let mut t = LayoutTree::new();
+        t.layout(&mut doc, &c);
+        let target = doc
+            .descendants(doc.root())
+            .filter(|&n| doc.text(n).is_some_and(|t| t.starts_with("Some notes")))
+            .nth(1500)
+            .unwrap();
+        let mut n = 0;
+        let incr = best_of(9, || {
+            n += 1;
+            doc.set_character_data(target, format!("Changed {n}"));
+            let t0 = Instant::now();
+            t.layout(&mut doc, &c);
+            t0.elapsed()
+        });
+        println!("big table collapse={collapse}: full={full:?} incremental={incr:?}");
+    }
+}
+
 /// Profiling helper for tables: text changes in a big table, in a loop.
 #[test]
 #[ignore]

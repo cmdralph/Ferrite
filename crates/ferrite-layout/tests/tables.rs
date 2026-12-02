@@ -863,6 +863,39 @@ fn wikipedia_like_infobox_and_wikitable() {
 }
 
 // ---------------------------------------------------------------------------
+// Pseudo-elements and tables
+// ---------------------------------------------------------------------------
+
+#[test]
+fn clearfix_table_pseudo_element_and_pseudo_in_rows() {
+    let l = layout(
+        "<body><div id=c><div id=f>float</div></div><p id=after>p</p>\
+         <table><tr id=r><td id=a>a</td></tr></table></body>",
+        &[
+            rule("#f", |s| {
+                b(s).float = Float::Left;
+                b(s).display = Display::BLOCK;
+                height(s, 50.0);
+            }),
+            pseudo_rule("#c", PseudoElement::After, |s| {
+                Arc::make_mut(&mut s.content).content = Content::Items(Vec::new());
+                b(s).display = table_display();
+                b(s).clear = Clear::Both;
+            }),
+            pseudo_rule("#r", PseudoElement::Before, |s| {
+                Arc::make_mut(&mut s.content).content =
+                    Content::Items(vec![ContentItem::String(Arc::from("xx"))]);
+            }),
+        ],
+    );
+    // The empty table ::after clears the float: the container holds it.
+    assert_eq!(l.rect("c").height(), 50.0);
+    assert_eq!(l.rect("after").y(), 50.0);
+    // tr::before generates an anonymous cell before the real one.
+    assert_eq!(l.rect("a").x(), 20.0);
+}
+
+// ---------------------------------------------------------------------------
 // Hostile input
 // ---------------------------------------------------------------------------
 
