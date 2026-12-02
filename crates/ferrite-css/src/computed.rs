@@ -55,6 +55,12 @@ pub struct FontGroup {
     pub stretch: FontStretch,
     pub variant_caps: FontVariantCaps,
     pub line_height: LineHeight,
+    /// When the size came from an absolute-size keyword (possibly scaled
+    /// by `em`/`%`/`larger`/`smaller` since): the keyword (0 = xx-small …
+    /// 7 = xxx-large) and the factor. Lets a change of family to
+    /// `monospace` recompute the size against the 13px monospace default
+    /// (CSS Fonts 4 §2.5, as browsers do).
+    pub(crate) keyword_size: Option<(u8, f32)>,
 }
 
 impl Default for FontGroup {
@@ -67,6 +73,7 @@ impl Default for FontGroup {
             stretch: FontStretch::NORMAL,
             variant_caps: FontVariantCaps::Normal,
             line_height: LineHeight::Normal,
+            keyword_size: Some((3, 1.0)),
         }
     }
 }
@@ -93,9 +100,13 @@ pub struct InheritedGroup {
     pub text_align_last: TextAlign,
     pub text_indent: LengthPercentage,
     pub text_transform: TextTransform,
-    /// `None` = `normal`.
+    /// `None` = `normal`; otherwise px. Percentages (CSS Text 4 §8.2:
+    /// relative to the used font-size) are resolved against this element's
+    /// font size when computed, so an inherited percentage keeps the
+    /// ancestor's px value.
     pub letter_spacing: Option<f32>,
-    /// Extra word spacing in px (`normal` = 0).
+    /// Extra word spacing (`normal` = 0). Percentages are of the used
+    /// font-size (CSS Text 4 §8.1), not of the space width.
     pub word_spacing: LengthPercentage,
     pub tab_size: f32,
     pub direction: Direction,
@@ -120,6 +131,11 @@ pub struct InheritedGroup {
     /// `-webkit-text-fill-color`-free world: caret color resolves to `color` when `None`.
     pub caret_color: Option<ColorValue>,
     pub accent_color: Option<ColorValue>,
+    /// `color-scheme` (CSS Color Adjust 1).
+    pub color_scheme: ColorScheme,
+    /// `tab-size` given as a `<length>` (px); `tab_size` (a number of
+    /// spaces) applies when this is `None`.
+    pub tab_size_length: Option<f32>,
 }
 
 impl Default for InheritedGroup {
@@ -129,7 +145,7 @@ impl Default for InheritedGroup {
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             text_wrap_mode: TextWrapMode::Wrap,
             text_align: TextAlign::Start,
-            text_align_last: TextAlign::Start,
+            text_align_last: TextAlign::Auto,
             text_indent: LengthPercentage::ZERO,
             text_transform: TextTransform::None,
             letter_spacing: None,
@@ -154,6 +170,8 @@ impl Default for InheritedGroup {
             image_rendering: ImageRenderingValue::Auto,
             caret_color: None,
             accent_color: None,
+            color_scheme: ColorScheme::default(),
+            tab_size_length: None,
         }
     }
 }
@@ -201,6 +219,14 @@ pub struct BoxGroup {
     /// `contain: paint` / `layout` bits relevant to stacking & layout boundaries.
     pub contain_paint: bool,
     pub contain_layout: bool,
+    /// `appearance` / `-webkit-appearance` (CSS UI 4 §7.1).
+    pub appearance: Appearance,
+    /// `mask-image` layers that are not `none` (CSS Masking 1 §7.1). Masks
+    /// are not rendered yet (compat-logged); a non-empty list tells paint
+    /// that the element's painting was meant to be shaped by a mask (icon
+    /// fonts' replacements draw `background-color: currentcolor` through an
+    /// SVG mask).
+    pub mask_image: Arc<[ImageValue]>,
 }
 
 impl Default for BoxGroup {
@@ -244,6 +270,8 @@ impl Default for BoxGroup {
             user_select: UserSelect::Auto,
             contain_paint: false,
             contain_layout: false,
+            appearance: Appearance::Auto,
+            mask_image: Arc::from(Vec::new()),
         }
     }
 }
@@ -438,6 +466,11 @@ impl ComputedStyle {
         INITIAL.clone()
     }
 
+    /// The shared initial style, without cloning.
+    pub(crate) fn initial_ref() -> &'static ComputedStyle {
+        &INITIAL
+    }
+
     /// Start a child's style: inherited groups shared with the parent, reset
     /// groups at their initial values.
     pub fn inherit_from(parent: &ComputedStyle) -> Self {
@@ -504,6 +537,7 @@ impl ComputedStyle {
             || b.isolation_isolate
             || b.mix_blend_mode != BlendModeValue::Normal
             || b.contain_paint
+            || !b.mask_image.is_empty()
     }
     /// The border color of a side with `currentcolor` resolved.
     pub fn border_color(&self, side: usize) -> Color {

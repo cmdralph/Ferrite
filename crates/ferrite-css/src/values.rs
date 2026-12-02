@@ -21,6 +21,91 @@ pub enum CalcExpr {
     Min(Vec<CalcExpr>),
     Max(Vec<CalcExpr>),
     Clamp(Box<CalcExpr>, Box<CalcExpr>, Box<CalcExpr>),
+    /// Any other math function of CSS Values 4 §10 whose arguments still
+    /// contain percentages (`abs(50% - 10px)`, `round(...)`, products of
+    /// two percentage-dependent factors, ...). Angles inside are already
+    /// converted so that trigonometric arguments are radians.
+    Math(MathFunction, Vec<CalcExpr>),
+}
+
+/// `round()` strategies (CSS Values 4 §10.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RoundingStrategy {
+    Nearest,
+    Up,
+    Down,
+    ToZero,
+}
+
+/// Operations of [`CalcExpr::Math`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MathFunction {
+    /// Product of all arguments.
+    Mul,
+    /// First argument divided by the second.
+    Div,
+    Round(RoundingStrategy),
+    Mod,
+    Rem,
+    Abs,
+    Sign,
+    Hypot,
+    Sin,
+    Cos,
+    Tan,
+    /// Inverse trigonometric functions return radians.
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Pow,
+    Sqrt,
+    /// `log(value)` or `log(value, base)`.
+    Log,
+    Exp,
+}
+
+impl MathFunction {
+    /// Evaluate with the arguments evaluated against `basis`.
+    fn eval(self, args: &[CalcExpr], basis: f32) -> f32 {
+        use crate::properties::numeric::{math_mod, math_rem, math_round, math_sign};
+        let arg =
+            |i: usize, default: f64| args.get(i).map_or(default, |e| f64::from(e.eval(basis)));
+        let a = arg(0, 0.0);
+        let b = || arg(1, 1.0);
+        let v = match self {
+            MathFunction::Mul => args.iter().map(|e| f64::from(e.eval(basis))).product(),
+            MathFunction::Div => a / b(),
+            MathFunction::Round(s) => math_round(s, a, b()),
+            MathFunction::Mod => math_mod(a, b()),
+            MathFunction::Rem => math_rem(a, b()),
+            MathFunction::Abs => a.abs(),
+            MathFunction::Sign => math_sign(a),
+            MathFunction::Hypot => args
+                .iter()
+                .map(|e| f64::from(e.eval(basis)).powi(2))
+                .sum::<f64>()
+                .sqrt(),
+            MathFunction::Sin => a.sin(),
+            MathFunction::Cos => a.cos(),
+            MathFunction::Tan => a.tan(),
+            MathFunction::Asin => a.asin(),
+            MathFunction::Acos => a.acos(),
+            MathFunction::Atan => a.atan(),
+            MathFunction::Atan2 => a.atan2(b()),
+            MathFunction::Pow => a.powf(b()),
+            MathFunction::Sqrt => a.sqrt(),
+            MathFunction::Log => {
+                if args.len() > 1 {
+                    a.ln() / b().ln()
+                } else {
+                    a.ln()
+                }
+            }
+            MathFunction::Exp => a.exp(),
+        };
+        v as f32
+    }
 }
 
 impl CalcExpr {
@@ -44,6 +129,7 @@ impl CalcExpr {
                 let (lo, v, hi) = (min.eval(basis), val.eval(basis), max.eval(basis));
                 lo.max(v.min(hi))
             }
+            CalcExpr::Math(f, args) => f.eval(args, basis),
         };
         if v.is_finite() { v } else { 0.0 }
     }
@@ -104,6 +190,9 @@ pub enum Size {
     MinContent,
     MaxContent,
     FitContent(Option<LengthPercentage>),
+    /// `stretch` (CSS Sizing 4 §3.1; also `-webkit-fill-available` and
+    /// `-moz-available`): fill the containing block minus margins.
+    Stretch,
 }
 
 /// `max-width` / `max-height`.
@@ -115,6 +204,8 @@ pub enum MaxSize {
     MinContent,
     MaxContent,
     FitContent(Option<LengthPercentage>),
+    /// `stretch` (CSS Sizing 4 §3.1).
+    Stretch,
 }
 
 /// Margins and insets (`top`/`right`/`bottom`/`left`).
@@ -626,7 +717,72 @@ pub enum TextAlign {
     Center,
     Justify,
     /// `-webkit-match-parent` / `match-parent` resolved at computed time to the parent's.
+    /// Never a computed value.
     MatchParent,
+    /// `text-align-last: auto` (CSS Text 3 §7.2): the last line uses
+    /// `text-align`, except that `justify` becomes `start`. Only
+    /// `text_align_last` takes this value.
+    Auto,
+    /// `-webkit-left` / `-webkit-right` / `-webkit-center` (and `-moz-*`):
+    /// the legacy HTML alignment used for `align` attributes and `<center>`
+    /// (HTML §15.3.3). Inline content aligns like `left`/`right`/`center`,
+    /// and in addition block-level descendants with `auto` margins (that
+    /// do not themselves set `text-align`) are aligned to that side
+    /// within their containing block.
+    WebkitLeft,
+    WebkitRight,
+    WebkitCenter,
+}
+
+impl TextAlign {
+    /// The alignment of inline content: the legacy `-webkit-*` values
+    /// behave like their plain counterparts.
+    pub fn inline_alignment(self) -> TextAlign {
+        match self {
+            TextAlign::WebkitLeft => TextAlign::Left,
+            TextAlign::WebkitRight => TextAlign::Right,
+            TextAlign::WebkitCenter => TextAlign::Center,
+            other => other,
+        }
+    }
+
+    /// True for the legacy HTML values that also align block-level
+    /// children.
+    pub fn is_legacy_html(self) -> bool {
+        matches!(
+            self,
+            TextAlign::WebkitLeft | TextAlign::WebkitRight | TextAlign::WebkitCenter
+        )
+    }
+}
+
+/// `color-scheme` (CSS Color Adjust 1 §2.1). All false = `normal`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ColorScheme {
+    pub light: bool,
+    pub dark: bool,
+    pub only: bool,
+}
+
+impl ColorScheme {
+    /// The used color scheme for `light-dark()` and form controls: dark
+    /// when the element supports dark and either prefers it or supports
+    /// only dark.
+    pub fn used_dark(self, prefers_dark: bool) -> bool {
+        self.dark && (prefers_dark || !self.light)
+    }
+}
+
+/// `appearance` (CSS UI 4 §7.1). The `<compat-auto>` keywords
+/// (`button`, `checkbox`, `menulist`, ...) compute to `Auto`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Appearance {
+    #[default]
+    Auto,
+    None,
+    Base,
+    Textfield,
+    MenulistButton,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -806,7 +962,9 @@ pub enum FlexWrap {
 /// `align-self`, `justify-items`, `justify-self` (Box Alignment 3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Align {
-    /// `normal` (for *-self: `auto` resolves to the parent's *-items at computed time).
+    /// `normal` (for *-self: `auto` resolves to the parent's *-items at
+    /// computed time when that is not `normal`; an `Auto` left in a
+    /// computed `align_self`/`justify_self` behaves as `normal`).
     #[default]
     Normal,
     Auto,
