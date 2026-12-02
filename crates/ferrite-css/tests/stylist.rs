@@ -563,6 +563,34 @@ fn noscript_renders_without_scripting() {
     assert_ne!(p.styles.get(n).unwrap().display(), Display::None);
 }
 
+/// Quirks mode (HTML §15.3.9): the margins of the first and last
+/// substantial children of body/td/th collapse to zero through hints that
+/// depend on siblings, so inserting or removing a sibling restyles the
+/// children even though no selector depends on the child list. (Found by
+/// the `css_cascade` fuzzer, `fuzz/regressions/css_cascade/`.)
+#[test]
+fn quirks_margin_hints_follow_sibling_changes() {
+    use ferrite_css::values::LengthPercentageOrAuto;
+    let mut p = Page::new("<html><body><p id=a>x</p><p id=b>y</p></body></html>", "");
+    assert_eq!(p.doc.quirks_mode(), ferrite_dom::QuirksMode::Quirks);
+    let top = |p: &Page, id: &str| p.styles.get(p.id(id)).unwrap().spacing.margin[0].clone();
+    assert_eq!(top(&p, "a"), LengthPercentageOrAuto::zero());
+    assert_ne!(top(&p, "b"), LengthPercentageOrAuto::zero());
+    let a = p.id("a");
+    let body = p.doc.body().unwrap();
+    p.doc.detach(a);
+    p.stylist.invalidate_children_change(&mut p.doc, body);
+    p.restyle();
+    assert_eq!(top(&p, "b"), LengthPercentageOrAuto::zero());
+    // And back: a new first child takes the collapsed margin.
+    let d = p.doc.create_html_element("div", &[("id", "d")]);
+    let b = p.id("b");
+    p.doc.insert_before(body, d, Some(b)).unwrap();
+    p.stylist.invalidate_children_change(&mut p.doc, body);
+    p.restyle();
+    assert_ne!(top(&p, "b"), LengthPercentageOrAuto::zero());
+}
+
 #[test]
 fn children_change() {
     let mut p = Page::new(PAGE, "li:first-child { --a: 1 }");

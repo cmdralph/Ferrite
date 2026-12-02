@@ -192,20 +192,29 @@ fn invalidation_covers_every_cascade_change() {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(12);
     for seed in 1..=seeds {
-        total += run_seed(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), 300);
+        let seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        total += run_seed(seed, 300, false);
+        // Quirks mode adds hints that depend on siblings (HTML §15.3.9).
+        total += run_seed(seed, 100, true);
     }
     assert!(total > 1000, "only {total} cascade changes exercised");
 }
 
 /// Returns how many cascade changes were checked.
-fn run_seed(seed: u64, steps: usize) -> usize {
-    let mut doc = parse_document(HTML, &ParseOptions::default());
+fn run_seed(seed: u64, steps: usize, quirks: bool) -> usize {
+    let html = if quirks {
+        HTML.trim_start_matches("<!DOCTYPE html>")
+    } else {
+        HTML
+    };
+    let mut doc = parse_document(html, &ParseOptions::default());
+    assert_eq!(doc.quirks_mode() == ferrite_dom::QuirksMode::Quirks, quirks);
     let mut stylist = Stylist::new(Device::default());
     stylist.set_author_sheets(vec![Arc::new(Stylesheet::parse(
         CSS,
         None,
         Origin::Author,
-        false,
+        quirks,
     ))]);
     let mut styles = StyleMap::new();
     stylist.restyle(&mut doc, &mut styles, &AhemFont);
@@ -223,7 +232,7 @@ fn run_seed(seed: u64, steps: usize) -> usize {
                 checked += 1;
                 assert!(
                     doc.node(*n).flags.contains(NodeFlags::STYLE_DIRTY),
-                    "seed {seed:#x} step {step}: after {what}, {} changed cascade but was not invalidated",
+                    "seed {seed:#x} (quirks: {quirks}) step {step}: after {what}, {} changed cascade but was not invalidated",
                     describe(&doc, *n)
                 );
             }

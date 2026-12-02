@@ -583,6 +583,20 @@ impl Stylist {
         if doc.is_element(parent) {
             invalidation::apply(doc, parent, &Invalidation::scope(Scope::SELF), quirks);
         }
+        // Quirks mode: the margin-collapsing hints of the children of body,
+        // td and th depend on their siblings (HTML §15.3.9), so a child-list
+        // change restyles every child, matching selectors or not.
+        if quirks
+            && doc.element(parent).is_some_and(|d| {
+                d.name.ns == Namespace::Html
+                    && [atoms::BODY, atoms::TD, atoms::TH].contains(&d.name.local)
+            })
+        {
+            let own = Invalidation::scope(Scope::SELF);
+            for &child in &children {
+                invalidation::apply(doc, child, &own, quirks);
+            }
+        }
         let Some(c) = &self.cascade else { return };
         let (direct, has) = c.invalidation.children_change();
         if !direct.is_empty() {
