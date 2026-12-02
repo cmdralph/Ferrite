@@ -299,16 +299,13 @@ fn run(w: &mut Workload, rounds: usize) -> (f64, f64, f64) {
         );
         let stats = w.stylist.restyle(&mut w.doc, &mut styles, &AhemFont);
         best_incr = best_incr.min(t.elapsed().as_secs_f64() * 1e3);
-        // `.mw-highlight-N .k` makes the class an ancestor dependency: the
-        // paragraph and its descendants restyle, nothing else.
-        let p_subtree = w
-            .doc
-            .descendants(p)
-            .filter(|&n| w.doc.is_element(n))
-            .count();
+        // `.mw-highlight-N .k` makes the class an ancestor dependency, but
+        // only `.k`/`.kd` descendants could change and there are none: the
+        // paragraph alone restyles (the DOM marks it for any attribute
+        // change).
         assert_eq!(
-            (stats.elements_styled + stats.elements_reused) as usize,
-            p_subtree,
+            stats.elements_styled + stats.elements_reused,
+            1,
             "{stats:?}"
         );
     }

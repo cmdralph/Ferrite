@@ -704,9 +704,7 @@ pub fn directionality(doc: &Document, e: NodeId) -> TextDirection {
         {
             return TextDirection::Ltr;
         }
-        if dir.is_some_and(|v| !v.is_empty()) {
-            // An invalid dir value: no state, inherit.
-        }
+        // No (or an invalid) dir attribute: the parent's directionality.
     }
     TextDirection::Ltr
 }

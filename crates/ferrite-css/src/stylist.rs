@@ -42,7 +42,7 @@ use crate::cascade::{
     self, CascadeData, CascadeEntry, OriginSheets, PSEUDO_ELEMENTS, RuleEntry, pseudo_index,
 };
 use crate::computed::{ComputedStyle, PseudoElement};
-use crate::invalidation::{self, Scope};
+use crate::invalidation::{self, Invalidation, Scope};
 use crate::matching::{MatchCaches, MatchingContext, matches_complex};
 use crate::media::MediaList;
 use crate::properties::{self, ApplicableDeclaration, ComputeContext, Origin, PropertyDeclaration};
@@ -469,9 +469,10 @@ impl Stylist {
         }
         // Without compiled rules the next restyle is a full one anyway.
         let Some(c) = &self.cascade else { return };
+        let quirks = doc.quirks_mode() == QuirksMode::Quirks;
         let (direct, has) = c.invalidation.state_change(doc, element, old, new);
-        invalidation::apply(doc, element, direct);
-        invalidation::apply_has(doc, element, has);
+        invalidation::apply(doc, element, &direct, quirks);
+        invalidation::apply_has(doc, element, &has, quirks);
     }
 
     /// Invalidate after an attribute of `element` changed (`local_name` is
@@ -497,11 +498,13 @@ impl Stylist {
             .attribute_change(local_name, old, new, quirks);
         let lower = Atom::from_ascii_lowercase(local_name);
         if lower == atoms::STYLE {
-            direct |= Scope::SELF;
+            direct.merge(&Invalidation::scope(Scope::SELF));
         }
-        direct |= presentational_attribute_scope(doc, element, &lower);
-        invalidation::apply(doc, element, direct);
-        invalidation::apply_has(doc, element, has);
+        direct.merge(&Invalidation::scope(presentational_attribute_scope(
+            doc, element, &lower,
+        )));
+        invalidation::apply(doc, element, &direct, quirks);
+        invalidation::apply_has(doc, element, &has, quirks);
     }
 
     /// Invalidate after `parent`'s children list changed: inserted nodes
@@ -509,34 +512,36 @@ impl Stylist {
     /// `:first-child`, ...), sibling combinators and `:has()` may change for
     /// siblings and ancestors.
     pub fn invalidate_children_change(&mut self, doc: &mut Document, parent: NodeId) {
+        let quirks = doc.quirks_mode() == QuirksMode::Quirks;
         let children: Vec<NodeId> = doc.element_children(parent).collect();
         // Inserted (or moved) subtrees: every element in them needs a style
         // for its new position.
+        let subtree = Invalidation::scope(Scope::SELF | Scope::DESCENDANTS);
         for &c in &children {
             if doc.node(c).flags.contains(NodeFlags::STYLE_DIRTY) {
-                invalidation::apply(doc, c, Scope::SELF | Scope::DESCENDANTS);
+                invalidation::apply(doc, c, &subtree, quirks);
             }
         }
         if doc.is_element(parent) {
-            invalidation::apply(doc, parent, Scope::SELF);
+            invalidation::apply(doc, parent, &Invalidation::scope(Scope::SELF), quirks);
         }
         let Some(c) = &self.cascade else { return };
         let (direct, has) = c.invalidation.children_change();
         if !direct.is_empty() {
             for &child in &children {
-                invalidation::apply(doc, child, direct);
+                invalidation::apply(doc, child, &direct, quirks);
             }
             if doc.is_element(parent) {
-                invalidation::apply(doc, parent, direct);
+                invalidation::apply(doc, parent, &direct, quirks);
             }
         }
         if !has.is_empty() {
             for &child in &children {
-                invalidation::apply(doc, child, has);
+                invalidation::apply(doc, child, &has, quirks);
             }
             if doc.is_element(parent) {
-                invalidation::apply(doc, parent, has);
-                invalidation::apply_has(doc, parent, has);
+                invalidation::apply(doc, parent, &has, quirks);
+                invalidation::apply_has(doc, parent, &has, quirks);
             }
         }
     }

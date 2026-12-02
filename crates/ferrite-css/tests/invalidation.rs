@@ -171,7 +171,12 @@ fn mutate(rng: &mut Rng, stylist: &mut Stylist, doc: &mut Document) -> String {
 #[test]
 fn invalidation_covers_every_cascade_change() {
     let mut total = 0;
-    for seed in 1..=12u64 {
+    // `FERRITE_INVALIDATION_SEEDS=<n>` runs more seeds (e.g. after changes).
+    let seeds = std::env::var("FERRITE_INVALIDATION_SEEDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(12);
+    for seed in 1..=seeds {
         total += run_seed(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), 300);
     }
     assert!(total > 1000, "only {total} cascade changes exercised");

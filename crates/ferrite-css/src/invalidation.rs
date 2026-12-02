@@ -11,18 +11,32 @@
 //! `:not()`, `:where()` and `:nth-child(… of S)` compose their scope with
 //! the enclosing compound's.
 //!
+//! Descendant and sibling-subtree invalidations are filtered by
+//! [`Features`] (Blink's "invalidation sets"): each dependency remembers a
+//! key of its selectors' subject compounds (one id, class, tag or
+//! attribute name each, or "any"), and only elements that have one of
+//! those keys can start or stop matching. Toggling `.a` when the only rule
+//! is `.a .b` marks the `.b` descendants, not the whole subtree.
+//!
+//! State dependencies (`:hover`, `:focus`, ...) also keep their compound:
+//! a state change only invalidates when the element can match the rest of
+//! the compound (with its old or new state), so hovering an element no
+//! `X:hover` rule can select restyles nothing.
+//!
 //! Dependencies inside `:has()` are kept apart: a change on element E can
 //! change `:has()` for E's ancestors and for the previous siblings of E
 //! and of its ancestors (the possible anchors), and each such anchor is
 //! invalidated with the scope of the `:has()` compound in its selector.
 //!
-//! The scopes are unions over all selectors, so invalidation is
-//! conservative (never misses an element) and cheap to look up.
+//! Everything is a union over all selectors: conservative (never misses
+//! an element; `tests/invalidation.rs` checks this against the cascade)
+//! and cheap to look up.
 
 use std::collections::HashMap;
 
-use ferrite_dom::{Atom, Document, ElementState, NodeFlags, NodeId, atoms};
+use ferrite_dom::{Atom, Document, ElementData, ElementState, NodeFlags, NodeId, atoms};
 
+use crate::cascade::lower_atom;
 use crate::matching::{MatchCaches, MatchingContext, matches_compound};
 use crate::selectors::{Combinator, ComplexSelector, Compound, PseudoClass, Simple};
 
@@ -96,6 +110,184 @@ impl std::ops::BitOrAssign for Scope {
 /// Alias usable where `PseudoClass::*` shadows `Scope`.
 type Sc = Scope;
 
+/// One key an element must have to match a selector's subject compound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SubjectKey {
+    Any,
+    Id(Atom),
+    Class(Atom),
+    /// ASCII-lowercased local name.
+    Tag(Atom),
+    /// ASCII-lowercased attribute local name.
+    Attr(Atom),
+}
+
+fn subject_key(sel: &ComplexSelector, quirks: bool) -> SubjectKey {
+    let Some(subject) = sel.subject() else {
+        return SubjectKey::Any;
+    };
+    let fold = |a: &Atom| if quirks { lower_atom(a) } else { a.clone() };
+    let mut class = None;
+    let mut tag = None;
+    let mut attr = None;
+    for s in subject.simples.iter() {
+        match s {
+            Simple::Id(a) => return SubjectKey::Id(fold(a)),
+            Simple::Class(a) if class.is_none() => class = Some(fold(a)),
+            Simple::LocalName { lower, .. } if tag.is_none() => tag = Some(lower.clone()),
+            Simple::Attr(a) if attr.is_none() => attr = Some(a.lower.clone()),
+            _ => {}
+        }
+    }
+    class
+        .map(SubjectKey::Class)
+        .or_else(|| tag.map(SubjectKey::Tag))
+        .or_else(|| attr.map(SubjectKey::Attr))
+        .unwrap_or(SubjectKey::Any)
+}
+
+/// Above this many keys a feature set just means "any element".
+const MAX_FEATURES: usize = 24;
+
+/// Keys of the subjects that can be affected, for filtering descendant
+/// and sibling-subtree invalidations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Features {
+    any: bool,
+    ids: Vec<Atom>,
+    classes: Vec<Atom>,
+    tags: Vec<Atom>,
+    attrs: Vec<Atom>,
+}
+
+impl Features {
+    /// Every element.
+    pub fn any() -> Features {
+        Features {
+            any: true,
+            ..Features::default()
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ids.len() + self.classes.len() + self.tags.len() + self.attrs.len()
+    }
+
+    fn set_any(&mut self) {
+        *self = Features::any();
+    }
+
+    fn add(&mut self, k: &SubjectKey) {
+        if self.any {
+            return;
+        }
+        let (list, a) = match k {
+            SubjectKey::Any => return self.set_any(),
+            SubjectKey::Id(a) => (&mut self.ids, a),
+            SubjectKey::Class(a) => (&mut self.classes, a),
+            SubjectKey::Tag(a) => (&mut self.tags, a),
+            SubjectKey::Attr(a) => (&mut self.attrs, a),
+        };
+        if !list.contains(a) {
+            list.push(a.clone());
+        }
+        if self.len() > MAX_FEATURES {
+            self.set_any();
+        }
+    }
+
+    fn merge(&mut self, o: &Features) {
+        if self.any {
+            return;
+        }
+        if o.any {
+            return self.set_any();
+        }
+        for a in &o.ids {
+            self.add(&SubjectKey::Id(a.clone()));
+        }
+        for a in &o.classes {
+            self.add(&SubjectKey::Class(a.clone()));
+        }
+        for a in &o.tags {
+            self.add(&SubjectKey::Tag(a.clone()));
+        }
+        for a in &o.attrs {
+            self.add(&SubjectKey::Attr(a.clone()));
+        }
+    }
+
+    /// Whether an element with `d` could match one of the subjects.
+    pub fn matches(&self, d: &ElementData, quirks: bool) -> bool {
+        if self.any {
+            return true;
+        }
+        let fold = |a: &Atom| if quirks { lower_atom(a) } else { a.clone() };
+        if !self.ids.is_empty()
+            && let Some(id) = &d.id
+            && self.ids.contains(&fold(id))
+        {
+            return true;
+        }
+        if !self.classes.is_empty() && d.classes.iter().any(|c| self.classes.contains(&fold(c))) {
+            return true;
+        }
+        if !self.tags.is_empty() && self.tags.contains(&lower_atom(&d.name.local)) {
+            return true;
+        }
+        !self.attrs.is_empty()
+            && d.attrs
+                .iter()
+                .any(|a| self.attrs.contains(&lower_atom(&a.name.local)))
+    }
+}
+
+/// What a dependency invalidates: a scope, filtered by subject features
+/// for the subtree parts of the scope.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Invalidation {
+    pub scope: Scope,
+    /// Filters `DESCENDANTS` and `SIBLING_DESCENDANTS`.
+    pub features: Features,
+}
+
+impl Invalidation {
+    pub fn none() -> Invalidation {
+        Invalidation::default()
+    }
+
+    /// `scope` without feature filtering.
+    pub fn scope(scope: Scope) -> Invalidation {
+        Invalidation {
+            scope,
+            features: Features::any(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.scope.is_empty()
+    }
+
+    pub fn merge(&mut self, o: &Invalidation) {
+        if o.scope.is_empty() {
+            return;
+        }
+        if o.scope
+            .intersects(Scope::DESCENDANTS | Scope::SIBLING_DESCENDANTS)
+        {
+            self.features.merge(&o.features);
+        }
+        self.scope |= o.scope;
+    }
+
+    fn add(&mut self, scope: Scope, subject: &SubjectKey) {
+        if scope.intersects(Scope::DESCENDANTS | Scope::SIBLING_DESCENDANTS) {
+            self.features.add(subject);
+        }
+        self.scope |= scope;
+    }
+}
+
 /// Position of a compound after crossing `comb` to its left, given the
 /// position of the compound on its right.
 fn cross(pos: Scope, comb: Combinator) -> Scope {
@@ -150,53 +342,54 @@ fn compose(inner: Scope, outer: Scope) -> Scope {
 /// The dependency maps for one target (direct, or through `:has()`).
 #[derive(Debug, Default)]
 struct DepMap {
-    ids: HashMap<Atom, Scope>,
-    classes: HashMap<Atom, Scope>,
+    ids: HashMap<Atom, Invalidation>,
+    classes: HashMap<Atom, Invalidation>,
     /// ASCII-lowercased attribute local names.
-    attrs: HashMap<Atom, Scope>,
-    /// Indexed by [`ElementState`] bit.
-    states: [Scope; 32],
+    attrs: HashMap<Atom, Invalidation>,
+    /// Indexed by [`ElementState`] bit (form-related states).
+    states: Vec<Invalidation>,
     /// Child-list changes (structural pseudo-classes, sibling combinators).
-    structural: Scope,
+    structural: Invalidation,
 }
 
 impl DepMap {
-    fn add(map: &mut HashMap<Atom, Scope>, key: Atom, scope: Scope) {
-        *map.entry(key).or_default() |= scope;
+    fn add(map: &mut HashMap<Atom, Invalidation>, key: Atom, scope: Scope, subject: &SubjectKey) {
+        map.entry(key).or_default().add(scope, subject);
     }
 
-    fn state(&mut self, s: ElementState, scope: Scope) {
+    fn state(&mut self, s: ElementState, scope: Scope, subject: &SubjectKey) {
+        if self.states.len() < 32 {
+            self.states.resize(32, Invalidation::none());
+        }
         for (i, slot) in self.states.iter_mut().enumerate() {
             if s.0 & (1 << i) != 0 {
-                *slot |= scope;
+                slot.add(scope, subject);
             }
         }
     }
 
-    fn attr(&mut self, name: &Atom, scope: Scope) {
-        Self::add(&mut self.attrs, name.clone(), scope);
+    fn attr(&mut self, name: &Atom, scope: Scope, subject: &SubjectKey) {
+        Self::add(&mut self.attrs, name.clone(), scope, subject);
     }
 
-    fn state_scope(&self, changed: ElementState) -> Scope {
-        let mut r = Scope::NONE;
+    fn state_invalidation(&self, changed: ElementState) -> Invalidation {
+        let mut r = Invalidation::none();
         for (i, s) in self.states.iter().enumerate() {
             if changed.0 & (1 << i) != 0 {
-                r |= *s;
+                r.merge(s);
             }
         }
         r
     }
 }
 
-/// A dependency on user-action/element state bits, kept with its compound
-/// so a state change only invalidates when the element can match the rest
-/// of the compound (with its old or new state): hovering an element that
-/// no `X:hover` rule can select restyles nothing.
+/// A dependency on user-action/element state bits, kept with its compound.
 #[derive(Debug)]
 struct StateDep {
     mask: ElementState,
     compound: Compound,
     scope: Scope,
+    subject: SubjectKey,
 }
 
 /// Invalidation maps built from every selector of a cascade.
@@ -210,14 +403,27 @@ pub struct InvalidationMap {
     state_dep_mask: ElementState,
 }
 
-fn atom(s: &str) -> Atom {
-    Atom::from(s)
+/// Where a walk is: the scope of the enclosing compound, the top-level
+/// selector's subject key, and the `:has()` compound's scope if inside one.
+#[derive(Clone)]
+struct WalkCx<'a> {
+    outer: Scope,
+    subject: &'a SubjectKey,
+    has: Option<Scope>,
+    quirks: bool,
 }
 
 impl InvalidationMap {
     /// Record the dependencies of `sel`.
     pub fn add_selector(&mut self, sel: &ComplexSelector, quirks: bool) {
-        self.walk(sel, Scope::SELF, None, quirks);
+        let subject = subject_key(sel, quirks);
+        let cx = WalkCx {
+            outer: Scope::SELF,
+            subject: &subject,
+            has: None,
+            quirks,
+        };
+        self.walk(sel, &cx);
     }
 
     /// Whether some selector uses `:has()`.
@@ -228,15 +434,11 @@ impl InvalidationMap {
     /// Whether some selector mentions the id `id` (ASCII-lowercased in
     /// quirks mode), anywhere, including inside `:is()`/`:has()`.
     pub fn references_id(&self, id: &Atom, quirks: bool) -> bool {
-        let key = if quirks {
-            crate::cascade::lower_atom(id)
-        } else {
-            id.clone()
-        };
+        let key = if quirks { lower_atom(id) } else { id.clone() };
         self.direct.ids.contains_key(&key) || self.has.ids.contains_key(&key)
     }
 
-    fn walk(&mut self, sel: &ComplexSelector, outer: Scope, has: Option<Scope>, quirks: bool) {
+    fn walk(&mut self, sel: &ComplexSelector, cx: &WalkCx<'_>) {
         let mut pos = Scope::SELF;
         for (k, compound) in sel.compounds.iter().enumerate() {
             if k > 0
@@ -244,12 +446,13 @@ impl InvalidationMap {
             {
                 pos = cross(pos, comb);
             }
-            let scope = compose(pos, outer);
+            let scope = compose(pos, cx.outer);
             if compound.combinator.is_some_and(Combinator::is_sibling) {
-                self.target(has).structural |= scope;
+                let eff = cx.has.unwrap_or(scope);
+                self.target(cx.has).structural.add(eff, cx.subject);
             }
             for s in compound.simples.iter() {
-                self.simple(s, scope, has, quirks, compound);
+                self.simple(s, scope, cx, compound);
             }
         }
     }
@@ -262,30 +465,24 @@ impl InvalidationMap {
         }
     }
 
-    fn simple(
-        &mut self,
-        s: &Simple,
-        scope: Scope,
-        has: Option<Scope>,
-        quirks: bool,
-        compound: &Compound,
-    ) {
+    fn simple(&mut self, s: &Simple, scope: Scope, cx: &WalkCx<'_>, compound: &Compound) {
         // Inside :has(), every dependency invalidates the anchors with the
         // :has() compound's scope.
-        let eff = has.unwrap_or(scope);
-        let fold = |a: &Atom| {
-            if quirks {
-                Atom::from_ascii_lowercase(a)
-            } else {
-                a.clone()
-            }
+        let eff = cx.has.unwrap_or(scope);
+        let subject = cx.subject;
+        let fold = |a: &Atom| if cx.quirks { lower_atom(a) } else { a.clone() };
+        let nested = WalkCx {
+            outer: scope,
+            ..cx.clone()
         };
         match s {
-            Simple::Id(a) => DepMap::add(&mut self.target(has).ids, fold(a), eff),
-            Simple::Class(a) => DepMap::add(&mut self.target(has).classes, fold(a), eff),
-            Simple::Attr(a) => self.target(has).attr(&a.lower, eff),
+            Simple::Id(a) => DepMap::add(&mut self.target(cx.has).ids, fold(a), eff, subject),
+            Simple::Class(a) => {
+                DepMap::add(&mut self.target(cx.has).classes, fold(a), eff, subject);
+            }
+            Simple::Attr(a) => self.target(cx.has).attr(&a.lower, eff, subject),
             Simple::PseudoClass(pc) => {
-                if has.is_none()
+                if cx.has.is_none()
                     && let Some(mask) = user_state_mask(*pc)
                 {
                     self.state_dep_mask = self.state_dep_mask | mask;
@@ -293,40 +490,47 @@ impl InvalidationMap {
                         mask,
                         compound: compound.clone(),
                         scope,
+                        subject: subject.clone(),
                     });
                 } else {
-                    self.pseudo_class(*pc, eff, has);
+                    self.pseudo_class(*pc, eff, cx.has, subject);
                 }
             }
             Simple::Nth(nth) => {
-                self.target(has).structural |= eff;
+                self.target(cx.has).structural.add(eff, subject);
                 if let Some(of) = &nth.of {
                     for inner in of.iter() {
-                        self.walk(inner, scope, has, quirks);
+                        self.walk(inner, &nested);
                     }
                 }
             }
             Simple::Is(_, list) | Simple::Not(list) => {
                 for inner in list.iter() {
-                    self.walk(inner, scope, has, quirks);
+                    self.walk(inner, &nested);
                 }
             }
             Simple::Has(list) => {
                 self.has_any = true;
+                let in_has = WalkCx {
+                    outer: Scope::SELF,
+                    has: Some(cx.has.unwrap_or(scope)),
+                    ..cx.clone()
+                };
                 for rel in list.iter() {
-                    self.walk(rel, Scope::SELF, Some(has.unwrap_or(scope)), quirks);
+                    self.walk(rel, &in_has);
                 }
             }
             Simple::Lang(_) => {
-                let t = self.target(has);
-                t.attr(&atoms::LANG, eff | Scope::DESCENDANTS);
+                let t = self.target(cx.has);
+                t.attr(&atoms::LANG, eff | Scope::DESCENDANTS, subject);
             }
             Simple::Dir(_) => {
-                let t = self.target(has);
-                t.attr(&atoms::DIR, eff | Scope::DESCENDANTS | Scope::ANCESTORS);
-                t.attr(&atoms::TYPE, eff);
-                t.attr(&atoms::VALUE, eff | Scope::ANCESTORS);
-                t.structural |= eff | Scope::ANCESTORS;
+                let t = self.target(cx.has);
+                let wide = eff | Scope::DESCENDANTS | Scope::ANCESTORS;
+                t.attr(&atoms::DIR, wide, subject);
+                t.attr(&atoms::TYPE, eff, subject);
+                t.attr(&atoms::VALUE, eff | Scope::ANCESTORS, subject);
+                t.structural.add(eff | Scope::ANCESTORS, subject);
             }
             Simple::LocalName { .. }
             | Simple::Namespace(_)
@@ -335,32 +539,45 @@ impl InvalidationMap {
         }
     }
 
-    fn pseudo_class(&mut self, pc: PseudoClass, scope: Scope, has: Option<Scope>) {
+    fn pseudo_class(
+        &mut self,
+        pc: PseudoClass,
+        scope: Scope,
+        has: Option<Scope>,
+        subject: &SubjectKey,
+    ) {
         use PseudoClass::*;
         let t = self.target(has);
         let form = scope | Sc::FORM_SUBTREE;
+        let any = SubjectKey::Any;
         match pc {
-            Hover => t.state(ElementState::HOVER, scope),
-            Active => t.state(ElementState::ACTIVE, scope),
-            Focus => t.state(ElementState::FOCUS, scope),
-            FocusVisible => t.state(ElementState::FOCUS_VISIBLE, scope),
-            FocusWithin => t.state(ElementState::FOCUS_WITHIN | ElementState::FOCUS, scope),
-            Target => t.state(ElementState::TARGET, scope),
-            Autofill => t.state(ElementState::AUTOFILL, scope),
-            UserValid => t.state(ElementState::USER_VALID, scope),
-            UserInvalid => t.state(ElementState::USER_INVALID, scope),
-            Modal => t.state(ElementState::MODAL, scope),
-            PopoverOpen => t.state(ElementState::POPOVER_OPEN, scope),
+            Hover => t.state(ElementState::HOVER, scope, subject),
+            Active => t.state(ElementState::ACTIVE, scope, subject),
+            Focus => t.state(ElementState::FOCUS, scope, subject),
+            FocusVisible => t.state(ElementState::FOCUS_VISIBLE, scope, subject),
+            FocusWithin => t.state(
+                ElementState::FOCUS_WITHIN | ElementState::FOCUS,
+                scope,
+                subject,
+            ),
+            Target => t.state(ElementState::TARGET, scope, subject),
+            Autofill => t.state(ElementState::AUTOFILL, scope, subject),
+            UserValid => t.state(ElementState::USER_VALID, scope, subject),
+            UserInvalid => t.state(ElementState::USER_INVALID, scope, subject),
+            Modal => t.state(ElementState::MODAL, scope, subject),
+            PopoverOpen => t.state(ElementState::POPOVER_OPEN, scope, subject),
             Open => {
-                t.state(ElementState::OPEN, scope);
-                t.attr(&atoms::OPEN, scope);
+                t.state(ElementState::OPEN, scope, subject);
+                t.attr(&atoms::OPEN, scope, subject);
             }
             Empty | FirstChild | LastChild | OnlyChild | FirstOfType | LastOfType | OnlyOfType => {
-                t.structural |= scope
+                t.structural.add(scope, subject)
             }
-            AnyLink | Link => t.attr(&atoms::HREF, scope),
+            AnyLink | Link => t.attr(&atoms::HREF, scope, subject),
+            // Form-group dependencies reach other elements of the group:
+            // no subject filtering.
             Checked => {
-                t.state(ElementState::CHECKED, scope);
+                t.state(ElementState::CHECKED, scope, &any);
                 for a in [
                     atoms::CHECKED,
                     atoms::SELECTED,
@@ -369,28 +586,32 @@ impl InvalidationMap {
                     atoms::SIZE,
                     atoms::DISABLED,
                 ] {
-                    t.attr(&a, form);
+                    t.attr(&a, form, &any);
                 }
-                t.structural |= form;
+                t.structural.add(form, &any);
             }
             Default => {
                 for a in [atoms::CHECKED, atoms::SELECTED, atoms::TYPE] {
-                    t.attr(&a, form);
+                    t.attr(&a, form, &any);
                 }
-                t.attr(&atom("form"), form);
-                t.structural |= form;
+                t.attr(&Atom::from("form"), form, &any);
+                t.structural.add(form, &any);
             }
             Indeterminate => {
-                t.state(ElementState::INDETERMINATE | ElementState::CHECKED, form);
+                t.state(
+                    ElementState::INDETERMINATE | ElementState::CHECKED,
+                    form,
+                    &any,
+                );
                 for a in [atoms::TYPE, atoms::NAME, atoms::CHECKED, atoms::VALUE] {
-                    t.attr(&a, form);
+                    t.attr(&a, form, &any);
                 }
-                t.attr(&atom("form"), form);
-                t.structural |= form;
+                t.attr(&Atom::from("form"), form, &any);
+                t.structural.add(form, &any);
             }
             Enabled | Disabled => {
-                t.attr(&atoms::DISABLED, scope | Sc::DESCENDANTS);
-                t.structural |= scope | Sc::DESCENDANTS;
+                t.attr(&atoms::DISABLED, scope | Sc::DESCENDANTS, &any);
+                t.structural.add(scope | Sc::DESCENDANTS, &any);
             }
             ReadOnly | ReadWrite => {
                 for a in [
@@ -399,22 +620,27 @@ impl InvalidationMap {
                     atoms::TYPE,
                     atoms::CONTENTEDITABLE,
                 ] {
-                    t.attr(&a, scope | Sc::DESCENDANTS);
+                    t.attr(&a, scope | Sc::DESCENDANTS, &any);
                 }
             }
             PlaceholderShown => {
                 t.state(
                     ElementState::PLACEHOLDER_SHOWN | ElementState::DIRTY_VALUE,
                     scope,
+                    subject,
                 );
                 for a in [atoms::PLACEHOLDER, atoms::VALUE, atoms::TYPE] {
-                    t.attr(&a, scope);
+                    t.attr(&a, scope, subject);
                 }
-                t.structural |= scope;
+                t.structural.add(scope, subject);
             }
             Valid | Invalid | InRange | OutOfRange => {
                 let wide = form | Sc::ANCESTORS;
-                t.state(ElementState::DIRTY_VALUE | ElementState::CHECKED, wide);
+                t.state(
+                    ElementState::DIRTY_VALUE | ElementState::CHECKED,
+                    wide,
+                    &any,
+                );
                 for a in [
                     atoms::REQUIRED,
                     atoms::VALUE,
@@ -427,15 +653,15 @@ impl InvalidationMap {
                     atoms::READONLY,
                     atoms::NAME,
                 ] {
-                    t.attr(&a, wide);
+                    t.attr(&a, wide, &any);
                 }
-                t.structural |= wide;
+                t.structural.add(wide, &any);
             }
             Required | Optional => {
-                t.attr(&atoms::REQUIRED, scope);
-                t.attr(&atoms::TYPE, scope);
+                t.attr(&atoms::REQUIRED, scope, subject);
+                t.attr(&atoms::TYPE, scope, subject);
             }
-            Muted => t.attr(&atom("muted"), scope),
+            Muted => t.attr(&Atom::from("muted"), scope, subject),
             Root
             | PseudoClass::Scope
             | Defined
@@ -452,52 +678,60 @@ impl InvalidationMap {
         }
     }
 
-    /// Scopes (direct, `:has()`) for a state change of `element` from
-    /// `old` to `new` (the document already holds `new`).
+    /// Invalidations (direct, `:has()`) for a state change of `element`
+    /// from `old` to `new` (the document already holds `new`).
     pub fn state_change(
         &self,
         doc: &Document,
         element: NodeId,
         old: ElementState,
         new: ElementState,
-    ) -> (Scope, Scope) {
+    ) -> (Invalidation, Invalidation) {
         let changed = old ^ new;
-        let mut direct = self.direct.state_scope(changed);
+        let mut direct = self.direct.state_invalidation(changed);
         if self.state_dep_mask.intersects(changed) {
             let mut caches = MatchCaches::new();
             let mut cx = MatchingContext::new(doc, &mut caches);
             for dep in &self.state_deps {
-                if !dep.mask.intersects(changed) || direct.contains(dep.scope) {
+                if !dep.mask.intersects(changed) {
                     continue;
                 }
                 cx.state_override = Some((element, old));
                 let was = matches_compound(&dep.compound, element, &mut cx);
                 cx.state_override = None;
                 if was || matches_compound(&dep.compound, element, &mut cx) {
-                    direct |= dep.scope;
+                    direct.add(dep.scope, &dep.subject);
                 }
             }
         }
-        (direct, self.has.state_scope(changed))
+        (direct, self.has.state_invalidation(changed))
     }
 
-    /// Scopes for an attribute change. `class` and `id` changes look up
-    /// only the names that changed.
+    /// Invalidations for an attribute change. `class` and `id` changes
+    /// look up only the names that changed.
     pub fn attribute_change(
         &self,
         local_name: &Atom,
         old: Option<&str>,
         new: Option<&str>,
         quirks: bool,
-    ) -> (Scope, Scope) {
-        let lower = Atom::from_ascii_lowercase(local_name);
-        let mut direct = self.direct.attrs.get(&lower).copied().unwrap_or_default();
-        let mut has = self.has.attrs.get(&lower).copied().unwrap_or_default();
+    ) -> (Invalidation, Invalidation) {
+        let lower = lower_atom(local_name);
+        let mut direct = self.direct.attrs.get(&lower).cloned().unwrap_or_default();
+        let mut has = self.has.attrs.get(&lower).cloned().unwrap_or_default();
         let fold = |s: &str| {
             if quirks {
                 Atom::from_ascii_lowercase(s)
             } else {
                 Atom::from(s)
+            }
+        };
+        let mut lookup = |map: fn(&DepMap) -> &HashMap<Atom, Invalidation>, k: &Atom| {
+            if let Some(i) = map(&self.direct).get(k) {
+                direct.merge(i);
+            }
+            if let Some(i) = map(&self.has).get(k) {
+                has.merge(i);
             }
         };
         if lower == atoms::CLASS {
@@ -511,36 +745,39 @@ impl InvalidationMap {
                 .unwrap_or_default()
             };
             let (o, n) = (split(old), split(new));
-            let mut changed: Vec<&Atom> = o.iter().filter(|c| !n.contains(c)).collect();
-            changed.extend(n.iter().filter(|c| !o.contains(c)));
             if o.len() + n.len() > 64 {
                 // Large lists: the quadratic diff is not worth it; take
                 // every class as changed.
-                changed = o.iter().chain(n.iter()).collect();
-            }
-            for c in changed {
-                direct |= self.direct.classes.get(c).copied().unwrap_or_default();
-                has |= self.has.classes.get(c).copied().unwrap_or_default();
+                for c in o.iter().chain(n.iter()) {
+                    lookup(|m| &m.classes, c);
+                }
+            } else {
+                for c in o.iter().filter(|c| !n.contains(c)) {
+                    lookup(|m| &m.classes, c);
+                }
+                for c in n.iter().filter(|c| !o.contains(c)) {
+                    lookup(|m| &m.classes, c);
+                }
             }
         } else if lower == atoms::ID {
             for v in [old, new].into_iter().flatten().filter(|v| !v.is_empty()) {
-                let k = fold(v);
-                direct |= self.direct.ids.get(&k).copied().unwrap_or_default();
-                has |= self.has.ids.get(&k).copied().unwrap_or_default();
+                lookup(|m| &m.ids, &fold(v));
             }
         }
         (direct, has)
     }
 
-    /// Scopes (direct, `:has()`) applied to each child after a child-list
-    /// change.
-    pub fn children_change(&self) -> (Scope, Scope) {
+    /// Invalidations (direct, `:has()`) applied to each child after a
+    /// child-list change.
+    pub fn children_change(&self) -> (Invalidation, Invalidation) {
         let has = if self.has_any {
-            self.has.structural | Scope::SELF
+            let mut h = self.has.structural.clone();
+            h.merge(&Invalidation::scope(Scope::SELF));
+            h
         } else {
-            Scope::NONE
+            Invalidation::none()
         };
-        (self.direct.structural, has)
+        (self.direct.structural.clone(), has)
     }
 }
 
@@ -551,11 +788,18 @@ fn mark(doc: &mut Document, n: NodeId) {
     }
 }
 
-fn mark_subtree(doc: &mut Document, root: NodeId, inclusive: bool) {
+/// Mark the elements of `root`'s subtree that can match `features`.
+fn mark_subtree(
+    doc: &mut Document,
+    root: NodeId,
+    inclusive: bool,
+    features: &Features,
+    quirks: bool,
+) {
     let ids: Vec<NodeId> = doc
         .descendants(root)
         .skip(usize::from(!inclusive))
-        .filter(|&n| doc.is_element(n))
+        .filter(|&n| doc.element(n).is_some_and(|d| features.matches(d, quirks)))
         .collect();
     for n in ids {
         mark(doc, n);
@@ -573,11 +817,13 @@ fn next_element_sibling(doc: &Document, e: NodeId) -> Option<NodeId> {
     None
 }
 
-/// Mark the elements `scope` designates relative to `e` as style-dirty.
-pub fn apply(doc: &mut Document, e: NodeId, scope: Scope) {
+/// Mark the elements `inv` designates relative to `e` as style-dirty.
+pub fn apply(doc: &mut Document, e: NodeId, inv: &Invalidation, quirks: bool) {
+    let scope = inv.scope;
     if scope.is_empty() {
         return;
     }
+    let any = Features::any();
     if scope.contains(Scope::FORM_SUBTREE) {
         let root = doc
             .ancestors(e)
@@ -589,21 +835,22 @@ pub fn apply(doc: &mut Document, e: NodeId, scope: Scope) {
                 })
             })
             .unwrap_or_else(|| doc.root());
-        mark_subtree(doc, root, true);
+        mark_subtree(doc, root, true, &any, quirks);
     }
     if scope.contains(Scope::SELF) {
         mark(doc, e);
     }
     if scope.contains(Scope::DESCENDANTS) {
-        mark_subtree(doc, e, false);
+        mark_subtree(doc, e, false, &inv.features, quirks);
     }
     if scope.intersects(Scope::SIBLINGS | Scope::SIBLING_DESCENDANTS) {
         let mut s = next_element_sibling(doc, e);
         while let Some(x) = s {
-            if scope.contains(Scope::SIBLING_DESCENDANTS) {
-                mark_subtree(doc, x, true);
-            } else {
+            if scope.contains(Scope::SIBLINGS) {
                 mark(doc, x);
+            }
+            if scope.contains(Scope::SIBLING_DESCENDANTS) {
+                mark_subtree(doc, x, true, &inv.features, quirks);
             }
             s = next_element_sibling(doc, x);
         }
@@ -618,8 +865,8 @@ pub fn apply(doc: &mut Document, e: NodeId, scope: Scope) {
 
 /// Invalidate the possible `:has()` anchors of a change at `e`: its
 /// ancestors, and the previous siblings of `e` and of its ancestors.
-pub fn apply_has(doc: &mut Document, e: NodeId, scope: Scope) {
-    if scope.is_empty() {
+pub fn apply_has(doc: &mut Document, e: NodeId, inv: &Invalidation, quirks: bool) {
+    if inv.is_empty() {
         return;
     }
     let chain: Vec<NodeId> = doc.ancestors(e).collect();
@@ -637,7 +884,7 @@ pub fn apply_has(doc: &mut Document, e: NodeId, scope: Scope) {
         }
     }
     for a in anchors {
-        apply(doc, a, scope);
+        apply(doc, a, inv, quirks);
     }
 }
 
@@ -655,7 +902,8 @@ mod tests {
     }
 
     fn class_scope(m: &InvalidationMap, c: &str) -> (Scope, Scope) {
-        m.attribute_change(&atoms::CLASS, None, Some(c), false)
+        let (d, h) = m.attribute_change(&atoms::CLASS, None, Some(c), false);
+        (d.scope, h.scope)
     }
 
     #[test]
@@ -678,7 +926,7 @@ mod tests {
         doc.set_element_state(i, ElementState::HOVER);
         doc.set_element_state(other, ElementState::HOVER);
         let (s, h) = m.state_change(&doc, i, ElementState::default(), ElementState::HOVER);
-        assert_eq!(s, Scope::SELF);
+        assert_eq!(s.scope, Scope::SELF);
         assert!(h.is_empty());
         // No rule can select `other` with :hover.
         let (s, _) = m.state_change(&doc, other, ElementState::default(), ElementState::HOVER);
@@ -691,7 +939,42 @@ mod tests {
             ElementState::HOVER | ElementState::FOCUS,
         );
         assert!(s.is_empty());
-        assert_eq!(m.children_change().0, Scope::SELF | Scope::DESCENDANTS);
+        assert_eq!(
+            m.children_change().0.scope,
+            Scope::SELF | Scope::DESCENDANTS
+        );
+    }
+
+    #[test]
+    fn subject_features_filter_descendants() {
+        let m = map(".a .b, .a > span, .c .d, .c *");
+        let (d, _) = m.attribute_change(&atoms::CLASS, None, Some("a"), false);
+        assert_eq!(d.scope, Scope::DESCENDANTS);
+        assert_eq!(d.features.classes, vec![Atom::from("b")]);
+        assert_eq!(d.features.tags, vec![Atom::from("span")]);
+        assert!(!d.features.any);
+        let (d, _) = m.attribute_change(&atoms::CLASS, None, Some("c"), false);
+        assert!(d.features.any);
+
+        let mut doc = Document::new();
+        let root = doc.root();
+        let top = doc.create_html_element("div", &[("class", "a")]);
+        let b = doc.create_html_element("p", &[("class", "b")]);
+        let s = doc.create_html_element("span", &[]);
+        let other = doc.create_html_element("em", &[]);
+        doc.append_child(root, top).unwrap();
+        doc.append_child(top, b).unwrap();
+        doc.append_child(top, s).unwrap();
+        doc.append_child(top, other).unwrap();
+        doc.clear_dirty(
+            root,
+            NodeFlags::STYLE_DIRTY | NodeFlags::DESCENDANT_STYLE_DIRTY,
+        );
+        let (d, _) = m.attribute_change(&atoms::CLASS, None, Some("a"), false);
+        apply(&mut doc, top, &d, false);
+        let dirty = |n| doc.node(n).flags.contains(NodeFlags::STYLE_DIRTY);
+        assert!(dirty(b) && dirty(s));
+        assert!(!dirty(other) && !dirty(top));
     }
 
     #[test]
@@ -706,37 +989,66 @@ mod tests {
         let root = doc.root();
         doc.append_child(root, e).unwrap();
         let (_, h) = m.state_change(&doc, e, ElementState::default(), ElementState::HOVER);
-        assert_eq!(h, Scope::DESCENDANTS);
+        assert_eq!(h.scope, Scope::DESCENDANTS);
     }
 
     #[test]
     fn attributes_and_ids() {
         let m = map("[data-x] .y, #main, a:link, :lang(de)");
-        let (s, _) = m.attribute_change(&Atom::from("data-x"), None, Some("1"), false);
-        assert_eq!(s, Scope::DESCENDANTS);
-        let (s, _) = m.attribute_change(&atoms::ID, Some("main"), Some("other"), false);
-        assert_eq!(s, Scope::SELF);
-        let (s, _) = m.attribute_change(&atoms::ID, Some("a"), Some("b"), false);
-        assert!(s.is_empty());
-        let (s, _) = m.attribute_change(&atoms::HREF, None, Some("/"), false);
-        assert_eq!(s, Scope::SELF);
-        let (s, _) = m.attribute_change(&atoms::LANG, None, Some("de"), false);
-        assert_eq!(s, Scope::SELF | Scope::DESCENDANTS);
+        let attr = |name: &str, old: Option<&str>, new: Option<&str>| {
+            m.attribute_change(&Atom::from(name), old, new, false)
+                .0
+                .scope
+        };
+        assert_eq!(attr("data-x", None, Some("1")), Scope::DESCENDANTS);
+        assert_eq!(attr("id", Some("main"), Some("other")), Scope::SELF);
+        assert!(attr("id", Some("a"), Some("b")).is_empty());
+        assert_eq!(attr("href", None, Some("/")), Scope::SELF);
+        assert_eq!(
+            attr("lang", None, Some("de")),
+            Scope::SELF | Scope::DESCENDANTS
+        );
+        assert!(m.references_id(&Atom::from("main"), false));
+        assert!(!m.references_id(&Atom::from("other"), false));
         // Unchanged classes are not looked up.
         let m = map(".a, .b .c");
-        let (s, _) = m.attribute_change(&atoms::CLASS, Some("a b"), Some("a b x"), false);
-        assert!(s.is_empty());
-        let (s, _) = m.attribute_change(&atoms::CLASS, Some("a b"), Some("b"), false);
-        assert_eq!(s, Scope::SELF);
+        let cls = |old: &str, new: &str| {
+            m.attribute_change(&atoms::CLASS, Some(old), Some(new), false)
+                .0
+                .scope
+        };
+        assert!(cls("a b", "a b x").is_empty());
+        assert_eq!(cls("a b", "b"), Scope::SELF);
     }
 
     #[test]
     fn quirks_folding() {
         let mut m = InvalidationMap::default();
-        for s in SelectorList::parse(".Foo").unwrap().iter() {
+        for s in SelectorList::parse(".Foo .Bar").unwrap().iter() {
             m.add_selector(s, true);
         }
-        let (s, _) = m.attribute_change(&atoms::CLASS, None, Some("FOO"), true);
-        assert_eq!(s, Scope::SELF);
+        let (d, _) = m.attribute_change(&atoms::CLASS, None, Some("FOO"), true);
+        assert_eq!(d.scope, Scope::DESCENDANTS);
+        let e = ElementData::new(
+            ferrite_dom::QualName::html(Atom::from("p")),
+            vec![ferrite_dom::Attribute::new(
+                ferrite_dom::QualName::attr(atoms::CLASS),
+                "BAR",
+            )],
+        );
+        assert!(d.features.matches(&e, true));
+        assert!(!d.features.matches(&e, false));
+    }
+
+    #[test]
+    fn feature_sets_saturate() {
+        let mut css = String::new();
+        for i in 0..100 {
+            css.push_str(&format!(".a .s{i}, "));
+        }
+        css.push_str(".a .last");
+        let m = map(&css);
+        let (d, _) = m.attribute_change(&atoms::CLASS, None, Some("a"), false);
+        assert!(d.features.any);
     }
 }

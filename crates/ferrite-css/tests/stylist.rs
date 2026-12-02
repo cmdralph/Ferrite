@@ -111,6 +111,19 @@ const PAGE: &str = r#"<!DOCTYPE html><html><head><title>t</title></head><body>
 <div id=side><span id=s1></span></div>
 </body></html>"#;
 
+/// The engine moves the stylist to its thread and shares parsed sheets.
+#[test]
+fn thread_safety() {
+    fn send<T: Send>() {}
+    fn send_sync<T: Send + Sync>() {}
+    send::<Stylist>();
+    send::<StyleMap>();
+    send_sync::<Stylesheet>();
+    send_sync::<Arc<Stylesheet>>();
+    send_sync::<MediaList>();
+    send_sync::<ferrite_css::SelectorList>();
+}
+
 #[test]
 fn full_restyle_styles_every_element_and_clears_bits() {
     let mut p = Page::new(PAGE, "p { --a: 1 }");
@@ -222,7 +235,7 @@ fn style_sharing_stats_and_cousins() {
 fn class_change_restyles_only_dependents() {
     let mut p = Page::new(
         PAGE,
-        ".x { --a: 1 } .content .hl span { --b: 1 } .y + p { --c: 1 }",
+        ".x { --a: 1 } .content .hl b { --b: 1 } .y + p { --c: 1 } .content > p:first-child { --d: 1 }",
     );
     // `.x` is only ever a subject: just the element.
     p.set_class("p3", "x");
@@ -233,7 +246,8 @@ fn class_change_restyles_only_dependents() {
     p.set_class("p3", "x unknown");
     assert_eq!(p.dirty(), names("p3"));
     p.restyle();
-    // `.hl` is an ancestor position: descendants.
+    // `.hl` is an ancestor position: descendants that can match the
+    // subject (`b`).
     p.set_class("p1", "hl");
     assert_eq!(p.dirty(), names("p1 b1"));
     p.restyle();
@@ -241,7 +255,7 @@ fn class_change_restyles_only_dependents() {
     p.set_class("p1", "hl y");
     assert_eq!(p.dirty(), names("p1 p2 p3"));
     p.restyle();
-    // `.content` changes on #main: its subtree.
+    // `.content` changes on #main: the `b` and `p` elements of its subtree.
     p.set_class("main", "");
     assert_eq!(p.dirty(), names("main p1 b1 p2 p3"));
     let stats = p.restyle();
