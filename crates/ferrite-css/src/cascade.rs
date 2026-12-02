@@ -1,13 +1,13 @@
 //! The cascade (CSS Cascade 5, <https://drafts.csswg.org/css-cascade-5/#cascade-sort>).
 //!
-//! [`CascadeData`] is every applicable style rule of the UA, user and
+//! `CascadeData` is every applicable style rule of the UA, user and
 //! author sheets (with `@import`s spliced in place and `@media`/`@supports`
 //! evaluated), bucketed by the subject compound's id, class, local name or
 //! attribute name so an element only tests rules that can match it.
 //!
 //! For one element the matched rules are sorted by the cascade criteria of
 //! §6.1 and expanded into [`ApplicableDeclaration`]s in **ascending**
-//! priority, the order [`properties::compute_style`] applies them:
+//! priority, the order [`crate::properties::compute_style`] applies them:
 //!
 //! 1. normal UA, then normal user declarations (each by layer, specificity,
 //!    order of appearance);
@@ -107,6 +107,16 @@ impl RuleEntry {
     #[inline]
     fn normal_key(&self) -> (Origin, u32, Specificity, u32) {
         (self.origin, self.layer, self.specificity, self.order)
+    }
+}
+
+/// An ASCII-lowercased atom, without re-interning when already lowercase.
+#[inline]
+pub(crate) fn lower_atom(a: &Atom) -> Atom {
+    if a.bytes().any(|b| b.is_ascii_uppercase()) {
+        Atom::from_ascii_lowercase(a)
+    } else {
+        a.clone()
     }
 }
 
@@ -231,13 +241,7 @@ impl SelectorMap {
         if self.len == 0 {
             return;
         }
-        let fold = |a: &Atom| {
-            if quirks {
-                Atom::from_ascii_lowercase(a)
-            } else {
-                a.clone()
-            }
-        };
+        let fold = |a: &Atom| if quirks { lower_atom(a) } else { a.clone() };
         if let Some(id) = &data.id
             && !self.ids.is_empty()
             && let Some(v) = self.ids.get(&fold(id))
@@ -263,7 +267,7 @@ impl SelectorMap {
         if !self.attrs.is_empty() {
             let mut seen = SeenSet::default();
             for a in &data.attrs {
-                let lower = Atom::from_ascii_lowercase(&a.name.local);
+                let lower = lower_atom(&a.name.local);
                 if !seen.insert(&lower) {
                     continue;
                 }

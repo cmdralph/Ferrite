@@ -429,6 +429,21 @@ impl RuleParser {
                 return None;
             }
         };
+        for sel in selectors.iter() {
+            if let Some(pe) = &sel.pseudo_element
+                && pe.computed().is_none()
+                && !matches!(
+                    pe,
+                    crate::selectors::PseudoElementSelector::UnknownWebkit(_)
+                )
+            {
+                compat::report(
+                    CompatArea::Css,
+                    &format!("::{}", pe.name()),
+                    &format!("rules for this pseudo-element are not applied (line {line})"),
+                );
+            }
+        }
         let decls = self.declarations(block.leading_declarations());
         let children = self.nested_items(block.child_items(), &selectors);
         Some(CssRule::Style(Arc::new(StyleRule {

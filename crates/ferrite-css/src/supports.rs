@@ -172,6 +172,8 @@ mod tests {
         assert_eq!(eval("selector(:foo)"), Some(false));
         assert_eq!(eval("selector(a, b)"), Some(false));
         assert_eq!(eval("selector(::-webkit-foo)"), Some(false));
+        assert_eq!(eval("selector(::file-selector-button)"), Some(false));
+        assert_eq!(eval("selector(a::before)"), Some(true));
         assert_eq!(eval("font-tech(color-COLRv1)"), Some(false));
         assert_eq!(eval("font-format(woff2)"), Some(false));
     }

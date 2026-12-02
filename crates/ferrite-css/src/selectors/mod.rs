@@ -1,5 +1,5 @@
 //! Selectors Level 4 (<https://drafts.csswg.org/selectors-4/>): the
-//! selector data model, specificity (§16 "Calculating a selector's
+//! selector data model, specificity (§15 "Calculating a selector's
 //! specificity") and serialization. Parsing lives in [`parser`], matching
 //! in [`crate::matching`].
 //!
@@ -30,7 +30,7 @@ pub use parser::{
 /// hostile selectors cannot overflow the stack during matching.
 pub const MAX_SELECTOR_DEPTH: usize = 256;
 
-/// Specificity (Selectors 4 §16): `(A, B, C)` packed as
+/// Specificity (Selectors 4 §15 "Calculating a selector's specificity"): `(A, B, C)` packed as
 /// `A << 20 | B << 10 | C`, each component saturating at 1023, so packed
 /// values compare in specificity order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -436,10 +436,29 @@ pub enum PseudoElementSelector {
     Placeholder,
     Selection,
     Backdrop,
+    /// A standard pseudo-element we parse but do not render (yet):
+    /// `::file-selector-button`, `::details-content`, `::target-text`, ...
+    /// Valid, so selector lists containing it survive; its rules do not
+    /// apply (reported to `ferrite://compat`).
+    Unrendered(Box<str>),
     /// An unknown `::-webkit-*` pseudo-element: valid, never matches
     /// (Selectors 4 Appendix B).
     UnknownWebkit(Box<str>),
 }
+
+/// Standard, non-functional pseudo-elements without rendering support.
+const UNRENDERED_PSEUDO_ELEMENTS: &[&str] = &[
+    "file-selector-button",
+    "details-content",
+    "target-text",
+    "search-text",
+    "spelling-error",
+    "grammar-error",
+    "cue",
+    "cue-region",
+    "checkmark",
+    "picker-icon",
+];
 
 impl PseudoElementSelector {
     pub fn from_name(name: &str) -> Option<PseudoElementSelector> {
@@ -453,6 +472,9 @@ impl PseudoElementSelector {
             "placeholder" => PseudoElementSelector::Placeholder,
             "selection" => PseudoElementSelector::Selection,
             "backdrop" => PseudoElementSelector::Backdrop,
+            _ if UNRENDERED_PSEUDO_ELEMENTS.contains(&lower.as_str()) => {
+                PseudoElementSelector::Unrendered(lower.into_boxed_str())
+            }
             _ if lower.starts_with("-webkit-") => {
                 PseudoElementSelector::UnknownWebkit(lower.into_boxed_str())
             }
@@ -478,7 +500,9 @@ impl PseudoElementSelector {
             PseudoElementSelector::FirstLetter => PseudoElement::FirstLetter,
             PseudoElementSelector::Placeholder => PseudoElement::Placeholder,
             PseudoElementSelector::Selection => PseudoElement::Selection,
-            PseudoElementSelector::Backdrop | PseudoElementSelector::UnknownWebkit(_) => {
+            PseudoElementSelector::Backdrop
+            | PseudoElementSelector::Unrendered(_)
+            | PseudoElementSelector::UnknownWebkit(_) => {
                 return None;
             }
         })
@@ -494,7 +518,7 @@ impl PseudoElementSelector {
             PseudoElementSelector::Placeholder => "placeholder",
             PseudoElementSelector::Selection => "selection",
             PseudoElementSelector::Backdrop => "backdrop",
-            PseudoElementSelector::UnknownWebkit(n) => n,
+            PseudoElementSelector::Unrendered(n) | PseudoElementSelector::UnknownWebkit(n) => n,
         }
     }
 }
@@ -681,10 +705,13 @@ impl ComplexSelector {
                 simple_flags(s, &mut flags, &mut nested_depth);
             }
         }
-        if matches!(
-            self.pseudo_element,
-            Some(PseudoElementSelector::UnknownWebkit(_))
-        ) {
+        // Pseudo-elements without styles never match anything we render
+        // (and are not "supported" for `@supports selector()`).
+        if self
+            .pseudo_element
+            .as_ref()
+            .is_some_and(|pe| pe.computed().is_none())
+        {
             flags.insert(SelectorFlags::NEVER);
         }
         self.flags = flags;

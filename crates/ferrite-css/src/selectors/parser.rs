@@ -905,6 +905,8 @@ mod tests {
             "|a",
             "*|a",
             "::-webkit-scrollbar",
+            "input::file-selector-button",
+            "::backdrop",
             "::-webkit-scrollbar:hover",
             "a::before:hover",
             ":is()",

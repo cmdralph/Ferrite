@@ -12,7 +12,7 @@
 //! subtrees whose inherited values changed), keeping a counting Bloom
 //! filter of the current element's ancestors so most descendant selectors
 //! are rejected without walking up the tree. Elements are matched against
-//! the rules bucketed in [`CascadeData`], cascaded
+//! the rules bucketed in `CascadeData`, cascaded
 //! ([`crate::cascade`]) and computed by [`properties::compute_style`].
 //!
 //! Siblings and cousins with identical matching inputs share one

@@ -78,6 +78,26 @@
 //! Compare at-rule names, idents and function names with
 //! `eq_ignore_ascii_case` ([`syntax::Token::is_ident`]); they keep the case
 //! the author wrote.
+//!
+//! # Style resolution API
+//!
+//! | Need | API |
+//! |---|---|
+//! | Parse a `<link>`/`<style>`/`@import`ed sheet | [`Stylesheet::parse`]; inline `<style>`: [`Stylesheet::parse_with_base`] with the document base URL |
+//! | `<link media>` / `<style media>` | [`MediaList::parse`] + [`MediaList::evaluate`], or [`Stylesheet::set_media`] (re-evaluated on device changes) |
+//! | Imports to fetch | [`Stylesheet::import_urls`] (absolute), then [`Stylist::provide_import`] (and recurse into the fetched sheet's own imports) |
+//! | Install sheets | [`Stylist::set_author_sheets`], [`Stylist::set_user_sheets`] |
+//! | Viewport, DPR, color scheme | [`Stylist::set_device`] |
+//! | Bring styles up to date | [`Stylist::restyle`] → [`StyleMap`] (+ `LAYOUT_DIRTY`/`PAINT_DIRTY`/`CHILDREN_DIRTY` bits) |
+//! | After DOM changes | [`Stylist::invalidate_attribute_change`], [`Stylist::invalidate_state_change`] (after `Document::set_element_state`), [`Stylist::invalidate_children_change`] |
+//! | Devtools: why does this element look like this? | [`Stylist::applicable_declarations`] → [`CascadeEntry`] list in cascade order |
+//! | `querySelector`-style matching | [`SelectorList::parse`] + [`matching::matches_list`] |
+//! | `@font-face` | [`Stylist::font_faces`] |
+//!
+//! Unsupported CSS (unknown at-rules, `@container` contents, unknown
+//! pseudo-classes, pseudo-elements without rendering, unknown media
+//! features, declarations the property code rejects) is dropped per the
+//! specs' error handling and reported to `ferrite://compat`.
 
 pub mod bloom;
 pub mod cascade;

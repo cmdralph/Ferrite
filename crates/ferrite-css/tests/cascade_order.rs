@@ -371,3 +371,43 @@ fn hostile_sheets_do_not_panic() {
         let _ = s.applicable_declarations(&doc, x, None);
     }
 }
+
+#[test]
+fn unsupported_features_are_reported_to_compat() {
+    use ferrite_gfx::compat::{CompatArea, CompatLog};
+    let log = CompatLog::new();
+    log.scope(None, || {
+        let _ = Stylesheet::parse(
+            "a:-moz-focusring { --a: 1 }
+             input::file-selector-button { --a: 1 }
+             @container (min-width: 1px) { a { --a: 1 } }
+             @keyframes spin { from { --a: 1 } }
+             @frobnicate {}
+             @media (min-frobs: 3) { a { --a: 1 } }
+             a { colr: red }",
+            None,
+            Origin::Author,
+            false,
+        );
+    });
+    let features: Vec<String> = log
+        .entries()
+        .iter()
+        .filter(|e| e.area == CompatArea::Css)
+        .map(|e| e.feature.to_string())
+        .collect();
+    for want in [
+        ":-moz-focusring",
+        "::file-selector-button",
+        "@container",
+        "@keyframes",
+        "@frobnicate",
+        "media feature min-frobs",
+        "property colr",
+    ] {
+        assert!(
+            features.iter().any(|f| f == want),
+            "{want} missing from {features:?}"
+        );
+    }
+}
