@@ -1419,14 +1419,94 @@ impl<'a> Computer<'a> {
     fn apply_declared(&mut self, l: L, declared: L, value: &DeclaredValue) {
         match value {
             DeclaredValue::Value(v) => self.apply_value(l, &v.value),
-            DeclaredValue::CssWide(kw) => self.apply_keyword(l, *kw),
+            DeclaredValue::CssWide(kw) => self.apply_declared_keyword(l, declared, *kw),
             DeclaredValue::WithVariables(u) => match self.substituted(declared, u) {
                 Some(Ok(v)) => self.apply_value(l, &v),
-                Some(Err(kw)) => self.apply_keyword(l, kw),
+                Some(Err(kw)) => self.apply_declared_keyword(l, declared, kw),
                 // Invalid at computed-value time: behaves as `unset`.
                 None => self.apply_keyword(l, CssWideKeyword::Unset),
             },
         }
+    }
+
+    /// A CSS-wide keyword on `declared`, applied to `l`. `inherit` on a
+    /// logical property takes the parent's value of that logical property,
+    /// which is the parent's physical property for the parent's writing
+    /// mode and direction (CSS Logical 1 §4).
+    fn apply_declared_keyword(&mut self, l: L, declared: L, kw: CssWideKeyword) {
+        if kw == CssWideKeyword::Inherit && self.has_parent && declared.flags() & LG != 0 {
+            let pi = &self.parent.inherited;
+            let src = to_physical(declared, pi.writing_mode, pi.direction);
+            if src != l && self.copy_cross(l, src) {
+                return;
+            }
+        }
+        self.apply_keyword(l, kw);
+    }
+
+    /// Copy the parent's value of physical longhand `src` into `dst` (both
+    /// in the same logical group). False if the pair is not handled.
+    fn copy_cross(&mut self, dst: L, src: L) -> bool {
+        let p = self.parent;
+        let inset_index = |l: L| match l {
+            L::Top => Some(0),
+            L::Right => Some(1),
+            L::Bottom => Some(2),
+            L::Left => Some(3),
+            _ => None,
+        };
+        match (
+            side_index(dst),
+            side_index(src),
+            corner_index(dst),
+            corner_index(src),
+        ) {
+            (Some(d), Some(s), _, _) => match (dst, src) {
+                (L::MarginTop | L::MarginRight | L::MarginBottom | L::MarginLeft, _) => {
+                    let v = p.spacing.margin[s].clone();
+                    set!(self.style, spacing, [margin[d]], v);
+                }
+                (L::PaddingTop | L::PaddingRight | L::PaddingBottom | L::PaddingLeft, _) => {
+                    let v = p.spacing.padding[s].clone();
+                    set!(self.style, spacing, [padding[d]], v);
+                }
+                (
+                    L::BorderTopWidth
+                    | L::BorderRightWidth
+                    | L::BorderBottomWidth
+                    | L::BorderLeftWidth,
+                    _,
+                ) => {
+                    self.border_width[d] = p.border.sides[s].width;
+                }
+                (
+                    L::BorderTopStyle
+                    | L::BorderRightStyle
+                    | L::BorderBottomStyle
+                    | L::BorderLeftStyle,
+                    _,
+                ) => {
+                    let v = p.border.sides[s].style;
+                    set!(self.style, border, [sides[d].style], v);
+                }
+                _ => {
+                    let v = p.border.sides[s].color;
+                    set!(self.style, border, [sides[d].color], v);
+                }
+            },
+            (_, _, Some(d), Some(s)) => {
+                let v = p.border.radii[s].clone();
+                set!(self.style, border, [radii[d]], v);
+            }
+            _ => match (inset_index(dst), inset_index(src)) {
+                (Some(d), Some(s)) => {
+                    let v = p.box_.inset[s].clone();
+                    set!(self.style, box_, [inset[d]], v);
+                }
+                _ => return false,
+            },
+        }
+        true
     }
 
     // ---- fixups ----------------------------------------------------------

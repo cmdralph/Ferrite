@@ -503,6 +503,16 @@ fn logical_properties_follow_writing_mode_and_direction() {
         LengthPercentage::Px(7.0),
         "same value, other direction"
     );
+    // inherit on a logical property: the parent's logical value.
+    let rtl_parent = style_with(None, "direction: rtl; margin-left: 3px; margin-right: 9px");
+    let s = style_with(
+        Some(&rtl_parent),
+        "direction: ltr; margin-inline-start: inherit",
+    );
+    assert_eq!(
+        s.spacing.margin[3],
+        LengthPercentageOrAuto::Length(LengthPercentage::Px(9.0))
+    );
     let s = child("inset-inline: 1px 2px; border-block-end: 4px solid");
     assert_eq!(
         s.box_.inset[1],
