@@ -85,8 +85,8 @@ pub fn presentational_hints(doc: &Document, element: NodeId) -> Vec<PropertyDecl
             Ok(decls) => out.extend(decls),
             Err(_) => compat::report(
                 CompatArea::Css,
-                "presentational hint rejected",
-                &format!("{name}: {value}"),
+                &format!("presentational hint rejected: {name}"),
+                &value,
             ),
         }
     }
