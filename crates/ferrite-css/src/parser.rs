@@ -1214,6 +1214,43 @@ mod tests {
             time("FERRITE_CSS_BENCH", &css);
             time("FERRITE_CSS_BENCH x5", &css.repeat(5));
         }
+        // `FERRITE_CSS_BENCH_HTML=<page.html>`: every `style="..."` attribute
+        // (naive extraction, no entity decoding) through the style-attribute
+        // entry point, and every `<style>` element through parse_stylesheet.
+        if let Some(path) = std::env::var_os("FERRITE_CSS_BENCH_HTML") {
+            let html = std::fs::read_to_string(path).unwrap();
+            let attrs: Vec<&str> = html
+                .split("style=\"")
+                .skip(1)
+                .filter_map(|s| s.split('"').next())
+                .collect();
+            let sheets: Vec<&str> = html
+                .split("<style")
+                .skip(1)
+                .filter_map(|s| s.split_once('>').map(|(_, rest)| rest))
+                .filter_map(|s| s.split("</style>").next())
+                .collect();
+            let mut best = f64::MAX;
+            let mut decls = 0;
+            for _ in 0..5 {
+                let t = Instant::now();
+                decls = attrs
+                    .iter()
+                    .map(|a| parse_declaration_list(a).len())
+                    .sum::<usize>();
+                for sheet in &sheets {
+                    std::hint::black_box(parse_stylesheet(sheet));
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let bytes: usize = sheets.iter().map(|s| s.len()).sum();
+            eprintln!(
+                "page: {} style attributes ({decls} declarations), {} <style> ({} KB): {best:.2} ms",
+                attrs.len(),
+                sheets.len(),
+                bytes / 1024
+            );
+        }
         let rule = ".mw-parser-output .infobox th.infobox-label, div#content > p:not(.x)::before \
             { color: #202122; margin: 0.5em 1em !important; background: url(data:image/svg+xml,abc) \
             no-repeat; font: 14px/1.6 sans-serif; --x: { a } b; &:hover { color: red } }\n";
