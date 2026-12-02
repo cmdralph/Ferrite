@@ -1161,14 +1161,22 @@ pub(super) enum Align {
 
 /// `text-align` / `text-align-last` (CSS Text 3 §6.1, §6.3) resolved
 /// against the container's direction. `match-parent` uses the parent's
-/// `text-align` and direction. Computed `text-align-last` has no `auto`
-/// value in this engine's style system; its initial value (`start`) is
-/// treated as `auto`.
+/// `text-align` and direction.
 fn resolve_align(l: &Layouter<'_>, id: BoxId, style: &ComputedStyle, rtl: bool) -> (Align, Align) {
-    let phys = |a: TextAlign, rtl: bool| match a {
-        TextAlign::Left => Align::Left,
-        TextAlign::Right => Align::Right,
-        TextAlign::Center => Align::Center,
+    // The legacy HTML values (`-webkit-center` etc.) align inline content
+    // like their plain counterparts; block children are aligned by block
+    // layout (HTML §15.3.3).
+    let phys = |a: TextAlign, rtl: bool| match a.inline_alignment() {
+        TextAlign::Left | TextAlign::WebkitLeft => Align::Left,
+        TextAlign::Right | TextAlign::WebkitRight => Align::Right,
+        TextAlign::Center | TextAlign::WebkitCenter => Align::Center,
+        TextAlign::Auto => {
+            if rtl {
+                Align::Right
+            } else {
+                Align::Left
+            }
+        }
         TextAlign::Justify => Align::Justify { rtl },
         TextAlign::Start => {
             if rtl {
@@ -1210,8 +1218,10 @@ fn resolve_align(l: &Layouter<'_>, id: BoxId, style: &ComputedStyle, rtl: bool) 
         phys(TextAlign::Start, rtl)
     };
     let align = resolve(style.inherited.text_align);
+    // `text-align-last: auto` (the initial value): like `text-align`,
+    // except that `justify` aligns the last line to the start.
     let last = match style.inherited.text_align_last {
-        TextAlign::Start => match align {
+        TextAlign::Auto => match align {
             Align::Justify { .. } => phys(TextAlign::Start, rtl),
             a => a,
         },

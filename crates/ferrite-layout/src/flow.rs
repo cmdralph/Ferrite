@@ -418,6 +418,12 @@ impl<'a> Layouter<'a> {
                 .unwrap_or(avail);
                 Some(non_neg(i.max.min(a.max(i.min)) - pbh))
             }
+            // CSS Sizing 4 §3.1 `stretch`: fill the available space less
+            // the box's margins (auto margins count as 0).
+            Size::Stretch => {
+                let m = crate::style::margins_zero_auto(style, cb_w);
+                Some(non_neg(avail - m.left - m.right - pbh))
+            }
         }
     }
 
@@ -430,6 +436,20 @@ impl<'a> Layouter<'a> {
     ) -> Option<f32> {
         match s {
             Size::Length(l) => lp_opt(l, cb_h).map(|v| to_content(style, v, pbv)),
+            // `stretch` against a definite containing-block height (CSS
+            // Sizing 4 §3.1); behaves as `auto` when that height is
+            // indefinite. Vertical margins resolve against the width, which
+            // is not known here, so only fixed-length margins are removed.
+            Size::Stretch => cb_h.map(|h| {
+                let m = &style.spacing.margin;
+                let fixed = |v: &ferrite_css::values::LengthPercentageOrAuto| match v {
+                    ferrite_css::values::LengthPercentageOrAuto::Length(l) => {
+                        lp_opt(l, None).unwrap_or(0.0)
+                    }
+                    ferrite_css::values::LengthPercentageOrAuto::Auto => 0.0,
+                };
+                non_neg(h - fixed(&m[0]) - fixed(&m[2]) - pbv)
+            }),
             _ => None,
         }
     }
@@ -461,6 +481,10 @@ impl<'a> Layouter<'a> {
             ferrite_css::values::MaxSize::MinContent => Some(non_neg(self.intrinsic(id).min - pbh)),
             ferrite_css::values::MaxSize::MaxContent => Some(non_neg(self.intrinsic(id).max - pbh)),
             ferrite_css::values::MaxSize::FitContent(_) => None,
+            ferrite_css::values::MaxSize::Stretch => {
+                let m = crate::style::margins_zero_auto(st, cb.width);
+                Some(non_neg(avail - m.left - m.right - pbh))
+            }
         };
         let specified = self.width_value(id, &st.box_.width.clone(), cb.width, pbh, avail);
         let mut ml = m[3];
