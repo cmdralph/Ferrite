@@ -150,17 +150,23 @@ pub(crate) fn push_transformed(
         }
         TextTransform::FullWidth => out.push(full_width(c)),
     }
-    // Word and case state.
-    if c.is_alphanumeric() {
-        st.in_word = true;
-    } else if !word_joiner(c) && !case_ignorable(c) && !c.is_alphanumeric() {
-        // Punctuation, symbols and spaces end a word (UAX #29-like).
-        st.in_word = false;
-    }
-    if !case_ignorable(c) {
-        st.prev_cased = is_cased(c);
-    }
+    st.observe(c);
     out.len() - before == c.len_utf8()
+}
+
+impl CaseState {
+    /// Update the word and case state after character `c`.
+    pub(crate) fn observe(&mut self, c: char) {
+        if c.is_alphanumeric() {
+            self.in_word = true;
+        } else if !word_joiner(c) && !case_ignorable(c) {
+            // Punctuation, symbols and spaces end a word (UAX #29-like).
+            self.in_word = false;
+        }
+        if !case_ignorable(c) {
+            self.prev_cased = is_cased(c);
+        }
+    }
 }
 
 #[cfg(test)]

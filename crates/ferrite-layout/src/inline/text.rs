@@ -219,7 +219,7 @@ impl TextCache {
         if !self.hits_enabled {
             return;
         }
-        let key = Arc::as_ptr(frag) as usize;
+        let key = hit_key(frag);
         self.hits.insert(
             key,
             HitInfo {
@@ -238,10 +238,18 @@ impl TextCache {
 
     /// The cluster map of `frag`, if one was recorded.
     pub(crate) fn hit_info(&self, frag: &Arc<TextFragment>) -> Option<&HitInfo> {
-        let h = self.hits.get(&(Arc::as_ptr(frag) as usize))?;
+        let h = self.hits.get(&hit_key(frag))?;
         let live = h.frag.upgrade()?;
         Arc::ptr_eq(&live, frag).then_some(h)
     }
+}
+
+/// Side-table key of a text fragment: its address without the low bits
+/// (allocations are at least 16-byte aligned), so that FxHash spreads keys
+/// over the low bucket bits.
+#[inline]
+fn hit_key(frag: &Arc<TextFragment>) -> usize {
+    (Arc::as_ptr(frag) as usize) >> 4
 }
 
 /// Make every value finite, then put the glyphs of a run in visual order:

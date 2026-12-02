@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use ferrite_css::values::{Direction, VerticalAlign};
 use ferrite_gfx::{Point, Rect, ShapedGlyph};
+use smallvec::SmallVec;
 
 use super::bidi;
 use super::line::{Align, EllipsisInfo, Leaf, LeafKind, Line, Meas};
@@ -69,12 +70,12 @@ pub(super) fn vertical(l: &mut Layouter<'_>, p: &PreparedIfc, line: &mut Line) -
         return (0.0, 0.0);
     };
     let half = (strut.line_height - (strut.metrics.ascent + strut.metrics.descent)) / 2.0;
-    let mut roots = vec![Root {
+    let mut roots: SmallVec<[Root; 4]> = smallvec::smallvec![Root {
         min: -(strut.metrics.ascent + half),
         max: strut.metrics.descent + half,
         top: true,
     }];
-    let extend = |roots: &mut Vec<Root>, r: u32, lo: f32, hi: f32| {
+    let extend = |roots: &mut SmallVec<[Root; 4]>, r: u32, lo: f32, hi: f32| {
         if let Some(x) = roots.get_mut(r as usize) {
             x.min = x.min.min(lo);
             x.max = x.max.max(hi);
@@ -168,7 +169,7 @@ pub(super) fn vertical(l: &mut Layouter<'_>, p: &PreparedIfc, line: &mut Line) -
             top = top.min(bottom - h);
         }
     }
-    let base: Vec<f32> = roots
+    let base: SmallVec<[f32; 4]> = roots
         .iter()
         .enumerate()
         .map(|(i, r)| {
@@ -216,27 +217,88 @@ pub(super) struct LineGeo<'a> {
 const NONE: u32 = u32::MAX;
 
 /// A node of the visual fragment tree of a line: a piece of an inline box
-/// or a leaf.
+/// or a leaf. Children are linked (`first_child` / `next`) in visual order.
+#[derive(Clone, Copy)]
 struct Node {
     lbox: u32,
     leaf: u32,
     parent: u32,
-    children: Vec<u32>,
+    first_child: u32,
+    last_child: u32,
+    next: u32,
     left_edge: bool,
     right_edge: bool,
     x: f32,
     w: f32,
 }
 
+/// A glyph of a text leaf: the shaped glyph, its x from the leaf's left
+/// edge, and the byte offset (in the prepared text) of its cluster.
+type LeafGlyph = (ShapedGlyph, f32, u32);
+
+/// Buffers reused across the lines of one layout (no per-line
+/// allocations besides the fragments themselves).
+#[derive(Default)]
+pub(super) struct Scratch {
+    order: Vec<usize>,
+    levels: Vec<u8>,
+    counts: Vec<u32>,
+    nodes: Vec<Node>,
+    roots: Vec<u32>,
+    first: Vec<u32>,
+    last: Vec<u32>,
+    abs: Vec<Point>,
+    built: Vec<Option<Fragment>>,
+    chain: Vec<u32>,
+    stack: Vec<(u32, u32)>,
+    glyphs: Vec<LeafGlyph>,
+    offs: Vec<u32>,
+}
+
+fn attach(nodes: &mut [Node], roots: &mut Vec<u32>, parent: u32, ni: u32) {
+    match nodes.get_mut(parent as usize) {
+        Some(pn) => {
+            let last = pn.last_child;
+            if last == NONE {
+                pn.first_child = ni;
+            }
+            pn.last_child = ni;
+            if let Some(prev) = nodes.get_mut(last as usize) {
+                prev.next = ni;
+            }
+        }
+        None => roots.push(ni),
+    }
+}
+
 /// Build the visual tree from leaves in visual order: consecutive leaves
 /// share box pieces; an inline box whose leaves are not contiguous after
 /// reordering is split into several pieces.
-fn build_tree(line: &Line, order: &[usize], nodes: &mut Vec<Node>, roots: &mut Vec<u32>) {
+fn build_tree(line: &Line, sc: &mut Scratch) {
+    let Scratch {
+        order,
+        nodes,
+        roots,
+        chain,
+        stack,
+        ..
+    } = sc;
     nodes.clear();
     roots.clear();
-    let mut stack: Vec<(u32, u32)> = Vec::new();
-    let mut chain: Vec<u32> = Vec::new();
-    for &li in order {
+    stack.clear();
+    let node = |lbox: u32, leaf: u32, parent: u32, w: f32| Node {
+        lbox,
+        leaf,
+        parent,
+        first_child: NONE,
+        last_child: NONE,
+        next: NONE,
+        left_edge: false,
+        right_edge: false,
+        x: 0.0,
+        w,
+    };
+    for &li in order.iter() {
         let Some(lf) = line.leaves.get(li) else {
             continue;
         };
@@ -257,56 +319,42 @@ fn build_tree(line: &Line, order: &[usize], nodes: &mut Vec<Node>, roots: &mut V
         for &cb in chain.iter().skip(k) {
             let ni = u32::try_from(nodes.len()).unwrap_or(NONE);
             let parent = stack.last().map_or(NONE, |s| s.1);
-            nodes.push(Node {
-                lbox: cb,
-                leaf: NONE,
-                parent,
-                children: Vec::new(),
-                left_edge: false,
-                right_edge: false,
-                x: 0.0,
-                w: 0.0,
-            });
-            match nodes.get_mut(parent as usize) {
-                Some(pn) => pn.children.push(ni),
-                None => roots.push(ni),
-            }
+            nodes.push(node(cb, NONE, parent, 0.0));
+            attach(nodes, roots, parent, ni);
             stack.push((cb, ni));
         }
         let ni = u32::try_from(nodes.len()).unwrap_or(NONE);
         let parent = stack.last().map_or(NONE, |s| s.1);
-        nodes.push(Node {
-            lbox: NONE,
-            leaf: u32::try_from(li).unwrap_or(NONE),
+        nodes.push(node(
+            NONE,
+            u32::try_from(li).unwrap_or(NONE),
             parent,
-            children: Vec::new(),
-            left_edge: false,
-            right_edge: false,
-            x: 0.0,
-            w: lf.width,
-        });
-        match nodes.get_mut(parent as usize) {
-            Some(pn) => pn.children.push(ni),
-            None => roots.push(ni),
-        }
+            lf.width,
+        ));
+        attach(nodes, roots, parent, ni);
     }
 }
 
 /// Assign edges in visual order (Writing Modes 3 §2.4.5), compute widths
 /// bottom-up and x positions top-down starting at `offset`. Returns the
 /// total width.
-fn measure_and_place(
-    line: &Line,
-    m: &Meas<'_>,
-    nodes: &mut [Node],
-    roots: &[u32],
-    offset: f32,
-) -> f32 {
+fn measure_and_place(line: &Line, m: &Meas<'_>, sc: &mut Scratch, offset: f32) -> f32 {
     let p = m.p;
+    let Scratch {
+        nodes,
+        roots,
+        first,
+        last,
+        ..
+    } = sc;
     // Pieces of each line box, in visual (creation) order.
-    let mut first: Vec<u32> = vec![NONE; line.boxes.len()];
-    let mut last: Vec<u32> = vec![NONE; line.boxes.len()];
-    for (i, n) in nodes.iter().enumerate() {
+    first.clear();
+    first.resize(line.boxes.len(), NONE);
+    last.clear();
+    last.resize(line.boxes.len(), NONE);
+    for (i, n) in nodes.iter_mut().enumerate() {
+        n.left_edge = false;
+        n.right_edge = false;
         if n.lbox != NONE {
             let i = u32::try_from(i).unwrap_or(NONE);
             let lb = n.lbox as usize;
@@ -361,16 +409,17 @@ fn measure_and_place(
     for i in (0..nodes.len()).rev() {
         if nodes[i].lbox != NONE {
             let (lw, rw) = edge_w(&nodes[i]);
-            let inner: f32 = nodes[i]
-                .children
-                .iter()
-                .map(|&c| nodes.get(c as usize).map_or(0.0, |n| n.w))
-                .sum();
+            let mut inner = 0.0;
+            let mut c = nodes[i].first_child;
+            while let Some(n) = nodes.get(c as usize) {
+                inner += n.w;
+                c = n.next;
+            }
             nodes[i].w = lw + inner + rw;
         }
     }
     let mut x = offset;
-    for &r in roots {
+    for &r in roots.iter() {
         if let Some(n) = nodes.get_mut(r as usize) {
             n.x = x;
             x += n.w;
@@ -379,14 +428,12 @@ fn measure_and_place(
     for i in 0..nodes.len() {
         let (lw, _) = edge_w(&nodes[i]);
         let mut cx = nodes[i].x + lw;
-        let children = std::mem::take(&mut nodes[i].children);
-        for &c in &children {
-            if let Some(n) = nodes.get_mut(c as usize) {
-                n.x = cx;
-                cx += n.w;
-            }
+        let mut c = nodes[i].first_child;
+        while let Some(n) = nodes.get_mut(c as usize) {
+            n.x = cx;
+            cx += n.w;
+            c = n.next;
         }
-        nodes[i].children = children;
     }
     x - offset
 }
@@ -401,15 +448,55 @@ fn separators(p: &PreparedIfc, lf: &Leaf, fit_end: usize) -> u32 {
     (a..b).filter(|&i| p.flag(i) & F_SEP != 0).count() as u32
 }
 
-/// Glyphs of a text leaf (visual order), positioned from 0, with the source
-/// cluster offset (in the prepared text) of each glyph. Returns the width.
-struct LeafGlyphs {
-    glyphs: Vec<(ShapedGlyph, f32, u32)>,
-    width: f32,
+#[inline]
+fn char_at(text: &str, at: usize) -> char {
+    match text.as_bytes().get(at) {
+        Some(&b) if b < 0x80 => b as char,
+        _ => text.get(at..).and_then(|s| s.chars().next()).unwrap_or(' '),
+    }
 }
 
+/// Receives the glyphs of a text leaf: the shaped glyph, its x from the
+/// leaf's left edge and its cluster offset in the prepared text.
+trait GlyphSink {
+    fn glyph(&mut self, g: &ShapedGlyph, x: f32, off: u32);
+}
+
+impl GlyphSink for Vec<LeafGlyph> {
+    #[inline]
+    fn glyph(&mut self, g: &ShapedGlyph, x: f32, off: u32) {
+        self.push((*g, x, off));
+    }
+}
+
+/// Builds the glyph runs of a text fragment directly, and the cluster
+/// offsets (for hit testing).
+struct RunSink<'a> {
+    runs: Vec<GlyphRunData>,
+    offs: &'a mut Vec<u32>,
+    size: f32,
+    cap: usize,
+}
+
+impl GlyphSink for RunSink<'_> {
+    #[inline]
+    fn glyph(&mut self, g: &ShapedGlyph, x: f32, off: u32) {
+        push_glyph(&mut self.runs, g, x, self.size, self.cap);
+        self.offs.push(off);
+    }
+}
+
+/// Summary of [`text_glyphs`].
+struct GlyphStats {
+    width: f32,
+    count: usize,
+    /// Some visible cluster has more or fewer than one glyph.
+    multi: bool,
+}
+
+/// Glyphs of a text leaf (visual order) into `sink`, positioned from 0.
 #[allow(clippy::too_many_arguments)]
-fn text_glyphs(
+fn text_glyphs<S: GlyphSink>(
     p: &PreparedIfc,
     t: &TextItem,
     seg: &Seg,
@@ -418,7 +505,8 @@ fn text_glyphs(
     justify: f32,
     fit_end: usize,
     hyphen: bool,
-) -> LeafGlyphs {
+    out: &mut S,
+) -> GlyphStats {
     let glyphs = &seg.shaped.glyphs;
     let ra = u32::try_from(a.saturating_sub(seg.start as usize)).unwrap_or(0);
     let rb = u32::try_from(b.saturating_sub(seg.start as usize)).unwrap_or(0);
@@ -435,79 +523,96 @@ fn text_glyphs(
         )
     };
     let slice = glyphs.get(lo..hi.max(lo)).unwrap_or(&[]);
-    let mut out: Vec<(ShapedGlyph, f32, u32)> = Vec::with_capacity(slice.len() + 1);
+    let mut st = GlyphStats {
+        width: 0.0,
+        count: 0,
+        multi: false,
+    };
     let mut pen = 0.0f32;
     let hy = if hyphen { t.hyphen.as_ref() } else { None };
-    let push_hyphen = |out: &mut Vec<(ShapedGlyph, f32, u32)>, pen: &mut f32| {
+    let push_hyphen = |out: &mut S, pen: &mut f32, st: &mut GlyphStats| {
         if let Some(h) = hy {
             for g in &h.glyphs {
-                out.push((*g, *pen + g.x, u32::try_from(b).unwrap_or(0)));
+                out.glyph(g, *pen + g.x, u32::try_from(b).unwrap_or(0));
+                st.count += 1;
             }
             *pen += h.width + t.letter_spacing;
         }
     };
     if rtl {
-        push_hyphen(&mut out, &mut pen);
+        push_hyphen(out, &mut pen, &mut st);
     }
+    let spacing = t.letter_spacing != 0.0 || t.word_spacing != (0.0, 0.0) || justify != 0.0;
+    let base = seg.start as usize;
+    let text = p.text.as_bytes();
     let mut i = 0;
     while i < slice.len() {
-        let cl = slice[i].cluster;
+        let g0 = &slice[i];
+        let cl = g0.cluster;
+        let at = base + cl as usize;
+        let at32 = u32::try_from(at).unwrap_or(0);
+        // Fast path: a one-glyph ASCII cluster without spacing.
+        if !spacing
+            && text.get(at).is_some_and(|&c| c < 0x80)
+            && slice.get(i + 1).is_none_or(|n| n.cluster != cl)
+        {
+            out.glyph(g0, pen, at32);
+            pen += g0.advance;
+            st.count += 1;
+            i += 1;
+            continue;
+        }
+        let c = char_at(&p.text, at);
         let mut j = i;
         let mut adv = 0.0;
         while j < slice.len() && slice[j].cluster == cl {
             adv += slice[j].advance;
             j += 1;
         }
-        let at = seg.start as usize + cl as usize;
-        let c = p
-            .text
-            .get(at..)
-            .and_then(|s| s.chars().next())
-            .unwrap_or(' ');
-        if is_invisible(c) {
+        if !c.is_ascii() && is_invisible(c) {
             i = j;
             continue;
         }
+        if j - i != 1 {
+            st.multi = true;
+        }
         let mut gx = pen;
         for g in &slice[i..j] {
-            out.push((*g, gx, u32::try_from(at).unwrap_or(0)));
+            out.glyph(g, gx, at32);
             gx += g.advance;
         }
-        pen += adv + spacing_after(c, adv, t);
-        if justify != 0.0 && at < fit_end && is_word_separator(c) {
-            pen += justify;
+        st.count += j - i;
+        pen += adv;
+        if spacing {
+            pen += spacing_after(c, adv, t);
+            if justify != 0.0 && at < fit_end && is_word_separator(c) {
+                pen += justify;
+            }
         }
         i = j;
     }
     if !rtl {
-        push_hyphen(&mut out, &mut pen);
+        push_hyphen(out, &mut pen, &mut st);
     }
-    LeafGlyphs {
-        glyphs: out,
-        width: pen,
-    }
+    st.width = pen;
+    st
 }
 
 /// Clip leaf glyphs to the window `[lo, hi)` (whole clusters only) and
 /// re-base them at 0. Returns the new width.
-fn clip_glyphs(g: &mut LeafGlyphs, lo: f32, hi: f32) {
-    // Cluster extents in visual order.
-    let mut keep = vec![false; g.glyphs.len()];
-    let mut i = 0;
+fn clip_glyphs(glyphs: &mut Vec<LeafGlyph>, width: f32, lo: f32, hi: f32) -> f32 {
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
-    while i < g.glyphs.len() {
-        let off = g.glyphs[i].2;
+    let mut keep = vec![false; glyphs.len()];
+    let mut i = 0;
+    while i < glyphs.len() {
+        let off = glyphs[i].2;
         let mut j = i;
-        while j < g.glyphs.len() && g.glyphs[j].2 == off {
+        while j < glyphs.len() && glyphs[j].2 == off {
             j += 1;
         }
-        let x0 = g.glyphs[i].1;
-        let x1 = g
-            .glyphs
-            .get(j)
-            .map_or(g.width, |n| n.1)
-            .max(x0 + g.glyphs[j - 1].0.advance.max(0.0));
+        let x0 = glyphs[i].1;
+        let x1 = glyphs.get(j).map_or(width, |n| n.1).max(x0);
         if x0 >= lo - 0.01 && x1 <= hi + 0.01 {
             for k in keep.iter_mut().take(j).skip(i) {
                 *k = true;
@@ -517,21 +622,19 @@ fn clip_glyphs(g: &mut LeafGlyphs, lo: f32, hi: f32) {
         }
         i = j;
     }
-    let mut out = Vec::with_capacity(g.glyphs.len());
-    for (k, gl) in g.glyphs.drain(..).enumerate() {
-        if keep.get(k) == Some(&true) {
-            out.push(gl);
-        }
+    let mut k = 0;
+    glyphs.retain(|_| {
+        let r = keep.get(k) == Some(&true);
+        k += 1;
+        r
+    });
+    if glyphs.is_empty() {
+        return 0.0;
     }
-    if out.is_empty() {
-        g.width = 0.0;
-    } else {
-        for gl in &mut out {
-            gl.1 -= min_x;
-        }
-        g.width = non_neg(max_x - min_x);
+    for g in glyphs.iter_mut() {
+        g.1 -= min_x;
     }
-    g.glyphs = out;
+    non_neg(max_x - min_x)
 }
 
 /// Position the line's contents and build its fragment.
@@ -541,16 +644,18 @@ pub(super) fn emit(
     line: &mut Line,
     geo: &LineGeo<'_>,
     hoisted: &mut Vec<Hoisted>,
+    sc: &mut Scratch,
 ) -> LineFragment {
     let p = m.p;
     let fit_end = line.fit_end;
     // UAX #9 L2.
-    let mut order: Vec<usize> = Vec::with_capacity(line.leaves.len());
+    sc.order.clear();
     if p.levels.is_empty() {
-        order.extend(0..line.leaves.len());
+        sc.order.extend(0..line.leaves.len());
     } else {
-        let levels: Vec<u8> = line.leaves.iter().map(|lf| lf.level).collect();
-        bidi::visual_order(&levels, &mut order);
+        sc.levels.clear();
+        sc.levels.extend(line.leaves.iter().map(|lf| lf.level));
+        bidi::visual_order(&sc.levels, &mut sc.order);
     }
     // Alignment area: text-indent is a margin at the line's start edge.
     let area_start = if geo.rtl_base { 0.0 } else { geo.indent };
@@ -559,15 +664,13 @@ pub(super) fn emit(
     let mut align = geo.align;
     if let Align::Justify { rtl } = align {
         let free = area_w - content_w;
-        let counts: Vec<u32> = line
-            .leaves
-            .iter()
-            .map(|lf| separators(p, lf, fit_end))
-            .collect();
-        let total: u32 = counts.iter().sum();
+        sc.counts.clear();
+        sc.counts
+            .extend(line.leaves.iter().map(|lf| separators(p, lf, fit_end)));
+        let total: u32 = sc.counts.iter().sum();
         if total > 0 && free > 0.0 {
             let extra = free / total as f32;
-            for (lf, c) in line.leaves.iter_mut().zip(&counts) {
+            for (lf, c) in line.leaves.iter_mut().zip(&sc.counts) {
                 if *c > 0 {
                     lf.justify = extra;
                     lf.width += extra * *c as f32;
@@ -593,29 +696,26 @@ pub(super) fn emit(
         // Hanging white space is at the visual left in right-to-left lines.
         offset -= line.hang;
     }
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut roots: Vec<u32> = Vec::new();
-    build_tree(line, &order, &mut nodes, &mut roots);
-    let total = measure_and_place(line, m, &mut nodes, &roots, offset);
+    build_tree(line, sc);
+    let total = measure_and_place(line, m, sc, offset);
     // text-overflow: ellipsis (CSS Overflow 3 §5.1).
-    let mut glyph_cache: Vec<Option<LeafGlyphs>> = (0..line.leaves.len()).map(|_| None).collect();
     if let Some(ell) = geo.ellipsis
         && (offset < -0.01 || offset + total > geo.avail + 0.01)
     {
-        apply_ellipsis(p, line, &mut nodes, &mut order, ell, geo, &mut glyph_cache);
-        build_tree(line, &order, &mut nodes, &mut roots);
+        apply_ellipsis(p, line, sc, ell, geo);
+        build_tree(line, sc);
         // The truncated line is start-aligned: from the left edge (after the
         // indent), or ending at the right edge for right-to-left lines.
-        let w = measure_and_place(line, m, &mut nodes, &roots, area_start);
+        let w = measure_and_place(line, m, sc, area_start);
         if geo.rtl_base {
-            measure_and_place(line, m, &mut nodes, &roots, area_w - w);
+            measure_and_place(line, m, sc, area_w - w);
         }
     }
     let baseline = -geo.vt;
     let line_h = non_neg(geo.vb - geo.vt);
     // Absolute (line-relative) border-box origin of each node.
-    let mut abs: Vec<Point> = Vec::with_capacity(nodes.len());
-    for n in &nodes {
+    sc.abs.clear();
+    for n in &sc.nodes {
         let pt = if n.lbox != NONE {
             let lb = line.boxes.get(n.lbox as usize);
             let ib = lb.map_or(0, |b| b.ibox);
@@ -660,51 +760,57 @@ pub(super) fn emit(
                 None => Point::new(n.x, baseline),
             }
         };
-        abs.push(pt);
+        sc.abs.push(pt);
     }
     // Fragments bottom-up (children are created after their parents).
-    let mut built: Vec<Option<Fragment>> = (0..nodes.len()).map(|_| None).collect();
-    let mut kids: Vec<Vec<Fragment>> = (0..nodes.len()).map(|_| Vec::new()).collect();
-    for i in (0..nodes.len()).rev() {
-        let parent_abs = match nodes[i].parent {
+    sc.built.clear();
+    sc.built.resize(sc.nodes.len(), None);
+    for i in (0..sc.nodes.len()).rev() {
+        let n = sc.nodes[i];
+        let parent_abs = match n.parent {
             NONE => Point::ZERO,
-            pi => abs.get(pi as usize).copied().unwrap_or(Point::ZERO),
+            pi => sc.abs.get(pi as usize).copied().unwrap_or(Point::ZERO),
         };
-        let me = abs[i];
+        let me = sc.abs[i];
         let rel = Point::new(me.x - parent_abs.x, me.y - parent_abs.y);
-        let frag = if nodes[i].lbox != NONE {
-            let mut children = std::mem::take(&mut kids[i]);
-            children.reverse();
-            box_fragment(m, line, &nodes[i], rel, children, geo)
+        let frag = if n.lbox != NONE {
+            let mut count = 0;
+            let mut c = n.first_child;
+            while let Some(cn) = sc.nodes.get(c as usize) {
+                count += 1;
+                c = cn.next;
+            }
+            let mut children = Vec::with_capacity(count);
+            let mut c = n.first_child;
+            while let Some(cn) = sc.nodes.get(c as usize) {
+                if let Some(f) = sc.built.get_mut(c as usize).and_then(Option::take) {
+                    children.push(f);
+                }
+                c = cn.next;
+            }
+            box_fragment(m, line, &n, rel, children, geo)
         } else {
             leaf_fragment(
                 l,
                 p,
                 line,
-                &nodes[i],
+                &n,
                 rel,
                 me,
                 geo,
                 hoisted,
-                &mut glyph_cache,
-                baseline,
+                (&mut sc.glyphs, &mut sc.offs),
                 line_h,
             )
         };
-        if let Some(f) = frag {
-            match nodes[i].parent {
-                NONE => built[i] = Some(f),
-                pi => {
-                    if let Some(k) = kids.get_mut(pi as usize) {
-                        k.push(f);
-                    }
-                }
-            }
+        if let Some(slot) = sc.built.get_mut(i) {
+            *slot = frag;
         }
     }
-    let children: Vec<Fragment> = roots
+    let children: Vec<Fragment> = sc
+        .roots
         .iter()
-        .filter_map(|&r| built.get_mut(r as usize).and_then(Option::take))
+        .filter_map(|&r| sc.built.get_mut(r as usize).and_then(Option::take))
         .collect();
     LineFragment {
         rect: Rect::new(geo.line_x, geo.line_y, geo.avail, line_h),
@@ -786,12 +892,10 @@ fn leaf_fragment(
     me: Point,
     geo: &LineGeo<'_>,
     hoisted: &mut Vec<Hoisted>,
-    glyph_cache: &mut [Option<LeafGlyphs>],
-    _baseline: f32,
+    (glyphs, offs): (&mut Vec<LeafGlyph>, &mut Vec<u32>),
     line_h: f32,
 ) -> Option<Fragment> {
-    let li = n.leaf as usize;
-    let lf = line.leaves.get(li)?;
+    let lf = line.leaves.get(n.leaf as usize)?;
     match &lf.kind {
         LeafKind::Text {
             item,
@@ -803,19 +907,57 @@ fn leaf_fragment(
                 return None;
             };
             let sg = p.segs.get(*seg as usize)?;
-            let (a, b) = (range.start as usize, range.end as usize);
-            let g = match glyph_cache.get_mut(li).and_then(Option::take) {
-                Some(g) => g,
-                None => text_glyphs(p, t, sg, a, b, lf.justify, line.fit_end, *hyphen),
+            let (mut a, mut b) = (range.start as usize, range.end as usize);
+            offs.clear();
+            let (runs, st) = match lf.clip {
+                None => {
+                    let mut sink = RunSink {
+                        runs: Vec::with_capacity(1),
+                        offs,
+                        size: t.size,
+                        cap: b.saturating_sub(a) + 1,
+                    };
+                    let st =
+                        text_glyphs(p, t, sg, a, b, lf.justify, line.fit_end, *hyphen, &mut sink);
+                    (sink.runs, st)
+                }
+                Some((lo, hi)) => {
+                    // Truncated by text-overflow: the text is what is left.
+                    glyphs.clear();
+                    let mut st =
+                        text_glyphs(p, t, sg, a, b, lf.justify, line.fit_end, *hyphen, glyphs);
+                    st.width = clip_glyphs(glyphs, st.width, lo, hi);
+                    st.multi = true;
+                    let kept = glyphs.iter().map(|x| x.2 as usize).filter(|&o| o < b);
+                    match (kept.clone().min(), kept.max()) {
+                        (Some(lo), Some(hi)) => {
+                            let cl = char_at(&p.text, hi);
+                            a = lo;
+                            b = (hi + cl.len_utf8()).min(b);
+                        }
+                        _ => b = a,
+                    }
+                    let mut sink = RunSink {
+                        runs: Vec::with_capacity(1),
+                        offs,
+                        size: t.size,
+                        cap: glyphs.len(),
+                    };
+                    for (g, x, off) in glyphs.iter() {
+                        sink.glyph(g, *x, *off);
+                    }
+                    (sink.runs, st)
+                }
             };
             Some(text_fragment(
                 l,
                 p,
                 t,
                 sg,
-                a,
-                b,
-                g,
+                a..b,
+                runs,
+                offs,
+                &st,
                 rel,
                 *hyphen || lf.clip.is_some(),
             ))
@@ -865,6 +1007,8 @@ fn leaf_fragment(
             pen,
         } => {
             let (x, y) = if *block {
+                // A block-level box would start below the current line
+                // unless nothing precedes it on the line.
                 let y = if *pen > 0.0 {
                     geo.line_y + line_h
                 } else {
@@ -892,7 +1036,7 @@ fn leaf_fragment(
             })?;
             let mut runs: Vec<GlyphRunData> = Vec::new();
             for g in &ell.shaped.glyphs {
-                push_glyph(&mut runs, g, g.x, ell.size);
+                push_glyph(&mut runs, g, g.x, ell.size, 1);
             }
             Some(Fragment::Text(Arc::new(TextFragment {
                 node,
@@ -913,7 +1057,8 @@ fn leaf_fragment(
     }
 }
 
-fn push_glyph(runs: &mut Vec<GlyphRunData>, g: &ShapedGlyph, x: f32, size: f32) {
+#[inline]
+fn push_glyph(runs: &mut Vec<GlyphRunData>, g: &ShapedGlyph, x: f32, size: f32, cap: usize) {
     let pg = PositionedGlyph {
         id: g.id,
         x,
@@ -921,12 +1066,16 @@ fn push_glyph(runs: &mut Vec<GlyphRunData>, g: &ShapedGlyph, x: f32, size: f32) 
     };
     match runs.last_mut() {
         Some(r) if r.font == g.font && r.is_color == g.is_color => r.glyphs.push(pg),
-        _ => runs.push(GlyphRunData {
-            font: g.font,
-            size,
-            glyphs: vec![pg],
-            is_color: g.is_color,
-        }),
+        _ => {
+            let mut glyphs = Vec::with_capacity(cap.max(1));
+            glyphs.push(pg);
+            runs.push(GlyphRunData {
+                font: g.font,
+                size,
+                glyphs,
+                is_color: g.is_color,
+            });
+        }
     }
 }
 
@@ -936,16 +1085,15 @@ fn text_fragment(
     p: &PreparedIfc,
     t: &TextItem,
     sg: &Seg,
-    a: usize,
-    b: usize,
-    g: LeafGlyphs,
+    range: std::ops::Range<usize>,
+    runs: Vec<GlyphRunData>,
+    offs: &[u32],
+    st: &GlyphStats,
     rel: Point,
     altered: bool,
 ) -> Fragment {
-    let mut runs: Vec<GlyphRunData> = Vec::new();
-    for (gl, x, _) in &g.glyphs {
-        push_glyph(&mut runs, gl, *x, t.size);
-    }
+    let (a, b) = (range.start, range.end);
+    let width = st.width;
     let raw = p.text.get(a..b).unwrap_or("");
     let text: Arc<str> = Arc::from(raw);
     let source_range = if t.generated {
@@ -968,27 +1116,32 @@ fn text_fragment(
         Some(sa..sb.max(sa))
     };
     let rtl = sg.level % 2 == 1;
-    // Trivial glyph-to-source mapping: one glyph per character, logical
-    // order, identity source map. Otherwise record the clusters for hit
-    // testing.
+    // Trivial glyph-to-source mapping (see `hit_text_offset`): one glyph
+    // per visible character (one-glyph clusters, as many glyphs as visible
+    // characters), logical order, identity source map. Otherwise the
+    // clusters are recorded for hit testing.
     let trivial = !altered
         && !rtl
+        && !st.multi
         && t.exact
-        && g.glyphs.len() == raw.chars().count()
-        && g.glyphs
-            .iter()
-            .zip(raw.char_indices())
-            .all(|((_, _, off), (i, _))| *off as usize == a + i)
         && source_range
             .as_ref()
-            .is_some_and(|r| r.end - r.start == raw.len());
+            .is_some_and(|r| r.end - r.start == raw.len())
+        && st.count
+            == if raw.is_ascii() {
+                raw.len()
+            } else {
+                raw.chars()
+                    .filter(|&c| c.is_ascii() || !is_invisible(c))
+                    .count()
+            };
     let frag = Arc::new(TextFragment {
         node: t.node,
         style: t.style.clone(),
         rect: Rect::new(
             rel.x,
             rel.y,
-            non_neg(g.width),
+            non_neg(width),
             t.metrics.ascent + t.metrics.descent,
         ),
         baseline: t.metrics.ascent,
@@ -998,10 +1151,9 @@ fn text_fragment(
         text,
     });
     if !trivial && let Some(r) = &source_range {
-        let offsets: Box<[u32]> = g
-            .glyphs
+        let offsets: Box<[u32]> = offs
             .iter()
-            .map(|(_, _, off)| u32::try_from(p.source_offset(t, *off)).unwrap_or(0))
+            .map(|off| u32::try_from(p.source_offset(t, *off)).unwrap_or(0))
             .collect();
         l.text
             .record_hit_info(&frag, offsets, u32::try_from(r.end).unwrap_or(0), rtl);
@@ -1015,15 +1167,13 @@ fn text_fragment(
 fn apply_ellipsis(
     p: &PreparedIfc,
     line: &mut Line,
-    nodes: &mut [Node],
-    order: &mut Vec<usize>,
+    sc: &mut Scratch,
     ell: &EllipsisInfo,
     geo: &LineGeo<'_>,
-    glyph_cache: &mut [Option<LeafGlyphs>],
 ) {
     // Leaf extents from the placed tree.
     let mut ext: Vec<(f32, f32)> = vec![(0.0, 0.0); line.leaves.len()];
-    for n in nodes.iter() {
+    for n in sc.nodes.iter() {
         if n.lbox == NONE
             && let Some(e) = ext.get_mut(n.leaf as usize)
         {
@@ -1035,8 +1185,8 @@ fn apply_ellipsis(
     } else {
         (0.0, geo.avail - ell.width)
     };
-    let mut kept: Vec<usize> = Vec::with_capacity(order.len());
-    for &li in order.iter() {
+    let mut kept: Vec<usize> = Vec::with_capacity(sc.order.len() + 1);
+    for &li in sc.order.iter() {
         let (x0, x1) = ext.get(li).copied().unwrap_or((0.0, 0.0));
         let Some(lf) = line.leaves.get_mut(li) else {
             continue;
@@ -1056,7 +1206,8 @@ fn apply_ellipsis(
                 else {
                     continue;
                 };
-                let mut g = text_glyphs(
+                sc.glyphs.clear();
+                let st = text_glyphs(
                     p,
                     t,
                     sg,
@@ -1065,13 +1216,11 @@ fn apply_ellipsis(
                     lf.justify,
                     line.fit_end,
                     *hyphen,
+                    &mut sc.glyphs,
                 );
-                clip_glyphs(&mut g, lo - x0, hi - x0);
-                lf.width = g.width;
-                lf.clip = Some((lo - x0, hi - x0));
-                if let Some(slot) = glyph_cache.get_mut(li) {
-                    *slot = Some(g);
-                }
+                let window = (lo - x0, hi - x0);
+                lf.width = clip_glyphs(&mut sc.glyphs, st.width, window.0, window.1);
+                lf.clip = Some(window);
                 kept.push(li);
             }
             LeafKind::Empty | LeafKind::Abspos { .. } => kept.push(li),
@@ -1094,7 +1243,7 @@ fn apply_ellipsis(
     } else {
         kept.push(ei);
     }
-    *order = kept;
+    sc.order = kept;
 }
 
 /// Static positions of abspos boxes on a line without content (CSS 2.1

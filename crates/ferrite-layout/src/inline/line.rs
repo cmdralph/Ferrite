@@ -415,7 +415,8 @@ pub(super) struct LBox {
     leaves_at_open: usize,
 }
 
-/// A laid-out line before positioning.
+/// A laid-out line before positioning (buffers reused across lines).
+#[derive(Default)]
 pub(super) struct Line {
     pub leaves: Vec<Leaf>,
     pub boxes: Vec<LBox>,
@@ -449,7 +450,10 @@ pub(super) fn build_line(
     l: &Layouter<'_>,
     m: &Meas<'_>,
     inp: &BuildInput<'_>,
-) -> (Line, usize, Vec<u32>) {
+    line: &mut Line,
+    open: &mut Vec<u32>,
+    stack: &mut Vec<u32>,
+) -> usize {
     let p = m.p;
     let (s, e, is_last) = (inp.s, inp.e, inp.is_last);
     let s2 = skip_leading(p, s, e);
@@ -470,14 +474,12 @@ pub(super) fn build_line(
         er
     };
     let para = p.para_level(s2);
-    let mut line = Line {
-        leaves: Vec::new(),
-        boxes: Vec::with_capacity(inp.open.len() + 4),
-        has_content: false,
-        width: 0.0,
-        hang: 0.0,
-        fit_end: ef,
-    };
+    line.leaves.clear();
+    line.boxes.clear();
+    line.has_content = false;
+    line.width = 0.0;
+    line.hang = 0.0;
+    line.fit_end = ef;
     line.boxes.push(LBox {
         ibox: 0,
         parent: 0,
@@ -487,7 +489,8 @@ pub(super) fn build_line(
         aroot: 0,
         leaves_at_open: 0,
     });
-    let mut stack: Vec<u32> = vec![0];
+    stack.clear();
+    stack.push(0);
     for &ib in inp.open {
         let parent = stack.last().copied().unwrap_or(0);
         line.boxes.push(LBox {
@@ -501,7 +504,8 @@ pub(super) fn build_line(
         });
         stack.push(u32::try_from(line.boxes.len() - 1).unwrap_or(0));
     }
-    let mut open: Vec<u32> = inp.open.to_vec();
+    open.clear();
+    open.extend_from_slice(inp.open);
     let mut pen = 0.0f32;
     let mut ii = inp.item_idx;
     let tab_x = inp.x0 + inp.indent;
@@ -764,7 +768,7 @@ pub(super) fn build_line(
     } else {
         hang
     };
-    (line, ii, open)
+    ii
 }
 
 fn leaf(kind: LeafKind, lbox: u32, width: f32, level: u8) -> Leaf {
@@ -879,6 +883,11 @@ pub(crate) fn layout(
     let mut guard = 0usize;
     let mut deferred: Vec<BoxId> = Vec::new();
     let mut placed = vec![false; p0.items.len()];
+    // Buffers reused across lines.
+    let mut line = Line::default();
+    let mut next_open: Vec<u32> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    let mut scratch = fragments::Scratch::default();
     loop {
         if s >= n && item_idx >= p0.items.len() {
             break;
@@ -992,7 +1001,7 @@ pub(crate) fn layout(
                 seq.floats
                     .available_inline_space(line_top, probe_h, content_x, content_x + width);
             let avail2 = non_neg(right - left);
-            let (mut line, next_item, next_open) = build_line(
+            let next_item = build_line(
                 l,
                 m,
                 &BuildInput {
@@ -1008,6 +1017,9 @@ pub(crate) fn layout(
                     x0,
                     avail: avail2,
                 },
+                &mut line,
+                &mut next_open,
+                &mut stack,
             );
             let (vt, vb) = if line.has_content {
                 fragments::vertical(l, p, &mut line)
@@ -1032,9 +1044,9 @@ pub(crate) fn layout(
                     continue;
                 }
             }
-            break Some((line, next_item, next_open, e, left, avail2, vt, vb, found));
+            break Some((next_item, e, left, avail2, vt, vb, found));
         };
-        let Some((mut line, next_item, next_open, e, left, avail, vt, vb, found)) = result else {
+        let Some((next_item, e, left, avail, vt, vb, found)) = result else {
             debug_assert!(moved);
             continue;
         };
@@ -1059,7 +1071,7 @@ pub(crate) fn layout(
                 vt,
                 vb,
             };
-            let lf = fragments::emit(l, m, &mut line, &geo, &mut out.hoisted);
+            let lf = fragments::emit(l, m, &mut line, &geo, &mut out.hoisted, &mut scratch);
             if out.first_baseline.is_none() {
                 out.first_baseline = Some(y + lf.baseline);
             }
@@ -1084,7 +1096,7 @@ pub(crate) fn layout(
             out.hoisted.extend(h);
         }
         item_idx = next_item;
-        open = next_open;
+        std::mem::swap(&mut open, &mut next_open);
         if e0 <= s && is_last && item_idx >= p0.items.len() {
             break;
         }

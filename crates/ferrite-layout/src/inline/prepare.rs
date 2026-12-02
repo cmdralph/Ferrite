@@ -740,24 +740,26 @@ fn finish(l: &mut Layouter<'_>, bld: Builder<'_>, container: &ComputedStyle) -> 
             }
             // A run of shapeable text with one level.
             let lvl = p.levels.get(a).copied().unwrap_or(p.base_level);
+            // Byte scan: '\n' and '\t' are ASCII, and levels only change
+            // at character boundaries.
+            let bytes = text.as_bytes();
+            let limit = re.min(a + MAX_SHAPE_CHUNK + 4096);
             let mut b = a;
-            while b < re {
-                let Some(ch) = text.get(b..).and_then(|s| s.chars().next()) else {
-                    break;
-                };
-                if ch == '\n' || ch == '\t' {
+            while b < limit {
+                let ch = bytes.get(b).copied().unwrap_or(b'\n');
+                if ch == b'\n' || ch == b'\t' {
                     break;
                 }
                 if !p.levels.is_empty() && p.levels.get(b).copied() != Some(lvl) {
                     break;
                 }
-                b += ch.len_utf8();
-                if b - a >= MAX_SHAPE_CHUNK && ch == ' ' {
+                b += 1;
+                if b - a >= MAX_SHAPE_CHUNK && ch == b' ' {
                     break;
                 }
-                if b - a >= MAX_SHAPE_CHUNK + 4096 {
-                    break;
-                }
+            }
+            while b < re && !text.is_char_boundary(b) {
+                b += 1;
             }
             if b == a {
                 // Defensive: always progress.
@@ -825,6 +827,8 @@ fn finish(l: &mut Layouter<'_>, bld: Builder<'_>, container: &ComputedStyle) -> 
 /// first byte).
 fn add_advances(adv: &mut [f32], text: &str, a: usize, s: &ShapedText, t: &TextItem) {
     let glyphs = &s.glyphs;
+    let spacing = t.letter_spacing != 0.0 || t.word_spacing != (0.0, 0.0);
+    let bytes = text.as_bytes();
     let mut i = 0;
     while i < glyphs.len() {
         let cl = glyphs[i].cluster;
@@ -835,10 +839,22 @@ fn add_advances(adv: &mut [f32], text: &str, a: usize, s: &ShapedText, t: &TextI
             j += 1;
         }
         let at = a + cl as usize;
-        let c = text.get(at..).and_then(|s| s.chars().next()).unwrap_or(' ');
-        let w = if is_invisible(c) { 0.0 } else { w };
+        // ASCII fast path: no ASCII character in a shaped segment is
+        // invisible ('\n' and '\t' are never shaped).
+        let c = match bytes.get(at) {
+            Some(&b) if b < 0x80 => b as char,
+            _ => text.get(at..).and_then(|s| s.chars().next()).unwrap_or(' '),
+        };
+        let w = if !c.is_ascii() && is_invisible(c) {
+            0.0
+        } else {
+            w
+        };
         if let Some(slot) = adv.get_mut(at) {
-            *slot += w + spacing_after(c, w, t);
+            *slot += w;
+            if spacing {
+                *slot += spacing_after(c, w, t);
+            }
         }
         i = j;
     }

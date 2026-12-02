@@ -377,7 +377,8 @@ pub(crate) fn hit_text_offset(
             Some(snap_between(o, next, frac))
         }
         None => {
-            // Trivial mapping: one glyph per character of `text`, in
+            // Trivial mapping: one glyph per visible character of `text`
+            // (soft hyphens and other invisible characters have none), in
             // logical order, 1:1 with the source range.
             let (gi, x0, x1) = match glyph_at(local_x) {
                 Some(g) => g,
@@ -388,6 +389,7 @@ pub(crate) fn hit_text_offset(
             let byte = t
                 .text
                 .char_indices()
+                .filter(|&(_, c)| c.is_ascii() || !prepare::is_invisible(c))
                 .nth(ci)
                 .map_or(t.text.len(), |(b, _)| b);
             Some((range.start + byte).min(range.end.max(range.start)))

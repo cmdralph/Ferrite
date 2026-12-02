@@ -102,6 +102,7 @@ pub(crate) fn process(
         WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
     );
     let bytes = src.as_bytes();
+    let mut last_plain: Option<char> = None;
     let mut i = 0usize;
     while i < src.len() {
         let Some(c) = src.get(i..).and_then(|s| s.chars().next()) else {
@@ -136,6 +137,7 @@ pub(crate) fn process(
                 }
                 st.prev_space = true;
                 st.case.boundary();
+                last_plain = None;
             } else {
                 let before = out.chars().next_back();
                 let after = src.get(j..).and_then(|s| s.chars().next());
@@ -146,6 +148,7 @@ pub(crate) fn process(
                     st.prev_space = true;
                 }
                 st.case.boundary();
+                last_plain = None;
             }
             i = j;
             continue;
@@ -164,16 +167,29 @@ pub(crate) fn process(
             }
             st.prev_space = false;
             st.case.boundary();
+            last_plain = None;
             i += clen;
             continue;
         }
         st.prev_space = false;
         push_seg(map, rel, i);
-        let next = src.get(i + clen..).and_then(|s| s.chars().next());
-        if !push_transformed(c, next, tt, &mut st.case, out) {
-            res.inexact = true;
+        if tt == TextTransform::None {
+            // Fast path: the case state only matters at the end of this
+            // text (for a transformed text that follows).
+            out.push(c);
+            last_plain = Some(c);
+        } else {
+            let next = src.get(i + clen..).and_then(|s| s.chars().next());
+            if !push_transformed(c, next, tt, &mut st.case, out) {
+                res.inexact = true;
+            }
         }
         i += clen;
+    }
+    if let Some(c) = last_plain
+        && !st.prev_space
+    {
+        st.case.observe(c);
     }
     res
 }

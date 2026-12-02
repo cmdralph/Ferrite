@@ -18,11 +18,30 @@
 
 use ferrite_css::ComputedStyle;
 use ferrite_css::values::{Direction, UnicodeBidi};
-use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
+use std::sync::LazyLock;
+
+use unicode_bidi::{BidiClass, BidiDataSource, BidiInfo, Level, bidi_class};
 
 use super::{Item, PreparedIfc};
 use crate::box_tree::BoxKind;
 use crate::flow::Layouter;
+
+/// The hardcoded Unicode data with a table lookup for ASCII (most of the
+/// text of most pages), instead of a binary search per character.
+struct FastBidiData;
+
+static ASCII_CLASSES: LazyLock<[BidiClass; 128]> =
+    LazyLock::new(|| std::array::from_fn(|i| bidi_class(char::from(i as u8))));
+
+impl BidiDataSource for FastBidiData {
+    #[inline]
+    fn bidi_class(&self, c: char) -> BidiClass {
+        match ASCII_CLASSES.get(c as usize) {
+            Some(&cls) => cls,
+            None => bidi_class(c),
+        }
+    }
+}
 
 /// Does the text contain characters that can produce right-to-left levels
 /// (strong R/AL, Arabic numbers, or explicit bidi controls)?
@@ -212,14 +231,22 @@ pub(crate) fn resolve(l: &Layouter<'_>, p: &PreparedIfc, container: &ComputedSty
     } else {
         Some(Level::ltr())
     };
-    let info = BidiInfo::new(&bt, para);
+    let info = BidiInfo::new_with_data_source(&FastBidiData, &bt, para);
     let mut levels = vec![if rtl { 1u8 } else { 0u8 }; text.len()];
     for &(o, ol, b, bl) in &spans {
-        for k in 0..ol {
-            let bi = (b + k.min(bl.saturating_sub(1))) as usize;
-            if let (Some(slot), Some(lv)) = (levels.get_mut((o + k) as usize), info.levels.get(bi))
+        let (o, ol, b, bl) = (o as usize, ol as usize, b as usize, bl as usize);
+        if ol == bl {
+            // Copied text: byte for byte.
+            if let (Some(dst), Some(src)) = (levels.get_mut(o..o + ol), info.levels.get(b..b + bl))
             {
-                *slot = lv.number();
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = s.number();
+                }
+            }
+        } else if let Some(lv) = info.levels.get(b) {
+            // A substituted atomic inline: every byte gets its level.
+            for d in levels.get_mut(o..o + ol).into_iter().flatten() {
+                *d = lv.number();
             }
         }
     }
