@@ -1,0 +1,267 @@
+//! Replaced elements: used sizes (CSS 2.1 §10.3.2, §10.4, §10.6.2; CSS
+//! Images 3 §4.3 default sizing with `aspect-ratio`, CSS Sizing 4 §5) and
+//! `object-fit`/`object-position` (CSS Images 3 §5.5–5.6).
+
+use std::sync::Arc;
+
+use ferrite_css::values::{ObjectFit, Size};
+use ferrite_gfx::{Point, Rect};
+
+use crate::box_tree::{BoxId, Replaced};
+use crate::flow::{BoxOutput, Cb, IntrinsicSizes, Layouter, WidthMode, relative_offset};
+use crate::fragment::{BoxFragment, BoxFragmentKind, ReplacedContent};
+use crate::style::{
+    border, lp, lp_opt, margins_zero_auto, non_neg, padding, pb_h, pb_v, to_content,
+};
+
+/// The preferred aspect ratio (width / height): `aspect-ratio` wins unless
+/// it is `auto && <ratio>` and the element has a natural ratio.
+fn ratio(style: &ferrite_css::ComputedStyle, r: &Replaced) -> Option<f32> {
+    let from_prop = style
+        .box_
+        .aspect_ratio
+        .and_then(|(w, h)| (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some(w / h));
+    match (from_prop, r.natural_ratio) {
+        (Some(p), Some(n)) => Some(if style.box_.aspect_ratio_auto { n } else { p }),
+        (Some(p), None) => Some(p),
+        (None, n) => n.filter(|v| v.is_finite() && *v > 0.0),
+    }
+}
+
+/// Used content-box size of a replaced element in containing block `cb`.
+pub(crate) fn used_size(
+    layouter: &mut Layouter<'_>,
+    id: BoxId,
+    r: &Replaced,
+    cb: Cb,
+) -> (f32, f32) {
+    let st = layouter.b(id).style.clone();
+    let bd = border(&st);
+    let pd = padding(&st, cb.width);
+    let pbh = pb_h(&pd, &bd);
+    let pbv = pb_v(&pd, &bd);
+    let len_w = |s: &Size| match s {
+        Size::Length(l) => lp_opt(l, Some(cb.width)).map(|v| to_content(&st, v, pbh)),
+        _ => None,
+    };
+    let len_h = |s: &Size| match s {
+        Size::Length(l) => lp_opt(l, cb.height).map(|v| to_content(&st, v, pbv)),
+        _ => None,
+    };
+    let spec_w = len_w(&st.box_.width);
+    let spec_h = len_h(&st.box_.height);
+    let ratio = ratio(&st, r);
+    let nw = r.natural_width.filter(|v| v.is_finite());
+    let nh = r.natural_height.filter(|v| v.is_finite());
+    let (w, h) = match (spec_w, spec_h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, ratio.map(|q| w / q).or(nh).unwrap_or(150.0)),
+        (None, Some(h)) => (ratio.map(|q| h * q).or(nw).unwrap_or(300.0), h),
+        (None, None) => {
+            let w = nw
+                .or(match (nh, ratio) {
+                    (Some(h), Some(q)) => Some(h * q),
+                    _ => None,
+                })
+                .or(ratio.map(|_| cb.width))
+                .unwrap_or(300.0);
+            let h = nh.or_else(|| ratio.map(|q| w / q)).unwrap_or(150.0);
+            (w, h)
+        }
+    };
+    let min_w = len_w(&st.box_.min_width).unwrap_or(0.0);
+    let max_w = match &st.box_.max_width {
+        ferrite_css::values::MaxSize::Length(l) => {
+            lp_opt(l, Some(cb.width)).map(|v| to_content(&st, v, pbh))
+        }
+        _ => None,
+    }
+    .unwrap_or(f32::INFINITY)
+    .max(min_w);
+    let min_h = len_h(&st.box_.min_height).unwrap_or(0.0);
+    let max_h = match &st.box_.max_height {
+        ferrite_css::values::MaxSize::Length(l) => {
+            lp_opt(l, cb.height).map(|v| to_content(&st, v, pbv))
+        }
+        _ => None,
+    }
+    .unwrap_or(f32::INFINITY)
+    .max(min_h);
+    let (w, h) = if spec_w.is_none() && spec_h.is_none() && ratio.is_some() && w > 0.0 && h > 0.0 {
+        constrain_with_ratio(w, h, min_w, max_w, min_h, max_h)
+    } else {
+        (w.clamp(min_w, max_w), h.clamp(min_h, max_h))
+    };
+    (non_neg(w), non_neg(h))
+}
+
+/// CSS 2.1 §10.4 table for replaced elements with an intrinsic ratio and
+/// both `width` and `height` auto.
+fn constrain_with_ratio(
+    w: f32,
+    h: f32,
+    min_w: f32,
+    max_w: f32,
+    min_h: f32,
+    max_h: f32,
+) -> (f32, f32) {
+    let over_w = w > max_w;
+    let under_w = w < min_w;
+    let over_h = h > max_h;
+    let under_h = h < min_h;
+    match (over_w, under_w, over_h, under_h) {
+        (true, _, true, _) => {
+            if max_w / w <= max_h / h {
+                (max_w, min_h.max(max_w * h / w))
+            } else {
+                (min_w.max(max_h * w / h), max_h)
+            }
+        }
+        (_, true, _, true) => {
+            if min_w / w <= min_h / h {
+                (max_w.min(min_h * w / h), min_h)
+            } else {
+                (min_w, max_h.min(min_w * h / w))
+            }
+        }
+        (_, true, true, _) => (min_w, max_h),
+        (true, _, _, true) => (max_w, min_h),
+        (true, _, _, _) => (max_w, min_h.max(max_w * h / w)),
+        (_, true, _, _) => (min_w, max_h.min(min_w * h / w)),
+        (_, _, true, _) => (min_w.max(max_h * w / h), max_h),
+        (_, _, _, true) => (max_w.min(min_h * w / h), min_h),
+        _ => (w, h),
+    }
+}
+
+/// Border-box intrinsic widths: a percentage width makes the min-content
+/// contribution compressible (CSS Sizing 3 §5.2.2).
+pub(crate) fn intrinsic_width(
+    layouter: &mut Layouter<'_>,
+    id: BoxId,
+    r: &Replaced,
+) -> IntrinsicSizes {
+    let st = layouter.b(id).style.clone();
+    let pbh = pb_h(&padding(&st, 0.0), &border(&st));
+    let (w, _) = used_size(
+        layouter,
+        id,
+        r,
+        Cb {
+            width: 0.0,
+            height: None,
+        },
+    );
+    let pct = matches!(&st.box_.width, Size::Length(l) if l.has_percentage())
+        || matches!(&st.box_.max_width, ferrite_css::values::MaxSize::Length(l) if l.has_percentage());
+    let (w, _) = if pct {
+        // Percentages resolve against an indefinite size: use the natural size.
+        (r.natural_width.unwrap_or(w), 0.0)
+    } else {
+        (w, 0.0)
+    };
+    IntrinsicSizes {
+        min: if pct { pbh } else { w + pbh },
+        max: w + pbh,
+    }
+}
+
+/// Lay out a replaced element as an independent box.
+pub(crate) fn layout_replaced(
+    layouter: &mut Layouter<'_>,
+    id: BoxId,
+    r: &Replaced,
+    cb: Cb,
+    mode: WidthMode,
+    forced_height: Option<f32>,
+) -> BoxOutput {
+    let b = layouter.b(id);
+    let st = b.style.clone();
+    let bd = border(&st);
+    let pd = padding(&st, cb.width);
+    let pbh = pb_h(&pd, &bd);
+    let pbv = pb_v(&pd, &bd);
+    let (mut w, mut h) = used_size(layouter, id, r, cb);
+    if let WidthMode::Exact(bw) = mode {
+        w = non_neg(bw - pbh);
+    }
+    if let Some(f) = forced_height {
+        h = non_neg(f - pbv);
+    }
+    let content = match &r.content {
+        ReplacedContent::Image { key, .. } => {
+            let content_box = Rect::new(bd.left + pd.left, bd.top + pd.top, w, h);
+            ReplacedContent::Image {
+                key: *key,
+                dest: object_fit_dest(&st, content_box, r.natural_width, r.natural_height),
+            }
+        }
+        other => other.clone(),
+    };
+    let border_box = Rect::new(0.0, 0.0, w + pbh, h + pbv);
+    let frag = BoxFragment {
+        node: b.node,
+        pseudo: b.pseudo,
+        style: st.clone(),
+        kind: BoxFragmentKind::Replaced(content),
+        border_box,
+        border: bd,
+        padding: pd,
+        margin: margins_zero_auto(&st, cb.width),
+        children: Vec::new(),
+        scrollable_overflow: Rect::new(
+            bd.left,
+            bd.top,
+            w + pd.left + pd.right,
+            h + pd.top + pd.bottom,
+        ),
+        baseline: None,
+        scroll_id: None,
+    };
+    BoxOutput {
+        frag: Arc::new(frag),
+        margin: margins_zero_auto(&st, cb.width),
+        hoisted: Vec::new(),
+        rel: relative_offset(&st, cb),
+        last_baseline: None,
+    }
+}
+
+/// `object-fit` / `object-position` (CSS Images 3 §5.5, §5.6): the image's
+/// destination rectangle relative to the border box.
+pub(crate) fn object_fit_dest(
+    style: &ferrite_css::ComputedStyle,
+    content: Rect,
+    nw: Option<f32>,
+    nh: Option<f32>,
+) -> Rect {
+    let (cw, ch) = (content.width(), content.height());
+    let (nw, nh) = match (nw, nh) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h),
+        _ => return content,
+    };
+    let contain = || {
+        let s = (cw / nw).min(ch / nh);
+        (nw * s, nh * s)
+    };
+    let (dw, dh) = match style.box_.object_fit {
+        ObjectFit::Fill => return content,
+        ObjectFit::Contain => contain(),
+        ObjectFit::Cover => {
+            let s = (cw / nw).max(ch / nh);
+            (nw * s, nh * s)
+        }
+        ObjectFit::None => (nw, nh),
+        ObjectFit::ScaleDown => {
+            let (a, b) = contain();
+            if a < nw { (a, b) } else { (nw, nh) }
+        }
+    };
+    let pos = &style.box_.object_position;
+    let ox = lp(&pos.x, cw - dw);
+    let oy = lp(&pos.y, ch - dh);
+    Rect {
+        origin: Point::new(content.x() + ox, content.y() + oy),
+        size: ferrite_gfx::Size::new(non_neg(dw), non_neg(dh)),
+    }
+}
