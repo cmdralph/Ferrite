@@ -2,7 +2,8 @@
 //! integration tests.
 //!
 //! - [`cli`]: command-line parsing.
-//! - [`headless`]: `--screenshot`, software rendering without a window.
+//! - [`headless`]: `--screenshot`, software rendering without a window
+//!   (a URL through `ferrite_engine::HeadlessPage`, or the demo page).
 //! - [`backend_diff`]: pixel comparison and difference attribution for
 //!   `--compare-backends` (pure; unit-tested without GPUI).
 //! - `compare` (feature `gpui-capture`): `--compare-backends` itself, which
@@ -16,6 +17,12 @@ pub mod cli;
 #[cfg(feature = "gpui-capture")]
 pub mod compare;
 pub mod headless;
+
+/// Page a window opens when no URL is given.
+pub const DEFAULT_URL: &str = "ferrite://about";
+/// Search engine for address-bar input that is not a URL; `%s` is the
+/// percent-encoded query. (Configurable from Milestone 7.)
+pub const SEARCH_URL: &str = "https://duckduckgo.com/?q=%s";
 
 /// Exit status: `--compare-backends` found differences beyond the threshold.
 pub const EXIT_THRESHOLD: u8 = 1;

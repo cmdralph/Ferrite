@@ -1,21 +1,80 @@
-//! `--screenshot`: renders the demo page with the software backend, without
-//! a window. Text comes from GPUI's platform text system created headless
+//! `--screenshot`: renders a page with the software backend, without a
+//! window. A URL is loaded, styled, laid out and painted by
+//! [`ferrite_engine::HeadlessPage`] (synchronously, subresources included);
+//! without a URL the built-in demo page is rendered. Text comes from GPUI's
+//! platform text system created headless
 //! (`gpui_platform::current_platform(true)`), wrapped in [`GpuiTextSystem`]
 //! as both the layout's `TextMeasurer` and the compositor's
 //! `GlyphRasterizer`, so the PNG shows the same fonts as the window.
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Context as _;
 use ferrite_compositor::FrameParams;
 use ferrite_compositor::gpui_backend::GpuiTextSystem;
 use ferrite_compositor::software;
-use ferrite_gfx::{GlyphRasterizer, Point, Rect, Size};
+use ferrite_engine::HeadlessPage;
+use ferrite_gfx::{GlyphRasterizer, Point, Rect, Size, TextMeasurer};
+use ferrite_net::{NetConfig, NetService, Url};
 use ferrite_paint::DisplayList;
 use ferrite_paint::demo::demo_display_list;
 
 use crate::cli::ScreenshotOptions;
+
+/// The absolute URL `--screenshot` loads for command-line `input`: an
+/// absolute URL as given; an existing local path as a `file:` URL; anything
+/// else as an `https:` host (`wikipedia.org` → `https://wikipedia.org/`).
+/// (The window's address bar leaves this fix-up to the engine.)
+pub fn resolve_input(input: &str) -> String {
+    let input = input.trim();
+    // "host:port" and Windows drive letters ("C:\...") parse as URLs with
+    // odd schemes; only accept hierarchical URLs and the opaque schemes a
+    // user would type.
+    if let Ok(url) = Url::parse(input)
+        && (input.contains("://") || matches!(url.scheme(), "data" | "about" | "file" | "blob"))
+    {
+        return url.into();
+    }
+    let path = Path::new(input);
+    if path.exists()
+        && let Ok(absolute) = std::fs::canonicalize(path)
+        && let Ok(url) = Url::from_file_path(absolute)
+    {
+        return url.into();
+    }
+    format!("https://{input}")
+}
+
+/// Load `input` with a [`HeadlessPage`] whose viewport is `options.size`
+/// and paint it.
+fn load_page(
+    input: &str,
+    text: Arc<dyn TextMeasurer>,
+    options: &ScreenshotOptions,
+) -> anyhow::Result<Arc<DisplayList>> {
+    let url = resolve_input(input);
+    let net = NetService::new(NetConfig::default())
+        .map_err(|err| anyhow::anyhow!("cannot start the network service: {err}"))?;
+    let (width, height) = options.size;
+    let mut page = HeadlessPage::new(text, Some(net), Size::new(width, height));
+    let started = Instant::now();
+    page.load_url(&url)
+        .map_err(|err| anyhow::anyhow!("loading {url}: {err}"))?;
+    let loaded = started.elapsed();
+    let list = page.render();
+    tracing::info!(
+        %url,
+        title = ?page.title(),
+        load_ms = loaded.as_secs_f64() * 1000.0,
+        render_ms = (started.elapsed() - loaded).as_secs_f64() * 1000.0,
+        items = list.items.len(),
+        canvas_height = list.canvas_size.height,
+        "page rendered"
+    );
+    Ok(list)
+}
 
 /// Frame parameters for rendering `viewport` (CSS px, page space) of `list`
 /// at `scale` device px per CSS px. The display list's canvas color is
@@ -66,12 +125,15 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Run `--screenshot`: lay out the demo, render it, write the PNG. Returns
-/// the image size in device pixels.
+/// Run `--screenshot`: load the URL (or lay out the demo), render it, write
+/// the PNG. Returns the image size in device pixels.
 pub fn screenshot(options: &ScreenshotOptions) -> anyhow::Result<(u32, u32)> {
     let platform = gpui_platform::current_platform(true);
     let text = Arc::new(GpuiTextSystem::new(platform.text_system()));
-    let list = demo_display_list(&*text, options.size.0);
+    let list = match &options.url {
+        Some(input) => load_page(input, text.clone(), options)?,
+        None => Arc::new(demo_display_list(&*text, options.size.0)),
+    };
     let params = frame_params(&list, screenshot_viewport(&list, options), options.scale);
     let glyphs: Arc<dyn GlyphRasterizer> = text;
     let image = software::render(&list, &params, glyphs);
@@ -88,6 +150,7 @@ mod tests {
     fn options(size: (f32, f32), scroll_y: f32, full_page: bool) -> ScreenshotOptions {
         ScreenshotOptions {
             out: "x.png".into(),
+            url: None,
             size,
             scale: 1.0,
             scroll_y,
@@ -113,6 +176,26 @@ mod tests {
         assert_eq!(clamp_scroll(-4.0, 100.0, 10.0), 0.0);
         assert_eq!(clamp_scroll(50.0, f32::INFINITY, 10.0), 0.0);
         assert_eq!(clamp_scroll(50.0, 100.0, 10.0), 50.0);
+    }
+
+    #[test]
+    fn command_line_input_resolution() {
+        assert_eq!(
+            resolve_input("https://en.wikipedia.org/wiki/Rust"),
+            "https://en.wikipedia.org/wiki/Rust"
+        );
+        assert_eq!(resolve_input(" ferrite://about "), "ferrite://about");
+        assert_eq!(resolve_input("wikipedia.org"), "https://wikipedia.org");
+        assert_eq!(resolve_input("localhost:8080"), "https://localhost:8080");
+        assert_eq!(resolve_input("about:blank"), "about:blank");
+        assert_eq!(
+            resolve_input("data:text/html,<p>hi"),
+            "data:text/html,<p>hi"
+        );
+        let here = env!("CARGO_MANIFEST_DIR");
+        let file = resolve_input(&format!("{here}/Cargo.toml"));
+        assert!(file.starts_with("file:///"), "{file}");
+        assert!(file.ends_with("/Cargo.toml"), "{file}");
     }
 
     #[test]

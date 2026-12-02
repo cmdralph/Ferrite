@@ -1421,7 +1421,9 @@ dependencies = [
  "anyhow",
  "ferrite",
  "ferrite-compositor",
+ "ferrite-engine",
  "ferrite-gfx",
+ "ferrite-net",
  "ferrite-paint",
  "ferrite-ui",
  "gpui",
@@ -1582,10 +1584,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ferrite-compositor",
+ "ferrite-engine",
  "ferrite-gfx",
  "ferrite-paint",
+ "futures",
  "gpui",
+ "image",
  "tracing",
+ "unicode-segmentation",
 ]
 
 [[package]]

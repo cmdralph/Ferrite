@@ -18,6 +18,11 @@ pub mod icon {
     pub const INFO: &str = "icons/info.svg";
     pub const WARNING: &str = "icons/warning.svg";
     pub const PAGE: &str = "icons/page.svg";
+    pub const SEARCH: &str = "icons/search.svg";
+    /// A three-quarter ring, rotated continuously as the loading indicator.
+    pub const SPINNER: &str = "icons/spinner.svg";
+    /// A broken page, for the "tab crashed" and load-error overlays.
+    pub const BROKEN: &str = "icons/broken.svg";
 }
 
 const ICONS: &[(&str, &str)] = &[
@@ -56,6 +61,18 @@ const ICONS: &[(&str, &str)] = &[
     (
         icon::PAGE,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linejoin="round"><path d="M4 2.5h5l3 3v8H4z"/><path d="M9 2.5v3h3"/></svg>"##,
+    ),
+    (
+        icon::SEARCH,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.25"/><path d="M10.25 10.25 13.25 13.25"/></svg>"##,
+    ),
+    (
+        icon::SPINNER,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round"><path d="M8 2.25a5.75 5.75 0 1 1-5.75 5.75"/></svg>"##,
+    ),
+    (
+        icon::BROKEN,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"><path d="M4 2.5h5l3 3v3.25l-1.5 1-1.5-1-1.5 1-1.5-1-1.5 1L4 9z"/><path d="M4 11.25l.5-.25 1.5 1 1.5-1 1.5 1 1.5-1 1.5 1v1.5H4z"/><path d="M9 2.5v3h3"/></svg>"##,
     ),
 ];
 

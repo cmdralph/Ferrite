@@ -9,11 +9,20 @@ publish.workspace = true
 
 [dependencies]
 ferrite-compositor = { workspace = true, features = ["gpui"] }
+ferrite-engine.workspace = true
 ferrite-gfx.workspace = true
 ferrite-paint.workspace = true
 gpui.workspace = true
 anyhow.workspace = true
+futures.workspace = true
+image.workspace = true
 tracing.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+# `TestAppContext` / `VisualTestContext`: drive the window with simulated
+# keystrokes and mouse events in unit tests (src/gui_tests.rs).
+gpui = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

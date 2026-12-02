@@ -30,7 +30,9 @@ gpui-capture = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
 
 [dependencies]
 ferrite-compositor = { workspace = true, features = ["gpui"] }
+ferrite-engine.workspace = true
 ferrite-gfx.workspace = true
+ferrite-net.workspace = true
 ferrite-paint.workspace = true
 ferrite-ui.workspace = true
 gpui.workspace = true
@@ -44,6 +46,8 @@ tracing-subscriber.workspace = true
 # Builds the binary under test with `gpui-capture`, so `cargo test` runs the
 # backend comparison (tests/compare_backends.rs) without extra flags.
 ferrite = { path = ".", features = ["gpui-capture"] }
+# Decodes the PNGs written by `--capture` in tests/chrome_capture.rs.
+image.workspace = true
 
 # Exercises GpuiTextSystem against the real platform text system. It needs the
 # main thread (macOS creates its platform there), so it has its own `main`.
@@ -55,6 +59,13 @@ harness = false
 # window, so it skips (and passes) when no display is available.
 [[test]]
 name = "compare_backends"
+harness = false
+
+# Opens the browser window on the demo engine, captures it with `--capture`
+# and checks that the chrome rendered; also measures frame build times with
+# 20 tabs open. Skips (and passes) when no display is available.
+[[test]]
+name = "chrome_capture"
 harness = false
 
 [lints]

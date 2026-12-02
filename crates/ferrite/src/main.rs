@@ -6,6 +6,12 @@
 //! the engine's [`GpuiTextSystem`], so the font ids layout produces are the
 //! ones the window paints with (ARCHITECTURE.md §3, "Text across threads").
 //!
+//! It then builds the [`EngineConfig`] every tab shares (network service,
+//! text system, search URL, initial viewport, compat log) and opens the
+//! browser window. Each tab's engine is started by the window through
+//! [`RealEngine`] (`ferrite_engine::spawn_tab`), or [`DemoEngine`] with
+//! `--demo`.
+//!
 //! The headless and comparison modes live in the `ferrite` library
 //! (`ferrite::headless`, `ferrite::compare`).
 
@@ -14,14 +20,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ferrite::cli::{self, Command, Options};
-use ferrite::{EXIT_ERROR, EXIT_USAGE};
+use ferrite::{EXIT_ERROR, EXIT_USAGE, SEARCH_URL};
 use ferrite_compositor::gpui_backend::GpuiTextSystem;
-use ferrite_paint::demo::demo_display_list;
-use ferrite_ui::{BrowserWindowOptions, PageSource, SecurityState};
+use ferrite_engine::EngineConfig;
+use ferrite_gfx::{CompatLog, Size, TextMeasurer};
+use ferrite_net::{NetConfig, NetService};
+use ferrite_ui::theme::metrics;
+use ferrite_ui::{BrowserWindowOptions, DemoEngine, EngineFactory, RealEngine};
 use gpui::{App, Application, px, size};
 use tracing_subscriber::EnvFilter;
-
-const DEMO_URL: &str = "ferrite://demo";
 
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -80,15 +87,54 @@ fn compare_backends(_options: cli::CompareOptions) -> ExitCode {
     ExitCode::from(EXIT_USAGE)
 }
 
+/// The configuration every tab shares. The viewport is an estimate (the
+/// window minus the chrome); each tab is started with the real content size
+/// and the window's scale factor, and is told about every change.
+fn engine_config(
+    net: Arc<NetService>,
+    text: Arc<dyn TextMeasurer>,
+    compat: CompatLog,
+    window: (f32, f32),
+) -> EngineConfig {
+    let chrome = f32::from(metrics::tab_strip_height() + metrics::toolbar_height());
+    EngineConfig {
+        net,
+        text,
+        search_url: SEARCH_URL.to_owned(),
+        viewport: Size::new(window.0, (window.1 - chrome).max(1.0)),
+        device_pixel_ratio: 1.0,
+        compat,
+    }
+}
+
 fn run(options: Options) -> ExitCode {
     let platform = gpui_platform::current_platform(false);
     // Take the text system before GPUI owns the platform (see module docs).
     let text_system = Arc::new(GpuiTextSystem::new(platform.text_system()));
+    let compat = CompatLog::new();
+    let engine: Rc<dyn EngineFactory> = if options.demo {
+        Rc::new(DemoEngine::new(text_system.clone()))
+    } else {
+        match NetService::new(NetConfig::default()) {
+            Ok(net) => Rc::new(RealEngine::new(engine_config(
+                net,
+                text_system.clone(),
+                compat.clone(),
+                options.size,
+            ))),
+            Err(err) => {
+                eprintln!("ferrite: cannot start the network service: {err}");
+                return ExitCode::from(EXIT_ERROR);
+            }
+        }
+    };
 
     Application::with_platform(platform)
         .with_assets(ferrite_ui::Assets)
         .run(move |cx: &mut App| {
             ferrite_ui::init(cx);
+            // Closing the last window quits (on every platform: there is no
+            // way to open a new window from the dock or a menu yet).
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -96,34 +142,27 @@ fn run(options: Options) -> ExitCode {
             })
             .detach();
 
-            let layout_text = text_system.clone();
-            let page = PageSource {
-                url: DEMO_URL.into(),
-                title: "Ferrite demo".into(),
-                security: SecurityState::for_url(DEMO_URL),
-                layout: Rc::new(move |width| demo_display_list(&*layout_text, width)),
-            };
             let window = ferrite_ui::open_browser_window(
                 cx,
                 BrowserWindowOptions {
                     text_system: text_system.clone(),
-                    page,
-                    load_progress: options.load_progress,
+                    engine,
+                    urls: options.urls.clone(),
                     size: size(px(options.size.0), px(options.size.1)),
-                    scroll_y: options.scroll_y,
+                    compat: Some(compat),
                 },
             );
             let window = match window {
                 Ok(window) => window,
                 Err(err) => {
                     tracing::error!("failed to open the browser window: {err:#}");
-                    std::process::exit(1);
+                    std::process::exit(i32::from(EXIT_ERROR));
                 }
             };
 
             #[cfg(feature = "gpui-capture")]
             if let Some(path) = options.capture.clone() {
-                capture::schedule(window.into(), path, cx);
+                capture::schedule(window, path, options.frames, cx);
             }
             #[cfg(not(feature = "gpui-capture"))]
             let _ = window;
@@ -131,64 +170,110 @@ fn run(options: Options) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `--capture`: render the window's scene offscreen with GPUI's
+/// `--capture`: wait until every tab has loaded and painted, render
+/// `frames` more frames (re-rendering the whole window each time, to measure
+/// frame build times), then render the window's scene offscreen with GPUI's
 /// `Window::render_to_image` (test-support API) and write a PNG.
 #[cfg(feature = "gpui-capture")]
 mod capture {
     use std::cell::Cell;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use gpui::{AnyWindowHandle, App, Window};
+    use ferrite::{EXIT_ERROR, EXIT_UNAVAILABLE};
+    use ferrite_ui::BrowserWindow;
+    use gpui::{App, Window, WindowHandle};
 
-    /// Frames drawn before capturing: the first frame lays the page out for an
-    /// estimated width, the deferred viewport callback re-lays it out for the
-    /// real one, and icon rasterization settles a frame later.
-    const WARMUP_FRAMES: u32 = 8;
-    /// Give up (exit status 1) if no frames arrive, e.g. when the window
-    /// cannot be shown.
-    const TIMEOUT: Duration = Duration::from_secs(30);
+    /// Give up (exit status 3, "unavailable") if no frames arrive, e.g. when
+    /// the window cannot be shown.
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    /// Capture anyway (with a warning) if the tabs have not settled by then.
+    const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Frames drawn after settling, at least: the first frame after the last
+    /// event paints it, the rest let image and glyph uploads settle.
+    const MIN_FRAMES: u32 = 4;
 
-    pub fn schedule(window: AnyWindowHandle, path: PathBuf, cx: &mut App) {
-        let done = Rc::new(Cell::new(false));
-        let watchdog_done = done.clone();
+    struct Job {
+        path: PathBuf,
+        frames: u32,
+        started: Instant,
+        /// Frames left to draw after settling (`None` while settling).
+        remaining: Option<u32>,
+        got_frame: Rc<Cell<bool>>,
+    }
+
+    pub fn schedule(window: WindowHandle<BrowserWindow>, path: PathBuf, frames: u32, cx: &mut App) {
+        let got_frame = Rc::new(Cell::new(false));
+        let watchdog = got_frame.clone();
         cx.spawn(async move |cx| {
             cx.background_executor().timer(TIMEOUT).await;
-            if !watchdog_done.get() {
-                tracing::error!("capture timed out: no frames were rendered within {TIMEOUT:?}");
-                std::process::exit(1);
+            if !watchdog.get() {
+                eprintln!("ferrite: --capture: no frames were rendered within {TIMEOUT:?}");
+                std::process::exit(i32::from(EXIT_UNAVAILABLE));
             }
         })
         .detach();
-        let scheduled = window.update(cx, |_, window, _| {
-            after_frames(window, WARMUP_FRAMES, path, done);
-        });
+        let job = Job {
+            path,
+            frames: frames.max(MIN_FRAMES),
+            started: Instant::now(),
+            remaining: None,
+            got_frame,
+        };
+        let scheduled = window.update(cx, |_, window, _| next_frame(window, job));
         if let Err(err) = scheduled {
-            tracing::error!("capture: window is gone: {err:#}");
-            std::process::exit(1);
+            eprintln!("ferrite: --capture: the window is gone: {err:#}");
+            std::process::exit(i32::from(EXIT_UNAVAILABLE));
         }
     }
 
-    fn after_frames(window: &mut Window, remaining: u32, path: PathBuf, done: Rc<Cell<bool>>) {
+    fn next_frame(window: &mut Window, mut job: Job) {
         window.on_next_frame(move |window, cx| {
-            if remaining > 0 {
-                window.refresh();
-                after_frames(window, remaining - 1, path, done);
-                return;
-            }
-            done.set(true);
-            match write_capture(window, &path) {
-                Ok((w, h)) => {
-                    tracing::info!(path = %path.display(), width = w, height = h, "wrote capture");
-                    cx.quit();
+            job.got_frame.set(true);
+            let Some(view) = window.root::<BrowserWindow>().flatten() else {
+                eprintln!("ferrite: --capture: the window has no browser view");
+                std::process::exit(i32::from(EXIT_ERROR));
+            };
+            match job.remaining {
+                None => {
+                    let settled = view.read(cx).is_settled();
+                    let late = job.started.elapsed() > SETTLE_TIMEOUT;
+                    if settled || late {
+                        if late && !settled {
+                            tracing::warn!("capturing before every tab settled");
+                        }
+                        view.update(cx, |view, _| view.reset_frame_stats());
+                        job.remaining = Some(job.frames);
+                    }
                 }
-                Err(err) => {
-                    tracing::error!("capture failed: {err:#}");
-                    std::process::exit(1);
+                Some(0) => {
+                    finish(window, cx, &view, &job);
+                    return;
                 }
+                Some(n) => job.remaining = Some(n - 1),
             }
+            window.refresh();
+            next_frame(window, job);
         });
+    }
+
+    fn finish(window: &mut Window, cx: &mut App, view: &gpui::Entity<BrowserWindow>, job: &Job) {
+        let (summary, tabs) = {
+            let view = view.read(cx);
+            (view.frame_summary(), view.tab_count())
+        };
+        eprintln!("ferrite: --capture: {tabs} tab(s); {summary}");
+        match write_capture(window, &job.path) {
+            Ok((w, h)) => {
+                tracing::info!(path = %job.path.display(), width = w, height = h, "wrote capture");
+                cx.quit();
+            }
+            Err(err) => {
+                eprintln!("ferrite: --capture failed: {err:#}");
+                std::process::exit(i32::from(EXIT_UNAVAILABLE));
+            }
+        }
     }
 
     fn write_capture(window: &mut Window, path: &PathBuf) -> anyhow::Result<(u32, u32)> {
