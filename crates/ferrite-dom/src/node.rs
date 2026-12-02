@@ -1,5 +1,6 @@
 //! Node payload types.
 
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 
 use smallvec::SmallVec;
@@ -137,6 +138,16 @@ pub struct DoctypeData {
     pub system_id: String,
 }
 
+/// Above this many pairwise comparisons, [`ElementData::add_attrs_if_missing`]
+/// switches to a hash set.
+const PAIRWISE_ATTR_CHECK_LIMIT: usize = 256;
+
+/// Whether an attribute feeds [`ElementData`]'s cached `id`/`classes`, so
+/// changing it must refresh them. Other changes skip the (linear) refresh.
+fn is_cached_attr(ns: &Namespace, local: &Atom) -> bool {
+    *ns == Namespace::None && (*local == atoms::ID || *local == atoms::CLASS)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementData {
     pub name: QualName,
@@ -151,6 +162,10 @@ pub struct ElementData {
     pub mathml_html_integration_point: bool,
     /// Form owner set by the parser's form element pointer (HTML §4.10.17.3).
     pub form_owner: Option<NodeId>,
+    /// Dynamic state matched by user-action and input pseudo-classes. Change
+    /// it through `Document::set_element_state` so dependent styles are
+    /// invalidated.
+    pub state: ElementState,
 }
 
 impl ElementData {
@@ -163,6 +178,7 @@ impl ElementData {
             classes: SmallVec::new(),
             mathml_html_integration_point: false,
             form_owner: None,
+            state: ElementState::default(),
         };
         e.refresh_caches();
         e
@@ -206,6 +222,7 @@ impl ElementData {
     /// Set (or add) an un-namespaced attribute. Returns the old value.
     pub fn set_attr(&mut self, local: Atom, value: impl Into<String>) -> Option<String> {
         let value = value.into();
+        let cached = is_cached_attr(&Namespace::None, &local);
         let old = match self
             .attrs
             .iter_mut()
@@ -218,13 +235,16 @@ impl ElementData {
                 None
             }
         };
-        self.refresh_caches();
+        if cached {
+            self.refresh_caches();
+        }
         old
     }
 
     /// Set (or add) a namespaced attribute matching on `(ns, local)`.
     pub fn set_attr_ns(&mut self, name: QualName, value: impl Into<String>) -> Option<String> {
         let value = value.into();
+        let cached = is_cached_attr(&name.ns, &name.local);
         let old = match self
             .attrs
             .iter_mut()
@@ -236,7 +256,9 @@ impl ElementData {
                 None
             }
         };
-        self.refresh_caches();
+        if cached {
+            self.refresh_caches();
+        }
         old
     }
 
@@ -246,28 +268,76 @@ impl ElementData {
             .iter()
             .position(|a| a.name.ns == Namespace::None && &a.name.local == local)?;
         let a = self.attrs.remove(pos);
-        self.refresh_caches();
+        if is_cached_attr(&Namespace::None, local) {
+            self.refresh_caches();
+        }
         Some(a.value)
     }
 
     /// Add each attribute whose name isn't already present (the parser's
     /// "add the attribute ... if not already present" step). Returns true if any were added.
+    ///
+    /// Linear in the total number of attributes: large lists (hostile
+    /// `<html>`/`<body>` start tags can carry hundreds of thousands) are
+    /// checked through a hash set instead of pairwise.
     pub fn add_attrs_if_missing(&mut self, attrs: impl IntoIterator<Item = Attribute>) -> bool {
+        let incoming: Vec<Attribute> = attrs.into_iter().collect();
+        if incoming.is_empty() {
+            return false;
+        }
         let mut changed = false;
-        for attr in attrs {
-            if !self
+        let mut cached = false;
+        // Pairwise checking costs about `incoming × (existing + incoming)`.
+        let pairwise = self
+            .attrs
+            .len()
+            .saturating_add(incoming.len())
+            .saturating_mul(incoming.len());
+        if pairwise <= PAIRWISE_ATTR_CHECK_LIMIT {
+            for attr in incoming {
+                if !self
+                    .attrs
+                    .iter()
+                    .any(|a| a.name.ns == attr.name.ns && a.name.local == attr.name.local)
+                {
+                    cached |= is_cached_attr(&attr.name.ns, &attr.name.local);
+                    self.attrs.push(attr);
+                    changed = true;
+                }
+            }
+        } else {
+            let mut present: HashSet<(Namespace, Atom)> = self
                 .attrs
                 .iter()
-                .any(|a| a.name.ns == attr.name.ns && a.name.local == attr.name.local)
-            {
-                self.attrs.push(attr);
-                changed = true;
+                .map(|a| (a.name.ns.clone(), a.name.local.clone()))
+                .collect();
+            for attr in incoming {
+                if present.insert((attr.name.ns.clone(), attr.name.local.clone())) {
+                    cached |= is_cached_attr(&attr.name.ns, &attr.name.local);
+                    self.attrs.push(attr);
+                    changed = true;
+                }
             }
         }
-        if changed {
+        if cached {
             self.refresh_caches();
         }
         changed
+    }
+
+    /// Append attributes the caller has established are not present yet
+    /// (e.g. through its own index of this element's attribute names), with
+    /// no per-attribute search. Appending a name that is present creates a
+    /// duplicate, so callers must check.
+    pub fn append_new_attrs(&mut self, attrs: impl IntoIterator<Item = Attribute>) {
+        let mut cached = false;
+        for attr in attrs {
+            cached |= is_cached_attr(&attr.name.ns, &attr.name.local);
+            self.attrs.push(attr);
+        }
+        if cached {
+            self.refresh_caches();
+        }
     }
 
     pub fn local_name(&self) -> &Atom {
@@ -307,6 +377,75 @@ impl NodeData {
             NodeData::Doctype(_) => 10,
             NodeData::DocumentFragment => 11,
         }
+    }
+}
+
+/// Element state that is not expressed in attributes, matched by the
+/// dynamic pseudo-classes (Selectors 4 §9 user action, §13 input, §10
+/// location): `:hover`, `:active`, `:focus`, `:focus-visible`,
+/// `:focus-within`, `:target`, and the form-state classes whose value is not
+/// a plain attribute (`:checked` after user interaction, `:indeterminate`,
+/// `:placeholder-shown`, `:autofill`, `:user-invalid`, ...). `:visited` is
+/// never matched (history privacy), so it has no bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ElementState(pub u32);
+
+impl ElementState {
+    pub const HOVER: ElementState = ElementState(1 << 0);
+    pub const ACTIVE: ElementState = ElementState(1 << 1);
+    pub const FOCUS: ElementState = ElementState(1 << 2);
+    pub const FOCUS_VISIBLE: ElementState = ElementState(1 << 3);
+    /// Set on every inclusive ancestor of the focused element.
+    pub const FOCUS_WITHIN: ElementState = ElementState(1 << 4);
+    /// The document's target element (URL fragment, HTML §7.4.6.3).
+    pub const TARGET: ElementState = ElementState(1 << 5);
+    /// Checkedness differs from the `checked` attribute (Milestone 5).
+    pub const CHECKED: ElementState = ElementState(1 << 6);
+    pub const INDETERMINATE: ElementState = ElementState(1 << 7);
+    pub const PLACEHOLDER_SHOWN: ElementState = ElementState(1 << 8);
+    pub const USER_INVALID: ElementState = ElementState(1 << 9);
+    pub const USER_VALID: ElementState = ElementState(1 << 10);
+    pub const AUTOFILL: ElementState = ElementState(1 << 11);
+    /// `<dialog open>`/popover showing via script, fullscreen, ... (M4+).
+    pub const OPEN: ElementState = ElementState(1 << 12);
+    pub const MODAL: ElementState = ElementState(1 << 13);
+    pub const POPOVER_OPEN: ElementState = ElementState(1 << 14);
+    /// Value differs from the default (dirty value flag, `:default` logic, M5).
+    pub const DIRTY_VALUE: ElementState = ElementState(1 << 15);
+
+    #[inline]
+    pub fn contains(self, o: ElementState) -> bool {
+        self.0 & o.0 == o.0
+    }
+    #[inline]
+    pub fn intersects(self, o: ElementState) -> bool {
+        self.0 & o.0 != 0
+    }
+    #[inline]
+    pub fn insert(&mut self, o: ElementState) {
+        self.0 |= o.0;
+    }
+    #[inline]
+    pub fn remove(&mut self, o: ElementState) {
+        self.0 &= !o.0;
+    }
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for ElementState {
+    type Output = ElementState;
+    fn bitor(self, o: ElementState) -> ElementState {
+        ElementState(self.0 | o.0)
+    }
+}
+
+impl std::ops::BitXor for ElementState {
+    type Output = ElementState;
+    fn bitxor(self, o: ElementState) -> ElementState {
+        ElementState(self.0 ^ o.0)
     }
 }
 
@@ -367,6 +506,11 @@ pub struct Node {
     pub(crate) last_child: Option<NodeId>,
     pub(crate) prev_sibling: Option<NodeId>,
     pub(crate) next_sibling: Option<NodeId>,
+    /// For a `<template>`'s contents DocumentFragment: the template element
+    /// (DOM §4.8 "host"; HTML §4.12.3 "template contents"). Followed by the
+    /// host-including ancestor checks that keep a template out of its own
+    /// contents.
+    pub(crate) host: Option<NodeId>,
     pub data: NodeData,
     pub flags: NodeFlags,
 }
@@ -379,6 +523,7 @@ impl Node {
             last_child: None,
             prev_sibling: None,
             next_sibling: None,
+            host: None,
             data,
             flags: NodeFlags::STYLE_DIRTY | NodeFlags::LAYOUT_DIRTY,
         }
@@ -398,6 +543,10 @@ impl Node {
     }
     pub fn next_sibling(&self) -> Option<NodeId> {
         self.next_sibling
+    }
+    /// The template element whose contents this DocumentFragment is.
+    pub fn host(&self) -> Option<NodeId> {
+        self.host
     }
 
     pub fn as_element(&self) -> Option<&ElementData> {

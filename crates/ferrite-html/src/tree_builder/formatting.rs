@@ -5,7 +5,9 @@ use ferrite_dom::{Atom, Document, Namespace, NodeData, NodeId};
 
 use super::stack::qual_name;
 use super::tags::{self, Scope};
-use super::{FormattingElement, FormattingEntry, MAX_ACTIVE_FORMATTING_ELEMENTS, TreeBuilder};
+use super::{
+    FormattingElement, FormattingEntry, MAX_ACTIVE_FORMATTING_ELEMENTS, TreeBuilder, tag_clone_cost,
+};
 use crate::tokenizer::Tag;
 
 /// Whether two tags have "the same tag name, namespace, and attributes" for
@@ -143,13 +145,22 @@ impl TreeBuilder {
             if !self.can_push() {
                 return;
             }
-            let Some(FormattingEntry::Element(fe)) = self.active.get(i) else {
+            let Some(FormattingEntry::Element(fe)) = self.active.get_mut(i) else {
                 i += 1;
                 continue;
             };
-            let tag = fe.tag.clone();
+            // The entry's token moves to the new element's entry below, so
+            // its attributes are copied once (into the DOM), not twice.
+            let tag = std::mem::replace(&mut fe.tag, super::synthetic_tag(Atom::default()));
+            let cost = tag_clone_cost(&tag);
+            if !self.spend_clone_budget(cost) {
+                self.restore_tag(i, tag);
+                self.error("formatting-reconstruction-limit-reached");
+                return;
+            }
             let (new_el, pushed) = self.insert_html_element(doc, &tag);
             if !pushed {
+                self.restore_tag(i, tag);
                 return;
             }
             if let Some(slot) = self.active.get_mut(i) {
@@ -157,6 +168,43 @@ impl TreeBuilder {
             }
             i += 1;
         }
+    }
+
+    /// Put `tag` back into the element entry at `index` of the list of
+    /// active formatting elements.
+    fn restore_tag(&mut self, index: usize, tag: Tag) {
+        if let Some(FormattingEntry::Element(fe)) = self.active.get_mut(index) {
+            fe.tag = tag;
+        }
+    }
+
+    /// The token for an element the adoption agency algorithm creates for
+    /// the token of the entry at `index` in the list of active formatting
+    /// elements: a copy of it, or, once the clone budget is exhausted (see
+    /// [`TreeBuilder::spend_clone_budget`]), a copy without attributes. The
+    /// budget is checked before anything is copied.
+    fn adoption_clone_tag(&mut self, index: usize) -> Option<Tag> {
+        let cost = match self.active.get(index) {
+            Some(FormattingEntry::Element(fe)) => tag_clone_cost(&fe.tag),
+            _ => return None,
+        };
+        let with_attrs = self.spend_clone_budget(cost);
+        if !with_attrs {
+            self.error("adoption-agency-clone-limit-reached");
+            let _ = self.spend_clone_budget(super::CLONE_NODE_COST);
+        }
+        let Some(FormattingEntry::Element(fe)) = self.active.get(index) else {
+            return None;
+        };
+        Some(if with_attrs {
+            fe.tag.clone()
+        } else {
+            Tag {
+                name: fe.tag.name.clone(),
+                self_closing: fe.tag.self_closing,
+                attrs: Vec::new(),
+            }
+        })
     }
 
     /// The adoption agency algorithm (§13.2.6.4.7) for an end tag (or the
@@ -205,12 +253,12 @@ impl TreeBuilder {
             // Furthest block: the topmost special element below the
             // formatting element.
             let furthest = self
-                .open
+                .open_keys
                 .iter()
                 .enumerate()
                 .skip(fe_stack_index + 1)
-                .find(|&(_, &n)| qual_name(doc, n).is_some_and(tags::is_special))
-                .map(|(i, &n)| (i, n));
+                .find(|(_, k)| k.flags & tags::flag::SPECIAL != 0)
+                .and_then(|(i, _)| self.open.get(i).map(|&n| (i, n)));
             let Some((fb_stack_index, furthest_block)) = furthest else {
                 self.pop_to_index(doc, fe_stack_index);
                 self.remove_from_active(formatting);
@@ -258,14 +306,12 @@ impl TreeBuilder {
                     }
                 }
                 let Some(ai) = self.active_index(node) else {
-                    self.open.remove(node_index);
-                    self.finish_removed_from_stack(doc, node);
+                    self.stack_remove(doc, node_index);
                     continue;
                 };
-                let Some(FormattingEntry::Element(entry)) = self.active.get(ai) else {
+                let Some(tag) = self.adoption_clone_tag(ai) else {
                     continue;
                 };
-                let tag = entry.tag.clone();
                 let new_el = self.create_element_for_token(
                     doc,
                     &tag,
@@ -276,10 +322,9 @@ impl TreeBuilder {
                 if let Some(slot) = self.active.get_mut(ai) {
                     *slot = FormattingEntry::Element(FormattingElement { node: new_el, tag });
                 }
-                if let Some(slot) = self.open.get_mut(node_index) {
-                    *slot = new_el;
+                if let Some(old) = self.stack_replace(doc, node_index, new_el) {
+                    self.finish_removed_from_stack(doc, old);
                 }
-                self.finish_removed_from_stack(doc, node);
                 if !bookmark_moved {
                     bookmark = ai + 1;
                     bookmark_moved = true;
@@ -300,11 +345,8 @@ impl TreeBuilder {
                 }
                 let doc_with_element = matches!(doc.data(loc.parent), NodeData::Document)
                     && doc.element_children(loc.parent).next().is_some();
-                if doc.parent(ln).is_none()
-                    && ref_ok
-                    && !doc.is_inclusive_ancestor(ln, loc.parent)
-                    && !doc_with_element
-                {
+                // `insert_before` refuses a cycle itself.
+                if doc.parent(ln).is_none() && ref_ok && !doc_with_element {
                     let _ = doc.insert_before(loc.parent, ln, loc.before);
                 }
             }
@@ -313,10 +355,9 @@ impl TreeBuilder {
             let Some(fe_index_now) = self.active_index(formatting) else {
                 return true;
             };
-            let Some(FormattingEntry::Element(fe_entry)) = self.active.get(fe_index_now) else {
+            let Some(tag) = self.adoption_clone_tag(fe_index_now) else {
                 return true;
             };
-            let tag = fe_entry.tag.clone();
             let new_el = self.create_element_for_token(
                 doc,
                 &tag,
@@ -338,10 +379,10 @@ impl TreeBuilder {
             );
             // Move it in the stack to just below the furthest block.
             self.remove_from_stack(doc, formatting);
-            match self.stack_index(furthest_block) {
-                Some(i) => self.open.insert(i + 1, new_el),
-                None => self.open.push(new_el),
-            }
+            let at = self
+                .stack_index(furthest_block)
+                .map_or(self.open.len(), |i| i + 1);
+            self.stack_insert(doc, at, new_el);
         }
         true
     }

@@ -49,10 +49,14 @@ Consequences and caveats, all handled in the workspace:
   feature), so Command Line Tools are enough.
 - **macOS text.** `gpui_platform/font-kit` must be enabled or GPUI renders no
   text on macOS.
-- **Windows release builds.** These compile HLSL with `fxc.exe` from the
-  Windows SDK, so build release on Windows itself. Debug builds and
-  `cargo check` skip shader compilation. Cross-builds can set
-  `GPUI_SHADERS_BYTES`.
+- **Windows shaders.** At this pin GPUI's build script compiles HLSL with
+  `fxc.exe` only when the *build machine* is Windows, and there is no
+  `GPUI_SHADERS_BYTES` override, so release builds must be made on Windows.
+  Debug builds compile the shaders at run time from the absolute
+  `shaders.hlsl` path baked in at build time, so a debug `.exe` only renders
+  on the machine that built it. From macOS/Linux, `cargo check --target
+  x86_64-pc-windows-msvc` works with the stub recipe in
+  `docs/BUILDING-WINDOWS.md`; nothing can be linked or run there.
 - **Bumping GPUI.** Bump the pin deliberately: change the rev in one place
   (`[workspace.dependencies]`), re-sync the mirrored patches, and run the full
   test suite plus the GPUI-vs-software comparison.
@@ -74,10 +78,10 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
 
 | Crate | Responsibility |
 |---|---|
-| `ferrite` | Binary. Creates the GPUI platform, shares its text system with the engine, opens windows, and wires channels. CLI: headless `--screenshot`. |
+| `ferrite` | Binary (plus a small library target for its testable CLI pieces). Creates the GPUI platform, shares its text system with the engine, opens windows, and wires channels. CLI: headless `--screenshot` (software backend), and `--compare-backends` (feature `gpui-capture`) for the GPUI-vs-software diff. |
 | `ferrite-gfx` | Shared vocabulary with no dependencies: geometry (`Rect`, `Transform2D`, `CornerRadii`), `Color`, the font interfaces (`TextMeasurer`, `GlyphRasterizer`, `FontId`, `GlyphId`), and the deterministic Ahem-style test font. Added so layout, paint and the compositors share types without depending on each other. |
-| `ferrite-net` | HTTP/1.1 + HTTP/2 (hyper + h2, ALPN), TLS (rustls + webpki-roots), connection pooling, redirects (Fetch §4.4), decompression (gzip/deflate/br), cookies (RFC 6265bis), HTTP cache (RFC 9111 subset), `data:`/`file:`/`ferrite:` schemes, and a request interception hook for the blocker. It owns the shared tokio runtime. |
-| `ferrite-html` | Tokenizer (§13.2.5) and tree builder (§13.2.6: every insertion mode, adoption agency, foster parenting, templates, foreign content), fragment parsing (§13.4), encoding sniffing (§13.2.3), and the serializer (§13.3). |
+| `ferrite-net` | HTTP/1.1 + HTTP/2 (hyper + h2, ALPN), TLS (rustls + webpki-roots), connection pooling, redirects (Fetch §4.4), decompression (gzip/deflate/br), cookies (RFC 6265bis, stored per registrable domain), HTTP cache (RFC 9111 subset, keyed by credentials mode), `data:`/`file:`/`ferrite:` schemes, and a request interception hook for the blocker. Connection pools and TLS session caches are partitioned by top-level site; only requests with `Request::local_access` (browser-initiated, or from `file:`/app documents) may load `file:`/`ferrite:`. It owns the shared tokio runtime. |
+| `ferrite-html` | Tokenizer (§13.2.5) and tree builder (§13.2.6: every insertion mode, adoption agency, foster parenting, templates, foreign content), fragment parsing (§13.4), encoding sniffing (§13.2.3) and `parse_document_bytes` (meta-driven change-the-encoding restart, §13.2.3.4), and the serializer (§13.3). Hostile-input bounds: depth limit 512, a clone budget for formatting reconstruction / adoption agency / `selectedcontent` copies, capped error lists. |
 | `ferrite-dom` | Arena DOM. `Document` owns `Vec<Node>`; links are `NodeId`s. Interned `Atom` names. Dirty bits (`NodeFlags`). Mutation and traversal. Events arrive in M4. |
 | `ferrite-css` | Tokenizer and parser (CSS Syntax 3), selectors (Selectors 4, right-to-left matching, ancestor bloom filter), cascade (Cascade 5, including `@layer`), computed values, the UA stylesheet, media queries, custom properties, `calc()`, and style invalidation. |
 | `ferrite-layout` | Box tree generation and formatting contexts: block, inline, float, positioned, flex, grid and table. Line breaking (UAX #14 via `unicode-linebreak` plus our CSS Text rules), bidi (UAX #9 via `unicode-bidi`), and replaced elements. Incremental relayout. Text goes through `TextMeasurer`. |
@@ -126,8 +130,9 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
   itself (`gpui_platform::current_platform`). It takes
   `Platform::text_system()`, which is the same `Arc<dyn PlatformTextSystem>`
   that GPUI's `App` wraps and that is `Send + Sync`, wraps it in
-  `GpuiTextMeasurer` / `GpuiGlyphRasterizer`, and hands those to engine
-  threads as `Arc<dyn TextMeasurer>`. Engine code sees only our trait. The
+  a single `GpuiTextSystem` (implementing both `TextMeasurer` and
+  `GlyphRasterizer`), and hands it to engine threads as
+  `Arc<dyn TextMeasurer>`. Engine code sees only our trait. The
   `FontId`/`GlyphId` values it produces are the ones the window paints with
   (`Window::paint_glyph`), so no translation table is needed.
 
@@ -167,13 +172,13 @@ implements the same trait with every capability set.
 |---|---|---|
 | Solid rects, circular radii | native | `paint_quad` |
 | Uniform solid border (one color, width and style) | native | `paint_quad` with border |
-| Per-side widths/colors, no radius | native | four `paint_quad` edge strips (mitred corners via `paint_path`) |
+| Per-side widths/colors | fallback (for now) | the backend has a `paint_border_sides` path, but the driver only routes uniform solid borders natively; a `per_side_solid_borders` capability is planned (Milestone 2) |
 | Dashed/dotted/double/groove/ridge/inset/outset borders | fallback | software layer |
 | 2-stop linear gradient | native | GPUI `linear_gradient` background |
 | Multi-stop linear, radial, conic | fallback | software layer |
 | Outer and inset box shadows with blur | native | `paint_drop_shadows`, `paint_inset_shadows` (spread by inflating bounds) |
 | Glyph runs | native | `paint_glyph`; color glyphs via `paint_emoji` |
-| Images | native | `paint_image` with `RenderImage` (BGRA), cached per `ImageKey` |
+| Images | native | `paint_image` with `RenderImage` (BGRA), cached per `ImageKey`. Uploads get a one-texel clamp border and alpha-bled transparent texels (GPUI's atlas sampling neither clamps nor premultiplies); `image-rendering: pixelated` is still drawn smooth |
 | Rectangular clips, scroll frames | native | `with_content_mask` plus an offset |
 | Rounded clips | fallback | software layer clipped by a mask |
 | Translation, axis-aligned scale | native | offset and scale folded into geometry |
@@ -189,8 +194,17 @@ in tests.
 
 **Cross-backend check.** `Window::render_to_image()` (GPUI `test-support`
 feature, behind our `gpui-capture` feature) renders the GPUI scene
-offscreen. The `--compare-backends` CLI mode renders the same display list
-through both backends and diffs the images.
+offscreen. The `--compare-backends DIR` CLI mode renders the same display
+list through both backends viewport by viewport and writes `gpui.png`,
+`software.png`, `diff.png` and `stats.txt` (per-region attribution to the
+topmost display item). `crates/ferrite/tests/compare_backends.rs` runs it
+under `cargo test` with thresholds in `ferrite::backend_diff`
+(see TESTING.md); it skips where there is no GUI session.
+
+Known GPUI differences: GPUI snaps quads, sprites and content masks to whole
+device pixels (the software backend anti-aliases fractional edges), and on
+macOS it dilates light-coloured glyphs (`glyph_dilation_for_color`), which
+our `GlyphRasterRequest` does not yet carry.
 
 ## 6. Incremental update strategy
 
@@ -249,8 +263,18 @@ Every layer keeps dirty state, so work is proportional to what changed:
 - **WPT subset** (`tests/data/wpt`): css/CSS2, css-flexbox, css-grid, dom,
   html/syntax. Pass rates are tracked in `TESTING.md` and must never
   silently regress (the runner compares against a checked-in baseline).
-- **Fuzzing** (`fuzz/`): `cargo-fuzz` targets for the HTML tokenizer and tree
-  builder, the CSS parser, and the URL parser.
+- **Fuzzing** (`fuzz/`, its own workspace, nightly + cargo-fuzz): targets
+  `html_tokenizer`, `html_tree_builder`, `html_encoding`, `net_data_url`,
+  `net_url`, `net_cookies` and `compositor_display_list`, each checking
+  invariants beyond "no panic" (chunked = whole parse, serialize round
+  trips, driver only uses declared capabilities, ...). The CSS parser target
+  arrives with the CSS parser in Milestone 2. `fuzz/tests/regressions.rs`
+  replays the seed corpora and every reproducer on stable Rust.
+- **Hostile input**: `crates/ferrite-html/tests/hostile_input.rs` times 85
+  pathological markup families at n and 4n and asserts linear scaling and
+  bounded amplification; `crates/ferrite-net/tests/adversarial.rs` and
+  `tls.rs` run a scripted malicious server (decompression bombs, smuggling,
+  slowloris, header floods, bad certificates, ...).
 
 ## 9. Planned seams
 

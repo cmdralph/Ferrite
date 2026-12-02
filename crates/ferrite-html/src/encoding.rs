@@ -85,6 +85,9 @@ pub fn decode(bytes: &[u8], encoding: &'static Encoding) -> String {
 /// [`decode`]). Multi-byte sequences may be split across chunks.
 pub struct StreamDecoder {
     decoder: encoding_rs::Decoder,
+    /// Set once a chunk with `last = true` was decoded; encoding_rs panics
+    /// if a finished decoder is used again.
+    finished: bool,
 }
 
 impl std::fmt::Debug for StreamDecoder {
@@ -99,6 +102,7 @@ impl StreamDecoder {
     pub fn new(encoding: &'static Encoding) -> Self {
         Self {
             decoder: encoding.new_decoder(),
+            finished: false,
         }
     }
 
@@ -109,7 +113,14 @@ impl StreamDecoder {
 
     /// Decodes the next chunk. Pass `last = true` with the final chunk (it
     /// may be empty) so an incomplete trailing sequence becomes U+FFFD.
+    ///
+    /// After the final chunk the decoder is finished: further calls return
+    /// an empty string (input after end-of-stream is ignored).
     pub fn decode_chunk(&mut self, bytes: &[u8], last: bool) -> String {
+        if self.finished {
+            return String::new();
+        }
+        self.finished = last;
         let mut out = String::new();
         let mut input = bytes;
         loop {
@@ -503,6 +514,16 @@ fn extract_encoding_from_meta_bytes(s: &[u8]) -> Option<&'static Encoding> {
 mod tests {
     use super::*;
     use encoding_rs::{EUC_JP, ISO_8859_2, SHIFT_JIS};
+
+    #[test]
+    fn stream_decoder_after_last_chunk_is_inert() {
+        // Fuzz regression `html_encoding/stream-decoder-reuse`: encoding_rs
+        // panics when a finished decoder is reused.
+        let mut d = StreamDecoder::new(UTF_8);
+        assert_eq!(d.decode_chunk(b"ab", true), "ab");
+        assert_eq!(d.decode_chunk(b"cd", false), "");
+        assert_eq!(d.decode_chunk(b"", true), "");
+    }
 
     #[test]
     fn bom_wins() {

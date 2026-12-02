@@ -23,9 +23,13 @@ const MAX_COOKIE_AGE: Duration = Duration::from_secs(34_560_000);
 const MAX_NAME_VALUE_LEN: usize = 4096;
 /// RFC 6265bis §5.6 attribute-value limit.
 const MAX_ATTRIBUTE_VALUE_LEN: usize = 1024;
-/// Per-domain cookie limit (Chromium's value; §6.1 requires at least 50).
+/// Per-site cookie limit (Chromium's value; §6.1 requires at least 50 per
+/// domain). It applies to all cookies of one registrable domain together,
+/// as in Chromium: counted per cookie domain, one site could spread cookies
+/// over any number of subdomains, overflow the global limit and so evict
+/// every other site's cookies.
 const PER_DOMAIN_LIMIT: usize = 180;
-/// Per-domain count to evict down to when the limit is exceeded.
+/// Per-site count to evict down to when the limit is exceeded.
 const PER_DOMAIN_PURGE_TARGET: usize = 150;
 /// Total cookie limit (§6.1 requires at least 3000).
 const TOTAL_LIMIT: usize = 3300;
@@ -325,9 +329,25 @@ pub(crate) struct CookieContext<'a> {
     pub safe_method: bool,
 }
 
+/// The storage key of a cookie domain or request host: its registrable
+/// domain ("eTLD+1"), or the domain itself when it has none (public
+/// suffixes such as `github.io` or `localhost`, and IP addresses, which
+/// never go through the Public Suffix List). Every cookie that can
+/// domain-match a host is stored under that host's key.
+fn site_key(domain: &str) -> String {
+    let is_ip = domain.starts_with('[') || domain.parse::<std::net::Ipv4Addr>().is_ok();
+    if is_ip {
+        return domain.to_string();
+    }
+    PublicSuffixList::global()
+        .registrable_domain(domain)
+        .unwrap_or_else(|| domain.to_string())
+}
+
 #[derive(Debug, Default)]
 struct CookieStore {
-    by_domain: HashMap<String, Vec<Cookie>>,
+    /// Cookies grouped by [`site_key`] of their domain.
+    by_site: HashMap<String, Vec<Cookie>>,
     count: usize,
     next_seq: u64,
 }
@@ -335,7 +355,7 @@ struct CookieStore {
 impl CookieStore {
     fn purge_expired(&mut self, now: SystemTime) {
         let mut removed = 0;
-        self.by_domain.retain(|_, list| {
+        self.by_site.retain(|_, list| {
             let before = list.len();
             list.retain(|c| !c.is_expired(now));
             removed += before - list.len();
@@ -344,11 +364,11 @@ impl CookieStore {
         self.count = self.count.saturating_sub(removed);
     }
 
-    /// RFC 6265bis §5.7 "remove excess cookies" for one domain, in the
+    /// RFC 6265bis §5.7 "remove excess cookies" for one site, in the
     /// mandated priority order (expired, then non-secure, then all, each
     /// least-recently-accessed first).
-    fn enforce_domain_limit(&mut self, domain: &str, now: SystemTime) {
-        let Some(list) = self.by_domain.get_mut(domain) else {
+    fn enforce_site_limit(&mut self, key: &str, now: SystemTime) {
+        let Some(list) = self.by_site.get_mut(key) else {
             return;
         };
         if list.len() <= PER_DOMAIN_LIMIT {
@@ -375,21 +395,21 @@ impl CookieStore {
         }
         let excess = self.count - TOTAL_PURGE_TARGET;
         let mut all: Vec<(SystemTime, u64, String)> = self
-            .by_domain
+            .by_site
             .iter()
-            .flat_map(|(domain, list)| {
+            .flat_map(|(key, list)| {
                 list.iter()
-                    .map(|c| (c.last_access_time, c.creation_seq, domain.clone()))
+                    .map(|c| (c.last_access_time, c.creation_seq, key.clone()))
             })
             .collect();
         all.sort();
-        for (_, seq, domain) in all.into_iter().take(excess) {
-            if let Some(list) = self.by_domain.get_mut(&domain) {
+        for (_, seq, key) in all.into_iter().take(excess) {
+            if let Some(list) = self.by_site.get_mut(&key) {
                 let before = list.len();
                 list.retain(|c| c.creation_seq != seq);
                 self.count = self.count.saturating_sub(before - list.len());
                 if list.is_empty() {
-                    self.by_domain.remove(&domain);
+                    self.by_site.remove(&key);
                 }
             }
         }
@@ -481,7 +501,7 @@ impl CookieStore {
         }
         // Step 16: a non-secure cookie may not shadow a secure one.
         if !secure_only && !secure_request {
-            let shadows = self.by_domain.values().flatten().any(|existing| {
+            let shadows = self.by_site.values().flatten().any(|existing| {
                 existing.name == name
                     && existing.secure_only
                     && (domain_matches(&existing.domain, &domain, true)
@@ -544,10 +564,15 @@ impl CookieStore {
             creation_seq: self.next_seq,
         };
         self.next_seq += 1;
-        // Step 23: replace an identical cookie, keeping its creation time.
-        let list = self.by_domain.entry(domain.clone()).or_default();
+        // Step 23: replace an identical cookie (same name, domain,
+        // host-only flag and path), keeping its creation time.
+        let key = site_key(&domain);
+        let list = self.by_site.entry(key.clone()).or_default();
         if let Some(index) = list.iter().position(|old| {
-            old.name == cookie.name && old.host_only == cookie.host_only && old.path == cookie.path
+            old.name == cookie.name
+                && old.domain == cookie.domain
+                && old.host_only == cookie.host_only
+                && old.path == cookie.path
         }) {
             let Some(old) = list.get(index) else {
                 return false;
@@ -568,9 +593,9 @@ impl CookieStore {
             self.count += 1;
         }
         if list.is_empty() {
-            self.by_domain.remove(&domain);
+            self.by_site.remove(&key);
         }
-        self.enforce_domain_limit(&domain, now);
+        self.enforce_site_limit(&key, now);
         self.enforce_total_limit(now);
         stored
     }
@@ -583,26 +608,12 @@ impl CookieStore {
         };
         let secure = is_secure_url(ctx.url);
         let path = ctx.url.path();
-        // Candidate domain keys: the host and, for host names, each parent
-        // domain at a label boundary.
-        let mut keys = vec![host.clone()];
-        if host_is_name {
-            let mut rest = host.as_str();
-            while let Some(index) = rest.find('.') {
-                rest = rest.get(index + 1..).unwrap_or("");
-                if rest.is_empty() {
-                    break;
-                }
-                keys.push(rest.to_string());
-            }
-        }
-        let psl = PublicSuffixList::global();
+        // Every cookie that can domain-match the host lives under the
+        // host's site key. (A cookie whose domain sits above a private
+        // public suffix, e.g. `amazonaws.com` for `x.s3.amazonaws.com`, is
+        // not sent below that suffix, as in Chromium.)
         let mut matched: Vec<Cookie> = Vec::new();
-        for key in &keys {
-            let Some(list) = self.by_domain.get_mut(key) else {
-                continue;
-            };
-            let domain_is_suffix = !psl.is_public_suffix(key);
+        if let Some(list) = self.by_site.get_mut(&site_key(&host)) {
             for cookie in list.iter_mut() {
                 if cookie.is_expired(now) {
                     continue;
@@ -610,7 +621,7 @@ impl CookieStore {
                 let domain_ok = if cookie.host_only {
                     host == cookie.domain
                 } else {
-                    domain_matches(&host, &cookie.domain, host_is_name) && domain_is_suffix
+                    domain_matches(&host, &cookie.domain, host_is_name)
                 };
                 if !domain_ok || !path_matches(path, &cookie.path) {
                     continue;
@@ -797,7 +808,7 @@ impl CookieJar {
         let now = self.clock.now();
         let mut store = lock(&self.store);
         store.purge_expired(now);
-        let mut all: Vec<Cookie> = store.by_domain.values().flatten().cloned().collect();
+        let mut all: Vec<Cookie> = store.by_site.values().flatten().cloned().collect();
         all.sort_by(|a, b| {
             (a.domain.as_str(), a.path.as_str(), a.name.as_str()).cmp(&(
                 b.domain.as_str(),
@@ -820,23 +831,24 @@ impl CookieJar {
             safe_method: true,
         };
         let mut store = lock(&self.store);
-        // Retrieval updates access times; restore them afterwards.
-        let snapshot: Vec<(String, u64, SystemTime)> = store
-            .by_domain
-            .iter()
-            .flat_map(|(d, l)| {
-                l.iter()
-                    .map(|c| (d.clone(), c.creation_seq, c.last_access_time))
+        // Retrieval updates access times; restore them afterwards (only the
+        // host's site can be touched).
+        let key = canonical_host(url).map(|(host, _)| site_key(&host));
+        let snapshot: Vec<(u64, SystemTime)> = key
+            .as_ref()
+            .and_then(|k| store.by_site.get(k))
+            .map(|list| {
+                list.iter()
+                    .map(|c| (c.creation_seq, c.last_access_time))
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         let cookies = store.retrieve(&ctx, now);
-        for (domain, seq, time) in snapshot {
-            if let Some(cookie) = store
-                .by_domain
-                .get_mut(&domain)
-                .and_then(|l| l.iter_mut().find(|c| c.creation_seq == seq))
-            {
-                cookie.last_access_time = time;
+        if let Some(list) = key.as_ref().and_then(|k| store.by_site.get_mut(k)) {
+            for (seq, time) in snapshot {
+                if let Some(cookie) = list.iter_mut().find(|c| c.creation_seq == seq) {
+                    cookie.last_access_time = time;
+                }
             }
         }
         cookies
@@ -855,7 +867,7 @@ impl CookieJar {
     /// Removes every cookie.
     pub fn clear(&self) {
         let mut store = lock(&self.store);
-        store.by_domain.clear();
+        store.by_site.clear();
         store.count = 0;
     }
 
@@ -866,23 +878,24 @@ impl CookieJar {
         let host = Site::parse(site)
             .and_then(|s| s.host().map(str::to_string))
             .unwrap_or_else(|| site.trim_start_matches('.').to_ascii_lowercase());
-        let psl = PublicSuffixList::global();
+        let bare_host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let mut store = lock(&self.store);
         let mut removed = 0;
-        store.by_domain.retain(|domain, list| {
-            let key = domain.trim_start_matches('[').trim_end_matches(']');
-            let site_of_domain = psl
-                .registrable_domain(domain)
-                .unwrap_or_else(|| domain.clone());
-            let belongs = site_of_domain == host
-                || domain_matches(domain, &host, true)
-                || key == host.trim_start_matches('[').trim_end_matches(']');
-            if belongs {
-                removed += list.len();
-                false
-            } else {
-                true
-            }
+        store.by_site.retain(|key, list| {
+            let key_belongs = *key == host;
+            let before = list.len();
+            list.retain(|cookie| {
+                let domain = cookie.domain.as_str();
+                let belongs = key_belongs
+                    || domain_matches(domain, &host, true)
+                    || domain.trim_start_matches('[').trim_end_matches(']') == bare_host;
+                !belongs
+            });
+            removed += before - list.len();
+            !list.is_empty()
         });
         store.count = store.count.saturating_sub(removed);
         removed
@@ -890,27 +903,27 @@ impl CookieJar {
 
     /// Removes one cookie identified by domain, path and name.
     pub fn remove(&self, domain: &str, path: &str, name: &str) -> bool {
+        let key = site_key(domain);
         let mut store = lock(&self.store);
-        let mut removed = false;
-        if let Some(list) = store.by_domain.get_mut(domain) {
+        let mut removed = 0;
+        if let Some(list) = store.by_site.get_mut(&key) {
             let before = list.len();
-            list.retain(|c| !(c.path == path && c.name == name));
-            removed = list.len() != before;
+            list.retain(|c| !(c.domain == domain && c.path == path && c.name == name));
+            removed = before - list.len();
             if list.is_empty() {
-                store.by_domain.remove(domain);
+                store.by_site.remove(&key);
             }
         }
-        if removed {
-            store.count = store.count.saturating_sub(1);
-        }
-        removed
+        // Both a host-only and a domain cookie may match.
+        store.count = store.count.saturating_sub(removed);
+        removed > 0
     }
 
     /// Ends the session: removes all non-persistent cookies (§5.7).
     pub fn end_session(&self) {
         let mut store = lock(&self.store);
         let mut removed = 0;
-        store.by_domain.retain(|_, list| {
+        store.by_site.retain(|_, list| {
             let before = list.len();
             list.retain(|c| c.persistent);
             removed += before - list.len();
@@ -928,23 +941,31 @@ impl CookieJar {
         let mut restored = 0;
         let mut cookies: Vec<Cookie> = cookies.into_iter().collect();
         cookies.sort_by_key(|c| c.creation_time);
+        let psl = PublicSuffixList::global();
         for mut cookie in cookies {
             if cookie.is_expired(now) || cookie.domain.is_empty() {
                 continue;
             }
+            // Persisted data is not trusted to have passed §5.7 step 9.
+            if !cookie.host_only && psl.is_public_suffix(&cookie.domain) {
+                continue;
+            }
             cookie.creation_seq = store.next_seq;
             store.next_seq += 1;
-            let domain = cookie.domain.clone();
-            let list = store.by_domain.entry(domain.clone()).or_default();
+            let key = site_key(&cookie.domain);
+            let list = store.by_site.entry(key.clone()).or_default();
             if list.iter().any(|c| {
-                c.name == cookie.name && c.host_only == cookie.host_only && c.path == cookie.path
+                c.name == cookie.name
+                    && c.domain == cookie.domain
+                    && c.host_only == cookie.host_only
+                    && c.path == cookie.path
             }) {
                 continue;
             }
             list.push(cookie);
             store.count += 1;
             restored += 1;
-            store.enforce_domain_limit(&domain, now);
+            store.enforce_site_limit(&key, now);
         }
         store.enforce_total_limit(now);
         restored
@@ -1328,6 +1349,256 @@ mod tests {
         assert_eq!(get(&jar, "http://127.0.0.1:9000/").as_deref(), Some("a=1"));
         assert_eq!(set(&jar, "http://[::1]/", "v6=1"), 1);
         assert_eq!(get(&jar, "http://[::1]/x").as_deref(), Some("v6=1"));
+    }
+
+    #[test]
+    fn public_suffix_and_unrelated_domains_are_refused() {
+        let (jar, _) = new_jar();
+        for (at, header) in [
+            ("https://www.example.com/", "a=1; Domain=com"),
+            ("https://www.example.com/", "a=1; Domain=.com"),
+            ("https://www.example.co.uk/", "a=1; Domain=co.uk"),
+            ("https://evil.github.io/", "a=1; Domain=github.io"),
+            (
+                "https://bucket.s3.amazonaws.com/",
+                "a=1; Domain=s3.amazonaws.com",
+            ),
+            ("https://www.example.com/", "a=1; Domain=ample.com"),
+            (
+                "https://www.example.com/",
+                "a=1; Domain=www.example.com.evil.com",
+            ),
+            ("https://example.com.evil.com/", "a=1; Domain=example.com"),
+            ("https://www.example.com/", "a=1; Domain=example.com."),
+            (
+                "https://www.example.com/",
+                "a=1; Domain=sub.www.example.com",
+            ),
+            ("https://127.0.0.1/", "a=1; Domain=0.0.1"),
+            ("https://127.0.0.1/", "a=1; Domain=1"),
+            ("https://localhost/", "a=1; Domain=localhost.evil"),
+            ("https://foo.localhost/", "a=1; Domain=localhost"),
+        ] {
+            assert_eq!(set(&jar, at, header), 0, "{at} {header}");
+        }
+        assert!(jar.is_empty());
+        // The last Domain attribute wins, so a harmless one cannot smuggle
+        // a public suffix past the check.
+        assert_eq!(
+            set(
+                &jar,
+                "https://www.example.com/",
+                "b=1; Domain=example.com; Domain=com"
+            ),
+            0
+        );
+        assert_eq!(
+            set(
+                &jar,
+                "https://www.example.com/",
+                "b=1; Domain=com; Domain=example.com"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn prefix_bypass_attempts() {
+        let (jar, _) = new_jar();
+        for header in [
+            "__Host-a=1; Secure; Path=/; Domain=example.com",
+            "__Host-a=1; Secure; Path=/; Domain=.example.com",
+            "__Host-a=1; Secure",
+            "__Host-a=1; Path=/",
+            "__Host-a=1; Secure; Path=/x",
+            "__Host-a=1; Secure; Path=/; Path=/x",
+            "__HOST-a=1; Path=/",
+            " __Host-a = 1 ; Path=/",
+            "__Secure-a=1",
+            "__secure-a=1; SameSite=None",
+            // Name-less cookies whose value looks prefixed (§5.7 step 22).
+            "=__Host-a=1; Secure; Path=/",
+            "__Host-a; Secure; Path=/",
+            "__Secure-a",
+        ] {
+            assert_eq!(set(&jar, "https://example.com/", header), 0, "{header}");
+        }
+        // From a non-secure origin even a correctly-formed one fails.
+        assert_eq!(set(&jar, "http://example.com/", "__Secure-a=1; Secure"), 0);
+        assert_eq!(
+            set(&jar, "http://example.com/", "__Host-a=1; Secure; Path=/"),
+            0
+        );
+        assert!(jar.is_empty());
+        assert_eq!(
+            set(
+                &jar,
+                "https://example.com/",
+                "__Host-a=1; Secure; Path=/x; Path=/"
+            ),
+            1
+        );
+        // document.cookie obeys the same rules.
+        let doc = url("https://example.com/");
+        assert!(!jar.set_document_cookie(&doc, None, "__Host-b=1; Path=/"));
+        assert!(jar.set_document_cookie(&doc, None, "__Host-b=1; Secure; Path=/"));
+    }
+
+    #[test]
+    fn non_secure_origins_leave_secure_cookies_alone() {
+        let (jar, _) = new_jar();
+        assert_eq!(
+            set(
+                &jar,
+                "https://example.com/",
+                "sid=good; Secure; Domain=example.com"
+            ),
+            1
+        );
+        for (at, header) in [
+            ("http://example.com/", "sid=evil"),
+            ("http://example.com/", "sid=evil; Path=/sub"),
+            ("http://www.example.com/", "sid=evil"),
+            ("http://www.example.com/", "sid=evil; Domain=example.com"),
+            // Deletion attempts are also refused.
+            ("http://example.com/", "sid=; Max-Age=0"),
+            (
+                "http://example.com/",
+                "sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            ),
+        ] {
+            assert_eq!(set(&jar, at, header), 0, "{at} {header}");
+        }
+        let doc = url("http://example.com/");
+        assert!(!jar.set_document_cookie(&doc, None, "sid=evil"));
+        assert_eq!(
+            get(&jar, "https://example.com/").as_deref(),
+            Some("sid=good")
+        );
+        // Other names, and secure origins, are unaffected.
+        assert_eq!(set(&jar, "http://example.com/", "other=1"), 1);
+        assert_eq!(
+            set(&jar, "https://example.com/", "sid=new; Domain=example.com"),
+            1
+        );
+        assert_eq!(
+            get(&jar, "http://example.com/").as_deref(),
+            Some("sid=new; other=1")
+        );
+    }
+
+    #[test]
+    fn huge_cookies_and_attributes() {
+        let (jar, _) = new_jar();
+        let name = "n".repeat(10);
+        let fits = format!("{name}={}", "v".repeat(MAX_NAME_VALUE_LEN - name.len()));
+        let too_big = format!("{name}={}", "v".repeat(MAX_NAME_VALUE_LEN - name.len() + 1));
+        assert_eq!(set(&jar, "https://example.com/", &fits), 1);
+        assert_eq!(set(&jar, "https://example.com/", &too_big), 0);
+        // An oversized attribute value is ignored, not applied.
+        let long_path = format!("p=1; Path=/{}", "a".repeat(MAX_ATTRIBUTE_VALUE_LEN));
+        assert_eq!(set(&jar, "https://example.com/dir/page", &long_path), 1);
+        let stored = jar.all_cookies();
+        let p = stored.iter().find(|c| c.name == "p").unwrap();
+        assert_eq!(p.path, "/dir");
+        let long_domain = format!("d=1; Domain={}.example.com", "a".repeat(1100));
+        assert_eq!(set(&jar, "https://example.com/", &long_domain), 1);
+        assert!(
+            jar.all_cookies()
+                .iter()
+                .any(|c| c.name == "d" && c.host_only)
+        );
+        // A megabyte of attributes is parsed without blowing up.
+        let flood = format!("f=1{}", "; x=y".repeat(200_000));
+        assert_eq!(set(&jar, "https://example.com/", &flood), 1);
+    }
+
+    #[test]
+    fn one_site_cannot_flood_the_jar() {
+        let (jar, clock) = new_jar();
+        set(&jar, "https://victim.example/", "session=keep");
+        // The attacker spreads cookies over many subdomains and the
+        // registrable domain.
+        for sub in 0..200 {
+            clock.advance(Duration::from_secs(1));
+            for i in 0..20 {
+                set(
+                    &jar,
+                    &format!("https://a{sub}.attacker.example/"),
+                    &format!("h{i}=1"),
+                );
+                set(
+                    &jar,
+                    &format!("https://a{sub}.attacker.example/"),
+                    &format!("d{sub}x{i}=1; Domain=attacker.example"),
+                );
+            }
+        }
+        let attacker = jar
+            .all_cookies()
+            .iter()
+            .filter(|c| c.domain.ends_with("attacker.example"))
+            .count();
+        assert!(attacker <= PER_DOMAIN_LIMIT, "{attacker} attacker cookies");
+        assert!(jar.len() <= TOTAL_LIMIT);
+        assert_eq!(
+            get(&jar, "https://victim.example/").as_deref(),
+            Some("session=keep")
+        );
+    }
+
+    #[test]
+    fn utf8_cookie_values_round_trip() {
+        let (jar, _) = new_jar();
+        assert_eq!(set(&jar, "https://example.com/", "name=héllo wörld"), 1);
+        assert_eq!(set(&jar, "https://example.com/", "ascii=1"), 1);
+        assert_eq!(
+            get(&jar, "https://example.com/").as_deref(),
+            Some("name=héllo wörld; ascii=1")
+        );
+    }
+
+    #[test]
+    fn same_site_edge_cases() {
+        let (jar, _) = new_jar();
+        let u = url("https://example.com/");
+        let cross = CookieContext {
+            url: &u,
+            http_api: true,
+            same_site: false,
+            top_level_navigation: false,
+            safe_method: true,
+        };
+        // Unknown or empty values fall back to Lax-by-default, which a
+        // cross-site subresource response may not set.
+        for header in ["a=1; SameSite=bogus", "a=1; SameSite=", "a=1; SameSite"] {
+            assert_eq!(
+                jar.store_from_response(&cross, std::iter::once(header.as_bytes())),
+                0,
+                "{header}"
+            );
+        }
+        // `None` needs `Secure`, and `Secure` needs a secure origin.
+        let insecure = url("http://example.com/");
+        let insecure_ctx = CookieContext {
+            url: &insecure,
+            ..cross
+        };
+        assert_eq!(
+            jar.store_from_response(
+                &insecure_ctx,
+                std::iter::once(b"n=1; SameSite=None; Secure".as_slice())
+            ),
+            0
+        );
+        // A cross-site script cannot read Lax/Strict cookies through
+        // document.cookie in a third-party frame.
+        set(&jar, "https://example.com/", "strict=1; SameSite=Strict");
+        let top = Site::parse("https://other.example").unwrap();
+        jar.set_block_third_party_cookies(false);
+        assert_eq!(jar.document_cookie(&u, Some(&top)), "");
+        assert!(!jar.set_document_cookie(&u, Some(&top), "x=1"));
+        assert!(jar.set_document_cookie(&u, Some(&top), "x=1; SameSite=None; Secure"));
     }
 
     #[test]

@@ -47,8 +47,11 @@ pub enum InterceptDecision {
         /// Shown in devtools.
         reason: String,
     },
-    /// Fetch this URL instead (any supported scheme, e.g. a `data:`
-    /// surrogate script). Counts against the redirect limit.
+    /// Fetch this URL instead: an `http:`/`https:` URL or a `data:`
+    /// surrogate (e.g. a no-op script). Any other scheme fails the fetch
+    /// with [`NetError::InvalidRedirect`], so that a filter rule can never
+    /// turn a web request into a `file:` or app-scheme load. Counts against
+    /// the redirect limit.
     Redirect(Url),
 }
 

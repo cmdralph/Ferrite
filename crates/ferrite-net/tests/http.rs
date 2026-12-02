@@ -1176,7 +1176,13 @@ fn file_scheme() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("sub dir")).unwrap();
     std::fs::write(dir.join("page.html"), "<h1>local</h1>").unwrap();
-    std::fs::write(dir.join("sub dir").join("data <&>.json"), "{}").unwrap();
+    // `<` and `>` are not allowed in Windows file names.
+    let odd_name = if cfg!(windows) {
+        "data &'.json"
+    } else {
+        "data <&>.json"
+    };
+    std::fs::write(dir.join("sub dir").join(odd_name), "{}").unwrap();
     let net = service();
 
     let page = Url::from_file_path(dir.join("page.html")).unwrap();
@@ -1198,8 +1204,13 @@ fn file_scheme() {
             .as_str(),
     )
     .unwrap();
-    assert!(text(&nested).contains("data &lt;&amp;&gt;.json"));
-    let encoded = Url::from_file_path(dir.join("sub dir").join("data <&>.json")).unwrap();
+    let escaped = if cfg!(windows) {
+        "data &amp;&#39;.json"
+    } else {
+        "data &lt;&amp;&gt;.json"
+    };
+    assert!(text(&nested).contains(escaped), "{}", text(&nested));
+    let encoded = Url::from_file_path(dir.join("sub dir").join(odd_name)).unwrap();
     assert!(encoded.as_str().contains("%20"));
     assert_eq!(text(&get(&net, encoded.as_str()).unwrap()), "{}");
 

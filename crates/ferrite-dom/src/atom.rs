@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -95,13 +96,75 @@ static_atoms! {
     VIEWBOX => "viewBox", XMLNS => "xmlns", OPEN => "open", SHADOWROOTMODE => "shadowrootmode",
 }
 
-static STATIC_LOOKUP: LazyLock<HashMap<&'static str, u32>> = LazyLock::new(|| {
+/// A fast, non-cryptographic hasher (the "FxHash" multiply-rotate scheme)
+/// for the static-atom lookup, which runs for every tag and attribute name
+/// the tokenizer produces. SipHash's HashDoS resistance is not needed here:
+/// the table is fixed, so input strings can only be looked up, never
+/// inserted, and probe lengths are a property of the fixed table alone.
+#[derive(Default, Clone, Copy)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.add(u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            if let Some(dst) = word.get_mut(..rest.len()) {
+                dst.copy_from_slice(rest);
+            }
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type StaticLookup = HashMap<&'static str, u32, BuildHasherDefault<FxHasher>>;
+
+static STATIC_LOOKUP: LazyLock<StaticLookup> = LazyLock::new(|| {
     STATIC_ATOM_STRS
         .iter()
         .enumerate()
         .map(|(i, s)| (*s, i as u32))
         .collect()
 });
+
+/// Length of the longest static atom: longer strings skip the lookup.
+static MAX_STATIC_LEN: LazyLock<usize> =
+    LazyLock::new(|| STATIC_ATOM_STRS.iter().map(|s| s.len()).max().unwrap_or(0));
+
+/// Number of static atoms; [`Atom::static_index`] is below this.
+pub fn static_atom_count() -> usize {
+    STATIC_ATOM_STRS.len()
+}
 
 impl Atom {
     #[doc(hidden)]
@@ -132,12 +195,29 @@ impl Atom {
     pub fn is_empty(&self) -> bool {
         self.as_str().is_empty()
     }
+
+    /// The index of this atom in the static table (below
+    /// [`static_atom_count`]), or `None` for a dynamic atom. Lets callers
+    /// keep per-name lookup tables (e.g. element categories) indexed by
+    /// atom instead of matching strings.
+    #[inline]
+    pub fn static_index(&self) -> Option<u32> {
+        match &self.0 {
+            Repr::Static(i) => Some(*i),
+            Repr::Dynamic(_) => None,
+        }
+    }
 }
 
 impl From<&str> for Atom {
     fn from(s: &str) -> Self {
-        match STATIC_LOOKUP.get(s) {
-            Some(&i) => Atom(Repr::Static(i)),
+        let lookup = if s.len() <= *MAX_STATIC_LEN {
+            STATIC_LOOKUP.get(s).copied()
+        } else {
+            None
+        };
+        match lookup {
+            Some(i) => Atom(Repr::Static(i)),
             None => Atom(Repr::Dynamic(Arc::from(s))),
         }
     }
@@ -209,5 +289,17 @@ mod table_tests {
     #[test]
     fn static_table_has_no_duplicates() {
         assert_eq!(STATIC_LOOKUP.len(), STATIC_ATOM_STRS.len());
+    }
+
+    #[test]
+    fn every_static_atom_round_trips() {
+        for (i, s) in STATIC_ATOM_STRS.iter().enumerate() {
+            let atom = Atom::from(*s);
+            assert_eq!(atom.static_index(), Some(i as u32), "{s}");
+            assert_eq!(atom.as_str(), *s);
+        }
+        assert_eq!(Atom::from("x".repeat(1000)).static_index(), None);
+        assert_eq!(Atom::from("").static_index(), None);
+        assert!(static_atom_count() > 200);
     }
 }

@@ -112,35 +112,61 @@ impl TreeBuilder {
         {
             return self.svg_script_end(doc);
         }
-        // "Any other end tag".
-        let Some(mut i) = self.open.len().checked_sub(1) else {
+        // "Any other end tag": walk down from the current node through
+        // foreign elements looking for one with the token's name (ASCII
+        // case-insensitively); reaching an HTML element hands the token to
+        // the HTML rules, reaching the topmost element ignores it.
+        let Some(top) = self.open.len().checked_sub(1) else {
             return Step::Done;
         };
-        let matches_token = |doc: &Document, i: usize, open: &[ferrite_dom::NodeId]| {
-            open.get(i)
-                .and_then(|&n| qual_name(doc, n))
-                .is_some_and(|n| n.local.as_str().eq_ignore_ascii_case(tag.name.as_str()))
+        // The cached stack keys (see `stack::StackKey`) are ASCII
+        // case-insensitive, like the comparison; a key match is confirmed
+        // with the name.
+        let key = tags::name_key(&tag.name);
+        let matches_token = |tb: &TreeBuilder, i: usize| {
+            tb.meta(i).is_some_and(|m| {
+                m.name.local == tag.name
+                    || m.name
+                        .local
+                        .as_str()
+                        .eq_ignore_ascii_case(tag.name.as_str())
+            })
         };
-        if !matches_token(doc, i, &self.open) {
+        let current_matches =
+            self.stack_key(top).is_some_and(|k| k.key == key) && matches_token(self, top);
+        if !current_matches {
             self.error("unexpected-end-tag-in-foreign-content");
         }
-        loop {
+        if !self.may_have_name_key(key) {
+            // No open element has the name, so the walk cannot match: it
+            // ends at the first HTML element below the current node, at the
+            // latest the root `html` element at index 0.
+            if top == 0 {
+                return Step::Done;
+            }
+            if self.stack_key(0).is_some_and(|k| k.html) {
+                return Step::ReprocessAsHtml(Tok::EndTag(tag));
+            }
+        }
+        let mut target = None;
+        for (i, k) in self.open_keys.iter().enumerate().rev() {
+            if i < top && k.html {
+                break;
+            }
             if i == 0 {
                 return Step::Done;
             }
-            if matches_token(doc, i, &self.open) {
+            if k.key == key && matches_token(self, i) {
+                target = Some(i);
+                break;
+            }
+        }
+        match target {
+            Some(i) => {
                 self.pop_to_index(doc, i);
-                return Step::Done;
+                Step::Done
             }
-            i -= 1;
-            let is_html = self
-                .open
-                .get(i)
-                .and_then(|&n| qual_name(doc, n))
-                .is_some_and(|n| n.ns == Namespace::Html);
-            if is_html {
-                return Step::ReprocessAsHtml(Tok::EndTag(tag));
-            }
+            None => Step::ReprocessAsHtml(Tok::EndTag(tag)),
         }
     }
 }

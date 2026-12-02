@@ -32,7 +32,18 @@
 //! engines do): the stack of open elements holds at most [`MAX_TREE_DEPTH`]
 //! elements, and the list of active formatting elements at most
 //! [`MAX_ACTIVE_FORMATTING_ELEMENTS`] elements per marker section. See the
-//! constants for the exact behaviour at the limits.
+//! constants for the exact behaviour at the limits. The nodes the parser
+//! copies on its own initiative (formatting element reconstruction, the
+//! adoption agency algorithm, `selectedcontent` mirroring) are paid from a
+//! budget that grows with the input (`TreeBuilder::spend_clone_budget`),
+//! so the DOM stays linear in the input size.
+//!
+//! Cost model: every token does O(1) work plus, in the worst case, a scan of
+//! the stack of open elements (at most [`MAX_TREE_DEPTH`] entries). The
+//! scans read a compact cache of each entry's name key and category bits
+//! (`stack::OpenMeta`, `stack::StackKey`) instead of the DOM, and the
+//! "any other end tag" scans first consult a counting filter over the name
+//! keys, so a stray end tag for a name that is not open costs O(1).
 
 mod chars;
 mod foreign;
@@ -49,6 +60,8 @@ mod stack;
 mod tags;
 #[cfg(test)]
 mod tests;
+
+use std::collections::{HashMap, HashSet};
 
 use ferrite_dom::{Atom, Document, Namespace, NodeId, atoms};
 
@@ -88,6 +101,20 @@ pub const MAX_ACTIVE_FORMATTING_ELEMENTS: usize = 64;
 
 /// At most this many parse errors are recorded; later ones are dropped.
 const MAX_ERRORS: usize = 1 << 16;
+
+/// Initial allowance of the clone budget (see [`TreeBuilder::spend_clone_budget`]),
+/// in cost units (roughly bytes).
+const CLONE_BUDGET_INITIAL: u64 = 16 << 20;
+
+/// Clone budget earned by every token processed, on top of the token's own
+/// payload (attribute names and values of a start tag, character data): a
+/// quarter of a node copy, so beyond the initial allowance copies add at
+/// most one node per four tokens.
+const CLONE_BUDGET_PER_TOKEN: u64 = 64;
+
+/// Cost of copying one node (about the size of a DOM node), on top of the
+/// bytes of its strings.
+const CLONE_NODE_COST: u64 = 256;
 
 /// Upper bound on reprocessing of one token. Real chains are a handful of
 /// steps (e.g. "initial" → "before html" → "before head" → "in head" →
@@ -217,6 +244,14 @@ enum Step {
     Script(NodeId),
 }
 
+/// The attribute names of an element that `<html>`/`<body>` start tags
+/// merge into, valid while it has `len` attributes.
+#[derive(Debug, Default)]
+struct MergeIndex {
+    len: usize,
+    names: HashSet<(Namespace, Atom)>,
+}
+
 /// An element entry in the list of active formatting elements, with the
 /// token it was created for (§13.2.4.3).
 #[derive(Clone, Debug)]
@@ -240,6 +275,17 @@ pub struct TreeBuilder {
     template_modes: Vec<InsertionMode>,
     /// Stack of open elements; index 0 is the topmost (the `html` element).
     open: Vec<NodeId>,
+    /// Cached names and categories of `open`'s entries, index for index
+    /// (see `stack::OpenMeta`).
+    open_meta: Vec<stack::OpenMeta>,
+    /// The compact part of the same (see `stack::StackKey`).
+    open_keys: Vec<stack::StackKey>,
+    /// Counting filter over `open_keys`' name keys (see
+    /// `stack::KEY_BUCKETS`).
+    key_buckets: Box<[u16]>,
+    /// Bitset over arena indices of the elements on `open` (see
+    /// `TreeBuilder::stack_contains`).
+    on_stack: Vec<u64>,
     /// Occurrences of a few HTML element names on `open` (see
     /// `stack::TRACKED`), so common scope checks need no linear scan.
     open_counts: [u32; stack::TRACKED_COUNT],
@@ -274,6 +320,21 @@ pub struct TreeBuilder {
     /// State of the `option`/`selectedcontent` element steps (see
     /// `selectedcontent.rs`).
     selectedcontent: selectedcontent::SelectedContentState,
+    /// Remaining clone budget, see [`TreeBuilder::spend_clone_budget`].
+    clone_budget: u64,
+    /// Attribute name indexes of the elements `<html>`/`<body>` start tags
+    /// merge attributes into (see `TreeBuilder::merge_attributes`).
+    merge_index: HashMap<NodeId, MergeIndex>,
+    /// Whether the document's encoding confidence is tentative, so a
+    /// `<meta>` encoding declaration must be reported (§13.2.6.4.4).
+    encoding_tentative: bool,
+    /// The encoding a `<meta>` declared while the confidence was tentative,
+    /// not yet taken by the driver.
+    declared_encoding: Option<&'static encoding_rs::Encoding>,
+    /// Memoized roots (see `TreeBuilder::root_of`), valid for the
+    /// document's `detach_count` `root_memo_epoch`.
+    root_memo: HashMap<NodeId, NodeId>,
+    root_memo_epoch: u64,
 }
 
 impl TreeBuilder {
@@ -285,6 +346,10 @@ impl TreeBuilder {
             original_mode: InsertionMode::Initial,
             template_modes: Vec::new(),
             open: Vec::with_capacity(32),
+            open_meta: Vec::with_capacity(32),
+            open_keys: Vec::with_capacity(32),
+            key_buckets: vec![0; stack::KEY_BUCKETS].into_boxed_slice(),
+            on_stack: Vec::new(),
             open_counts: [0; stack::TRACKED_COUNT],
             active: Vec::new(),
             head: None,
@@ -302,6 +367,12 @@ impl TreeBuilder {
             errors: Vec::new(),
             position: (1, 1),
             selectedcontent: selectedcontent::SelectedContentState::default(),
+            clone_budget: CLONE_BUDGET_INITIAL,
+            root_memo: HashMap::new(),
+            root_memo_epoch: 0,
+            encoding_tentative: false,
+            declared_encoding: None,
+            merge_index: HashMap::new(),
         }
     }
 
@@ -399,6 +470,44 @@ impl TreeBuilder {
         std::mem::take(&mut self.errors)
     }
 
+    /// Set whether the confidence in the document's encoding is tentative
+    /// (§13.2.3.1). While it is, the first `<meta>` processed with the "in
+    /// head" rules whose `charset`, or `http-equiv="Content-Type"` plus
+    /// `content`, yields an encoding is recorded for
+    /// [`TreeBuilder::take_declared_encoding`] and the confidence becomes
+    /// certain (§13.2.6.4.4). Default: not tentative (decoded input).
+    pub fn set_encoding_tentative(&mut self, tentative: bool) {
+        self.encoding_tentative = tentative;
+    }
+
+    /// The encoding the last processed token declared while the confidence
+    /// was tentative, if any: the driver then runs "change the encoding"
+    /// (§13.2.3.4, see [`crate::encoding::change_the_encoding`]).
+    pub fn take_declared_encoding(&mut self) -> Option<&'static encoding_rs::Encoding> {
+        self.declared_encoding.take()
+    }
+
+    /// The `meta` steps of the "in head" insertion mode (§13.2.6.4.4) that
+    /// concern encodings: while the confidence is tentative, a `charset`
+    /// attribute naming an encoding, or else `http-equiv="Content-Type"`
+    /// with a `content` attribute the meta-extraction algorithm finds an
+    /// encoding in, changes the encoding (reported to the driver). There is
+    /// no speculative parser, so "the active speculative HTML parser is
+    /// null" always holds.
+    fn meta_encoding_declaration(&mut self, tag: &Tag) {
+        if !self.encoding_tentative {
+            return;
+        }
+        if let Some(encoding) = crate::encoding::meta_declared_encoding(
+            tag.attr("charset"),
+            tag.attr("http-equiv"),
+            tag.attr("content"),
+        ) {
+            self.encoding_tentative = false;
+            self.declared_encoding = Some(encoding);
+        }
+    }
+
     /// Process one token (§13.2.6 "tree construction dispatcher").
     pub fn process_token(
         &mut self,
@@ -429,6 +538,7 @@ impl TreeBuilder {
             return ProcessResult::Stopped;
         }
         self.position = ctl.position();
+        self.earn_clone_budget(&token);
         let token = match token {
             // An empty run is not a character token at all; it must not
             // consume the pending "ignore a leading LF".
@@ -465,6 +575,9 @@ impl TreeBuilder {
                     break;
                 }
                 Step::Script(node) => {
+                    // The script may change attributes behind the parser's
+                    // back.
+                    self.merge_index.clear();
                     result = ProcessResult::Script(node);
                     finished = true;
                     break;
@@ -618,6 +731,48 @@ impl TreeBuilder {
         }
     }
 
+    /// Credit the clone budget for `token` (see
+    /// [`TreeBuilder::spend_clone_budget`]).
+    fn earn_clone_budget(&mut self, token: &Tok) {
+        let payload = match token {
+            Tok::StartTag(tag) => tag_payload(tag),
+            Tok::Characters(text) => text.len() as u64,
+            _ => 0,
+        };
+        self.clone_budget = self
+            .clone_budget
+            .saturating_add(CLONE_BUDGET_PER_TOKEN)
+            .saturating_add(payload);
+    }
+
+    /// Pay `cost` from the clone budget, if it suffices.
+    ///
+    /// Three algorithms copy nodes on the parser's own initiative, so their
+    /// output is not bounded by the input: "reconstruct the active
+    /// formatting elements" (§13.2.4.3) re-creates up to
+    /// [`MAX_ACTIVE_FORMATTING_ELEMENTS`] elements, attributes included,
+    /// for every character token (`<p><b x=…><p>x<p>x…` copies a megabyte
+    /// attribute per four input bytes); the adoption agency algorithm
+    /// (§13.2.6.4.7) copies up to 32 per end tag; and every enabled
+    /// `selectedcontent` gets a deep clone of the selected option's content
+    /// (§4.10.17), which is quadratic. Each copy costs [`CLONE_NODE_COST`]
+    /// plus its string bytes from a budget that starts at
+    /// [`CLONE_BUDGET_INITIAL`] and grows by [`CLONE_BUDGET_PER_TOKEN`] plus
+    /// the token's payload for every token, so the copies stay linear in the
+    /// input. Real documents never come close; when a hostile one exhausts
+    /// it, reconstruction stops early (formatting is lost, content is not),
+    /// adoption agency copies lose their attributes, and further
+    /// `selectedcontent` elements stay empty.
+    pub(super) fn spend_clone_budget(&mut self, cost: u64) -> bool {
+        match self.clone_budget.checked_sub(cost) {
+            Some(rest) => {
+                self.clone_budget = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Acknowledge the current token's self-closing flag (§13.2.5.40 /
     /// §13.2.6).
     fn acknowledge_self_closing(&mut self) {
@@ -630,6 +785,19 @@ impl TreeBuilder {
         ctl.set_state(state);
         ctl.set_last_start_tag(Some(name.clone()));
     }
+}
+
+/// Bytes of a start tag's attribute names and values.
+fn tag_payload(tag: &Tag) -> u64 {
+    tag.attrs
+        .iter()
+        .map(|a| (a.name.len() + a.value.len()) as u64)
+        .fold(0, u64::saturating_add)
+}
+
+/// The clone budget cost of copying the element created for `tag`.
+fn tag_clone_cost(tag: &Tag) -> u64 {
+    CLONE_NODE_COST.saturating_add(tag_payload(tag))
 }
 
 /// A start tag token with no attributes, for the implied elements the rules

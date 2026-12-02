@@ -876,6 +876,50 @@ fn script_end_tag_is_surfaced() {
     assert_eq!(doc.text_content(scripts[0]), "a()");
 }
 
+/// `<html>`/`<body>` start tags merge attributes through an index of the
+/// element's names; a script running in between (which may change the
+/// attributes) invalidates it.
+#[test]
+fn repeated_html_start_tags_merge_attributes() {
+    let mut doc = Document::new();
+    let mut tb = TreeBuilder::new(true);
+    let mut tok = MiniTokenizer::new(
+        "<html a=1><body x=1><html b=2 a=9><body x=9 y=2><script></script><html a=3 b=4 c=5>",
+    );
+    let mut script_seen = false;
+    for _ in 0..1_000 {
+        tok.cdata_allowed = tb.cdata_allowed(&doc);
+        let t = tok.next_token();
+        match tb.process_token(&mut doc, t, &mut tok) {
+            ProcessResult::Continue => {}
+            ProcessResult::Script(_) => {
+                // What a script could do: swap `a` for `z`, keeping the
+                // attribute count the same.
+                let html = doc.document_element().unwrap();
+                let e = doc.element_mut(html).unwrap();
+                e.remove_attr(&Atom::from("a"));
+                e.set_attr(Atom::from("z"), "script");
+                script_seen = true;
+            }
+            ProcessResult::Stopped => break,
+        }
+    }
+    assert!(script_seen);
+    let html = doc.element(doc.document_element().unwrap()).unwrap();
+    let attrs: Vec<(&str, &str)> = html
+        .attrs
+        .iter()
+        .map(|a| (a.name.local.as_str(), a.value.as_str()))
+        .collect();
+    assert_eq!(
+        attrs,
+        vec![("b", "2"), ("z", "script"), ("a", "3"), ("c", "5")]
+    );
+    let body = doc.element(doc.body().unwrap()).unwrap();
+    assert_eq!(body.get_attr(&Atom::from("x")), Some("1"));
+    assert_eq!(body.get_attr(&Atom::from("y")), Some("2"));
+}
+
 #[test]
 fn noscript_depends_on_scripting() {
     let on = parse("<head><noscript><p>x</p></noscript>", true);
@@ -1575,6 +1619,24 @@ fn parse_checking_invariants(input: &str, scripting: bool) -> Document {
         }
         assert!(tb.open.len() <= MAX_TREE_DEPTH + 1);
         assert!(tb.open.iter().all(|&n| doc.is_element(n)));
+        // The cached stack metadata mirrors the stack.
+        assert_eq!(tb.open_meta.len(), tb.open.len(), "{input:?}");
+        assert_eq!(tb.open_keys.len(), tb.open.len(), "{input:?}");
+        for ((&n, m), k) in tb.open.iter().zip(&tb.open_meta).zip(&tb.open_keys) {
+            let name = &doc.element(n).unwrap().name;
+            assert_eq!(&m.name, name, "{input:?}");
+            assert_eq!(k.flags, super::tags::flags(name), "{input:?}");
+            assert_eq!(k.key, super::tags::name_key(&name.local), "{input:?}");
+            assert_eq!(k.html, name.ns == Namespace::Html, "{input:?}");
+        }
+        let mut buckets = vec![0u16; super::stack::KEY_BUCKETS];
+        for k in &tb.open_keys {
+            buckets[k.key as usize % super::stack::KEY_BUCKETS] += 1;
+        }
+        assert_eq!(&buckets[..], &tb.key_buckets[..], "{input:?}");
+        let on_stack: usize = tb.on_stack.iter().map(|w| w.count_ones() as usize).sum();
+        assert_eq!(on_stack, tb.open.len(), "{input:?}");
+        assert!(tb.open.iter().all(|&n| tb.stack_contains(n)), "{input:?}");
         if result == ProcessResult::Stopped {
             assert!(tb.open.is_empty());
             return doc;

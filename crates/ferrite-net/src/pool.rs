@@ -6,7 +6,12 @@
 //! handshake offering ALPN `h2` and `http/1.1`, and a hyper client
 //! connection of the negotiated protocol.
 //!
-//! The pool is keyed by (scheme, host, port). HTTP/2 connections are
+//! The pool is keyed by (scheme, host, port) and partitioned by the
+//! top-level site the request is made for, as in Chromium's network state
+//! partitioning and Firefox's network partitioning: otherwise a tracker
+//! embedded on two sites could link the visits through a shared connection
+//! or a resumed TLS session. Each partition therefore also has its own TLS
+//! session cache. HTTP/2 connections are
 //! shared by all requests to the key (multiplexing); HTTP/1.1 connections
 //! serve one request at a time and return to an idle list once their
 //! response body has been fully read. Like browsers, the pool allows at
@@ -62,6 +67,18 @@ const DNS_CACHE_ENTRIES: usize = 1024;
 /// How long a connection failure is reused for requests that were waiting
 /// on the same connection attempt.
 const FAILURE_MEMORY: Duration = Duration::from_secs(5);
+/// Largest HTTP/1.1 response head (status line plus fields) and chunked
+/// trailer section accepted; Chromium's limit is the same 256 KiB.
+const MAX_HEAD_BYTES: usize = 256 * 1024;
+/// TLS session caches kept for distinct partitions before they are all
+/// dropped (losing only resumption, never correctness).
+const MAX_TLS_PARTITIONS: usize = 256;
+/// Sessions remembered per partition.
+const TLS_SESSIONS_PER_PARTITION: usize = 64;
+/// Most header fields in one HTTP/1.1 response head (hyper's default is
+/// 100, which real sites with many `Set-Cookie` fields exceed). Bounded well
+/// below `http::HeaderMap`'s capacity limit.
+const MAX_HEADER_FIELDS: usize = 256;
 
 /// Pool tuning.
 #[derive(Clone, Debug)]
@@ -72,13 +89,16 @@ pub(crate) struct PoolConfig {
     pub max_idle_per_host: usize,
 }
 
-/// The pool key: one origin's transport.
+/// The pool key: one origin's transport within one partition.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PoolKey {
     pub https: bool,
     /// Domain or IP literal (IPv6 without brackets).
     pub host: String,
     pub port: u16,
+    /// The serialized top-level site the connection is used for (empty for
+    /// requests made without one, such as browser-internal fetches).
+    pub partition: String,
 }
 
 impl PoolKey {
@@ -97,7 +117,18 @@ impl PoolKey {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| NetError::InvalidUrl(format!("{url} has no port")))?;
-        Ok(Self { https, host, port })
+        Ok(Self {
+            https,
+            host,
+            port,
+            partition: String::new(),
+        })
+    }
+
+    /// The key in the given partition.
+    pub(crate) fn with_partition(mut self, partition: String) -> Self {
+        self.partition = partition;
+        self
     }
 }
 
@@ -216,6 +247,8 @@ pub(crate) struct Sent {
 /// The connection pool.
 pub(crate) struct Pool {
     tls: Arc<ClientConfig>,
+    /// Per-partition copies of `tls` with their own session caches.
+    tls_partitions: Mutex<HashMap<String, Arc<ClientConfig>>>,
     config: PoolConfig,
     hosts: Mutex<HashMap<PoolKey, HostState>>,
     dns_cache: Mutex<DnsCache>,
@@ -334,11 +367,34 @@ impl Pool {
     pub(crate) fn new(tls: Arc<ClientConfig>, config: PoolConfig) -> Self {
         Self {
             tls,
+            tls_partitions: Mutex::new(HashMap::new()),
             config,
             hosts: Mutex::new(HashMap::new()),
             dns_cache: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// The TLS configuration for a partition: the shared settings with a
+    /// session cache of the partition's own, so that resumption never links
+    /// two top-level sites.
+    fn tls_config(&self, partition: &str) -> Arc<ClientConfig> {
+        if partition.is_empty() {
+            return self.tls.clone();
+        }
+        let mut partitions = lock(&self.tls_partitions);
+        if let Some(config) = partitions.get(partition) {
+            return config.clone();
+        }
+        if partitions.len() >= MAX_TLS_PARTITIONS {
+            partitions.clear();
+        }
+        let mut config = (*self.tls).clone();
+        config.resumption =
+            rustls::client::Resumption::in_memory_sessions(TLS_SESSIONS_PER_PARTITION);
+        let config = Arc::new(config);
+        partitions.insert(partition.to_string(), config.clone());
+        config
     }
 
     /// Periodically drops idle connections that expired or closed. Ends
@@ -634,7 +690,7 @@ impl Pool {
             host: key.host.clone(),
             message: format!("invalid server name: {e}"),
         })?;
-        let connector = tokio_rustls::TlsConnector::from(self.tls.clone());
+        let connector = tokio_rustls::TlsConnector::from(self.tls_config(&key.partition));
         let stream = connector
             .connect(server_name, tcp)
             .await
@@ -668,11 +724,17 @@ impl Pool {
     /// Sends `request` (built for the connection's protocol by `build`),
     /// retrying once on a fresh connection when a reused one turns out to
     /// have been closed by the server before it read the request.
+    ///
+    /// Waiting for a per-host slot is unbounded (the caller's deadline and
+    /// cancellation bound it), establishing a connection is bounded by the
+    /// connect timeout, and the exchange (sending the request and receiving
+    /// the response head, including any 1xx responses) by `head_timeout`.
     pub(crate) async fn send(
         self: &Arc<Self>,
         key: &PoolKey,
         build: &(dyn Fn(bool) -> Result<http::Request<Body>, NetError> + Send + Sync),
         on_connected: &mut (dyn FnMut(&ConnInfo, bool) + Send),
+        head_timeout: Duration,
     ) -> Result<Sent, NetError> {
         let mut attempt = 0;
         loop {
@@ -680,16 +742,37 @@ impl Pool {
             let mut checkout = self.checkout(key).await?;
             on_connected(&checkout.info, checkout.reused);
             let request = build(checkout.info.h2)?;
+            // RFC 9110 §9.2.2: only idempotent requests are retried after
+            // the connection broke mid-exchange (the server may have acted
+            // on the request).
+            let idempotent = matches!(
+                *request.method(),
+                http::Method::GET
+                    | http::Method::HEAD
+                    | http::Method::OPTIONS
+                    | http::Method::TRACE
+                    | http::Method::PUT
+                    | http::Method::DELETE
+            );
             let sent_at = Instant::now();
-            let result = match &mut checkout.sender {
-                Sender::H1(sender) => match sender.ready().await {
-                    Ok(()) => sender.send_request(request).await,
-                    Err(e) => Err(e),
-                },
-                Sender::H2(sender) => match sender.ready().await {
-                    Ok(()) => sender.send_request(request).await,
-                    Err(e) => Err(e),
-                },
+            let exchange = async {
+                match &mut checkout.sender {
+                    Sender::H1(sender) => match sender.ready().await {
+                        Ok(()) => sender.send_request(request).await,
+                        Err(e) => Err(e),
+                    },
+                    Sender::H2(sender) => match sender.ready().await {
+                        Ok(()) => sender.send_request(request).await,
+                        Err(e) => Err(e),
+                    },
+                }
+            };
+            let Ok(result) = tokio::time::timeout(head_timeout, exchange).await else {
+                // Dropping the checkout closes an HTTP/1.1 connection whose
+                // response never came (an HTTP/2 stream is reset).
+                return Err(NetError::Timeout {
+                    phase: TimeoutPhase::ResponseHead,
+                });
             };
             match result {
                 Ok(response) => {
@@ -717,7 +800,9 @@ impl Pool {
                     });
                 }
                 Err(error) => {
-                    let stale_connection = error.is_canceled() || error.is_incomplete_message();
+                    // `is_canceled`: the request was never written.
+                    let stale_connection =
+                        error.is_canceled() || (idempotent && error.is_incomplete_message());
                     if checkout.reused && stale_connection && attempt < 2 {
                         tracing::debug!("retrying on a new connection after: {error}");
                         if let Sender::H2(_) = checkout.sender
@@ -743,6 +828,8 @@ where
         .allow_obsolete_multiline_headers_in_responses(true)
         .allow_spaces_after_header_name_in_responses(true)
         .ignore_invalid_headers_in_responses(true)
+        .max_headers(MAX_HEADER_FIELDS)
+        .max_header_size(MAX_HEAD_BYTES)
         .max_buf_size(1 << 20)
         .handshake(io)
         .await
@@ -802,7 +889,8 @@ mod tests {
             PoolKey {
                 https: true,
                 host: "::1".into(),
-                port: 8443
+                port: 8443,
+                partition: String::new(),
             }
         );
         let key = PoolKey::from_url(&Url::parse("http://Example.COM/").unwrap()).unwrap();
@@ -811,7 +899,8 @@ mod tests {
             PoolKey {
                 https: false,
                 host: "example.com".into(),
-                port: 80
+                port: 80,
+                partition: String::new(),
             }
         );
         assert!(PoolKey::from_url(&Url::parse("ftp://x/").unwrap()).is_err());

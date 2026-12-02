@@ -1,0 +1,96 @@
+# cargo-fuzz targets for Ferrite. Excluded from the main workspace (see the
+# root Cargo.toml `exclude`), so it has its own lockfile and target directory
+# and can be built with a nightly toolchain without touching the workspace.
+# See README.md for how to run everything.
+
+[package]
+name = "ferrite-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# An empty workspace table makes this crate its own workspace root.
+[workspace]
+
+[lib]
+name = "ferrite_fuzz"
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+ferrite-html = { path = "../crates/ferrite-html" }
+ferrite-dom = { path = "../crates/ferrite-dom" }
+ferrite-net = { path = "../crates/ferrite-net" }
+ferrite-gfx = { path = "../crates/ferrite-gfx" }
+ferrite-paint = { path = "../crates/ferrite-paint" }
+# The software backend only: no GPUI in the fuzz build.
+ferrite-compositor = { path = "../crates/ferrite-compositor", default-features = false }
+# Same pin as the workspace; used to name encodings in assertions.
+encoding_rs = "=0.8.44"
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "html_tokenizer"
+path = "fuzz_targets/html_tokenizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html_tree_builder"
+path = "fuzz_targets/html_tree_builder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html_encoding"
+path = "fuzz_targets/html_encoding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_data_url"
+path = "fuzz_targets/net_data_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_url"
+path = "fuzz_targets/net_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_cookies"
+path = "fuzz_targets/net_cookies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "compositor_display_list"
+path = "fuzz_targets/compositor_display_list.rs"
+test = false
+doc = false
+bench = false

@@ -13,7 +13,9 @@ pub mod serialize;
 pub mod tokenizer;
 pub mod tree_builder;
 
-pub use parser::{ParseOptions, Parser, ParserStatus, parse_document, parse_fragment};
+pub use parser::{
+    ParseOptions, Parser, ParserStatus, parse_document, parse_document_bytes, parse_fragment,
+};
 pub use serialize::{
     SerializeOptions, serialize_children, serialize_children_with, serialize_node,
     serialize_node_with,

@@ -1,0 +1,12 @@
+# Keep line endings exactly as committed. Test data (html5lib .dat files,
+# WPT, PSL, fixtures) is byte-sensitive, and Git for Windows defaults to
+# core.autocrlf=true, which would break the parsers' test suites.
+* text=auto eol=lf
+tests/data/** -text
+crates/*/data/** -text
+crates/*/tests/data/** -text
+fuzz/corpus/** -text
+fuzz/regressions/** -text
+*.png binary
+*.der binary
+*.ttf binary

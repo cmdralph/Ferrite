@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ferrite_dom::{Document, NodeData, NodeId};
+use ferrite_dom::{Atom, Document, ElementState, NodeData, NodeFlags, NodeId};
 use ferrite_gfx::{Size, TextMeasurer};
 
 use crate::computed::{ComputedStyle, PseudoElement};
@@ -173,10 +173,7 @@ impl Stylist {
         let ids: Vec<NodeId> = doc.descendants(root).collect();
         for id in ids {
             if let NodeData::Element(_) = &doc.node(id).data {
-                let parent_style = doc
-                    .parent_element(id)
-                    .and_then(|p| styles.get(p))
-                    .cloned();
+                let parent_style = doc.parent_element(id).and_then(|p| styles.get(p)).cloned();
                 let style = match parent_style {
                     Some(p) => ComputedStyle::inherit_from(&p),
                     None => ComputedStyle::initial(),
@@ -187,14 +184,66 @@ impl Stylist {
         }
         doc.clear_dirty(
             root,
-            ferrite_dom::NodeFlags::STYLE_DIRTY | ferrite_dom::NodeFlags::DESCENDANT_STYLE_DIRTY,
+            NodeFlags::STYLE_DIRTY | NodeFlags::DESCENDANT_STYLE_DIRTY,
         );
         stats
+    }
+
+    /// Invalidate after `element`'s [`ElementState`] changed from `old` to
+    /// `new` (hover, focus, ...). Marks `STYLE_DIRTY` only on the elements
+    /// whose matching can change: the element itself when a rule's subject
+    /// depends on a changed bit, descendants for descendant/child
+    /// combinators, later siblings for `+`/`~`, ancestors for `:has()`.
+    /// PLACEHOLDER: marks the element and its whole subtree.
+    pub fn invalidate_state_change(
+        &mut self,
+        doc: &mut Document,
+        element: NodeId,
+        old: ElementState,
+        new: ElementState,
+    ) {
+        if old != new {
+            mark_subtree_style_dirty(doc, element);
+        }
+    }
+
+    /// Invalidate after an attribute of `element` changed (`local_name` is
+    /// the attribute's local name; `old`/`new` are `None` when absent). `id`
+    /// and `class` changes consult the id/class invalidation maps; other
+    /// attributes only matter if some attribute selector names them.
+    /// PLACEHOLDER: marks the element and its whole subtree.
+    pub fn invalidate_attribute_change(
+        &mut self,
+        doc: &mut Document,
+        element: NodeId,
+        local_name: &Atom,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        let _ = local_name;
+        if old != new {
+            mark_subtree_style_dirty(doc, element);
+        }
+    }
+
+    /// Invalidate after `parent`'s children list changed: inserted nodes
+    /// need styles, and structural pseudo-classes (`:nth-child`, `:empty`,
+    /// `:first-child`, ...), sibling combinators and `:has()` may change for
+    /// siblings and ancestors. PLACEHOLDER: marks `parent`'s subtree.
+    pub fn invalidate_children_change(&mut self, doc: &mut Document, parent: NodeId) {
+        mark_subtree_style_dirty(doc, parent);
     }
 
     /// `@font-face` rules collected from all sheets (Milestone 10 loads them).
     pub fn font_faces(&self) -> Vec<FontFaceRule> {
         Vec::new()
+    }
+}
+
+fn mark_subtree_style_dirty(doc: &mut Document, root: NodeId) {
+    let ids: Vec<NodeId> = doc.descendants(root).collect();
+    for id in ids {
+        doc.mark_dirty(id, NodeFlags::STYLE_DIRTY);
     }
 }
 

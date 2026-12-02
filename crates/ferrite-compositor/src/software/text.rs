@@ -143,17 +143,40 @@ impl GlyphCache {
     }
 }
 
-/// Quantize a device x coordinate into (integer pixel, sub-pixel variant).
-pub(crate) fn quantize_x(x: f32) -> (i32, u8) {
-    let fl = x.floor();
-    let frac = x - fl;
-    let mut v = (frac * f32::from(SUBPIXEL_VARIANTS)).round() as i32;
-    let mut xi = fl as i32;
-    if v >= i32::from(SUBPIXEL_VARIANTS) {
-        v = 0;
-        xi = xi.saturating_add(1);
+/// Round to the nearest integer, halves toward zero. This is the rounding
+/// GPUI's `Window::paint_glyph` applies to glyph origins, so glyphs drawn by
+/// this backend (fallback layers, screenshots) land on the same device
+/// pixels and sub-pixel variants as the glyphs GPUI draws natively. Ties are
+/// common: CoreText advances are multiples of 1/64 px at typical sizes, so
+/// quarter-pixel positions often fall exactly halfway between variants.
+pub(crate) fn round_half_toward_zero(v: f32) -> f32 {
+    (v.abs() - 0.5).ceil().copysign(v)
+}
+
+/// Quantize a device y coordinate to the glyph's baseline row.
+pub(crate) fn quantize_y(y: f32) -> i32 {
+    round_half_toward_zero(y) as i32
+}
+
+/// Quantize a glyph's device x coordinate: monochrome glyphs to a quarter
+/// pixel ([`quantize_x`]); color (emoji) glyphs to a whole pixel with variant
+/// 0, as GPUI's `Window::paint_emoji` does (color bitmaps are not rendered
+/// per sub-pixel offset).
+pub(crate) fn quantize_glyph_x(x: f32, is_color: bool) -> (i32, u8) {
+    if is_color {
+        (round_half_toward_zero(x) as i32, 0)
+    } else {
+        quantize_x(x)
     }
-    (xi, v.clamp(0, i32::from(SUBPIXEL_VARIANTS) - 1) as u8)
+}
+
+/// Quantize a device x coordinate into (integer pixel, sub-pixel variant):
+/// the nearest quarter pixel (halves toward zero, see
+/// [`round_half_toward_zero`]), split into its whole pixel and quarter.
+pub(crate) fn quantize_x(x: f32) -> (i32, u8) {
+    let steps = i32::from(SUBPIXEL_VARIANTS);
+    let quarters = round_half_toward_zero(x * f32::from(SUBPIXEL_VARIANTS)) as i32;
+    (quarters.div_euclid(steps), quarters.rem_euclid(steps) as u8)
 }
 
 #[cfg(test)]
@@ -167,5 +190,19 @@ mod tests {
         assert_eq!(quantize_x(10.5), (10, 2));
         assert_eq!(quantize_x(10.9), (11, 0));
         assert_eq!(quantize_x(-0.25), (-1, 3));
+        // Ties round toward zero, like GPUI's `paint_glyph`.
+        assert_eq!(quantize_x(10.125), (10, 0));
+        assert_eq!(quantize_x(10.375), (10, 1));
+        assert_eq!(quantize_x(10.875), (10, 3));
+        assert_eq!(quantize_x(-10.125), (-10, 0));
+        assert_eq!(quantize_y(200.5), 200);
+        assert_eq!(quantize_y(200.51), 201);
+        assert_eq!(quantize_y(-3.5), -3);
+        assert_eq!(quantize_glyph_x(10.75, true), (11, 0));
+        assert_eq!(quantize_glyph_x(10.5, true), (10, 0));
+        assert_eq!(quantize_glyph_x(10.75, false), (10, 3));
+        // Saturating casts keep hostile coordinates in range.
+        assert_eq!(quantize_y(f32::NAN), 0);
+        let _ = quantize_x(f32::MAX);
     }
 }

@@ -4,6 +4,11 @@
 //! Fetch leaves `file:` to implementations (§4.3 "scheme fetch"). Paths
 //! come from `Url::to_file_path`, which percent-decodes and rejects URLs
 //! that do not denote a local path (e.g. a non-local host on Unix).
+//!
+//! Only regular files and directories are served (symlinks are followed).
+//! Devices (`/dev/zero`, `/dev/tty`), FIFOs and sockets are refused: they
+//! never end, block on open, or have side effects. Who may load `file:`
+//! URLs at all is decided by the fetch layer (`Request::local_access`).
 
 use std::path::{Path, PathBuf};
 
@@ -87,15 +92,163 @@ fn io_error(error: std::io::Error, path: &Path) -> NetError {
     }
 }
 
+fn not_regular(path: &Path) -> NetError {
+    NetError::Io(format!("{}: not a regular file", path.display()))
+}
+
+/// `O_NONBLOCK`, so that a FIFO swapped in between the type check and the
+/// open cannot block the opening thread (it is then refused by the check on
+/// the opened handle). Regular-file reads are unaffected by the flag.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const OPEN_NONBLOCK: Option<i32> = Some(0o4000);
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const OPEN_NONBLOCK: Option<i32> = Some(0x0004);
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+const OPEN_NONBLOCK: Option<i32> = None;
+
+async fn open_regular(path: &Path) -> Result<(tokio::fs::File, u64), NetError> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if let Some(flag) = OPEN_NONBLOCK {
+        options.custom_flags(flag);
+    }
+    #[cfg(not(unix))]
+    let _ = OPEN_NONBLOCK;
+    let file = options.open(path).await.map_err(|e| io_error(e, path))?;
+    // Check the handle itself: the path may have changed since it was
+    // inspected.
+    let metadata = file.metadata().await.map_err(|e| io_error(e, path))?;
+    if !metadata.is_file() {
+        return Err(not_regular(path));
+    }
+    Ok((file, metadata.len()))
+}
+
 fn header_value(value: &str) -> HeaderValue {
     HeaderValue::from_str(value).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
+/// Windows reserved device names (any extension, trailing dots/spaces
+/// ignored): opening `C:/x/NUL.txt` opens the device.
+const WINDOWS_DEVICE_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "conin$", "conout$", "clock$", "com0", "com1", "com2", "com3",
+    "com4", "com5", "com6", "com7", "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
+    "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Whether a decoded path segment is unsafe on Windows: a device name, an
+/// NTFS alternate data stream (`a:stream`), or a name Win32 silently
+/// rewrites (trailing dots or spaces), which would confuse MIME detection.
+fn windows_segment_is_unsafe(segment: &str) -> bool {
+    if segment.contains(':') {
+        return true;
+    }
+    if segment != "." && segment != ".." && (segment.ends_with('.') || segment.ends_with(' ')) {
+        return true;
+    }
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.']);
+    WINDOWS_DEVICE_NAMES
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+}
+
+/// The local path a `file:` URL denotes, or an error for URLs that do not
+/// name a plain local path.
+///
+/// - Any host is refused on every platform. On Windows `Url::to_file_path`
+///   turns `file://server/share` into a UNC path, which would make the OS
+///   connect over SMB and offer the user's NTLM credentials, and
+///   `file://./` would reach the `\\.\` device namespace.
+/// - Percent-encoded `/` or `\` inside a segment is refused, so encoded
+///   separators cannot smuggle `..` past URL path normalization.
+/// - A lone drive letter (`file:///C:`) means the drive root, never the
+///   drive-relative current directory.
+/// - On Windows, device names, alternate data streams and names Win32
+///   rewrites are refused.
+fn local_file_path(url: &Url) -> Result<PathBuf, NetError> {
+    let invalid = || NetError::InvalidUrl(format!("{url} does not denote a local file"));
+    if url.host_str().is_some_and(|h| !h.is_empty()) {
+        return Err(invalid());
+    }
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|segments| segments.map(percent_decode_lossy).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if segments.iter().any(|seg| seg.contains(['/', '\\'])) {
+        return Err(invalid());
+    }
+    if cfg!(windows)
+        && segments
+            .iter()
+            .enumerate()
+            // The first segment may be a drive letter (`C:`).
+            .any(|(i, seg)| !(i == 0 && is_drive_letter(seg)) && windows_segment_is_unsafe(seg))
+    {
+        return Err(invalid());
+    }
+    let mut url = url.clone();
+    if segments.len() == 1 && segments.first().is_some_and(|seg| is_drive_letter(seg)) {
+        let root = format!("{}/", url.path());
+        url.set_path(&root);
+    }
+    let path = url.to_file_path().map_err(|()| invalid())?;
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    Ok(path)
+}
+
+/// `C:` or `c|` (the URL Standard's Windows drive letter forms).
+fn is_drive_letter(segment: &str) -> bool {
+    matches!(segment.as_bytes(), [letter, b':' | b'|'] if letter.is_ascii_alphabetic())
+}
+
+/// Percent-decode a URL path segment (invalid UTF-8 becomes U+FFFD).
+fn percent_decode_lossy(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).and_then(|b| (*b as char).to_digit(16)),
+                bytes.get(i + 2).and_then(|b| (*b as char).to_digit(16)),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(byte);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Fetches a `file:` URL.
 pub(crate) async fn fetch_file(url: &Url, max_body_size: u64) -> Result<LocalResponse, NetError> {
-    let path = url
-        .to_file_path()
-        .map_err(|()| NetError::InvalidUrl(format!("{url} does not denote a local file")))?;
+    let path = local_file_path(url)?;
     let metadata = tokio::fs::metadata(&path)
         .await
         .map_err(|e| io_error(e, &path))?;
@@ -119,19 +272,25 @@ pub(crate) async fn fetch_file(url: &Url, max_body_size: u64) -> Result<LocalRes
             body: LocalBody::Bytes(Bytes::from(html)),
         });
     }
+    if !metadata.is_file() {
+        return Err(not_regular(&path));
+    }
     if metadata.len() > max_body_size {
         return Err(NetError::BodyTooLarge {
             limit: max_body_size,
         });
     }
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| io_error(e, &path))?;
+    let (file, length) = open_regular(&path).await?;
+    if length > max_body_size {
+        return Err(NetError::BodyTooLarge {
+            limit: max_body_size,
+        });
+    }
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(content_type_for_path(&path)),
     );
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(metadata.len()));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     Ok(LocalResponse {
         status: StatusCode::OK,
         headers,
@@ -228,6 +387,76 @@ async fn directory_listing(url: &Url, path: &Path) -> Result<String, NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn hosts_are_refused_everywhere() {
+        // UNC (SMB credential leak on Windows) and device namespaces.
+        for u in [
+            "file://server/share/x",
+            "file://127.0.0.1/C$/x",
+            "file://./pipe/x",
+        ] {
+            assert!(local_file_path(&url(u)).is_err(), "{u}");
+        }
+        // `file://?/…` is not a host at all (`?` starts the query), and
+        // `localhost` is normalized away by the URL parser.
+        assert!(
+            url("file://localhost/tmp")
+                .host_str()
+                .is_none_or(str::is_empty)
+        );
+    }
+
+    #[test]
+    fn encoded_separators_are_refused() {
+        for u in [
+            "file:///a%2F..%2Fb",
+            "file:///C:/a%5C..%5Cb",
+            "file:///a%5cb",
+        ] {
+            assert!(local_file_path(&url(u)).is_err(), "{u}");
+        }
+    }
+
+    #[test]
+    fn lone_drive_letter_means_root() {
+        let u = url("file:///C:");
+        // On Unix `/C:/` is an ordinary absolute path; on Windows it is the
+        // drive root. Either way it must be absolute and must not panic.
+        if let Ok(path) = local_file_path(&u) {
+            assert!(path.is_absolute());
+        }
+    }
+
+    #[test]
+    fn windows_segments() {
+        for bad in [
+            "NUL",
+            "nul.txt",
+            "Com1.html",
+            "CONOUT$",
+            "a:stream",
+            "x.",
+            "x ",
+            "lpt9 .log",
+        ] {
+            assert!(windows_segment_is_unsafe(bad), "{bad}");
+        }
+        for ok in ["page.html", "console.txt", "nullable", "..", ".", "com10"] {
+            assert!(!windows_segment_is_unsafe(ok), "{ok}");
+        }
+        assert!(is_drive_letter("C:") && is_drive_letter("z|") && !is_drive_letter("CC:"));
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode_lossy("a%20b%2f%zz%"), "a b/%zz%");
+        assert_eq!(percent_decode_lossy("%FF"), "\u{FFFD}");
+    }
 
     #[test]
     fn content_types() {

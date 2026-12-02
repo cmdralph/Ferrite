@@ -1,6 +1,8 @@
 //! GPU-side image caches for one surface: decoded page images (keyed by
 //! [`ImageKey`]) and software fallback layers (keyed by layer id and content
 //! hash), both converted once to GPUI's straight-alpha BGRA `RenderImage`.
+//! Page images get a one-texel clamp border and color-bled transparency
+//! ([`clamped_bgra`]) so GPUI's bilinear sampling filters them like CSS.
 //!
 //! GPUI uploads a `RenderImage` into its sprite atlas the first time it is
 //! painted and keeps it there until `Window::drop_image` is called, so this
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use ferrite_paint::{ImageData, ImageKey};
 use gpui::{RenderImage, Window};
 
-use super::convert::{MAX_IMAGE_EDGE, downsample_rgba, premultiplied_rgba_to_bgra, rgba_to_bgra};
+use super::convert::{MAX_IMAGE_EDGE, clamped_bgra, downsample_rgba, premultiplied_rgba_to_bgra};
 use crate::backend::RasterLayer;
 
 /// Composites an entry may go unused before it is evicted.
@@ -22,11 +24,24 @@ const MAX_IDLE_FRAMES: u64 = 120;
 /// Soft cap on the BGRA bytes held by one surface's caches.
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// A page image uploaded for GPUI. `image` holds `width × height` texels
+/// inside a one-texel border that repeats the edge texels (see
+/// [`clamped_bgra`]): draw it one texel larger than the destination on every
+/// side so that the inner texels cover the destination exactly.
+#[derive(Clone)]
+pub struct UploadedImage {
+    pub image: Arc<RenderImage>,
+    /// Texels inside the border (the source size, or the downsampled size for
+    /// images over [`MAX_IMAGE_EDGE`]).
+    pub width: u32,
+    pub height: u32,
+}
+
 struct CachedImage {
     /// Keeps the source alive so the pointer comparison below cannot be fooled
     /// by a freed-and-reused allocation.
     source: Arc<ImageData>,
-    image: Arc<RenderImage>,
+    uploaded: UploadedImage,
     bytes: usize,
     last_used: u64,
 }
@@ -74,16 +89,16 @@ impl ImageResources {
 
     /// The GPUI image for a page image, converting (and, if it exceeds
     /// [`MAX_IMAGE_EDGE`], downsampling) it on first use.
-    pub fn image(&mut self, key: ImageKey, data: &Arc<ImageData>) -> Option<Arc<RenderImage>> {
+    pub fn image(&mut self, key: ImageKey, data: &Arc<ImageData>) -> Option<UploadedImage> {
         let frame = self.frame;
         if let Some(entry) = self.images.get_mut(&key) {
             if Arc::ptr_eq(&entry.source, data) {
                 entry.last_used = frame;
-                return Some(entry.image.clone());
+                return Some(entry.uploaded.clone());
             }
             // Same key, different pixels: the old upload is stale.
             if let Some(old) = self.images.remove(&key) {
-                self.retired.push((frame, old.image));
+                self.retired.push((frame, old.uploaded.image));
             }
         }
         let expected = (data.width as usize)
@@ -93,25 +108,31 @@ impl ImageResources {
             return None;
         }
         let longest = data.width.max(data.height);
-        let (width, height, bgra) = if longest > MAX_IMAGE_EDGE {
+        let downsampled;
+        let (width, height, rgba) = if longest > MAX_IMAGE_EDGE {
             let factor = longest.div_ceil(MAX_IMAGE_EDGE);
-            let (w, h, rgba) = downsample_rgba(data.width, data.height, &data.rgba, factor);
-            (w, h, rgba_to_bgra(&rgba))
+            downsampled = downsample_rgba(data.width, data.height, &data.rgba, factor);
+            (downsampled.0, downsampled.1, downsampled.2.as_slice())
         } else {
-            (data.width, data.height, rgba_to_bgra(&data.rgba))
+            (data.width, data.height, data.rgba.as_slice())
         };
+        let (padded_w, padded_h, bgra) = clamped_bgra(width, height, rgba)?;
         let bytes = bgra.len();
-        let image = render_image(width, height, bgra)?;
+        let uploaded = UploadedImage {
+            image: render_image(padded_w, padded_h, bgra)?,
+            width,
+            height,
+        };
         self.images.insert(
             key,
             CachedImage {
                 source: data.clone(),
-                image: image.clone(),
+                uploaded: uploaded.clone(),
                 bytes,
                 last_used: frame,
             },
         );
-        Some(image)
+        Some(uploaded)
     }
 
     /// The GPUI image for a software fallback layer, re-uploaded only when its
@@ -193,7 +214,7 @@ impl ImageResources {
         self.images.retain(|_, e| {
             let stale = idle(e.last_used);
             if stale {
-                retire.push(e.image.clone());
+                retire.push(e.uploaded.image.clone());
             }
             !stale
         });
@@ -224,7 +245,7 @@ impl ImageResources {
                     break;
                 }
                 let removed = if is_image {
-                    self.images.remove(&ImageKey(key)).map(|e| e.image)
+                    self.images.remove(&ImageKey(key)).map(|e| e.uploaded.image)
                 } else {
                     self.layers.remove(&key).map(|e| e.image)
                 };
@@ -245,7 +266,7 @@ impl ImageResources {
         let images = self
             .images
             .drain()
-            .map(|(_, e)| e.image)
+            .map(|(_, e)| e.uploaded.image)
             .chain(self.layers.drain().map(|(_, e)| e.image))
             .chain(self.retired.drain(..).map(|(_, image)| image))
             .collect::<Vec<_>>();

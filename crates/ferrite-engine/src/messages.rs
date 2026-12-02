@@ -65,20 +65,29 @@ pub enum InputEvent {
         modifiers: Modifiers,
     },
     /// Committed text input (after IME composition).
-    TextInput { text: String },
+    TextInput {
+        text: String,
+    },
 }
 
 /// Commands from the UI to a tab's engine thread.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EngineCommand {
     /// Navigate to user input (a URL, a host like "wikipedia.org", or a search query).
-    Navigate { input: String },
-    Reload { bypass_cache: bool },
+    Navigate {
+        input: String,
+    },
+    Reload {
+        bypass_cache: bool,
+    },
     Stop,
     GoBack,
     GoForward,
     /// Viewport size in CSS px and device pixel ratio (DPI × zoom).
-    Resize { viewport: Size, device_pixel_ratio: f32 },
+    Resize {
+        viewport: Size,
+        device_pixel_ratio: f32,
+    },
     /// Page zoom factor (1.0 = 100%).
     SetZoom(f32),
     /// The UI scrolled the root scroller to this position (UI-driven smooth scrolling).
@@ -138,15 +147,26 @@ pub enum CursorKind {
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Frame(Frame),
-    NavigationStarted { url: String },
+    NavigationStarted {
+        url: String,
+    },
     /// The new document was committed (URL bar and security indicator update).
-    Committed { url: String, security: SecurityState },
+    Committed {
+        url: String,
+        security: SecurityState,
+    },
     TitleChanged(String),
     /// 0.0–1.0.
     LoadProgress(f32),
     LoadFinished,
-    LoadFailed { url: String, error: String },
-    HistoryChanged { can_go_back: bool, can_go_forward: bool },
+    LoadFailed {
+        url: String,
+        error: String,
+    },
+    HistoryChanged {
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
     CursorChanged(CursorKind),
     /// Hovered link URL for the status bubble (`None` to hide).
     HoveredLink(Option<String>),
@@ -156,5 +176,7 @@ pub enum EngineEvent {
     ScrolledTo(Point),
     Favicon(Option<Arc<ferrite_gfx::ImageData>>),
     /// The engine thread panicked or failed; the UI shows a crash page.
-    Crashed { reason: String },
+    Crashed {
+        reason: String,
+    },
 }

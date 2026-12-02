@@ -45,6 +45,17 @@
 //! - A request interception hook (content blocker) and an observer hook
 //!   (devtools network panel).
 //!
+//! Hostile-input guarantees (exercised by `tests/adversarial.rs` and
+//! `tests/tls.rs`): decoded bodies stop at `max_body_size` however they are
+//! encoded; response heads are bounded in size and field count; framing
+//! conflicts are errors and leftover bytes never reach the next response
+//! on a pooled connection; web content (a request with an initiator
+//! origin) can neither load nor redirect into `file:` or app schemes unless
+//! the engine grants [`Request::local_access`]; credentials do not follow
+//! cross-origin redirects; only HTTP(S) URLs are sent as referrers; cached
+//! responses never replay `Set-Cookie`; TLS is 1.2+ with webpki
+//! verification and no insecure fallback.
+//!
 //! Not implemented (documented degradations): CORS response checks (the
 //! engine performs them on the returned headers), HTTP authentication
 //! prompts, proxies, HSTS, HTTP/3, `stale-while-revalidate`, and partial

@@ -307,14 +307,86 @@ pub fn snap_rect_to_device(r: &Rect, scale: f32) -> Rect {
     )
 }
 
-/// Straight RGBA8 (our image format) → straight BGRA8 (GPUI's `RenderImage`
-/// format, see `gpui::RenderImage`).
-pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
-    let mut out = rgba.to_vec();
-    for px in out.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
+/// Straight RGBA8 → straight BGRA8 laid out for GPUI's bilinear sprite
+/// sampling, so a scaled image filters the way CSS images (and the software
+/// backend) do:
+///
+/// 1. **Clamp to edge.** GPUI samples atlas tiles without clamping: at a
+///    magnified image's edge the outer half texel blends with whatever lies
+///    next to the tile (usually transparent atlas space), fading the edge.
+///    The result therefore has a one-texel border that repeats the edge
+///    texels; drawing it one texel larger than the image's destination puts
+///    the real texels exactly where they belong and the border outside it.
+/// 2. **No dark fringes.** GPUI filters straight-alpha texels, so a fully
+///    transparent texel's stored color (often black) leaks into soft edges.
+///    Premultiplied filtering, which CSS compositing implies, ignores it.
+///    Each fully transparent texel therefore takes the alpha-weighted mean
+///    color of its non-transparent neighbors (it stays transparent), which
+///    makes straight filtering agree with premultiplied filtering between a
+///    transparent texel and its neighbors.
+///
+/// Returns `(width + 2, height + 2, bgra)`, or `None` when `rgba` does not
+/// hold `width × height` pixels.
+pub fn clamped_bgra(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != rgba.len() {
+        return None;
     }
-    out
+    let texel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * w + x) * 4;
+        match rgba.get(i..i + 4) {
+            Some(p) => [p[0], p[1], p[2], p[3]],
+            None => [0; 4],
+        }
+    };
+    // Color of a texel after bleeding (alpha unchanged), in RGBA order.
+    let bled = |x: usize, y: usize| -> [u8; 4] {
+        let p = texel(x, y);
+        if p[3] != 0 {
+            return p;
+        }
+        let mut acc = [0u32; 3];
+        let mut weight = 0u32;
+        for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+            for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                let q = texel(nx, ny);
+                let a = u32::from(q[3]);
+                for c in 0..3 {
+                    acc[c] += u32::from(q[c]) * a;
+                }
+                weight += a;
+            }
+        }
+        if weight == 0 {
+            return p;
+        }
+        let mean = |c: usize| ((acc[c] + weight / 2) / weight).min(255) as u8;
+        [mean(0), mean(1), mean(2), 0]
+    };
+    let (out_w, out_h) = (w.checked_add(2)?, h.checked_add(2)?);
+    let mut out = vec![0u8; out_w.checked_mul(out_h)?.checked_mul(4)?];
+    // Every output texel copies its nearest interior texel, so the border
+    // repeats the edges. Border rows repeat a source row: bleed it once.
+    let mut row = vec![[0u8; 4]; w];
+    let mut row_y = None;
+    for oy in 0..out_h {
+        let sy = oy.saturating_sub(1).min(h - 1);
+        if row_y != Some(sy) {
+            for (x, px) in row.iter_mut().enumerate() {
+                *px = bled(x, sy);
+            }
+            row_y = Some(sy);
+        }
+        for ox in 0..out_w {
+            let sx = ox.saturating_sub(1).min(w - 1);
+            let p = row[sx];
+            let o = (oy * out_w + ox) * 4;
+            if let Some(dst) = out.get_mut(o..o + 4) {
+                dst.copy_from_slice(&[p[2], p[1], p[0], p[3]]);
+            }
+        }
+    }
+    Some((u32::try_from(out_w).ok()?, u32::try_from(out_h).ok()?, out))
 }
 
 /// Premultiplied RGBA8 (software layers) → straight BGRA8 (GPUI), with
@@ -528,10 +600,6 @@ mod tests {
 
     #[test]
     fn pixel_format_conversions() {
-        assert_eq!(
-            rgba_to_bgra(&[1, 2, 3, 4, 5, 6, 7, 8]),
-            [3, 2, 1, 4, 7, 6, 5, 8]
-        );
         // Premultiplied (64, 0, 128, 128) → straight BGRA (255, 0, 128, 128).
         let out = premultiplied_rgba_to_bgra(&[64, 0, 128, 128, 0, 0, 0, 0, 9, 9, 9, 255], 1.0);
         assert_eq!(out, [255, 0, 128, 128, 0, 0, 0, 0, 9, 9, 9, 255]);
@@ -542,6 +610,31 @@ mod tests {
         );
         // Trailing partial pixels are dropped.
         assert_eq!(premultiplied_rgba_to_bgra(&[1, 2, 3], 1.0).len(), 0);
+    }
+
+    #[test]
+    fn clamped_images_repeat_edges_and_bleed_color_into_transparency() {
+        // 2×1: opaque red, then transparent black.
+        let (w, h, px) = clamped_bgra(2, 1, &[255, 0, 0, 255, 0, 0, 0, 0]).unwrap();
+        assert_eq!((w, h), (4, 3));
+        let red = [0, 0, 255, 255];
+        // The transparent texel takes its neighbor's color, keeping alpha 0.
+        let clear_red = [0, 0, 255, 0];
+        for row in px.chunks(16) {
+            assert_eq!(row[0..4], red, "left border repeats the edge");
+            assert_eq!(row[4..8], red);
+            assert_eq!(row[8..12], clear_red);
+            assert_eq!(row[12..16], clear_red, "right border repeats the edge");
+        }
+        // Isolated transparency keeps its color; semi-transparent texels are
+        // untouched.
+        let (_, _, px) = clamped_bgra(1, 1, &[10, 20, 30, 0]).unwrap();
+        assert_eq!(px[16..20], [30, 20, 10, 0]);
+        let (_, _, px) = clamped_bgra(1, 1, &[10, 20, 30, 40]).unwrap();
+        assert_eq!(px[16..20], [30, 20, 10, 40]);
+        // Malformed input.
+        assert!(clamped_bgra(2, 2, &[0; 15]).is_none());
+        assert!(clamped_bgra(0, 2, &[]).is_none());
     }
 
     #[test]

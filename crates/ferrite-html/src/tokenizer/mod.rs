@@ -97,6 +97,20 @@ enum TagKind {
 /// a linear scan to a hash set so hostile tags stay linear-time.
 const ATTR_SET_THRESHOLD: usize = 16;
 
+/// At most this many parse errors are kept until [`Tokenizer::take_errors`];
+/// later ones are dropped. Without a bound, hostile input (a megabyte of
+/// U+0000, of duplicate attributes, of control characters…) would cost one
+/// recorded error per input byte.
+pub const MAX_RECORDED_ERRORS: usize = 1 << 16;
+
+/// Record `error` unless [`MAX_RECORDED_ERRORS`] are already pending.
+#[inline]
+pub(crate) fn record_error(errors: &mut Vec<ParseError>, error: ParseError) {
+    if errors.len() < MAX_RECORDED_ERRORS {
+        errors.push(error);
+    }
+}
+
 /// The WHATWG HTML tokenizer. See the module documentation for the contract.
 pub struct Tokenizer {
     input: Input,
@@ -270,7 +284,8 @@ impl Tokenizer {
         }
     }
 
-    /// Takes the parse errors reported so far, in input order.
+    /// Takes the parse errors reported so far, in input order (at most
+    /// [`MAX_RECORDED_ERRORS`] since the last call).
     pub fn take_errors(&mut self) -> Vec<ParseError> {
         std::mem::take(&mut self.errors)
     }
@@ -288,18 +303,18 @@ impl Tokenizer {
     /// Reports a parse error at the character currently being processed.
     fn err(&mut self, code: &'static str) {
         let (line, column) = self.input.current_position();
-        self.errors.push(ParseError { code, line, column });
+        record_error(&mut self.errors, ParseError { code, line, column });
     }
 
     /// Reports a parse error at an explicit (line, column).
     fn err_at(&mut self, code: &'static str, (line, column): (u32, u32)) {
-        self.errors.push(ParseError { code, line, column });
+        record_error(&mut self.errors, ParseError { code, line, column });
     }
 
     /// Reports a parse error at the next unconsumed input character.
     fn err_at_cursor(&mut self, code: &'static str) {
         let (line, column) = self.input.position();
-        self.errors.push(ParseError { code, line, column });
+        record_error(&mut self.errors, ParseError { code, line, column });
     }
 
     fn emit_char(&mut self, c: char) {
@@ -332,7 +347,7 @@ impl Tokenizer {
         self.tag_name.clear();
         self.tag_self_closing = false;
         self.tag_attrs.clear();
-        self.attr_set.clear();
+        self.reset_attr_set();
         self.attr_dropped = false;
     }
 
@@ -342,7 +357,7 @@ impl Tokenizer {
             self_closing: self.tag_self_closing,
             attrs: std::mem::take(&mut self.tag_attrs),
         };
-        self.attr_set.clear();
+        self.reset_attr_set();
         match self.tag_kind {
             TagKind::Start => {
                 self.last_start_tag = Some(tag.name.clone());
@@ -357,6 +372,17 @@ impl Tokenizer {
                 }
                 self.emit(Token::EndTag(tag));
             }
+        }
+    }
+
+    /// Empty the duplicate-attribute set, releasing its memory if a huge tag
+    /// grew it (a hostile tag with millions of attributes would otherwise
+    /// keep that table alive for the rest of the document).
+    fn reset_attr_set(&mut self) {
+        if self.attr_set.capacity() > 4 * ATTR_SET_THRESHOLD {
+            self.attr_set = HashSet::new();
+        } else {
+            self.attr_set.clear();
         }
     }
 

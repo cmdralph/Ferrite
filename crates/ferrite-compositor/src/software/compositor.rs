@@ -33,7 +33,7 @@ use super::geom::{
 use super::gradient::{self, Geometry, Ramp, premul, to_u8};
 use super::image_cache::ImageCache;
 use super::target::{ClipShape, Layer, blend_coverage, blend_rgba};
-use super::text::{CachedGlyph, GlyphCache, quantize_x};
+use super::text::{CachedGlyph, GlyphCache, quantize_glyph_x, quantize_y};
 use super::{MAX_SURFACE_EDGE, MAX_SURFACE_PIXELS};
 
 /// Deepest nesting of offscreen groups; deeper groups render without their
@@ -651,8 +651,8 @@ impl SoftwareCompositor {
                 continue;
             };
             {
-                let (xi, variant) = quantize_x(dx);
-                let yi = dy.round() as i32;
+                let (xi, variant) = quantize_glyph_x(dx, run.is_color);
+                let yi = quantize_y(dy);
                 let Some(bm) =
                     self.glyphs
                         .get(run.font, g.id, run.size, scale, variant, run.is_color)
@@ -701,8 +701,8 @@ impl SoftwareCompositor {
             if !(gx.abs() < 1e8 && gy.abs() < 1e8) {
                 continue;
             }
-            let (xi, variant) = quantize_x(gx);
-            let yi = gy.round() as i32;
+            let (xi, variant) = quantize_glyph_x(gx, run.is_color);
+            let yi = quantize_y(gy);
             let Some(bm) = self
                 .glyphs
                 .get(run.font, g.id, run.size, scale, variant, run.is_color)

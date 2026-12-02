@@ -87,7 +87,9 @@ pub enum BoxFragmentKind {
     /// Block container, flex/grid container, table wrapper, cell, and so on.
     Block,
     /// A piece of an inline box on one line.
-    Inline { edges: InlineEdges },
+    Inline {
+        edges: InlineEdges,
+    },
     /// Atomic inline (inline-block, inline-table, inline-flex, ...).
     AtomicInline,
     Replaced(ReplacedContent),

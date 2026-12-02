@@ -28,10 +28,10 @@
 
 use std::collections::HashSet;
 
-use ferrite_dom::{Document, Namespace, NodeId, atoms};
+use ferrite_dom::{Document, Namespace, NodeData, NodeId, atoms};
 
-use super::TreeBuilder;
 use super::stack::{is_html_named, is_html_one_of};
+use super::{CLONE_NODE_COST, TreeBuilder};
 
 /// The option's nearest ancestor `select` ("get the nearest ancestor
 /// select", §4.10.10).
@@ -175,8 +175,44 @@ fn has_multiple(doc: &Document, select: NodeId) -> bool {
         .is_some_and(|e| e.has_attr(&atoms::MULTIPLE))
 }
 
+/// The clone budget cost of a deep clone of `root` (template contents
+/// included), or `None` if it exceeds `limit` (the walk stops there).
+fn deep_clone_cost(doc: &Document, root: NodeId, limit: u64) -> Option<u64> {
+    let mut cost = 0u64;
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let bytes = match doc.data(n) {
+            NodeData::Text(t) | NodeData::Comment(t) => t.len(),
+            NodeData::ProcessingInstruction { target, data } => target.len() + data.len(),
+            NodeData::Element(e) => {
+                if let Some(contents) = e.template_contents {
+                    stack.push(contents);
+                }
+                e.attrs
+                    .iter()
+                    .map(|a| a.name.local.len() + a.value.len())
+                    .sum()
+            }
+            _ => 0,
+        };
+        cost = cost
+            .saturating_add(CLONE_NODE_COST)
+            .saturating_add(bytes as u64);
+        if cost > limit {
+            return None;
+        }
+        stack.extend(doc.children(n));
+    }
+    Some(cost)
+}
+
 /// "Update a select's descendant selectedcontent elements" (§4.10.17).
-fn update_selectedcontents(doc: &mut Document, select: NodeId) {
+/// Every enabled `selectedcontent` gets its own deep clone of the selected
+/// option's children, which is quadratic for hostile input (many
+/// `selectedcontent`s, a big option); the clones are paid from the clone
+/// budget (see `TreeBuilder::spend_clone_budget`), and once it is exhausted
+/// the remaining `selectedcontent`s are left empty.
+fn update_selectedcontents(doc: &mut Document, select: NodeId, budget: &mut u64) {
     if has_multiple(doc, select) {
         return;
     }
@@ -190,16 +226,29 @@ fn update_selectedcontents(doc: &mut Document, select: NodeId) {
         return;
     }
     let option = selected_option(doc, select, &mut 0);
+    let mut exhausted = false;
     for sc in targets {
         while let Some(c) = doc.first_child(sc) {
             doc.detach(c);
         }
+        if exhausted {
+            continue;
+        }
         let Some(option) = option else {
             continue;
         };
-        // "Clone an option into a selectedcontent".
+        // "Clone an option into a selectedcontent". The option's children
+        // are listed per target: clearing an earlier target may have
+        // removed some of them (a `selectedcontent` can contain the option).
         let children: Vec<NodeId> = doc.children(option).collect();
         for child in children {
+            let Some(cost) = deep_clone_cost(doc, child, *budget) else {
+                tracing::debug!("selectedcontent clone budget exhausted");
+                *budget = 0;
+                exhausted = true;
+                break;
+            };
+            *budget = budget.saturating_sub(cost);
             let clone = doc.clone_node(child, true);
             let removed: Vec<NodeId> = doc
                 .descendants(clone)
@@ -291,7 +340,7 @@ impl TreeBuilder {
     pub(super) fn flush_selectedcontent_updates(&mut self, doc: &mut Document) {
         self.selectedcontent.dirty_set.clear();
         for select in std::mem::take(&mut self.selectedcontent.dirty) {
-            update_selectedcontents(doc, select);
+            update_selectedcontents(doc, select, &mut self.clone_budget);
         }
     }
 }

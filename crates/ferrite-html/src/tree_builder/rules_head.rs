@@ -194,11 +194,11 @@ impl TreeBuilder {
         match tag.name.as_str() {
             "html" => self.in_body(doc, ctl, Tok::StartTag(tag)),
             "base" | "basefont" | "bgsound" | "link" | "meta" => {
-                // `meta` charset/http-equiv encoding changes are the
-                // encoding layer's job; the confidence is never "tentative"
-                // once the tree builder runs on decoded text.
                 self.insert_html_leaf(doc, &tag);
                 self.acknowledge_self_closing();
+                if tag.name == atoms::META {
+                    self.meta_encoding_declaration(&tag);
+                }
                 Step::Done
             }
             "title" => {

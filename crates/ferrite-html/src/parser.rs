@@ -3,7 +3,9 @@
 //! fragment parsing algorithm (§13.4).
 //!
 //! Input arrives in chunks through [`Parser::feed`] (already decoded to
-//! UTF-8; see [`crate::encoding`]) and [`Parser::end`]. [`Parser::run`]
+//! UTF-8; see [`crate::encoding`]) and [`Parser::end`];
+//! [`parse_document_bytes`] does the sniffing, decoding and `<meta>`
+//! encoding changes for a complete byte buffer. [`Parser::run`]
 //! processes as many tokens as the input allows and reports why it stopped:
 //! the input is exhausted ([`ParserStatus::NeedsInput`]), parsing finished
 //! ([`ParserStatus::Done`]), or a parser-inserted script's end tag was just
@@ -12,8 +14,10 @@
 //! (Milestone 4) will run the script at that point and may use
 //! [`Parser::insert_input`] for `document.write`.
 
+use encoding_rs::Encoding;
 use ferrite_dom::{Document, NodeId};
 
+use crate::encoding::{self, Confidence, EncodingChange};
 use crate::tokenizer::{ParseError, Token, Tokenizer};
 use crate::tree_builder::{ProcessResult, TreeBuilder};
 
@@ -50,6 +54,15 @@ pub enum ParserStatus {
     /// would be prepared and run now (Milestone 4); call `run` again to
     /// continue parsing.
     PendingScript(NodeId),
+    /// While the encoding confidence was tentative (see
+    /// [`Parser::set_encoding_confidence_tentative`]), a `<meta>` declared
+    /// this encoding (§13.2.6.4.4). The confidence is now certain. The
+    /// caller runs "change the encoding" (§13.2.3.4,
+    /// [`crate::encoding::change_the_encoding`]): on
+    /// [`EncodingChange::Keep`](crate::encoding::EncodingChange::Keep) it
+    /// calls `run` again; on `Switch` it discards this parse and re-parses
+    /// the bytes in the new encoding with confidence certain.
+    EncodingDeclared(&'static Encoding),
 }
 
 /// A streaming HTML parser for one document or fragment.
@@ -122,8 +135,18 @@ impl Parser {
         self.tree.is_stopped()
     }
 
+    /// Set whether the confidence in the input's encoding is tentative
+    /// (§13.2.3.1: the encoding came from the prescan or the default). While
+    /// it is, [`Parser::run`] stops with [`ParserStatus::EncodingDeclared`]
+    /// at the first `<meta>` that declares an encoding. Default: not
+    /// tentative, as for input that was never bytes.
+    pub fn set_encoding_confidence_tentative(&mut self, tentative: bool) {
+        self.tree.set_encoding_tentative(tentative);
+    }
+
     /// Tokenize and build until the input is exhausted, parsing finishes,
-    /// or a script end tag is processed.
+    /// a script end tag is processed, or a `<meta>` declares an encoding
+    /// while the confidence is tentative.
     pub fn run(&mut self, doc: &mut Document) -> ParserStatus {
         if self.tree.is_stopped() {
             return ParserStatus::Done;
@@ -134,7 +157,11 @@ impl Parser {
             let Some(token) = self.tokenizer.next_token() else {
                 return ParserStatus::NeedsInput;
             };
-            match self.tree.process_token(doc, token, &mut self.tokenizer) {
+            let result = self.tree.process_token(doc, token, &mut self.tokenizer);
+            if let Some(encoding) = self.tree.take_declared_encoding() {
+                return ParserStatus::EncodingDeclared(encoding);
+            }
+            match result {
                 ProcessResult::Continue => {}
                 ProcessResult::Script(script) => return ParserStatus::PendingScript(script),
                 ProcessResult::Stopped => return ParserStatus::Done,
@@ -151,7 +178,9 @@ impl Parser {
         loop {
             match self.run(doc) {
                 ParserStatus::Done => return,
-                ParserStatus::PendingScript(_) => {}
+                // Nothing executes scripts, and the caller kept the
+                // encoding by calling `finish`.
+                ParserStatus::PendingScript(_) | ParserStatus::EncodingDeclared(_) => {}
                 ParserStatus::NeedsInput => break,
             }
         }
@@ -183,6 +212,74 @@ pub fn parse_document(input: &str, opts: &ParseOptions) -> Document {
     parser.feed(input);
     parser.finish(&mut doc);
     doc
+}
+
+/// Parse a complete document from its bytes (§13.2.3): run the encoding
+/// sniffing algorithm with the transport layer's charset label (e.g. the
+/// `charset` parameter of `Content-Type`), decode, and parse. While the
+/// confidence is tentative (the encoding came from the `<meta>` prescan or
+/// the default), the first `<meta>` the tree builder processes that
+/// declares an encoding runs "change the encoding" (§13.2.3.4): the same
+/// encoding (or one that does not apply) makes the confidence certain,
+/// another one restarts the parse from the bytes in that encoding, with
+/// confidence certain (step 6, re-parsing from memory; the optional
+/// on-the-fly switch of step 5 would produce the same document). At most
+/// one restart happens.
+///
+/// Returns the document and the encoding it was decoded with.
+pub fn parse_document_bytes(
+    bytes: &[u8],
+    transport_charset: Option<&str>,
+    opts: &ParseOptions,
+) -> (Document, &'static Encoding) {
+    let (encoding, confidence) = encoding::sniff(bytes, transport_charset);
+    let tentative = confidence == Confidence::Tentative;
+    match parse_bytes_in(bytes, encoding, tentative, opts) {
+        Ok(parsed) => parsed,
+        Err(new) => match parse_bytes_in(bytes, new, false, opts) {
+            Ok(parsed) => parsed,
+            // Unreachable: with confidence certain no declaration is
+            // reported. Fall back to the first encoding's tree.
+            Err(_) => match parse_bytes_in(bytes, encoding, false, opts) {
+                Ok(parsed) => parsed,
+                Err(_) => (Document::new(), encoding),
+            },
+        },
+    }
+}
+
+/// Decode `bytes` as `encoding` (a BOM overrides it, as the Encoding
+/// standard's "decode" says) and parse. `Err` carries the encoding to
+/// restart with when a `<meta>` declared a different one while
+/// `tentative`.
+fn parse_bytes_in(
+    bytes: &[u8],
+    encoding: &'static Encoding,
+    tentative: bool,
+    opts: &ParseOptions,
+) -> Result<(Document, &'static Encoding), &'static Encoding> {
+    let (text, used, _had_errors) = encoding.decode(bytes);
+    let mut doc = Document::new();
+    let mut parser = Parser::new(opts);
+    parser.set_encoding_confidence_tentative(tentative);
+    parser.feed(&text);
+    parser.end();
+    loop {
+        match parser.run(&mut doc) {
+            ParserStatus::Done => return Ok((doc, used)),
+            ParserStatus::PendingScript(_) => {}
+            ParserStatus::EncodingDeclared(declared) => {
+                match encoding::change_the_encoding(used, declared) {
+                    EncodingChange::Keep => {}
+                    EncodingChange::Switch(new) => return Err(new),
+                }
+            }
+            ParserStatus::NeedsInput => {
+                parser.finish(&mut doc);
+                return Ok((doc, used));
+            }
+        }
+    }
 }
 
 /// The HTML fragment parsing algorithm (§13.4) with context element

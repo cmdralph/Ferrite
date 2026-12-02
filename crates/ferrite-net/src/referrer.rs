@@ -8,10 +8,14 @@ use crate::request::{Referrer, ReferrerPolicy};
 use crate::site::is_potentially_trustworthy;
 
 /// Referrer Policy §8.4: strips credentials and fragment, and with
-/// `origin_only` also path and query. Local schemes yield no referrer.
+/// `origin_only` also path and query. Only HTTP(S) URLs yield a referrer.
 fn strip_for_referrer(url: &Url, origin_only: bool) -> Option<Url> {
-    // Step 2: local schemes (about, blob, data) have no referrer.
-    if matches!(url.scheme(), "about" | "blob" | "data") {
+    // Step 2 excludes the local schemes (about, blob, data). Like Chromium
+    // (`GURL::SchemeIsValidForReferrer`) and Firefox, every other non-HTTP(S)
+    // scheme is excluded too: a `file:` referrer would hand local paths
+    // (user names, directory layout) to web servers, and app pages
+    // (`ferrite:`) are private to the browser.
+    if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
     let mut url = url.clone();
@@ -93,13 +97,21 @@ pub(crate) fn determine_referrer(
 /// requests in `cors` mode.
 pub(crate) fn origin_header_value(
     origin: Option<&Origin>,
+    redirect_tainted: bool,
     method: &http::Method,
     cors_mode: bool,
     policy: ReferrerPolicy,
     current: &Url,
 ) -> Option<String> {
     let origin = origin?;
-    let serialized = origin.ascii_serialization();
+    // Fetch §3.2.5 "serialize a request origin": a redirect-tainted origin
+    // serializes as "null", so the final server cannot mistake a request
+    // routed through another origin for one made directly by `origin`.
+    let serialized = if redirect_tainted {
+        "null".to_string()
+    } else {
+        origin.ascii_serialization()
+    };
     if cors_mode {
         return Some(serialized);
     }
@@ -211,10 +223,18 @@ mod tests {
             .as_deref(),
             Some("https://a.com/")
         );
-        assert_eq!(
-            referrer("data:,x", ReferrerPolicy::UnsafeUrl, "https://b.com/"),
-            None
-        );
+        for local in [
+            "data:,x",
+            "about:blank",
+            "blob:https://a.com/uuid",
+            "file:///home/user/private/page.html",
+            "ferrite://history/",
+            "javascript:void(0)",
+        ] {
+            for policy in [ReferrerPolicy::UnsafeUrl, ReferrerPolicy::Origin] {
+                assert_eq!(referrer(local, policy, "https://b.com/"), None, "{local}");
+            }
+        }
         assert_eq!(
             determine_referrer(
                 &Referrer::NoReferrer,
@@ -238,6 +258,7 @@ mod tests {
         assert_eq!(
             origin_header_value(
                 Some(&origin),
+                false,
                 &http::Method::GET,
                 false,
                 p,
@@ -248,6 +269,7 @@ mod tests {
         assert_eq!(
             origin_header_value(
                 Some(&origin),
+                false,
                 &http::Method::GET,
                 true,
                 p,
@@ -257,16 +279,26 @@ mod tests {
             Some("https://a.com")
         );
         assert_eq!(
-            origin_header_value(Some(&origin), &post, false, p, &url("https://b.com/")).as_deref(),
+            origin_header_value(
+                Some(&origin),
+                false,
+                &post,
+                false,
+                p,
+                &url("https://b.com/")
+            )
+            .as_deref(),
             Some("https://a.com")
         );
         assert_eq!(
-            origin_header_value(Some(&origin), &post, false, p, &url("http://b.com/")).as_deref(),
+            origin_header_value(Some(&origin), false, &post, false, p, &url("http://b.com/"))
+                .as_deref(),
             Some("null")
         );
         assert_eq!(
             origin_header_value(
                 Some(&origin),
+                false,
                 &post,
                 false,
                 ReferrerPolicy::NoReferrer,
@@ -276,8 +308,21 @@ mod tests {
             Some("null")
         );
         assert_eq!(
-            origin_header_value(None, &post, false, p, &url("https://b.com/")),
+            origin_header_value(None, false, &post, false, p, &url("https://b.com/")),
             None
+        );
+        // A redirect-tainted origin is "null" even in CORS mode.
+        assert_eq!(
+            origin_header_value(
+                Some(&origin),
+                true,
+                &http::Method::GET,
+                true,
+                p,
+                &url("https://b.com/")
+            )
+            .as_deref(),
+            Some("null")
         );
     }
 }

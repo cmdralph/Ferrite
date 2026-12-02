@@ -184,6 +184,35 @@ fn stacking_supported(sc: &StackingContext, caps: &Capabilities) -> bool {
     transform_ok && opacity_ok && blend_ok && filters_ok
 }
 
+/// Whether the driver draws the leaf `item` with the backend's own primitives
+/// on a backend with `caps` (`false`: it is rasterized into a fallback layer).
+/// Structural items report `true`; see [`is_stacking_context_native`] and
+/// [`is_clip_native`] for those. Used by tools that attribute rendering
+/// differences to compositor paths (`ferrite --compare-backends`).
+pub fn is_leaf_native(item: &DisplayItem, caps: &Capabilities) -> bool {
+    leaf_supported(item, caps)
+}
+
+/// Whether a stacking context is expressed with backend primitives on a
+/// backend with `caps` (`false`: its whole range becomes one fallback layer).
+pub fn is_stacking_context_native(sc: &StackingContext, caps: &Capabilities) -> bool {
+    stacking_supported(sc, caps)
+}
+
+/// Whether a clip with `radii` is applied by the backend (`false`: the clipped
+/// range becomes one fallback layer).
+pub fn is_clip_native(radii: &CornerRadii, caps: &Capabilities) -> bool {
+    !needs_rounded(radii) || caps.rounded_clips
+}
+
+/// What a stacking context may paint, in its parent's space: its bounds grown
+/// by filter spill, mapped through its transform. This is the extent the
+/// driver culls with and rasterizes fallback layers for.
+pub fn stacking_context_extent(sc: &StackingContext) -> Rect {
+    let (ox, oy) = filter_outset(&sc.filters);
+    sc.transform.outer_rect(&sc.bounds.inflate(ox, oy))
+}
+
 /// Extra paint extent added by filters (blur / drop-shadow spill).
 fn filter_outset(filters: &[Filter]) -> (f32, f32) {
     let mut ox: f32 = 0.0;
@@ -276,11 +305,18 @@ impl Driver {
         // the stack of what each open push did on the backend.
         let mut transforms: Vec<Transform2D> = vec![Transform2D::IDENTITY];
         let mut opened: Vec<Opened> = Vec::new();
+        // Same clamp as the software backend: hostile or degenerate scales
+        // must not blow up fallback-layer sizes or rasterization time.
         let scale = if params.scale.is_finite() && params.scale > 0.0 {
-            params.scale
+            params.scale.clamp(1.0 / 64.0, 64.0)
         } else {
             1.0
         };
+        // A non-finite viewport shows nothing (and must not cull nothing).
+        if !params.viewport.is_finite() || params.viewport.is_empty() {
+            backend.end_frame();
+            return stats;
+        }
 
         let mut i = 0usize;
         while i < items.len() {
@@ -321,8 +357,7 @@ impl Driver {
                 }
                 DisplayItem::PushStackingContext(sc) => {
                     let end = pops[i];
-                    let (ox, oy) = filter_outset(&sc.filters);
-                    let extent = sc.transform.outer_rect(&sc.bounds.inflate(ox, oy));
+                    let extent = stacking_context_extent(sc);
                     if sc.opacity <= 0.0 || extent.intersection(&local_viewport).is_none() {
                         stats.items_culled += 1;
                         i = end.saturating_add(1);
@@ -717,6 +752,29 @@ mod tests {
         );
         assert_eq!(r.log, vec!["rect 0"]);
         assert_eq!(stats.items_culled, 1);
+    }
+
+    /// Fuzz regression `compositor_display_list/driver-nonfinite-viewport`:
+    /// a NaN viewport must draw nothing instead of culling nothing.
+    #[test]
+    fn nonfinite_viewport_draws_nothing() {
+        let mut dl = DisplayList::new(Size::new(1000.0, 1000.0), Color::WHITE);
+        dl.push(rect(0.0));
+        dl.push(rect(500.0));
+        for viewport in [
+            Rect::new(f32::NAN, 0.0, 100.0, 100.0),
+            Rect::new(0.0, 0.0, f32::INFINITY, 100.0),
+        ] {
+            let mut r = Recorder::default();
+            let mut raster = CountingRaster(0);
+            let p = FrameParams {
+                viewport,
+                ..params()
+            };
+            Driver::new().composite(&dl, &p, &HashMap::new(), &mut r, &mut raster);
+            assert!(r.log.iter().all(|l| !l.starts_with("rect")), "{:?}", r.log);
+            assert_eq!(raster.0, 0);
+        }
     }
 
     #[test]

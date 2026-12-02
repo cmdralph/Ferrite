@@ -18,6 +18,10 @@ pub struct Document {
     quirks_mode: QuirksMode,
     /// Incremented on every mutation; cheap "did anything change" check.
     generation: u64,
+    /// Incremented whenever a node is removed from a parent: the only
+    /// mutation that can change the root of a node whose root is a Document
+    /// or DocumentFragment (which never gain a parent).
+    detach_count: u64,
 }
 
 impl Default for Document {
@@ -44,6 +48,7 @@ impl Document {
             nodes: Vec::with_capacity(256),
             quirks_mode: QuirksMode::NoQuirks,
             generation: 0,
+            detach_count: 0,
         };
         d.alloc(NodeData::Document);
         d
@@ -66,6 +71,13 @@ impl Document {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// How many times a node has been removed from its parent. While it is
+    /// unchanged, no node whose root is the Document or a DocumentFragment
+    /// has changed root, so callers can memoize such roots.
+    pub fn detach_count(&self) -> u64 {
+        self.detach_count
     }
 
     pub fn len(&self) -> usize {
@@ -98,12 +110,26 @@ impl Document {
         let is_template = name.is_html(&atoms::TEMPLATE);
         let id = self.alloc(NodeData::Element(ElementData::new(name, attrs)));
         if is_template {
-            let frag = self.alloc(NodeData::DocumentFragment);
-            if let Some(e) = self.nodes[id.index()].as_element_mut() {
-                e.template_contents = Some(frag);
-            }
+            self.attach_template_contents(id);
         }
         id
+    }
+
+    /// Create the template contents fragment of the template element `id`
+    /// (HTML §4.12.3: its host is the template).
+    fn attach_template_contents(&mut self, id: NodeId) -> NodeId {
+        let frag = self.alloc(NodeData::DocumentFragment);
+        if let Some(f) = self.nodes.get_mut(frag.index()) {
+            f.host = Some(id);
+        }
+        if let Some(e) = self
+            .nodes
+            .get_mut(id.index())
+            .and_then(Node::as_element_mut)
+        {
+            e.template_contents = Some(frag);
+        }
+        frag
     }
 
     /// Convenience: HTML element with un-namespaced attributes.
@@ -267,6 +293,28 @@ impl Document {
         self.ancestors(node).any(|a| a == ancestor)
     }
 
+    /// True if `ancestor` is a host-including inclusive ancestor of `node`
+    /// (DOM §4.8): an inclusive ancestor, or one of the host of `node`'s
+    /// root (a template contents fragment's template), recursively.
+    pub fn is_host_including_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut cur = Some(node);
+        // Parent and host links form a forest (insertion refuses cycles);
+        // the bound only guards against a corrupted arena looping forever.
+        for _ in 0..=self.nodes.len() {
+            let Some(n) = cur else {
+                return false;
+            };
+            if n == ancestor {
+                return true;
+            }
+            let Some(node) = self.nodes.get(n.index()) else {
+                return false;
+            };
+            cur = node.parent.or(node.host);
+        }
+        false
+    }
+
     /// True if the node is connected to the document root.
     pub fn is_connected(&self, id: NodeId) -> bool {
         self.ancestors(id).last() == Some(self.root())
@@ -323,6 +371,25 @@ impl Document {
     // ------------------------------------------------------------------
 
     /// Set `flags` on `id` and the matching "descendant dirty" marker on ancestors.
+    /// Replace an element's [`ElementState`], returning the previous state
+    /// (`None` for non-elements). This does *not* invalidate styles by
+    /// itself: the caller passes the old and new state to
+    /// `Stylist::invalidate_state_change`, which knows which selectors
+    /// depend on which bits (most state changes restyle nothing).
+    pub fn set_element_state(
+        &mut self,
+        id: NodeId,
+        state: crate::ElementState,
+    ) -> Option<crate::ElementState> {
+        let element = self.element_mut(id)?;
+        let old = element.state;
+        element.state = state;
+        if old != state {
+            self.bump();
+        }
+        Some(old)
+    }
+
     pub fn mark_dirty(&mut self, id: NodeId, flags: NodeFlags) {
         self.bump();
         let Some(node) = self.nodes.get_mut(id.index()) else {
@@ -366,11 +433,33 @@ impl Document {
         }
     }
 
+    /// The cycle check of DOM §4.2.3 "ensure pre-insertion validity" step
+    /// 2: `child` must not be a host-including inclusive ancestor of
+    /// `parent` (so a template can never end up inside its own contents).
+    ///
+    /// The ancestor walk is O(depth); it is skipped when `child` provably
+    /// is an ancestor of nothing but itself: it has no children and hosts no
+    /// non-empty template contents. Every node the parser creates is such a
+    /// leaf when inserted, so building a deep tree stays linear.
     fn check_insert(&self, parent: NodeId, child: NodeId) -> Result<(), HierarchyError> {
         if child == self.root() {
             return Err(HierarchyError::DocumentNode);
         }
-        if self.is_inclusive_ancestor(child, parent) {
+        if child == parent {
+            return Err(HierarchyError::Cycle);
+        }
+        let c = self.node(child);
+        let leaf = c.first_child.is_none()
+            && c.as_element()
+                .and_then(|e| e.template_contents)
+                .is_none_or(|contents| {
+                    contents != parent
+                        && self
+                            .nodes
+                            .get(contents.index())
+                            .is_some_and(|f| f.first_child.is_none())
+                });
+        if !leaf && self.is_host_including_inclusive_ancestor(child, parent) {
             return Err(HierarchyError::Cycle);
         }
         Ok(())
@@ -383,6 +472,7 @@ impl Document {
             (n.parent, n.prev_sibling, n.next_sibling)
         };
         let Some(parent) = parent else { return };
+        self.detach_count = self.detach_count.wrapping_add(1);
         match prev {
             Some(p) => self.nodes[p.index()].next_sibling = next,
             None => self.nodes[parent.index()].first_child = next,
@@ -413,6 +503,9 @@ impl Document {
             return Err(HierarchyError::NotAChild);
         }
         if matches!(self.node(child).data, NodeData::DocumentFragment) {
+            // Validate before moving anything, so a refused insertion leaves
+            // the fragment intact (DOM §4.2.3 "ensure pre-insertion validity").
+            self.check_insert(parent, child)?;
             let kids: Vec<NodeId> = self.children(child).collect();
             for k in kids {
                 self.insert_before(parent, k, reference)?;
@@ -542,8 +635,46 @@ impl Document {
         }
     }
 
-    /// Deep (or shallow) clone of `id` into a new detached subtree (DOM "clone a node").
+    /// Deep (or shallow) clone of `id` into a new detached subtree (DOM
+    /// §4.4 "clone a node", with the HTML template cloning steps: a deep
+    /// clone of a `<template>` also clones its template contents).
+    ///
+    /// Iterative (an explicit work stack), so script-built trees of any
+    /// depth cannot overflow the call stack. Nodes are allocated in tree
+    /// order.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let copy = self.clone_one(id);
+        if !deep {
+            return copy;
+        }
+        // (source node, parent of its copy), in pop order.
+        let mut work: Vec<(NodeId, NodeId)> = Vec::new();
+        self.push_clone_work(id, copy, &mut work);
+        while let Some((src, dst_parent)) = work.pop() {
+            let c = self.clone_one(src);
+            self.append_fresh(dst_parent, c);
+            self.push_clone_work(src, c, &mut work);
+        }
+        copy
+    }
+
+    /// Queue the children (and template contents) of `src` for cloning
+    /// under `dst`, so they pop in tree order: template contents first, as
+    /// in the recursive formulation.
+    fn push_clone_work(&self, src: NodeId, dst: NodeId, work: &mut Vec<(NodeId, NodeId)>) {
+        let start = work.len();
+        if let (Some(from), Some(to)) = (self.template_contents(src), self.template_contents(dst)) {
+            work.extend(self.children(from).map(|k| (k, to)));
+        }
+        work.extend(self.children(src).map(|k| (k, dst)));
+        if let Some(pending) = work.get_mut(start..) {
+            pending.reverse();
+        }
+    }
+
+    /// Clone one node (no children). A cloned HTML template gets its own,
+    /// empty, template contents.
+    fn clone_one(&mut self, id: NodeId) -> NodeId {
         let data = match &self.node(id).data {
             NodeData::Element(e) => {
                 NodeData::Element(ElementData::new(e.name.clone(), e.attrs.clone()))
@@ -553,26 +684,41 @@ impl Document {
         let is_template = matches!(&data, NodeData::Element(e) if e.name.is_html(&atoms::TEMPLATE));
         let copy = self.alloc(data);
         if is_template {
-            let frag = self.alloc(NodeData::DocumentFragment);
-            if let Some(e) = self.nodes[copy.index()].as_element_mut() {
-                e.template_contents = Some(frag);
-            }
-            if deep && let Some(src) = self.template_contents(id) {
-                let kids: Vec<NodeId> = self.children(src).collect();
-                for k in kids {
-                    let kc = self.clone_node(k, true);
-                    let _ = self.append_child(frag, kc);
+            self.attach_template_contents(copy);
+        }
+        copy
+    }
+
+    /// Append `child`, a node created by this call chain that has never
+    /// been inserted, as the last child of `parent`, a node of the same new
+    /// subtree. No validity check is needed: a fresh node is nobody's
+    /// ancestor.
+    fn append_fresh(&mut self, parent: NodeId, child: NodeId) {
+        let prev = self.nodes.get(parent.index()).and_then(|p| p.last_child);
+        if let Some(c) = self.nodes.get_mut(child.index()) {
+            c.parent = Some(parent);
+            c.prev_sibling = prev;
+            c.next_sibling = None;
+        }
+        match prev.and_then(|p| self.nodes.get_mut(p.index())) {
+            Some(p) => p.next_sibling = Some(child),
+            None => {
+                if let Some(p) = self.nodes.get_mut(parent.index()) {
+                    p.first_child = Some(child);
                 }
             }
         }
-        if deep {
-            let kids: Vec<NodeId> = self.children(id).collect();
-            for k in kids {
-                let kc = self.clone_node(k, true);
-                let _ = self.append_child(copy, kc);
-            }
+        if let Some(p) = self.nodes.get_mut(parent.index()) {
+            p.last_child = Some(child);
         }
-        copy
+        self.mark_dirty(parent, NodeFlags::CHILDREN_DIRTY | NodeFlags::STYLE_DIRTY);
+        self.mark_dirty(child, NodeFlags::STYLE_DIRTY | NodeFlags::LAYOUT_DIRTY);
+    }
+
+    /// The template element hosting the DocumentFragment `id`, if `id` is a
+    /// template's contents.
+    pub fn fragment_host(&self, id: NodeId) -> Option<NodeId> {
+        self.get(id).and_then(Node::host)
     }
 }
 
@@ -669,6 +815,134 @@ mod tests {
         assert!(d.template_contents(t).is_some());
         let c = d.clone_node(t, true);
         assert_ne!(d.template_contents(c), d.template_contents(t));
+    }
+
+    #[test]
+    fn template_cannot_enter_its_own_contents() {
+        let mut d = Document::new();
+        let t = d.create_html_element("template", &[]);
+        let contents = d.template_contents(t).unwrap();
+        assert_eq!(d.fragment_host(contents), Some(t));
+        // Directly, and through a nested template's contents.
+        assert_eq!(d.append_child(contents, t), Err(HierarchyError::Cycle));
+        let inner = d.create_html_element("template", &[]);
+        d.append_child(contents, inner).unwrap();
+        let inner_contents = d.template_contents(inner).unwrap();
+        let div = d.create_html_element("div", &[]);
+        d.append_child(inner_contents, div).unwrap();
+        assert_eq!(d.append_child(div, t), Err(HierarchyError::Cycle));
+        assert_eq!(
+            d.append_child(inner_contents, t),
+            Err(HierarchyError::Cycle)
+        );
+        assert!(d.is_host_including_inclusive_ancestor(t, div));
+        assert!(!d.is_inclusive_ancestor(t, div));
+        // A clone's contents have the clone as their host.
+        let c = d.clone_node(t, true);
+        let cc = d.template_contents(c).unwrap();
+        assert_eq!(d.fragment_host(cc), Some(c));
+        assert_eq!(d.append_child(cc, c), Err(HierarchyError::Cycle));
+    }
+
+    #[test]
+    fn refused_fragment_insertion_moves_nothing() {
+        let mut d = Document::new();
+        let frag = d.create_fragment();
+        let a = d.create_html_element("a", &[]);
+        let b = d.create_html_element("b", &[]);
+        d.append_child(frag, a).unwrap();
+        d.append_child(frag, b).unwrap();
+        assert_eq!(d.append_child(b, frag), Err(HierarchyError::Cycle));
+        assert_eq!(d.children(frag).collect::<Vec<_>>(), vec![a, b]);
+        let div = d.create_html_element("div", &[]);
+        d.append_child(div, frag).unwrap();
+        assert_eq!(d.children(div).collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!(d.first_child(frag), None);
+    }
+
+    #[test]
+    fn deep_insertion_is_linear_and_clone_is_iterative() {
+        // Appending below the deepest node used to walk every ancestor.
+        let started = std::time::Instant::now();
+        let mut d = Document::new();
+        let top = d.create_html_element("div", &[]);
+        d.append_child(d.root(), top).unwrap();
+        let mut cur = top;
+        for _ in 0..100_000 {
+            let el = d.create_html_element("div", &[("class", "x")]);
+            d.append_child(cur, el).unwrap();
+            cur = el;
+        }
+        d.append_text(cur, "leaf").unwrap();
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        // Moving a node with children still checks for cycles.
+        assert_eq!(d.append_child(cur, top), Err(HierarchyError::Cycle));
+        // Deep clone, text_content and descendants on a tiny stack.
+        let (count, text) = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let copy = d.clone_node(top, true);
+                (d.descendants(copy).count(), d.text_content(copy))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(count, 100_002);
+        assert_eq!(text, "leaf");
+    }
+
+    #[test]
+    fn clone_preserves_order_and_template_contents() {
+        let mut d = Document::new();
+        let root = d.create_html_element("div", &[("id", "r")]);
+        let t = d.create_html_element("template", &[]);
+        d.append_child(root, t).unwrap();
+        let contents = d.template_contents(t).unwrap();
+        d.append_text(contents, "c1").unwrap();
+        let span = d.create_html_element("span", &[]);
+        d.append_child(contents, span).unwrap();
+        d.append_text(span, "c2").unwrap();
+        d.append_text(root, "after").unwrap();
+        let copy = d.clone_node(root, true);
+        assert_eq!(d.element(copy).unwrap().id.as_deref(), Some("r"));
+        let kids: Vec<NodeId> = d.children(copy).collect();
+        assert_eq!(kids.len(), 2);
+        assert_eq!(d.text(kids[1]), Some("after"));
+        let tc = d.template_contents(kids[0]).unwrap();
+        assert_ne!(tc, contents);
+        assert_eq!(d.text_content(tc), "c1c2");
+        let shallow = d.clone_node(root, false);
+        assert_eq!(d.first_child(shallow), None);
+    }
+
+    #[test]
+    fn attribute_merging_is_linear() {
+        let mut d = Document::new();
+        let html = d.create_html_element("html", &[]);
+        let first: Vec<Attribute> = (0..50_000)
+            .map(|i| Attribute::new(QualName::attr(Atom::from(format!("a{i}"))), "1"))
+            .collect();
+        let second: Vec<Attribute> = (25_000..75_000)
+            .map(|i| Attribute::new(QualName::attr(Atom::from(format!("a{i}"))), "2"))
+            .chain([Attribute::new(QualName::attr(atoms::ID), "late")])
+            .collect();
+        let started = std::time::Instant::now();
+        let e = d.element_mut(html).unwrap();
+        assert!(e.add_attrs_if_missing(first));
+        assert!(e.add_attrs_if_missing(second));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert_eq!(e.attrs.len(), 75_001);
+        assert_eq!(e.get_attr(&Atom::from("a30000")), Some("1"));
+        assert_eq!(e.id.as_deref(), Some("late"));
+        // The id/class caches follow every kind of change.
+        e.set_attr(atoms::CLASS, "p q");
+        assert!(e.has_class(&Atom::from("q")));
+        e.set_attr(Atom::from("title"), "t");
+        assert!(e.has_class(&Atom::from("p")));
+        e.remove_attr(&atoms::CLASS);
+        assert!(!e.has_class(&Atom::from("p")));
+        e.set_attr_ns(QualName::attr(atoms::ID), "again");
+        assert_eq!(e.id.as_deref(), Some("again"));
     }
 
     #[test]

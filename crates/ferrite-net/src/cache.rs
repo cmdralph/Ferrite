@@ -230,18 +230,23 @@ pub(crate) fn is_storable(
     is_heuristically_cacheable(status) && (has_validator || matches!(status.as_u16(), 301 | 308))
 }
 
-/// The header names listed in `Vary`, lowercase. `None` for `Vary: *`.
+/// The header names listed in `Vary`, lowercase. `None` for `Vary: *`
+/// and for a member that is not a field name: ignoring it would let the
+/// stored response be selected for requests it was never meant for, so
+/// such a response is treated as never matching (§4.1), like `*`. Empty
+/// list members are allowed (RFC 9110 §5.6.1).
 fn vary_names(headers: &HeaderMap) -> Option<Vec<HeaderName>> {
     let mut names = Vec::new();
     if let Some(value) = combined_header(headers, "vary") {
         for item in value.split(',') {
-            let item = item.trim();
+            let item = item.trim_matches(|c| c == ' ' || c == '\t');
+            if item.is_empty() {
+                continue;
+            }
             if item == "*" {
                 return None;
             }
-            if let Ok(name) = HeaderName::from_bytes(item.to_ascii_lowercase().as_bytes()) {
-                names.push(name);
-            }
+            names.push(HeaderName::from_bytes(item.to_ascii_lowercase().as_bytes()).ok()?);
         }
     }
     Some(names)
@@ -254,28 +259,73 @@ fn normalized_header(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
         .map(|v| v.split(',').map(str::trim).collect::<Vec<_>>().join(","))
 }
 
-/// Header fields not updated from a 304 (RFC 9111 §3.2 exceptions plus
-/// hop-by-hop fields).
-fn is_freshen_excluded(name: &HeaderName) -> bool {
+/// Hop-by-hop fields (RFC 9110 §7.6.1), never stored (RFC 9111 §3.1).
+fn is_hop_by_hop(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
-        "content-length"
-            | "content-encoding"
-            | "content-range"
-            | "transfer-encoding"
-            | "connection"
+        "connection"
             | "keep-alive"
             | "proxy-connection"
             | "te"
             | "trailer"
+            | "transfer-encoding"
             | "upgrade"
     )
 }
 
-/// Updates stored headers from a 304 response (RFC 9111 §3.2).
+/// Fields a cookie-processing user agent must not replay from storage:
+/// cookies were processed when the response arrived from the network.
+/// Chromium likewise persists cached heads without them.
+fn is_cookie_setting(name: &HeaderName) -> bool {
+    matches!(name.as_str(), "set-cookie" | "set-cookie2")
+}
+
+/// The field names listed in `Connection` (RFC 9110 §7.6.1), lowercase.
+fn connection_listed(headers: &HeaderMap) -> Vec<String> {
+    combined_header(headers, "connection")
+        .map(|value| {
+            value
+                .split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a field of a response is excluded from storage (RFC 9111 §3.1:
+/// hop-by-hop and `Connection`-listed fields; plus `Set-Cookie`).
+fn is_storage_excluded(name: &HeaderName, connection: &[String]) -> bool {
+    is_hop_by_hop(name)
+        || is_cookie_setting(name)
+        || connection.iter().any(|listed| listed == name.as_str())
+}
+
+/// The response's fields as they are stored (RFC 9111 §3.1).
+pub(crate) fn storable_headers(headers: &HeaderMap) -> HeaderMap {
+    let connection = connection_listed(headers);
+    let mut out = HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        if !is_storage_excluded(name, &connection) {
+            out.append(name.clone(), value.clone());
+        }
+    }
+    out
+}
+
+/// Updates stored headers from a 304 response (RFC 9111 §3.2): every field
+/// replaces the stored one except those excluded from storage (§3.1), the
+/// fields the stored body depends on (`Content-Encoding`, `Content-Range`)
+/// and `Content-Length`.
 pub(crate) fn freshen_headers(stored: &mut HeaderMap, update: &HeaderMap) {
+    let connection = connection_listed(update);
     for name in update.keys() {
-        if is_freshen_excluded(name) {
+        if is_storage_excluded(name, &connection)
+            || matches!(
+                name.as_str(),
+                "content-length" | "content-encoding" | "content-range"
+            )
+        {
             continue;
         }
         stored.remove(name);
@@ -290,6 +340,12 @@ pub(crate) fn freshen_headers(stored: &mut HeaderMap, update: &HeaderMap) {
 pub(crate) struct CacheKey {
     pub partition: String,
     pub url: String,
+    /// Whether the request's credentials mode let it carry cookies. Like
+    /// Firefox's "anonymous" cache flag: a response personalized by the
+    /// user's cookies must never answer a credential-less request (whose
+    /// response a server may share with any origin via
+    /// `Access-Control-Allow-Origin: *`), nor the other way round.
+    pub credentialed: bool,
 }
 
 /// A stored response.
@@ -519,11 +575,12 @@ impl HttpCache {
         &self,
         key: CacheKey,
         request_headers: &HeaderMap,
-        response: StoredResponse,
+        mut response: StoredResponse,
     ) -> bool {
         if !self.is_enabled() || response.body.len() > self.max_entry_bytes {
             return false;
         }
+        response.headers = storable_headers(&response.headers);
         let Some(names) = vary_names(&response.headers) else {
             return false;
         };
@@ -564,7 +621,11 @@ impl HttpCache {
             last_used: counter,
         });
         inner.total_bytes = inner.total_bytes.saturating_sub(freed) + size;
-        inner.evict_to(self.max_bytes);
+        if inner.total_bytes > self.max_bytes {
+            // Evict to 7/8 of the cap so that a stream of small stores does
+            // not sort every entry on each insertion.
+            inner.evict_to(self.max_bytes - self.max_bytes / 8);
+        }
         true
     }
 
@@ -591,12 +652,19 @@ impl HttpCache {
         Some(entry.response.clone())
     }
 
-    /// Invalidates every stored response for `key` (RFC 9111 §4.4).
+    /// Invalidates every stored response for `key`'s partition and URL,
+    /// credentialed or not (RFC 9111 §4.4).
     pub(crate) fn invalidate(&self, key: &CacheKey) {
         let mut inner = lock(&self.inner);
-        if let Some(list) = inner.entries.remove(key) {
-            let freed: usize = list.iter().map(|e| e.size).sum();
-            inner.total_bytes = inner.total_bytes.saturating_sub(freed);
+        for credentialed in [false, true] {
+            let variant = CacheKey {
+                credentialed,
+                ..key.clone()
+            };
+            if let Some(list) = inner.entries.remove(&variant) {
+                let freed: usize = list.iter().map(|e| e.size).sum();
+                inner.total_bytes = inner.total_bytes.saturating_sub(freed);
+            }
         }
     }
 
@@ -653,6 +721,7 @@ mod tests {
         CacheKey {
             partition: String::new(),
             url: url.into(),
+            credentialed: true,
         }
     }
 

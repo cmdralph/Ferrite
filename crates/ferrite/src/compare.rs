@@ -1,0 +1,422 @@
+//! `--compare-backends` (feature `gpui-capture`): renders the demo display
+//! list with both compositor backends and diffs the results
+//! (ARCHITECTURE.md §5, "Cross-backend check").
+//!
+//! 1. The GPUI platform is created and its text system wrapped in a
+//!    [`GpuiTextSystem`] before GPUI owns the platform, exactly as the browser
+//!    does, and the demo is laid out with it.
+//! 2. A window holding only a [`DisplayListElement`] (no chrome) is opened at
+//!    the requested size. The page is captured one viewport at a time with
+//!    `Window::render_to_image` (GPUI test-support API; the scene is rendered
+//!    offscreen at the window's scale factor), scrolling the surface between
+//!    captures until the whole page is covered.
+//! 3. Each viewport is rendered again by the software backend at the same
+//!    scale, with the same `GpuiTextSystem` as glyph source.
+//! 4. The tiles are stitched into page images and compared
+//!    ([`crate::backend_diff`]): `gpui.png`, `software.png`, `diff.png` and
+//!    `stats.txt` are written, and the exit status reports the verdict
+//!    against [`DEFAULT_THRESHOLDS`].
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use ferrite_compositor::gpui_backend::{
+    DisplayListElement, GPUI_CAPABILITIES, GpuiTextSystem, SurfaceState,
+};
+use ferrite_compositor::software::{self, Rgba8Image};
+use ferrite_gfx::{GlyphRasterizer, Point, Rect, Size};
+use ferrite_paint::demo::demo_display_list;
+use ferrite_paint::{DisplayItem, DisplayList};
+use gpui::{
+    App, AppContext, Application, Bounds, Context, IntoElement, ParentElement, Render, Styled,
+    Window, WindowBounds, WindowKind, WindowOptions, div, px, size,
+};
+
+use crate::backend_diff::{self, DEFAULT_THRESHOLDS};
+use crate::cli::CompareOptions;
+use crate::headless::{clamp_scroll, frame_params, write_file};
+use crate::{EXIT_ERROR, EXIT_THRESHOLD, EXIT_UNAVAILABLE};
+
+/// Frames drawn after each scroll before capturing (the first frame after a
+/// change paints it; the rest let image and glyph uploads settle).
+const WARMUP_FRAMES: u32 = 4;
+/// Give up when the window system delivers no frames (no display, a locked
+/// session, a window that is never shown).
+const TIMEOUT: Duration = Duration::from_secs(60);
+/// Largest difference (logical px) between the requested window size and
+/// the one the window system gave, beyond which the comparison is refused.
+const SIZE_TOLERANCE: f32 = 0.5;
+
+/// The window's only view: the page, filling the window.
+struct PageOnly {
+    list: Arc<DisplayList>,
+    surface: Rc<RefCell<SurfaceState>>,
+}
+
+impl Render for PageOnly {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(DisplayListElement::new(
+            self.list.clone(),
+            self.surface.clone(),
+        ))
+    }
+}
+
+/// One captured viewport.
+struct Capture {
+    /// Scroll position the surface actually painted (after clamping).
+    scroll: Point,
+    image: Rgba8Image,
+}
+
+/// State shared by the capture steps.
+struct Job {
+    options: CompareOptions,
+    list: Arc<DisplayList>,
+    text: Arc<GpuiTextSystem>,
+    surface: Rc<RefCell<SurfaceState>>,
+    /// Scroll offsets (CSS px) to capture, top to bottom.
+    tiles: Vec<f32>,
+    captures: Vec<Capture>,
+    /// Window scale factor seen at the first capture.
+    scale: Option<f32>,
+}
+
+/// Vertical scroll offsets that cover a `canvas`-tall page with a
+/// `viewport`-tall window: one per viewport, the last one aligned with the
+/// page bottom (the clamped maximum).
+pub fn tile_offsets(canvas: f32, viewport: f32) -> Vec<f32> {
+    let max = clamp_scroll(f32::MAX, canvas, viewport);
+    let mut offsets = vec![0.0];
+    if !(viewport.is_finite() && viewport > 0.0) {
+        return offsets;
+    }
+    let mut y = viewport;
+    // Bounded, whatever the page height (the demo is a few viewports tall).
+    while y < max && offsets.len() < 1024 {
+        offsets.push(y);
+        y += viewport;
+    }
+    if max > 0.0 && offsets.last().is_some_and(|&last| last < max) {
+        offsets.push(max);
+    }
+    offsets
+}
+
+/// Exit the process (GPUI's run loop does not return on every platform).
+fn exit(code: u8) -> ! {
+    std::process::exit(i32::from(code))
+}
+
+fn unavailable(what: impl std::fmt::Display) -> ! {
+    eprintln!("ferrite: --compare-backends: {what}");
+    exit(EXIT_UNAVAILABLE)
+}
+
+/// Run `--compare-backends`. Only returns if GPUI's run loop ends without a
+/// result (which is an error).
+pub fn run(options: CompareOptions) -> ExitCode {
+    let platform = gpui_platform::current_platform(false);
+    // Take the text system before GPUI owns the platform (main.rs docs).
+    let text = Arc::new(GpuiTextSystem::new(platform.text_system()));
+    let list = Arc::new(demo_display_list(&*text, options.size.0));
+
+    Application::with_platform(platform).run(move |cx: &mut App| {
+        let surface = SurfaceState::new(text.clone()).shared();
+        let (w, h) = options.size;
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(w), px(h)),
+                cx,
+            ))),
+            titlebar: None,
+            // Above every other window without activating the app: an
+            // occluded window gets no frames (macOS stops its display link),
+            // and the comparison should not steal focus.
+            kind: WindowKind::PopUp,
+            focus: false,
+            show: true,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            app_id: Some("dev.ferrite.Ferrite.compare".to_owned()),
+            ..Default::default()
+        };
+        let view_list = list.clone();
+        let view_surface = surface.clone();
+        let window = cx.open_window(window_options, move |_, cx| {
+            cx.new(|_| PageOnly {
+                list: view_list,
+                surface: view_surface,
+            })
+        });
+        let window = match window {
+            Ok(window) => window,
+            Err(err) => unavailable(format!("cannot open a window: {err:#}")),
+        };
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(TIMEOUT).await;
+            unavailable(format!(
+                "timed out after {TIMEOUT:?} waiting for frames (no display, or the session is locked?)"
+            ));
+        })
+        .detach();
+
+        let job = Rc::new(RefCell::new(Job {
+            tiles: tile_offsets(list.canvas_size.height, h),
+            options: options.clone(),
+            list: list.clone(),
+            text: text.clone(),
+            surface,
+            captures: Vec::new(),
+            scale: None,
+        }));
+        let started = window.update(cx, move |_, window, _| begin_tile(window, job, 0));
+        if let Err(err) = started {
+            unavailable(format!("the window closed: {err:#}"));
+        }
+    });
+    eprintln!("ferrite: --compare-backends: the application quit before the comparison finished");
+    ExitCode::from(EXIT_ERROR)
+}
+
+/// Run `then` once `frames` more frames have been drawn.
+fn after_frames(
+    window: &mut Window,
+    frames: u32,
+    then: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    window.on_next_frame(move |window, cx| {
+        if frames == 0 {
+            then(window, cx);
+        } else {
+            window.refresh();
+            after_frames(window, frames - 1, then);
+        }
+    });
+}
+
+fn begin_tile(window: &mut Window, job: Rc<RefCell<Job>>, index: usize) {
+    {
+        let job = job.borrow();
+        let y = job.tiles.get(index).copied().unwrap_or(0.0);
+        job.surface
+            .borrow_mut()
+            .set_scroll_position(Point::new(0.0, y));
+    }
+    window.refresh();
+    after_frames(window, WARMUP_FRAMES, move |window, _cx| {
+        capture_tile(window, job, index)
+    });
+}
+
+fn capture_tile(window: &mut Window, job: Rc<RefCell<Job>>, index: usize) {
+    let (want_w, want_h) = job.borrow().options.size;
+    let viewport = window.viewport_size();
+    let (got_w, got_h) = (f32::from(viewport.width), f32::from(viewport.height));
+    if (got_w - want_w).abs() > SIZE_TOLERANCE || (got_h - want_h).abs() > SIZE_TOLERANCE {
+        unavailable(format!(
+            "the window system sized the window {got_w}x{got_h}, not {want_w}x{want_h} \
+             (does it fit on the screen? try a smaller --size)"
+        ));
+    }
+    let scale = window.scale_factor();
+    let image = match window.render_to_image() {
+        Ok(image) => image,
+        Err(err) => unavailable(format!("offscreen capture failed: {err:#}")),
+    };
+    let (width, height) = image.dimensions();
+    let image = Rgba8Image {
+        width,
+        height,
+        data: image.into_raw(),
+    };
+    let next = {
+        let mut job = job.borrow_mut();
+        if job.scale.is_some_and(|s| s != scale) {
+            unavailable(format!(
+                "the window's scale factor changed during the capture ({:?} → {scale})",
+                job.scale
+            ));
+        }
+        job.scale = Some(scale);
+        let scroll = job.surface.borrow().scroll_position();
+        job.captures.push(Capture { scroll, image });
+        (index + 1 < job.tiles.len()).then_some(index + 1)
+    };
+    match next {
+        Some(next) => begin_tile(window, job, next),
+        None => {
+            let code = match finish(&job.borrow()) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("ferrite: --compare-backends: {err:#}");
+                    EXIT_ERROR
+                }
+            };
+            exit(code);
+        }
+    }
+}
+
+/// Render the software tiles, stitch, compare, write the outputs. Returns the
+/// exit status.
+fn finish(job: &Job) -> anyhow::Result<u8> {
+    let scale = job.scale.unwrap_or(1.0);
+    let (w, h) = job.options.size;
+    let glyphs: Arc<dyn GlyphRasterizer> = job.text.clone();
+    let mut gpui_tiles = Vec::new();
+    let mut software_tiles = Vec::new();
+    for capture in &job.captures {
+        let viewport = Rect {
+            origin: capture.scroll,
+            size: Size::new(w, h),
+        };
+        let params = frame_params(&job.list, viewport, scale);
+        let rendered = software::render(&job.list, &params, glyphs.clone());
+        if (rendered.width, rendered.height) != (capture.image.width, capture.image.height) {
+            anyhow::bail!(
+                "the GPUI capture is {}x{} device px but the software render is {}x{} \
+                 (scale factor {scale})",
+                capture.image.width,
+                capture.image.height,
+                rendered.width,
+                rendered.height
+            );
+        }
+        let row = (capture.scroll.y * scale).round().max(0.0) as u32;
+        gpui_tiles.push((row, &capture.image));
+        software_tiles.push((row, rendered));
+    }
+    let width = gpui_tiles.first().map_or(0, |(_, t)| t.width);
+    let gpui = backend_diff::stitch(width, &gpui_tiles).context("stitching the GPUI tiles")?;
+    let software_refs: Vec<(u32, &Rgba8Image)> =
+        software_tiles.iter().map(|(row, t)| (*row, t)).collect();
+    let software =
+        backend_diff::stitch(width, &software_refs).context("stitching the software tiles")?;
+
+    let mut regions = backend_diff::regions(&job.list, &GPUI_CAPABILITIES);
+    annotate_dilation(&mut regions, &job.list, &job.text);
+    let report = backend_diff::compare(&gpui, &software, &regions, scale)
+        .context("the stitched images differ in size")?;
+    let diff = backend_diff::diff_image(&gpui, &software).context("building the diff image")?;
+    let header = vec![
+        format!(
+            "Display list: ferrite://demo laid out for {w} CSS px; canvas {}x{} CSS px; {} items, {} images.",
+            job.list.canvas_size.width,
+            job.list.canvas_size.height,
+            job.list.items.len(),
+            job.list.images.len()
+        ),
+        format!(
+            "Window: {w}x{h} logical px at scale factor {scale}; {} viewport capture(s) at scroll y = {}.",
+            job.captures.len(),
+            job.captures
+                .iter()
+                .map(|c| c.scroll.y.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        "Software render: the same viewports at the same scale, glyphs from the same GPUI text system."
+            .to_owned(),
+        format!(
+            "diff.png: faint gray where the images agree, red where they differ (channel delta x {}, \
+             saturating at 32).",
+            backend_diff::DIFF_AMPLIFICATION
+        ),
+        String::new(),
+        "Known differences (not bugs in either backend; see ferrite::backend_diff):".to_owned(),
+        "  - Light text: on macOS GPUI thickens glyphs by a dilation level derived from the text color \
+         (\"GPUI dilation N\" in the region list; levels 0 and 1 render alike). The software backend's glyph \
+         source cannot request dilation (ferrite_gfx::GlyphRasterRequest carries no color), so light \
+         text differs at glyph edges."
+            .to_owned(),
+        "  - Fractional edges: GPUI snaps quads, sprites and content masks to whole device pixels; the \
+         software backend anti-aliases them. The demo is pixel-aligned, except inside the scale(1.25) context."
+            .to_owned(),
+        "  - Filtering: magnified images and 2-stop gradients interpolate in slightly different \
+         precision (deltas of a few units)."
+            .to_owned(),
+    ];
+    let text = report.to_text(&regions, &DEFAULT_THRESHOLDS, &header);
+    let failures = report.failures(&regions, &DEFAULT_THRESHOLDS);
+
+    let dir = &job.options.out_dir;
+    write_png(&dir.join("gpui.png"), &gpui)?;
+    write_png(&dir.join("software.png"), &software)?;
+    write_png(&dir.join("diff.png"), &diff)?;
+    write_file(&dir.join("stats.txt"), text.as_bytes())?;
+
+    println!(
+        "compare-backends: {}x{} px, max delta {}, differing > 2: {:.3}%, > 8: {:.3}%, > 32: {:.3}% -> {} \
+         (wrote {})",
+        report.width,
+        report.height,
+        report.total.max_delta,
+        report.total.share(0) * 100.0,
+        report.total.share(1) * 100.0,
+        report.total.share(2) * 100.0,
+        if failures.is_empty() { "PASS" } else { "FAIL" },
+        dir.display()
+    );
+    for failure in &failures {
+        println!("  - {failure}");
+    }
+    Ok(if failures.is_empty() {
+        0
+    } else {
+        EXIT_THRESHOLD
+    })
+}
+
+/// Append the glyph dilation GPUI's text system applies to each text
+/// region's color, so the report shows which text GPUI thickens.
+fn annotate_dilation(
+    regions: &mut [backend_diff::Region],
+    list: &DisplayList,
+    text: &GpuiTextSystem,
+) {
+    for region in regions {
+        if let Some(DisplayItem::Text(run)) = list.items.get(region.item) {
+            let c = run.color.sanitized();
+            let color: gpui::Hsla = gpui::Rgba {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: c.a,
+            }
+            .into();
+            let level = text.platform().glyph_dilation_for_color(color);
+            region.detail.push_str(&format!(", GPUI dilation {level}"));
+        }
+    }
+}
+
+fn write_png(path: &Path, image: &Rgba8Image) -> anyhow::Result<()> {
+    let png = image
+        .encode_png()
+        .with_context(|| format!("encoding {}", path.display()))?;
+    write_file(path, &png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_cover_the_page() {
+        assert_eq!(tile_offsets(500.0, 768.0), vec![0.0]);
+        assert_eq!(tile_offsets(768.0, 768.0), vec![0.0]);
+        assert_eq!(tile_offsets(1000.0, 400.0), vec![0.0, 400.0, 600.0]);
+        assert_eq!(tile_offsets(1200.0, 400.0), vec![0.0, 400.0, 800.0]);
+        assert_eq!(tile_offsets(f32::NAN, 400.0), vec![0.0]);
+        assert_eq!(tile_offsets(1000.0, 0.0), vec![0.0]);
+        assert!(tile_offsets(1.0e9, 200.0).len() <= 1025);
+    }
+}

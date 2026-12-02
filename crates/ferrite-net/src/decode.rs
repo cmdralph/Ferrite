@@ -127,6 +127,11 @@ impl DeflateStage {
         Ok(())
     }
 
+    /// Whether the deflate stream ended (or there was no input at all).
+    fn is_complete(&self) -> bool {
+        self.done || (self.inflater.is_none() && self.pending.is_empty())
+    }
+
     fn finish(&mut self, buf: &mut [u8], out: &mut Sink<'_>) -> Result<(), NetError> {
         if self.inflater.is_none() && !self.pending.is_empty() {
             // A single byte cannot be a zlib header; try raw deflate.
@@ -300,6 +305,16 @@ impl GzipStage {
         }
     }
 
+    /// Whether every member that started also ended (or there was no input
+    /// at all).
+    fn is_complete(&self) -> bool {
+        match self.state {
+            GzipState::BetweenMembers | GzipState::Garbage => true,
+            GzipState::Header => self.members == 0 && self.buffer.is_empty(),
+            GzipState::Body(_) | GzipState::Trailer => false,
+        }
+    }
+
     fn finish(&mut self) -> Result<(), NetError> {
         match &self.state {
             GzipState::Header if !self.buffer.is_empty() && self.members == 0 => {
@@ -374,6 +389,11 @@ impl BrotliStage {
         }
     }
 
+    /// Whether the brotli stream ended (or there was no input at all).
+    fn is_complete(&self) -> bool {
+        self.done || !self.started
+    }
+
     fn finish(&mut self) -> Result<(), NetError> {
         if self.started && !self.done {
             tracing::debug!("brotli stream truncated; delivering decoded prefix");
@@ -402,6 +422,14 @@ impl Stage {
             Self::Gzip(s) => s.finish(),
             Self::Deflate(s) => s.finish(buf, out),
             Self::Brotli(s) => s.finish(),
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::Gzip(s) => s.is_complete(),
+            Self::Deflate(s) => s.is_complete(),
+            Self::Brotli(s) => s.is_complete(),
         }
     }
 }
@@ -504,6 +532,13 @@ impl ContentDecoder {
         let slots = &mut self.slots;
         let result = catch_unwind(AssertUnwindSafe(|| finish_chain(slots, out)));
         self.check(result)
+    }
+
+    /// Whether every coding's stream reached its end. A truncated stream is
+    /// delivered (as browsers do) but must not be stored in the HTTP cache
+    /// as if it were the complete response.
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.failed && self.slots.iter().all(|slot| slot.stage.is_complete())
     }
 
     /// Converts a decoder panic (a bug in a third-party decoder on hostile
@@ -656,6 +691,39 @@ mod tests {
         let out = decode_with("br", &br[..br.len() / 2], 1000).unwrap();
         assert!(data.starts_with(&out));
         assert_eq!(decode_with("gzip", &[], 10).unwrap(), b"");
+    }
+
+    fn completeness(encoding: &str, body: &[u8]) -> bool {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-encoding", HeaderValue::from_str(encoding).unwrap());
+        let mut decoder = ContentDecoder::from_headers(&headers).unwrap().unwrap();
+        let mut sink = |_: &[u8]| Ok(());
+        decoder.feed(body, &mut sink).unwrap();
+        decoder.finish(&mut sink).unwrap();
+        decoder.is_complete()
+    }
+
+    #[test]
+    fn truncation_is_detected() {
+        let data = sample();
+        for (encoding, encoded) in [
+            ("gzip", gzip(&data)),
+            ("deflate", zlib(&data)),
+            ("deflate", raw_deflate(&data)),
+            ("br", brotli(&data)),
+            ("gzip, br", brotli(&gzip(&data))),
+        ] {
+            assert!(completeness(encoding, &encoded), "{encoding}");
+            let half = &encoded[..encoded.len() / 2];
+            assert!(!completeness(encoding, half), "{encoding} truncated");
+        }
+        // Empty bodies are complete; a gzip member without its trailer and
+        // a partial header are not.
+        assert!(completeness("gzip", b""));
+        assert!(completeness("br", b""));
+        let gz = gzip(b"abc");
+        assert!(!completeness("gzip", &gz[..gz.len() - 4]));
+        assert!(!completeness("gzip", &gz[..5]));
     }
 
     #[test]

@@ -91,6 +91,8 @@ struct FetchState {
     top_level_site: Option<Site>,
     cache_mode: CacheMode,
     user_activated: bool,
+    /// [`Request::local_access`].
+    local_access: bool,
     redirect_count: u32,
     /// The original `http:` URL when HTTPS-Only mode upgraded the current
     /// URL.
@@ -123,6 +125,7 @@ impl FetchState {
             top_level_site: request.top_level_site,
             cache_mode: request.cache_mode,
             user_activated: request.user_activated,
+            local_access: request.local_access,
             redirect_count: 0,
             upgraded_from: None,
             start: Instant::now(),
@@ -165,6 +168,7 @@ impl FetchState {
         request.top_level_site = self.top_level_site.clone();
         request.cache_mode = self.cache_mode;
         request.user_activated = self.user_activated;
+        request.local_access = self.local_access;
         request
     }
 }
@@ -395,10 +399,14 @@ async fn main_fetch(
                 return deliver_local(inner, st, rec, sink, local).await;
             }
             "file" => {
+                check_local_access(st, &url)?;
                 let local = fetch_file(&url, inner.config.max_body_size).await?;
                 return deliver_local(inner, st, rec, sink, local).await;
             }
             scheme => {
+                // Checked first so that web content cannot even probe which
+                // app schemes exist.
+                check_local_access(st, &url)?;
                 let Some(handler) = inner.hooks.scheme_handler(scheme) else {
                     return Err(NetError::UnsupportedScheme(scheme.to_string()));
                 };
@@ -421,6 +429,13 @@ async fn main_fetch(
             InterceptDecision::Allow => {}
             InterceptDecision::Block { reason } => return Err(NetError::Blocked { reason }),
             InterceptDecision::Redirect(target) => {
+                // Surrogates are network or `data:` URLs; an interceptor
+                // must not turn a web request into a local one.
+                if !matches!(target.scheme(), "http" | "https" | "data") {
+                    return Err(NetError::InvalidRedirect(format!(
+                        "interceptor redirect to unsupported URL {target}"
+                    )));
+                }
                 if st.redirect_count >= inner.config.max_redirects {
                     return Err(NetError::TooManyRedirects {
                         limit: inner.config.max_redirects,
@@ -465,6 +480,19 @@ async fn main_fetch(
         }
         return deliver_http(inner, st, rec, sink, hop).await;
     }
+}
+
+/// Web content must never read local files or privileged app pages: a
+/// document-initiated request may use `file:` and app schemes only when the
+/// engine granted it [`Request::local_access`]. Browser-initiated requests
+/// (no initiator origin) always may.
+fn check_local_access(st: &FetchState, url: &Url) -> Result<(), NetError> {
+    if st.origin.is_none() || st.local_access {
+        return Ok(());
+    }
+    Err(NetError::Blocked {
+        reason: format!("web content may not load {}: URLs ({url})", url.scheme()),
+    })
 }
 
 fn intercept(inner: &Inner, st: &FetchState, url: &Url) -> InterceptDecision {
@@ -522,14 +550,29 @@ fn connection_reusable(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
 }
 
+/// The `Location` value of a redirect (Fetch §2.2.6 "location URL" step
+/// 2: "extract header list values"). Several differing `Location` fields
+/// do not form a valid URI-reference, so they are a failure, as in
+/// Chromium (`ERR_RESPONSE_HEADERS_MULTIPLE_LOCATION`): an injected second
+/// `Location` must not pick the target.
+fn location_value(headers: &HeaderMap) -> Result<String, NetError> {
+    let mut values = headers
+        .get_all(header::LOCATION)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    let first = values.next().unwrap_or_default();
+    if values.any(|other| other.trim() != first.trim()) {
+        return Err(NetError::InvalidRedirect(
+            "multiple differing Location headers".into(),
+        ));
+    }
+    Ok(first)
+}
+
 /// Fetch §4.5 "HTTP-redirect fetch" for a redirect response.
 async fn follow_redirect(inner: &Inner, st: &mut FetchState, hop: Hop) -> Result<(), NetError> {
     let current = st.current_url();
-    let location_raw = hop
-        .headers
-        .get(header::LOCATION)
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-        .unwrap_or_default();
+    let location_raw = location_value(&hop.headers)?;
     // The location URL (Fetch §2.2.6), with the request's fragment
     // inherited when the location has none.
     let mut location = current
@@ -540,11 +583,23 @@ async fn follow_redirect(inner: &Inner, st: &mut FetchState, hop: Hop) -> Result
     {
         location.set_fragment(Some(fragment));
     }
-    // Steps 6-8.
+    // Steps 6-8. This is also what keeps web content from redirecting
+    // into `file:`, app schemes (`ferrite:`), `data:` or `javascript:`.
     if !matches!(location.scheme(), "http" | "https") {
         return Err(NetError::InvalidRedirect(format!(
             "redirect to non-HTTP(S) URL {location}"
         )));
+    }
+    // Step 9: a CORS request may not be redirected to another origin's URL
+    // that carries credentials.
+    let has_credentials = !location.username().is_empty() || location.password().is_some();
+    if has_credentials
+        && st.destination.mode() == "cors"
+        && st.origin.as_ref().is_some_and(|o| *o != location.origin())
+    {
+        return Err(NetError::InvalidRedirect(
+            "cross-origin CORS redirect to a URL with credentials".into(),
+        ));
     }
     if st.redirect_count >= inner.config.max_redirects {
         return Err(NetError::TooManyRedirects {
@@ -598,9 +653,15 @@ async fn follow_redirect(inner: &Inner, st: &mut FetchState, hop: Hop) -> Result
             st.headers.remove(name);
         }
     }
-    // Step 13: credentials do not cross origins.
+    // Step 13: credentials do not cross origins. Fetch only lists
+    // `Authorization` because `Cookie` and `Proxy-Authorization` are
+    // forbidden author headers there; this layer accepts them from the
+    // engine, so they must not leak to another origin either. (Cookies
+    // from the jar are recomputed for every hop.)
     if current.origin() != location.origin() {
         st.headers.remove(header::AUTHORIZATION);
+        st.headers.remove(header::PROXY_AUTHORIZATION);
+        st.headers.remove(header::COOKIE);
     }
     // Step 17: set request's referrer policy on redirect (Referrer Policy
     // §8.2).
@@ -691,6 +752,22 @@ fn cookie_context<'a>(st: &FetchState, url: &'a Url, top: Option<&Site>) -> Cook
     }
 }
 
+/// Fetch §2.2.5 "redirect-tainted origin": some hop's URL is cross-origin
+/// with the previous one while the request's origin is cross-origin with
+/// that previous URL.
+fn has_redirect_tainted_origin(st: &FetchState) -> bool {
+    let Some(origin) = &st.origin else {
+        return false;
+    };
+    st.url_list.windows(2).any(|pair| match pair {
+        [last, url] => {
+            let last_origin = last.origin();
+            url.origin() != last_origin && *origin != last_origin
+        }
+        _ => false,
+    })
+}
+
 /// `Sec-Fetch-Site` (Fetch Metadata §2.4).
 fn sec_fetch_site(st: &FetchState) -> &'static str {
     let Some(origin) = &st.origin else {
@@ -758,6 +835,7 @@ fn build_headers(inner: &Inner, st: &FetchState, url: &Url, cache_mode: CacheMod
     }
     if let Some(origin) = origin_header_value(
         st.origin.as_ref(),
+        has_redirect_tainted_origin(st),
         &st.method,
         st.destination.mode() == "cors",
         st.referrer_policy,
@@ -945,11 +1023,21 @@ async fn http_network_or_cache_fetch(
             .cookies
             .is_blocked_third_party(&url, top_level_site.as_ref());
     if cookies_allowed && let Some(cookies) = inner.cookies.cookie_header(&cookie_ctx) {
-        let merged = match headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-            Some(existing) if !existing.is_empty() => format!("{existing}; {cookies}"),
-            _ => cookies,
-        };
-        insert_str(&mut headers, header::COOKIE, &merged);
+        let mut merged = Vec::new();
+        if let Some(existing) = headers.get(header::COOKIE)
+            && !existing.is_empty()
+        {
+            merged.extend_from_slice(existing.as_bytes());
+            merged.extend_from_slice(b"; ");
+        }
+        merged.extend_from_slice(cookies.as_bytes());
+        // Cookie values may be UTF-8 (RFC 6265bis §5.6 treats them as
+        // octets); `from_str` would reject the whole header, so that one
+        // non-ASCII cookie (which any subdomain can set) would silently drop
+        // every cookie of the site.
+        if let Ok(value) = HeaderValue::from_bytes(&merged) {
+            headers.insert(header::COOKIE, value);
+        }
     }
 
     // The HTTP cache (§4.6 steps 8.22-8.25).
@@ -959,6 +1047,7 @@ async fn http_network_or_cache_fetch(
             .map(ToString::to_string)
             .unwrap_or_default(),
         url: url_key(&url),
+        credentialed: include_credentials,
     };
     let cacheable_method = st.method == Method::GET;
     let may_store =
@@ -993,8 +1082,8 @@ async fn http_network_or_cache_fetch(
         return Err(NetError::NotCached);
     }
 
-    // HTTP-network fetch.
-    let key = PoolKey::from_url(&url)?;
+    // HTTP-network fetch, on a connection of the request's partition.
+    let key = PoolKey::from_url(&url)?.with_partition(cache_key.partition.clone());
     let request_time = inner.cache.now();
     let method = st.method.clone();
     let body = st.body.clone().unwrap_or_default();
@@ -1014,22 +1103,22 @@ async fn http_network_or_cache_fetch(
             timing.tls = info.timing.tls.map(|p| span_since(start, p));
         }
     };
-    let sent = tokio::time::timeout(
-        inner.config.request_timeout,
-        inner.pool.send(&key, &build, &mut on_connected),
-    )
-    .await;
-    let sent = match sent {
-        Ok(Ok(sent)) => sent,
-        Ok(Err(error)) => return Err(https_only_error(st, error)),
-        Err(_) => {
-            return Err(https_only_error(
-                st,
-                NetError::Timeout {
-                    phase: TimeoutPhase::ResponseHead,
-                },
-            ));
-        }
+    // Waiting for a per-host slot is not bounded here (browsers queue
+    // without a deadline; `Request::timeout` and cancellation bound it);
+    // connection setup has the connect timeout and the exchange itself the
+    // request timeout.
+    let sent = match inner
+        .pool
+        .send(
+            &key,
+            &build,
+            &mut on_connected,
+            inner.config.request_timeout,
+        )
+        .await
+    {
+        Ok(sent) => sent,
+        Err(error) => return Err(https_only_error(st, error)),
     };
     st.timing.request_sent = Some(sent.sent_at.saturating_duration_since(st.start));
     st.timing.first_byte = Some(st.elapsed());
@@ -1045,6 +1134,14 @@ async fn http_network_or_cache_fetch(
     let response_headers = parts.headers;
     st.sent_headers = headers.clone();
     rec.remote_addr = Some(sent.info.remote_addr);
+    // hyper hands back a 101 as the response and switches the connection
+    // to the upgraded protocol. No request here asked for an upgrade, so it
+    // is a network error (dropping the lease closes the connection).
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        return Err(NetError::Protocol(
+            "unexpected 101 Switching Protocols response".into(),
+        ));
+    }
 
     // Fetch §3.1.2: store cookies from every non-1xx response.
     if cookies_allowed && !status.is_informational() {
@@ -1068,6 +1165,7 @@ async fn http_network_or_cache_fetch(
                 inner.cache.invalidate(&CacheKey {
                     partition: cache_key.partition.clone(),
                     url: url_key(&target),
+                    credentialed: cache_key.credentialed,
                 });
             }
         }
@@ -1301,7 +1399,14 @@ async fn deliver_http(
             if connection_reusable(&headers) {
                 lease.release();
             }
-            if let (Some(ticket), Some(body)) = (store, writer.tee.take()) {
+            let complete = decoder.as_ref().is_none_or(ContentDecoder::is_complete);
+            if !complete {
+                tracing::debug!(
+                    "not caching a truncated encoded body for {}",
+                    st.current_url()
+                );
+            }
+            if let (Some(ticket), Some(body), true) = (store, writer.tee.take(), complete) {
                 inner.cache.store(
                     ticket.key,
                     &ticket.request_headers,
@@ -1419,6 +1524,24 @@ mod tests {
             },
         );
         assert!(matches!(error, NetError::HttpsOnly { .. }));
+    }
+
+    #[test]
+    fn redirect_tainted_origins() {
+        // a -> a: not tainted.
+        let mut st = state("https://a.example/1", Some("https://a.example/"));
+        st.url_list.push(Url::parse("https://a.example/2").unwrap());
+        assert!(!has_redirect_tainted_origin(&st));
+        // a -> b: b is cross-origin with a, but the origin is a: not tainted.
+        st.url_list.push(Url::parse("https://b.example/").unwrap());
+        assert!(!has_redirect_tainted_origin(&st));
+        // a -> b -> c: the hop from b (not the origin) taints it.
+        st.url_list.push(Url::parse("https://c.example/").unwrap());
+        assert!(has_redirect_tainted_origin(&st));
+        // Browser-initiated requests have no origin to taint.
+        let mut st = state("https://b.example/", None);
+        st.url_list.push(Url::parse("https://c.example/").unwrap());
+        assert!(!has_redirect_tainted_origin(&st));
     }
 
     #[test]

@@ -43,14 +43,10 @@ impl TreeBuilder {
                 &["table", "tbody", "tfoot", "thead", "tr"],
             )
         {
-            let last_template = self
-                .open
-                .iter()
-                .rposition(|&n| is_html_named(doc, n, "template"));
-            let last_table = self
-                .open
-                .iter()
-                .rposition(|&n| is_html_named(doc, n, "table"));
+            // Scans of the cached stack names (no DOM access): foster
+            // parenting can run for every token of a hostile document.
+            let last_template = self.last_open_html(&atoms::TEMPLATE);
+            let last_table = self.last_open_html(&atoms::TABLE);
             match (last_template, last_table) {
                 (Some(t), tb) if tb.is_none_or(|tb| t > tb) => {
                     if let Some(&tpl) = self.open.get(t) {
@@ -148,7 +144,7 @@ impl TreeBuilder {
             && self.context.is_none()
             && !self.parsing_template_contents(doc)
             && let Some(form) = self.form
-            && same_tree(doc, intended_parent, form)
+            && self.root_of(doc, intended_parent) == self.root_of(doc, form)
             && let Some(e) = doc.element_mut(el)
         {
             e.form_owner = Some(form);
@@ -164,14 +160,9 @@ impl TreeBuilder {
         el: NodeId,
         loc: InsertionPoint,
     ) {
-        // A detached element without children is an inclusive ancestor only
-        // of itself, which avoids an ancestor walk per inserted element.
-        let is_ancestor = if doc.first_child(el).is_none() {
-            el == loc.parent
-        } else {
-            doc.is_inclusive_ancestor(el, loc.parent)
-        };
-        if doc.parent(el).is_some() || is_ancestor {
+        // `insert_before` refuses cycles itself, in O(1) for the fresh
+        // (childless) elements the parser inserts.
+        if doc.parent(el).is_some() {
             return;
         }
         if matches!(doc.data(loc.parent), NodeData::Document)
@@ -325,7 +316,42 @@ impl TreeBuilder {
     }
 }
 
-/// Whether `a` and `b` are in the same tree (share a root).
-fn same_tree(doc: &Document, a: NodeId, b: NodeId) -> bool {
-    doc.ancestors(a).last() == doc.ancestors(b).last()
+impl TreeBuilder {
+    /// The root of `node` (for "in the same tree as"), memoized: the form
+    /// owner check asks it for every form-associated element, and walking
+    /// up from an element at the depth limit is `MAX_TREE_DEPTH` steps.
+    /// Only roots that can never gain a parent (the Document, a
+    /// DocumentFragment) are memoized, and the memo is dropped whenever a
+    /// node is detached anywhere ([`Document::detach_count`]), so it never
+    /// goes stale.
+    fn root_of(&mut self, doc: &Document, node: NodeId) -> NodeId {
+        if self.root_memo_epoch != doc.detach_count() {
+            self.root_memo.clear();
+            self.root_memo_epoch = doc.detach_count();
+        }
+        let mut path = Vec::new();
+        let mut cur = node;
+        let root = loop {
+            if let Some(&root) = self.root_memo.get(&cur) {
+                break root;
+            }
+            match doc.parent(cur) {
+                Some(p) => {
+                    path.push(cur);
+                    cur = p;
+                }
+                None => break cur,
+            }
+        };
+        if matches!(
+            doc.data(root),
+            NodeData::Document | NodeData::DocumentFragment
+        ) {
+            self.root_memo.entry(cur).or_insert(root);
+            for n in path {
+                self.root_memo.insert(n, root);
+            }
+        }
+        root
+    }
 }

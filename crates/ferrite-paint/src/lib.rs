@@ -3,8 +3,8 @@
 //! Milestone 1 provides the display-list vocabulary; the builder that walks
 //! the layout tree (CSS 2.1 Appendix E painting order) lands in Milestone 2.
 
-pub mod demo;
 pub mod builder;
+pub mod demo;
 pub mod display_list;
 
 pub use builder::{PaintContext, build_display_list};

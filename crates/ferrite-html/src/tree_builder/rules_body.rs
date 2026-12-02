@@ -1,12 +1,13 @@
 //! The "in body" insertion mode (WHATWG HTML §13.2.6.4.7), non-character
 //! tokens. Character tokens are handled in `chars.rs`.
 
-use ferrite_dom::{Atom, Attribute, Document, Namespace, QualName, QuirksMode, atoms};
+use ferrite_dom::{Atom, Attribute, Document, Namespace, NodeId, QualName, QuirksMode, atoms};
 
-use super::stack::{is_html_named, is_html_one_of, qual_name};
+use super::stack::is_html_named;
 use super::tags::{self, Scope};
 use super::{
-    FormattingEntry, InsertionMode, Step, Tok, TokenizerControl, TreeBuilder, synthetic_tag,
+    FormattingEntry, InsertionMode, MergeIndex, Step, Tok, TokenizerControl, TreeBuilder,
+    synthetic_tag,
 };
 use crate::tokenizer::{State, Tag};
 
@@ -69,9 +70,8 @@ impl TreeBuilder {
                 self.error("unexpected-start-tag");
                 if !self.template_on_stack()
                     && let Some(&html) = self.open.first()
-                    && let Some(e) = doc.element_mut(html)
                 {
-                    e.add_attrs_if_missing(plain_attrs(&tag));
+                    self.merge_attributes(doc, html, &tag);
                 }
             }
             "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style"
@@ -84,9 +84,7 @@ impl TreeBuilder {
                     && !self.template_on_stack()
                 {
                     self.frameset_ok = false;
-                    if let Some(e) = doc.element_mut(body) {
-                        e.add_attrs_if_missing(plain_attrs(&tag));
-                    }
+                    self.merge_attributes(doc, body, &tag);
                 }
             }
             "frameset" => {
@@ -363,6 +361,51 @@ impl TreeBuilder {
         Step::Done
     }
 
+    /// "For each attribute on the token, check to see if the attribute is
+    /// already present on the [`html`/`body`] element. If it is not, add
+    /// the attribute and its corresponding value to that element"
+    /// (§13.2.6.4.7).
+    ///
+    /// A hostile document can repeat such start tags (`<html a0><html a1>…`),
+    /// so checking against the element's whole attribute list each time
+    /// would be quadratic. The names are kept in an index per element,
+    /// which is trusted while the element's attribute count is what this
+    /// parser left it at and no script has run since (scripts are the only
+    /// other writers during parsing); otherwise it is rebuilt.
+    fn merge_attributes(&mut self, doc: &mut Document, el: NodeId, tag: &Tag) {
+        if tag.attrs.is_empty() {
+            return;
+        }
+        let Some(len) = doc.element(el).map(|e| e.attrs.len()) else {
+            return;
+        };
+        if self.merge_index.get(&el).is_none_or(|ix| ix.len != len) {
+            let names = doc
+                .element(el)
+                .map(|e| {
+                    e.attrs
+                        .iter()
+                        .map(|a| (a.name.ns.clone(), a.name.local.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.merge_index.insert(el, MergeIndex { len, names });
+        }
+        let Some(ix) = self.merge_index.get_mut(&el) else {
+            return;
+        };
+        let new: Vec<Attribute> = plain_attrs(tag)
+            .into_iter()
+            .filter(|a| ix.names.insert((a.name.ns.clone(), a.name.local.clone())))
+            .collect();
+        ix.len = len + new.len();
+        if !new.is_empty()
+            && let Some(e) = doc.element_mut(el)
+        {
+            e.append_new_attrs(new);
+        }
+    }
+
     /// The `math`/`svg` start tag steps: insert a foreign element (the
     /// attribute adjustments happen in element creation) and pop it again if
     /// self-closing.
@@ -390,14 +433,12 @@ impl TreeBuilder {
     /// `address`, `div` and `p`.
     fn close_list_item(&mut self, doc: &mut Document, names: &[&str]) {
         for i in (0..self.open.len()).rev() {
-            let Some(&node) = self.open.get(i) else {
+            let Some(m) = self.meta(i) else {
                 continue;
             };
-            let Some(name) = qual_name(doc, node) else {
-                continue;
-            };
-            if name.ns == Namespace::Html && names.contains(&name.local.as_str()) {
-                let local = name.local.clone();
+            let html = m.name.ns == Namespace::Html;
+            if html && names.contains(&m.name.local.as_str()) {
+                let local = m.name.local.clone();
                 self.generate_implied_end_tags(doc, Some(local.as_str()));
                 if !self.current_is(doc, local.as_str()) {
                     self.error("unclosed-list-item");
@@ -405,7 +446,9 @@ impl TreeBuilder {
                 self.pop_until_html(doc, local.as_str());
                 return;
             }
-            if tags::is_special(name) && !is_html_one_of(doc, node, &["address", "div", "p"]) {
+            if m.flags & tags::flag::SPECIAL != 0
+                && !(html && matches!(m.name.local.as_str(), "address" | "div" | "p"))
+            {
                 return;
             }
         }
@@ -553,25 +596,19 @@ impl TreeBuilder {
 
     /// "Any other end tag" in the "in body" insertion mode.
     pub(super) fn any_other_end_tag(&mut self, doc: &mut Document, name: &Atom) {
-        for i in (0..self.open.len()).rev() {
-            let Some(&node) = self.open.get(i) else {
-                continue;
-            };
-            let Some(qn) = qual_name(doc, node) else {
-                continue;
-            };
-            if qn.ns == Namespace::Html && &qn.local == name {
-                self.generate_implied_end_tags(doc, Some(name.as_str()));
-                if self.current_node() != Some(node) {
-                    self.error("end-tag-with-unclosed-elements");
-                }
-                self.pop_until_node(doc, node);
-                return;
-            }
-            if tags::is_special(qn) {
-                self.error("unexpected-end-tag");
-                return;
-            }
+        // This runs for every stray end tag, over up to `MAX_TREE_DEPTH`
+        // entries, so it scans the compact cached stack keys.
+        let found = self
+            .any_other_end_tag_target(name)
+            .and_then(|i| self.open.get(i).copied());
+        let Some(node) = found else {
+            self.error("unexpected-end-tag");
+            return;
+        };
+        self.generate_implied_end_tags(doc, Some(name.as_str()));
+        if self.current_node() != Some(node) {
+            self.error("end-tag-with-unclosed-elements");
         }
+        self.pop_until_node(doc, node);
     }
 }

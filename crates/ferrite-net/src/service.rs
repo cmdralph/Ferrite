@@ -38,10 +38,15 @@ pub struct NetConfig {
     pub block_third_party_cookies: bool,
     /// Deadline for DNS + TCP + TLS of a new connection.
     pub connect_timeout: Duration,
-    /// Deadline from the start of a request hop to its response head
-    /// (connection setup included).
+    /// Deadline from handing a request to a connection until its response
+    /// head (any 1xx responses included) has arrived. Time spent queued for
+    /// a per-host connection slot is not counted (the per-request
+    /// [`crate::Request::timeout`] bounds it), and setting up a new
+    /// connection is bounded by `connect_timeout`.
     pub request_timeout: Duration,
-    /// Maximum gap between response body chunks.
+    /// Maximum gap between response body chunks. A server that keeps
+    /// trickling data is bounded only by [`crate::Request::timeout`] and
+    /// `max_body_size`.
     pub body_idle_timeout: Duration,
     /// Redirect limit (Fetch uses 20).
     pub max_redirects: u32,

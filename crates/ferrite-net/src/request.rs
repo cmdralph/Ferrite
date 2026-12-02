@@ -224,6 +224,13 @@ pub struct Request {
     pub user_activated: bool,
     /// An overall deadline for the whole fetch, redirects included.
     pub timeout: Option<Duration>,
+    /// Whether a document-initiated request (`origin` is `Some`) may load
+    /// `file:` URLs and app-registered schemes such as `ferrite:`. Web
+    /// content must never reach those, so this defaults to `false` and such
+    /// requests fail with [`NetError::Blocked`]; the engine sets it only for
+    /// requests made by `file:` or app-scheme documents. Browser-initiated
+    /// requests (`origin` is `None`: address bar, bookmarks) always may.
+    pub local_access: bool,
 }
 
 impl Request {
@@ -244,6 +251,7 @@ impl Request {
             cache_mode: CacheMode::Default,
             user_activated: false,
             timeout: None,
+            local_access: false,
         }
     }
 
@@ -321,6 +329,13 @@ impl Request {
     /// Sets the overall deadline.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Grants a document-initiated request access to `file:` and app
+    /// schemes (see [`Request::local_access`]).
+    pub fn with_local_access(mut self, allowed: bool) -> Self {
+        self.local_access = allowed;
         self
     }
 

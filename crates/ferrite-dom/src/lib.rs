@@ -14,6 +14,6 @@ pub mod node;
 pub use atom::{Atom, atoms};
 pub use document::{Ancestors, Children, Descendants, Document, HierarchyError};
 pub use node::{
-    Attribute, DoctypeData, ElementData, Namespace, Node, NodeData, NodeFlags, NodeId, QualName,
-    QuirksMode,
+    Attribute, DoctypeData, ElementData, ElementState, Namespace, Node, NodeData, NodeFlags,
+    NodeId, QualName, QuirksMode,
 };

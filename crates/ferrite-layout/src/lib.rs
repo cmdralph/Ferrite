@@ -34,9 +34,9 @@ pub struct ImageResources {
     pub by_url: HashMap<Arc<str>, LoadedImage>,
 }
 
-/// Everything layout reads.
+/// Everything layout reads besides the document itself (which
+/// [`LayoutTree::layout`] takes mutably so it can clear dirty bits).
 pub struct LayoutContext<'a> {
-    pub doc: &'a Document,
     pub styles: &'a StyleMap,
     pub text: &'a dyn TextMeasurer,
     pub images: &'a ImageResources,

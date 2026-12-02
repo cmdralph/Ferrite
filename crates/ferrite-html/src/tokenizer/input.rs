@@ -258,11 +258,14 @@ impl Input {
                 if let Some(code) = preprocessing_error(c)
                     && first_sighting(at, self.checked, &mut self.suppress)
                 {
-                    errors.push(ParseError {
-                        code,
-                        line: self.line,
-                        column: self.col,
-                    });
+                    super::record_error(
+                        errors,
+                        ParseError {
+                            code,
+                            line: self.line,
+                            column: self.col,
+                        },
+                    );
                 }
                 self.checked = self.checked.max(at + c.len_utf8());
                 Peek::Char(c)
@@ -342,7 +345,7 @@ impl Input {
         let suppress = &mut self.suppress;
         let mut problem = |at: usize, code: &'static str, line: u32, column: u32| {
             if first_sighting(at, checked, suppress) {
-                errors.push(ParseError { code, line, column });
+                super::record_error(errors, ParseError { code, line, column });
             }
         };
         let bytes = self.buf.as_bytes();

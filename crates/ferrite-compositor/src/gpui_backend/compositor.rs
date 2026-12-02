@@ -593,21 +593,48 @@ impl Compositor for GpuiCompositor<'_> {
         }
         let t = self.transform();
         let dest = t.map_rect(&rect);
-        let visible = t.map_rect(&clip);
-        let Some(shown) = dest.intersection(&visible) else {
+        let clip_rect = t.map_rect(&clip);
+        let Some(shown) = dest.intersection(&clip_rect) else {
             return;
         };
         let c = corners(radii, clip.size, t.uniform_scale());
-        let Some(render_image) = self.resources.image(key, image) else {
+        let Some(uploaded) = self.resources.image(key, image) else {
             return;
         };
-        self.paint_clipped(Some(shown), |window| {
-            if let Err(err) =
-                window.paint_image(bounds(visible), bounds(dest), c, render_image, 0, false)
-            {
-                tracing::debug!("image not painted: {err:#}");
-            }
-        });
+        // The upload carries a one-texel clamp border (`clamped_bgra`): its
+        // full extent is `dest` grown by one texel on every side, which puts
+        // the image's own texels exactly on `dest`.
+        let texel_w = dest.width() / uploaded.width.max(1) as f32;
+        let texel_h = dest.height() / uploaded.height.max(1) as f32;
+        let padded = dest.inflate(texel_w, texel_h);
+        let rounded = c != Corners::default();
+        // GPUI draws the part of an image inside its first bounds argument,
+        // choosing the matching sub-tile in whole texels, and rounds the
+        // corners of that part. Whole-texel sub-tiles misplace clipped content
+        // by up to half a texel, so unless a rounded clip needs the corners
+        // (GPUI masks are rectangles), the sprite is the whole destination
+        // and the clip is applied as a content mask.
+        let sprite = if rounded && !approx_eq(&shown, &dest) {
+            shown
+        } else {
+            dest
+        };
+        let Some(painted) = self.clip().and_then(|clip| clip.intersection(&shown)) else {
+            return;
+        };
+        let image = uploaded.image;
+        self.window.with_content_mask(
+            Some(ContentMask {
+                bounds: bounds(painted),
+            }),
+            |window| {
+                if let Err(err) =
+                    window.paint_image(bounds(sprite), bounds(padded), c, image, 0, false)
+                {
+                    tracing::debug!("image not painted: {err:#}");
+                }
+            },
+        );
     }
 
     fn push_clip(&mut self, rect: Rect, radii: &CornerRadii) {
@@ -688,6 +715,15 @@ impl Compositor for GpuiCompositor<'_> {
             }
         });
     }
+}
+
+/// Whether two window-space rects agree to within a thousandth of a pixel.
+fn approx_eq(a: &Rect, b: &Rect) -> bool {
+    const EPS: f32 = 1e-3;
+    (a.x() - b.x()).abs() <= EPS
+        && (a.y() - b.y()).abs() <= EPS
+        && (a.width() - b.width()).abs() <= EPS
+        && (a.height() - b.height()).abs() <= EPS
 }
 
 /// Size helper used by the element: logical px → CSS px viewport size.

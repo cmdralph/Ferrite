@@ -5,20 +5,21 @@
 //! `Arc<dyn PlatformTextSystem>` backs both the window's text rendering and
 //! the engine's [`GpuiTextSystem`], so the font ids layout produces are the
 //! ones the window paints with (ARCHITECTURE.md §3, "Text across threads").
-
-mod cli;
+//!
+//! The headless and comparison modes live in the `ferrite` library
+//! (`ferrite::headless`, `ferrite::compare`).
 
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use ferrite::cli::{self, Command, Options};
+use ferrite::{EXIT_ERROR, EXIT_USAGE};
 use ferrite_compositor::gpui_backend::GpuiTextSystem;
 use ferrite_paint::demo::demo_display_list;
 use ferrite_ui::{BrowserWindowOptions, PageSource, SecurityState};
 use gpui::{App, Application, px, size};
 use tracing_subscriber::EnvFilter;
-
-use crate::cli::{Command, Options};
 
 const DEMO_URL: &str = "ferrite://demo";
 
@@ -32,9 +33,27 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(Command::Run(options)) => options,
+        Ok(Command::Screenshot(options)) => {
+            return match ferrite::headless::screenshot(&options) {
+                Ok((w, h)) => {
+                    tracing::info!(
+                        path = %options.out.display(),
+                        width = w,
+                        height = h,
+                        "wrote screenshot"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("ferrite: --screenshot failed: {err:#}");
+                    ExitCode::from(EXIT_ERROR)
+                }
+            };
+        }
+        Ok(Command::CompareBackends(options)) => return compare_backends(options),
         Err(err) => {
             eprintln!("ferrite: {err}\n\n{}", cli::USAGE);
-            return ExitCode::from(2);
+            return ExitCode::from(EXIT_USAGE);
         }
     };
     if options.capture.is_some() && !cfg!(feature = "gpui-capture") {
@@ -42,9 +61,23 @@ fn main() -> ExitCode {
             "ferrite: --capture needs a build with the `gpui-capture` feature \
              (cargo run -p ferrite --features gpui-capture -- --capture out.png)"
         );
-        return ExitCode::from(2);
+        return ExitCode::from(EXIT_USAGE);
     }
     run(options)
+}
+
+#[cfg(feature = "gpui-capture")]
+fn compare_backends(options: cli::CompareOptions) -> ExitCode {
+    ferrite::compare::run(options)
+}
+
+#[cfg(not(feature = "gpui-capture"))]
+fn compare_backends(_options: cli::CompareOptions) -> ExitCode {
+    eprintln!(
+        "ferrite: --compare-backends needs a build with the `gpui-capture` feature \
+         (cargo run -p ferrite --features gpui-capture -- --compare-backends out/)"
+    );
+    ExitCode::from(EXIT_USAGE)
 }
 
 fn run(options: Options) -> ExitCode {

@@ -7,9 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "ferrite"
 path = "src/main.rs"
+# The library has the same name; documenting both would collide.
+doc = false
 
 [features]
 default = ["macos-runtime-shaders"]
@@ -17,13 +22,15 @@ default = ["macos-runtime-shaders"]
 # full Xcode `metal` compiler (Command Line Tools only). Turn off for release
 # builds made on machines with Xcode installed.
 macos-runtime-shaders = ["gpui_platform/runtime_shaders"]
-# `--capture <out.png>`: render the window offscreen with GPUI's
-# `Window::render_to_image` (a GPUI test-support API) and write a PNG. Used to
-# verify GPUI rendering automatically.
+# `--capture <out.png>` and `--compare-backends <dir>`: render the window
+# offscreen with GPUI's `Window::render_to_image` (a GPUI test-support API).
+# Used to verify GPUI rendering automatically. Tests enable it (see the
+# self dev-dependency below).
 gpui-capture = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
 
 [dependencies]
 ferrite-compositor = { workspace = true, features = ["gpui"] }
+ferrite-gfx.workspace = true
 ferrite-paint.workspace = true
 ferrite-ui.workspace = true
 gpui.workspace = true
@@ -34,12 +41,20 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-ferrite-gfx.workspace = true
+# Builds the binary under test with `gpui-capture`, so `cargo test` runs the
+# backend comparison (tests/compare_backends.rs) without extra flags.
+ferrite = { path = ".", features = ["gpui-capture"] }
 
 # Exercises GpuiTextSystem against the real platform text system. It needs the
 # main thread (macOS creates its platform there), so it has its own `main`.
 [[test]]
 name = "gpui_text_system"
+harness = false
+
+# Runs `ferrite --compare-backends` and asserts its threshold. It opens a
+# window, so it skips (and passes) when no display is available.
+[[test]]
+name = "compare_backends"
 harness = false
 
 [lints]

@@ -31,6 +31,7 @@ use ferrite_html::encoding::{
     sniff,
 };
 use ferrite_html::tokenizer::{State, Token, Tokenizer};
+use ferrite_html::{ParseOptions, parse_document_bytes};
 
 /// Achieved counts, recorded so they can never silently regress.
 const PRESCAN_PASS_FLOOR: usize = 75;
@@ -116,6 +117,82 @@ fn parse_level_encoding(bytes: &[u8]) -> &'static Encoding {
     }
 }
 
+const SCRIPTING_OFF: ParseOptions = ParseOptions { scripting: false };
+
+fn body_text(bytes: &[u8], transport: Option<&str>) -> (String, &'static Encoding) {
+    let (doc, encoding) = parse_document_bytes(bytes, transport, &ParseOptions::default());
+    let body = doc.body().expect("body");
+    (doc.text_content(body), encoding)
+}
+
+/// A `<meta>` past the prescan window that declares another encoding
+/// restarts the parse in that encoding (§13.2.3.4 step 6); one that
+/// declares the current encoding just makes the confidence certain.
+#[test]
+fn meta_after_prescan_window_reparses() {
+    use encoding_rs::{ISO_8859_2, WINDOWS_1251, WINDOWS_1252};
+    let mut doc = b"<!doctype html><html><head><!--".to_vec();
+    doc.extend(std::iter::repeat_n(b'x', 2000));
+    doc.extend_from_slice(b"--><meta charset=windows-1251></head><body>\xcf\xf0\xe8");
+    let (text, encoding) = body_text(&doc, None);
+    assert_eq!(encoding, WINDOWS_1251);
+    assert_eq!(text, "При");
+    // Within the window the prescan finds it; the parser just confirms.
+    let (text, encoding) = body_text(b"<meta charset=iso-8859-2><body>\xb1", None);
+    assert_eq!(encoding, ISO_8859_2);
+    assert_eq!(text, "ą");
+    // The transport layer's charset is certain: the meta is ignored.
+    let (text, encoding) = body_text(&doc, Some("windows-1252"));
+    assert_eq!(encoding, WINDOWS_1252);
+    assert_eq!(text, "Ïðè");
+    // So is a BOM.
+    let mut bom = b"\xef\xbb\xbf".to_vec();
+    bom.extend_from_slice(&doc);
+    assert_eq!(body_text(&bom, None).1, encoding_rs::UTF_8);
+}
+
+/// Only the first declaration that names an encoding counts, wherever the
+/// "in head" rules process it (here: in the body), and the content-type
+/// pragma form works too.
+#[test]
+fn meta_declaration_variants() {
+    use encoding_rs::{EUC_JP, UTF_8, WINDOWS_1251, WINDOWS_1252};
+    let pad = format!("<!--{}-->", "p".repeat(1100));
+    let parse = |s: &str| parse_document_bytes(s.as_bytes(), None, &ParseOptions::default()).1;
+    assert_eq!(
+        parse(&format!("{pad}<body><p>x<meta charset=euc-jp>")),
+        EUC_JP
+    );
+    assert_eq!(
+        parse(&format!(
+            "{pad}<meta http-equiv=content-type content='text/html; charset=windows-1251'>"
+        )),
+        WINDOWS_1251
+    );
+    // An unknown label is no declaration; the next one counts.
+    assert_eq!(
+        parse(&format!(
+            "{pad}<meta charset=bogus><meta charset=euc-jp><meta charset=utf-8>"
+        )),
+        EUC_JP
+    );
+    // UTF-16 declarations mean UTF-8; x-user-defined means windows-1252.
+    assert_eq!(parse(&format!("{pad}<meta charset=utf-16le>")), UTF_8);
+    assert_eq!(
+        parse(&format!("{pad}<meta charset=x-user-defined>")),
+        WINDOWS_1252
+    );
+    // Content-type without the pragma, or inside raw text, is not one.
+    assert_eq!(
+        parse(&format!("{pad}<meta content='text/html; charset=euc-jp'>")),
+        WINDOWS_1252
+    );
+    assert_eq!(
+        parse(&format!("{pad}<title><meta charset=euc-jp></title>")),
+        WINDOWS_1252
+    );
+}
+
 #[test]
 fn html5lib_encoding_suite() {
     let mut files: Vec<PathBuf> = std::fs::read_dir(data_dir())
@@ -166,13 +243,16 @@ fn html5lib_encoding_suite() {
                 }
             }
             let actual = parse_level_encoding(data);
-            if actual == expected {
+            // The real parser must agree with the emulation above.
+            let (_doc, parsed) = parse_document_bytes(data, None, &SCRIPTING_OFF);
+            if actual == expected && parsed == expected {
                 f_parse += 1;
             } else {
                 failures.push(format!(
-                    "{name} #{i} parse-level: expected {} got {} for {snippet:?}",
+                    "{name} #{i} parse-level: expected {} got {} (parser: {}) for {snippet:?}",
                     expected.name(),
-                    actual.name()
+                    actual.name(),
+                    parsed.name()
                 ));
             }
         }

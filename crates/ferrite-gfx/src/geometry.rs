@@ -162,6 +162,11 @@ impl Rect {
         let min_y = self.min_y().max(o.min_y());
         let max_x = self.max_x().min(o.max_x());
         let max_y = self.max_y().min(o.max_y());
+        // `f32::max`/`min` ignore NaN, so non-finite inputs must be rejected
+        // explicitly or a NaN rect would "intersect" everything.
+        if !(self.is_finite() && o.is_finite()) {
+            return None;
+        }
         (max_x > min_x && max_y > min_y)
             .then(|| Rect::from_points(Point::new(min_x, min_y), Point::new(max_x, max_y)))
     }

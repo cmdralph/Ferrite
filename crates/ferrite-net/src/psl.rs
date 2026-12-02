@@ -167,7 +167,10 @@ impl PublicSuffixList {
         }
         // Step 3: an exception rule prevails over all others.
         if let Some((labels, s)) = exception_labels {
-            suffix_labels = labels;
+            // A single-label exception (`!b`) would leave an empty suffix;
+            // fall back to the implicit `*` rule so the public suffix and the
+            // registrable domain stay consistent.
+            suffix_labels = labels.max(1);
             section = Some(s);
         }
 
@@ -227,6 +230,15 @@ fn to_ascii_domain(domain: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fuzz regression `net_url/psl-single-label-exception`.
+    #[test]
+    fn single_label_exception_rule_is_consistent() {
+        let list = PublicSuffixList::parse("!b\n");
+        let m = list.lookup("x.b").expect("domain");
+        assert_eq!(m.public_suffix, "b");
+        assert_eq!(m.registrable_domain.as_deref(), Some("x.b"));
+    }
 
     /// Runs the official `tests/test_psl.txt` vectors (vendored) against
     /// the vendored list. Inputs and expectations are converted to ASCII
