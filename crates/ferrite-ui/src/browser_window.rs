@@ -326,31 +326,33 @@ impl BrowserWindow {
 
     // --- tabs -----------------------------------------------------------
 
-    /// The viewport (CSS px) a new tab starts with: the content area if it
-    /// was laid out, else an estimate from the window size.
-    fn current_viewport(&self, window: &Window) -> ferrite_gfx::Size {
-        if let Some(b) = self.content_bounds.get() {
-            return ferrite_gfx::Size::new(f32::from(b.size.width), f32::from(b.size.height));
-        }
-        let v = window.viewport_size();
-        let chrome = metrics::tab_strip_height() + metrics::toolbar_height();
-        ferrite_gfx::Size::new(
-            f32::from(v.width).max(1.0),
-            f32::from(v.height - chrome).max(1.0),
-        )
+    /// The viewport (CSS px at `zoom`) a new tab starts with: the content
+    /// area if it was laid out, else an estimate from the window size.
+    fn current_viewport(&self, window: &Window, zoom: f32) -> ferrite_gfx::Size {
+        let (width, height) = match self.content_bounds.get() {
+            Some(b) => (f32::from(b.size.width), f32::from(b.size.height)),
+            None => {
+                let v = window.viewport_size();
+                let chrome = metrics::tab_strip_height() + metrics::toolbar_height();
+                (f32::from(v.width), f32::from(v.height - chrome))
+            }
+        };
+        ferrite_gfx::Size::new((width / zoom).max(1.0), (height / zoom).max(1.0))
     }
 
+    /// Start an engine for tab `id` at page zoom `zoom`.
     fn spawn_engine(
         &self,
         id: TabId,
         initial: Option<String>,
+        zoom: f32,
         window: &Window,
     ) -> Result<Box<dyn TabEngine>, String> {
         let request = SpawnRequest {
             id,
             initial,
-            viewport: self.current_viewport(window),
-            device_pixel_ratio: window.scale_factor(),
+            viewport: self.current_viewport(window, zoom),
+            device_pixel_ratio: window.scale_factor() * zoom,
         };
         let sink: Arc<dyn ferrite_engine::EventSink> = self.sink.clone();
         self.engine.spawn(request, sink).map_err(|err| {
@@ -371,7 +373,7 @@ impl BrowserWindow {
     ) -> usize {
         let id = next_tab_id();
         let mut page = PageState::new(initial.as_deref().unwrap_or(""));
-        let engine = match self.spawn_engine(id, initial.clone(), window) {
+        let engine = match self.spawn_engine(id, initial.clone(), 1.0, window) {
             Ok(engine) => Some(engine),
             Err(reason) => {
                 page.crashed = Some(reason);
@@ -419,8 +421,11 @@ impl BrowserWindow {
         };
         let input = input.or_else(|| (!tab.page.url.is_empty()).then(|| tab.page.url.clone()));
         let old_id = tab.id;
+        let zoom = tab.zoom;
         let id = next_tab_id();
-        let engine = self.spawn_engine(id, input.clone(), window);
+        // The zoom is part of the initial viewport and device pixel ratio;
+        // `SetZoom` below tells the engine the factor itself.
+        let engine = self.spawn_engine(id, input.clone(), zoom, window);
         self.sink.forget(old_id);
         let active = self.tabs.active_index() == Some(index);
         let Some(tab) = self.tabs.get_mut(index) else {

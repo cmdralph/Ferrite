@@ -571,3 +571,27 @@ fn clicking_into_the_address_bar_selects_everything() {
         assert!(!editor.has_selection());
     });
 }
+
+#[test]
+fn tab_clicks_activate_middle_click_closes_and_the_last_tab_closes_the_window() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &["a.test", "b.test"]);
+    let left = if cfg!(target_os = "macos") { 78. } else { 8. };
+    let width = cx.update(|window, _| {
+        let available = f32::from(window.viewport_size().width) - left - 8.0 - 34.0;
+        super::tab_width(available, 2)
+    });
+    let second = point(px(left + width + 30.), px(24.));
+    cx.simulate_click(second, Modifiers::default());
+    assert_eq!(active(&view, cx), Some(1));
+    let first = point(px(left + 30.), px(24.));
+    cx.simulate_mouse_down(first, MouseButton::Middle, Modifiers::default());
+    cx.simulate_mouse_up(first, MouseButton::Middle, Modifiers::default());
+    assert_eq!(tab_count(&view, cx), 1);
+    assert_eq!(log.borrow().dropped, vec![tab_id(&log, 0)]);
+    assert_eq!(active(&view, cx), Some(0));
+    assert_eq!(bar_text(&view, cx), "b.test");
+    cx.simulate_keystrokes(&format!("{P}-w"));
+    assert!(cx.cx.windows().is_empty());
+    assert_eq!(log.borrow().dropped.len(), 2);
+}
