@@ -69,6 +69,8 @@ pub struct PoolOptions {
     pub restart_after: usize,
     /// Echo worker stderr.
     pub verbose: bool,
+    /// Extra environment for the workers (e.g. [`FAULTS_ENV`] in tests).
+    pub env: Vec<(String, String)>,
 }
 
 impl PoolOptions {
@@ -111,6 +113,7 @@ pub fn worker_main() -> Result<(), String> {
             continue;
         }
         let job: Job = serde_json::from_str(&line).map_err(|e| format!("bad job: {e}"))?;
+        inject_fault(&job.entry.id);
         let result = runner.run(&job.entry, job.write_images);
         send(&WorkerMsg::Done {
             seq: job.seq,
@@ -118,6 +121,28 @@ pub fn worker_main() -> Result<(), String> {
         })?;
     }
     Ok(())
+}
+
+/// Fault injection for testing the pool itself: a `;`-separated list of
+/// `hang=<test id>` (never answer), `abort=<test id>` (abort the process)
+/// and `exit=<test id>` (exit with status 7), read from the worker's
+/// environment.
+pub const FAULTS_ENV: &str = "FERRITE_WPT_FAULTS";
+
+fn inject_fault(id: &str) {
+    let Ok(spec) = std::env::var(FAULTS_ENV) else {
+        return;
+    };
+    for fault in spec.split(';') {
+        match fault.split_once('=') {
+            Some(("hang", t)) if t == id => loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            },
+            Some(("abort", t)) if t == id => std::process::abort(),
+            Some(("exit", t)) if t == id => std::process::exit(7),
+            _ => {}
+        }
+    }
 }
 
 fn send(msg: &WorkerMsg) -> Result<(), String> {
@@ -166,6 +191,7 @@ fn spawn_worker(
     let mut child = Command::new(&opts.exe)
         .arg("worker")
         .env("FERRITE_TESTS_DIR", &locations.tests_dir)
+        .envs(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

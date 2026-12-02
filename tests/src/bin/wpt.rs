@@ -172,6 +172,7 @@ fn pool_options(o: &Options) -> Result<PoolOptions, String> {
         exe: std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?,
         restart_after: o.restart_after,
         verbose: o.verbose,
+        env: Vec::new(),
     })
 }
 

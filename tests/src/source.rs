@@ -197,7 +197,9 @@ fn decode_xml_references(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(end) = rest.find(';').filter(|&e| e <= 12) else {
+        // References are short: look for `;` in the next 12 bytes only
+        // (keeps the scan linear on `&&&&…`).
+        let Some(end) = rest.bytes().take(13).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -393,51 +395,47 @@ impl<'a> Scanner<'a> {
         if self.locations.is_none() || !css.contains('/') {
             return css.to_string();
         }
+        // One forward scan: linear in the style sheet.
         let mut out = String::with_capacity(css.len());
-        let mut rest = css;
-        loop {
-            let next_url = find_ci(rest, "url(");
-            let next_import = find_ci(rest, "@import");
-            let (at, skip) = match (next_url, next_import) {
-                (None, None) => break,
-                (Some(u), None) => (u, 4),
-                (None, Some(i)) => (i, 7),
-                (Some(u), Some(i)) => {
-                    if u < i {
-                        (u, 4)
-                    } else {
-                        (i, 7)
-                    }
-                }
+        let b = css.as_bytes();
+        let mut copied = 0usize;
+        let mut i = 0usize;
+        while i < b.len() {
+            let skip = if matches!(b[i], b'u' | b'U') && starts_with_ci(&css[i..], "url(") {
+                4
+            } else if b[i] == b'@' && starts_with_ci(&css[i..], "@import") {
+                7
+            } else {
+                i += 1;
+                continue;
             };
-            out.push_str(&rest[..at + skip]);
-            rest = &rest[at + skip..];
             // Whitespace and an optional quote, then the URL.
-            let ws = rest.len() - rest.trim_start().len();
-            out.push_str(&rest[..ws]);
-            rest = &rest[ws..];
-            let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'');
-            if let Some(q) = quote {
-                out.push(q);
-                rest = &rest[1..];
+            let mut j = i + skip;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let quote = b.get(j).copied().filter(|c| *c == b'"' || *c == b'\'');
+            if quote.is_some() {
+                j += 1;
             } else if skip == 7 {
-                // `@import url(…)` is handled by the `url(` branch.
+                // `@import url(…)`: the `url(` is handled next.
+                i = j;
                 continue;
             }
-            let end = rest
+            let end = css[j..]
                 .find(|c: char| match quote {
-                    Some(q) => c == q,
+                    Some(q) => c == char::from(q),
                     None => c == ')' || c.is_ascii_whitespace(),
                 })
-                .unwrap_or(rest.len());
-            let value = &rest[..end];
-            match self.map_url(value) {
-                Some(mapped) => out.push_str(&mapped),
-                None => out.push_str(value),
+                .map_or(b.len(), |e| j + e);
+            if let Some(mapped) = self.map_url(&css[j..end]) {
+                out.push_str(&css[copied..j]);
+                out.push_str(&mapped);
+                copied = end;
             }
-            rest = &rest[end..];
+            i = end.max(i + 1);
         }
-        out.push_str(rest);
+        out.push_str(&css[copied..]);
         out
     }
 
@@ -657,31 +655,28 @@ impl<'a> Scanner<'a> {
             // removed, references are decoded.
             let mut text = String::with_capacity(content.len());
             let mut r = content;
-            loop {
-                let cdata = r.find("<![CDATA[");
-                let comment = r.find("<!--");
-                match (cdata, comment) {
-                    (Some(c), m) if m.is_none_or(|m| c < m) => {
-                        text.push_str(&decode_xml_references(&r[..c]));
-                        let body = &r[c + 9..];
-                        let e = body.find("]]>").unwrap_or(body.len());
-                        text.push_str(&body[..e]);
-                        r = body.get(e + 3..).unwrap_or("");
-                        self.conversions += 1;
-                    }
-                    (_, Some(m)) => {
-                        text.push_str(&decode_xml_references(&r[..m]));
-                        let body = &r[m + 4..];
-                        let e = body.find("-->").unwrap_or(body.len());
-                        r = body.get(e + 3..).unwrap_or("");
-                        self.conversions += 1;
-                    }
-                    _ => {
-                        text.push_str(&decode_xml_references(r));
-                        break;
-                    }
+            // One forward scan from `<` to `<` (linear).
+            let mut search = 0usize;
+            while let Some(lt) = r[search..].find('<').map(|p| search + p) {
+                let (marker, close) = if r[lt..].starts_with("<![CDATA[") {
+                    ("<![CDATA[", "]]>")
+                } else if r[lt..].starts_with("<!--") {
+                    ("<!--", "-->")
+                } else {
+                    search = lt + 1;
+                    continue;
+                };
+                text.push_str(&decode_xml_references(&r[..lt]));
+                let body = &r[lt + marker.len()..];
+                let e = body.find(close).unwrap_or(body.len());
+                if marker == "<![CDATA[" {
+                    text.push_str(&body[..e]);
                 }
+                r = body.get(e + close.len()..).unwrap_or("");
+                search = 0;
+                self.conversions += 1;
             }
+            text.push_str(&decode_xml_references(r));
             text
         } else {
             content.to_string()
@@ -856,6 +851,42 @@ mod tests {
         assert_eq!(
             decode_xml_references("&#x41;&lt;&bogus;&#99999999;&"),
             "A<&bogus;&#99999999;&"
+        );
+    }
+
+    /// Multi-megabyte pathological sources stay linear: a quadratic scan
+    /// would take minutes at this size.
+    #[test]
+    fn hostile_markup_is_linear() {
+        let l = Locations::from_env().unwrap();
+        let n = 100_000;
+        let cases = [
+            format!("<style>{}", "url(/a) ".repeat(n)),
+            format!("<style>{}", "url(\"".repeat(n)),
+            format!("<style>{}", "@import ".repeat(n)),
+            format!("<style>{}", "<!-- x -->".repeat(n)),
+            format!("<style>{}", "<![CDATA[".repeat(n)),
+            format!("<style>{}", "&".repeat(n * 4)),
+            format!("<a {}>", "/ ".repeat(n)),
+            format!("<a {}>", "x=' ".repeat(n)),
+            "<div/>".repeat(n),
+            "<a href=/x>".repeat(n),
+            "<!DOCTYPE [".repeat(n),
+            "<![CDATA[".repeat(n),
+            "<!--".repeat(n),
+            "<?xml-stylesheet href='/a.css'?>".repeat(n / 4),
+        ];
+        let start = std::time::Instant::now();
+        for s in &cases {
+            for kind in [SourceKind::Html, SourceKind::Xhtml] {
+                let p = preprocess(s, kind, Some(&l));
+                assert!(p.html.len() <= s.len() * 64 + 1024);
+            }
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
         );
     }
 

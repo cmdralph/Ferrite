@@ -99,8 +99,31 @@ pub fn over_white(c: Color) -> Color {
 
 /// Render a display list as a reftest image.
 pub fn rasterize(list: &DisplayList) -> Rgba8Image {
-    let glyphs: Arc<AhemFont> = Arc::new(AhemFont);
-    software::render(list, &frame_params(list), glyphs)
+    rasterize_with(list, Arc::new(AhemFont))
+}
+
+fn rasterize_with(list: &DisplayList, glyphs: Arc<AhemFont>) -> Rgba8Image {
+    let params = frame_params(list);
+    match software::render_pixmap(list, &params, glyphs) {
+        Some(pm) => {
+            // Reftest frames are opaque (an opaque clear color is painted
+            // first), and for opaque pixels premultiplied and straight
+            // alpha coincide: take the buffer as is instead of
+            // demultiplying 480,000 pixels (most of the harness's per-test
+            // cost otherwise).
+            if pm.data().as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
+                let (width, height) = (pm.width(), pm.height());
+                Rgba8Image {
+                    width,
+                    height,
+                    data: pm.take(),
+                }
+            } else {
+                Rgba8Image::from_pixmap(&pm)
+            }
+        }
+        None => software::render(list, &params, Arc::new(AhemFont)),
+    }
 }
 
 /// The canary page: a solid 100×100 box. An engine that paints nothing
@@ -140,11 +163,7 @@ impl EngineRenderer {
         let mut page = self.page();
         page.load_html(CANARY_HTML, &base);
         let list = page.render();
-        Ok(software::render(
-            &list,
-            &frame_params(&list),
-            self.font.clone(),
-        ))
+        Ok(rasterize_with(&list, self.font.clone()))
     }
 
     fn page(&self) -> HeadlessPage {
@@ -200,7 +219,7 @@ impl Renderer for EngineRenderer {
         let log = CompatLog::new();
         let scope_url: Arc<str> = Arc::from(doc.id.as_str());
         let (list, preprocessed) = log.scope(Some(scope_url), || self.display_list(doc))?;
-        let image = software::render(&list, &frame_params(&list), self.font.clone());
+        let image = rasterize_with(&list, self.font.clone());
         let mut compat: Vec<String> = log
             .entries()
             .iter()
@@ -252,5 +271,13 @@ mod tests {
         let green = rasterize(&list);
         assert_eq!(green.pixel(50, 50), Some([0, 128, 0, 255]));
         assert_eq!(green.pixel(150, 50), Some([255, 255, 255, 255]));
+        // The opaque fast path equals the compositor's own conversion.
+        list.push(DisplayItem::Rect {
+            rect: Rect::new(10.5, 10.25, 50.0, 50.0),
+            radii: CornerRadii::default(),
+            color: Color::new(1.0, 0.0, 0.0, 0.5),
+        });
+        let reference = software::render(&list, &frame_params(&list), Arc::new(AhemFont));
+        assert_eq!(rasterize(&list), reference);
     }
 }
