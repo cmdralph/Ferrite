@@ -89,8 +89,10 @@ impl RawRule {
 }
 
 /// The result of "consume a block's contents" (§5.5.5): rules and runs of
-/// declarations, in source order. Two `Declarations` items are never
-/// adjacent: a run ends only where a rule starts.
+/// declarations, in source order. A run ends where a rule starts; two
+/// `Declarations` items are adjacent only when the at-rule between them
+/// was dropped for exceeding [`MAX_NESTING_DEPTH`] (an at-rule ends the
+/// current run even when it is invalid, §5.5.5).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BlockContents {
     pub items: Vec<BlockItem>,
@@ -1172,5 +1174,72 @@ mod tests {
             .collect();
         assert_eq!(decls, [2, 3]);
         assert_eq!(rules[1].line(), 5);
+    }
+
+    /// Timing probe, not a pass/fail test: run with
+    /// `cargo test --release -p ferrite-css --lib bench_ -- --ignored --nocapture`.
+    /// `FERRITE_CSS_BENCH=<file.css>` adds a real stylesheet.
+    #[test]
+    #[ignore = "timing probe; run in release with --nocapture"]
+    fn bench_parse() {
+        use std::time::Instant;
+        fn time(label: &str, css: &str) -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = Instant::now();
+                let rules = parse_stylesheet(css);
+                std::hint::black_box(&rules);
+                best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let mut tok_ms = f64::MAX;
+            let mut count = 0;
+            for _ in 0..5 {
+                let t = Instant::now();
+                let tokens = crate::tokenizer::tokenize(css);
+                tok_ms = tok_ms.min(t.elapsed().as_secs_f64() * 1e3);
+                count = tokens.len();
+            }
+            eprintln!(
+                "{label:<28} {:>8} KB {:>8} tokens  tokenize {tok_ms:>7.2} ms  parse_stylesheet {best:>7.2} ms",
+                css.len() / 1024,
+                count
+            );
+            best
+        }
+        if let Some(path) = std::env::var_os("FERRITE_CSS_BENCH") {
+            let css = std::fs::read_to_string(path).unwrap();
+            time("FERRITE_CSS_BENCH", &css);
+            time("FERRITE_CSS_BENCH x5", &css.repeat(5));
+        }
+        let rule = ".mw-parser-output .infobox th.infobox-label, div#content > p:not(.x)::before \
+            { color: #202122; margin: 0.5em 1em !important; background: url(data:image/svg+xml,abc) \
+            no-repeat; font: 14px/1.6 sans-serif; --x: { a } b; &:hover { color: red } }\n";
+        time("synthetic 1 MB", &rule.repeat(1024 * 1024 / rule.len()));
+        // Hostile families: time at n and 4n should scale by ~4.
+        type Family = (&'static str, fn(usize) -> String);
+        let families: [Family; 8] = [
+            ("decl-or-rule preludes", |n| {
+                format!("a{{{}}}", "x:y z {} ".repeat(n))
+            }),
+            ("block-first decls", |n| {
+                format!("a{{{}}}", "x:{} y;".repeat(n))
+            }),
+            ("unclosed blocks", |n| "x:{".repeat(n)),
+            ("deep parens", |n| "(".repeat(n)),
+            ("deep rules", |n| "a{".repeat(n)),
+            ("stray closers", |n| "}]) ".repeat(n)),
+            ("bad decls in list", |n| {
+                format!("a{{{}}}", "a{b ".repeat(n))
+            }),
+            ("custom prop braces", |n| {
+                format!(":root{{--x:{}}}", "{".repeat(n))
+            }),
+        ];
+        for (name, make) in families {
+            let n = 50_000;
+            let small = time(name, &make(n));
+            let big = time(name, &make(4 * n));
+            eprintln!("    ratio 4n/n = {:.1}", big / small.max(1e-3));
+        }
     }
 }
