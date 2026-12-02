@@ -536,11 +536,13 @@ impl Stylist {
         let Some(c) = &self.cascade else { return };
         let (direct, has) = c.invalidation.children_change();
         if !direct.is_empty() {
+            // Only the child list changed: an element whose own subject
+            // features match no structural selector keeps its matching.
             for &child in &children {
-                invalidation::apply(doc, child, &direct, quirks);
+                invalidation::apply_unchanged(doc, child, &direct, quirks);
             }
             if doc.is_element(parent) {
-                invalidation::apply(doc, parent, &direct, quirks);
+                invalidation::apply_unchanged(doc, parent, &direct, quirks);
             }
         }
         if !has.is_empty() {

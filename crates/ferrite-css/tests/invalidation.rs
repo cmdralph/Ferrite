@@ -38,6 +38,7 @@ const HTML: &str = r#"<!DOCTYPE html><html><body>
 <div id=other lang=de><p class=a>x</p><span class=b>y</span><span>z</span></div>
 <form><fieldset><input type=checkbox><label class=b>l</label><input><a href=/x class=c>link</a></fieldset></form>
 <div dir=rtl><p class=x>r</p><p class=b>q</p></div>
+<div dir=auto class=c><p dir=foo class=x><bdi><span class=b></span></bdi></p></div>
 </body></html>"#;
 
 struct Rng(u64);
@@ -90,7 +91,7 @@ fn set_attr(stylist: &mut Stylist, doc: &mut Document, e: NodeId, name: &str, va
 fn mutate(rng: &mut Rng, stylist: &mut Stylist, doc: &mut Document) -> String {
     let all = elements(doc);
     let e = all[rng.below(all.len())];
-    match rng.below(7) {
+    match rng.below(8) {
         0 | 1 => {
             let classes = ["a", "b", "c", "x", "y", "z", "hot", ""];
             let v = format!(
@@ -107,7 +108,7 @@ fn mutate(rng: &mut Rng, stylist: &mut Stylist, doc: &mut Document) -> String {
                 1 => ("data-x", &[Some("1"), Some("2"), None]),
                 2 => ("title", &[Some("t"), Some("u"), None]),
                 3 => ("lang", &[Some("de"), Some("en"), None]),
-                4 => ("dir", &[Some("rtl"), Some("ltr"), None]),
+                4 => ("dir", &[Some("rtl"), Some("ltr"), Some("auto"), None]),
                 _ => ("disabled", &[Some(""), None]),
             };
             let v = values[rng.below(values.len())];
@@ -151,6 +152,20 @@ fn mutate(rng: &mut Rng, stylist: &mut Stylist, doc: &mut Document) -> String {
             }
             stylist.invalidate_children_change(doc, e);
             format!("insert <{tag} class={class}> into {}", describe(doc, e))
+        }
+        6 => {
+            // Insert text: strong LTR, strong RTL or neutral (`:empty`,
+            // `:dir()` of `dir=auto` ancestors and `bdi`).
+            let texts = ["abc", "\u{5d0}\u{5d1}", "123", " "];
+            let t = texts[rng.below(texts.len())];
+            let text = doc.create_text(t);
+            let kids: Vec<NodeId> = doc.children(e).collect();
+            let reference = kids.first().copied().filter(|_| rng.below(2) == 0);
+            if doc.insert_before(e, text, reference).is_err() {
+                return "noop".into();
+            }
+            stylist.invalidate_children_change(doc, e);
+            format!("insert text {t:?} into {}", describe(doc, e))
         }
         _ => {
             // Remove a random element (not html/body).

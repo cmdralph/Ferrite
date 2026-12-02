@@ -292,6 +292,50 @@ fn has_invalidation_reaches_anchors() {
     assert!(!d.contains(&"side".to_owned()));
 }
 
+/// `:dir()` and auto directionality (HTML §3.2.6.4): text inserted under
+/// a `dir=auto` element changes the directionality of its whole subtree
+/// (the UA sheet's `[dir]:dir(rtl) { direction: rtl }`), while ancestors
+/// without a content-dependent direction are not restyled.
+#[test]
+fn dir_auto_follows_inserted_text() {
+    use ferrite_css::values::Direction;
+    let html = r#"<!DOCTYPE html><html><body><div id=outer>
+        <div id=auto dir=auto><p id=inner dir=x><span id=leaf></span></p></div>
+        <p id=other dir=x></p></div></body></html>"#;
+    let mut p = Page::new(html, "");
+    let dir = |p: &Page, id: &str| p.styles.get(p.id(id)).unwrap().inherited.direction;
+    assert_eq!(dir(&p, "auto"), Direction::Ltr);
+    assert_eq!(dir(&p, "inner"), Direction::Ltr);
+    let leaf = p.id("leaf");
+    let text = p.doc.create_text("\u{5e9}\u{5dc}\u{5d5}\u{5dd}");
+    p.doc.append_child(leaf, text).unwrap();
+    p.stylist.invalidate_children_change(&mut p.doc, leaf);
+    let dirty = p.dirty();
+    assert!(dirty.contains(&"auto".to_owned()), "{dirty:?}");
+    assert!(dirty.contains(&"inner".to_owned()), "{dirty:?}");
+    for unaffected in ["html", "body", "outer", "other"] {
+        assert!(!dirty.contains(&unaffected.to_owned()), "{dirty:?}");
+    }
+    p.restyle();
+    assert_eq!(dir(&p, "auto"), Direction::Rtl);
+    assert_eq!(dir(&p, "inner"), Direction::Rtl);
+    assert_eq!(dir(&p, "leaf"), Direction::Rtl);
+    assert_eq!(dir(&p, "other"), Direction::Ltr);
+
+    // A `dir` attribute on a descendant removes its text from the scan.
+    let inner = p.id("inner");
+    p.doc
+        .element_mut(inner)
+        .unwrap()
+        .set_attr(atoms::DIR, "ltr");
+    p.stylist
+        .invalidate_attribute_change(&mut p.doc, inner, &atoms::DIR, Some("x"), Some("ltr"));
+    assert!(p.dirty().contains(&"auto".to_owned()));
+    p.restyle();
+    assert_eq!(dir(&p, "auto"), Direction::Ltr);
+    assert_eq!(dir(&p, "leaf"), Direction::Ltr);
+}
+
 #[test]
 fn children_change() {
     let mut p = Page::new(PAGE, "li:first-child { --a: 1 }");
@@ -383,12 +427,21 @@ fn sheet_media_attribute() {
     let mut s = Stylist::new(Device::default());
     s.set_author_sheets(vec![Arc::new(sheet)]);
     let p1 = doc.get_element_by_id(doc.root(), "p1").unwrap();
-    assert!(s.applicable_declarations(&doc, p1, None).is_empty());
+    // The UA sheet's `p` rules always apply; only the author sheet is
+    // restricted by its media list.
+    let author = |s: &mut Stylist| {
+        s.applicable_declarations(&doc, p1, None)
+            .into_iter()
+            .filter(|e| e.origin == Origin::Author)
+            .count()
+    };
+    assert_eq!(author(&mut s), 0);
+    assert!(!s.applicable_declarations(&doc, p1, None).is_empty());
     s.set_device(Device {
         media_type_print: true,
         ..Device::default()
     });
-    assert_eq!(s.applicable_declarations(&doc, p1, None).len(), 1);
+    assert_eq!(author(&mut s), 1);
 }
 
 #[test]
