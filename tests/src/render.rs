@@ -1,0 +1,256 @@
+//! Rendering documents to images: `HeadlessPage` + the software compositor
+//! with the Ahem test font.
+//!
+//! Reftest rendering conditions (WPT "Reftests": "a 800x600 window"):
+//! - viewport 800×600 CSS px, 1 device px per CSS px;
+//! - a white canvas under the page: the display list's canvas color (the
+//!   propagated root background, CSS 2.1 §14.2) is composited over white,
+//!   as a browser window shows an opaque background behind the page;
+//! - every font is [`AhemFont`] (layout measures with it and the
+//!   compositor rasterizes its box glyphs), so text is deterministic;
+//! - documents load from `file:` URLs ([`crate::paths`]) through a
+//!   [`NetService`] with no network access needed.
+//!
+//! Compatibility reports made while a document is processed on this
+//! thread (`ferrite_gfx::compat::report`) are collected per document.
+
+use std::sync::Arc;
+
+use ferrite_compositor::FrameParams;
+use ferrite_compositor::software::{self, Rgba8Image};
+use ferrite_engine::HeadlessPage;
+use ferrite_gfx::compat::{self, CompatArea};
+use ferrite_gfx::test_font::AhemFont;
+use ferrite_gfx::{Color, CompatLog, Rect, Size};
+use ferrite_net::{NetConfig, NetService};
+use ferrite_paint::DisplayList;
+
+use crate::compare::is_blank;
+use crate::manifest::{Doc, Load};
+use crate::paths::{ABOUT_BLANK, Locations};
+use crate::source::{self, SourceKind};
+
+/// The reftest viewport (WPT: 800×600).
+pub const VIEWPORT: Size = Size {
+    width: 800.0,
+    height: 600.0,
+};
+
+/// One rendered document.
+#[derive(Clone, Debug)]
+pub struct Rendered {
+    pub image: Arc<Rgba8Image>,
+    /// Every pixel is the white canvas ([`is_blank`], computed once).
+    pub blank: bool,
+    /// Number of display items (0 for an empty page).
+    pub display_items: usize,
+    /// Compatibility reports, as `area: feature`.
+    pub compat: Vec<String>,
+    /// Preprocessing applied by the harness, if any.
+    pub preprocessed: Option<String>,
+}
+
+impl Rendered {
+    pub fn new(image: Rgba8Image, display_items: usize) -> Self {
+        Self {
+            blank: is_blank(&image),
+            image: Arc::new(image),
+            display_items,
+            compat: Vec::new(),
+            preprocessed: None,
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.blank
+    }
+}
+
+/// Renders reftest documents.
+pub trait Renderer {
+    /// Render one document (by id) to an image.
+    fn render(&mut self, doc: &Doc) -> Result<Rendered, String>;
+
+    /// Whether the engine paints anything at all: the canary page, which
+    /// must draw a box, did not come out blank. Renders that are blank on
+    /// both sides of a comparison are only trusted when this holds.
+    fn engine_paints(&self) -> bool;
+}
+
+/// The frame parameters for a reftest render of `list`.
+pub fn frame_params(list: &DisplayList) -> FrameParams {
+    FrameParams {
+        viewport: Rect::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height),
+        scale: 1.0,
+        clear_color: over_white(list.canvas_color),
+    }
+}
+
+/// `c` composited over opaque white (non-finite colors are ignored).
+pub fn over_white(c: Color) -> Color {
+    let finite = c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite();
+    if !finite {
+        return Color::WHITE;
+    }
+    let a = c.a.clamp(0.0, 1.0);
+    let mix = |v: f32| v.clamp(0.0, 1.0) * a + (1.0 - a);
+    Color::new(mix(c.r), mix(c.g), mix(c.b), 1.0)
+}
+
+/// Render a display list as a reftest image.
+pub fn rasterize(list: &DisplayList) -> Rgba8Image {
+    let glyphs: Arc<AhemFont> = Arc::new(AhemFont);
+    software::render(list, &frame_params(list), glyphs)
+}
+
+/// The canary page: a solid 100×100 box. An engine that paints nothing
+/// renders it blank.
+pub const CANARY_HTML: &str = "<!DOCTYPE html><style>html,body{margin:0}</style><div style=\"width:100px;height:100px;background-color:#00f\"></div>";
+
+/// The real renderer: `HeadlessPage` with the Ahem font, through the
+/// software compositor.
+pub struct EngineRenderer {
+    locations: Locations,
+    net: Arc<NetService>,
+    font: Arc<AhemFont>,
+    paints: bool,
+}
+
+impl EngineRenderer {
+    /// Start a network service for `file:` loads and render the canary.
+    pub fn new(locations: Locations) -> Result<Self, String> {
+        let config = NetConfig {
+            worker_threads: 1,
+            ..NetConfig::default()
+        };
+        let net = NetService::new(config).map_err(|e| format!("network service: {e}"))?;
+        let mut r = Self {
+            locations,
+            net,
+            font: Arc::new(AhemFont),
+            paints: false,
+        };
+        r.paints = r.canary().map(|i| !is_blank(&i)).unwrap_or(false);
+        Ok(r)
+    }
+
+    /// Render the canary page.
+    pub fn canary(&mut self) -> Result<Rgba8Image, String> {
+        let base = self.locations.wpt_root_url().to_string();
+        let mut page = self.page();
+        page.load_html(CANARY_HTML, &base);
+        let list = page.render();
+        Ok(software::render(
+            &list,
+            &frame_params(&list),
+            self.font.clone(),
+        ))
+    }
+
+    fn page(&self) -> HeadlessPage {
+        HeadlessPage::new(self.font.clone(), Some(self.net.clone()), VIEWPORT)
+    }
+
+    /// Load and paint one document; returns the display list and a note
+    /// on preprocessing.
+    pub fn display_list(
+        &mut self,
+        doc: &Doc,
+    ) -> Result<(Arc<DisplayList>, Option<String>), String> {
+        let url = self
+            .locations
+            .url_for_id(&doc.id)
+            .ok_or_else(|| format!("bad document id {}", doc.id))?;
+        let mut page = self.page();
+        let mut note = None;
+        match doc.load {
+            Load::Url if doc.id == ABOUT_BLANK => page.load_html("", ABOUT_BLANK),
+            Load::Url => page.load_url(url.as_str())?,
+            Load::PreprocessHtml | Load::PreprocessXhtml => {
+                let path = self
+                    .locations
+                    .path_for_id(&doc.id)
+                    .ok_or_else(|| format!("bad document id {}", doc.id))?;
+                let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let (text, kind) = if doc.load == Load::PreprocessXhtml {
+                    compat::report(CompatArea::Html, "XHTML parsed as HTML", &doc.id);
+                    (source::decode_xml(&bytes), SourceKind::Xhtml)
+                } else {
+                    (source::decode_html(&bytes).0, SourceKind::Html)
+                };
+                let p = source::preprocess(&text, kind, Some(&self.locations));
+                note = Some(format!(
+                    "{}: {} XHTML conversions, {} root-relative URLs mapped",
+                    match kind {
+                        SourceKind::Xhtml => "XHTML as HTML",
+                        SourceKind::Html => "HTML",
+                    },
+                    p.xhtml_conversions,
+                    p.mapped_urls
+                ));
+                page.load_html(&p.html, url.as_str());
+            }
+        }
+        Ok((page.render(), note))
+    }
+}
+
+impl Renderer for EngineRenderer {
+    fn render(&mut self, doc: &Doc) -> Result<Rendered, String> {
+        let log = CompatLog::new();
+        let scope_url: Arc<str> = Arc::from(doc.id.as_str());
+        let (list, preprocessed) = log.scope(Some(scope_url), || self.display_list(doc))?;
+        let image = software::render(&list, &frame_params(&list), self.font.clone());
+        let mut compat: Vec<String> = log
+            .entries()
+            .iter()
+            .map(|e| format!("{}: {}", e.area.as_str(), e.feature))
+            .collect();
+        compat.sort();
+        compat.dedup();
+        Ok(Rendered {
+            compat,
+            preprocessed,
+            ..Rendered::new(image, list.items.len())
+        })
+    }
+
+    fn engine_paints(&self) -> bool {
+        self.paints
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrite_gfx::CornerRadii;
+    use ferrite_paint::DisplayItem;
+
+    #[test]
+    fn canvas_color_is_composited_over_white() {
+        assert_eq!(over_white(Color::TRANSPARENT), Color::WHITE);
+        assert_eq!(
+            over_white(Color::new(f32::NAN, 0.0, 0.0, 1.0)),
+            Color::WHITE
+        );
+        let half = over_white(Color::new(0.0, 0.0, 0.0, 0.5));
+        assert!((half.r - 0.5).abs() < 1e-6 && half.a == 1.0);
+        assert_eq!(over_white(Color::BLACK), Color::BLACK);
+    }
+
+    #[test]
+    fn display_lists_rasterize_at_800_by_600() {
+        let mut list = DisplayList::new(VIEWPORT, Color::TRANSPARENT);
+        let blank = rasterize(&list);
+        assert_eq!((blank.width, blank.height), (800, 600));
+        assert!(is_blank(&blank));
+        list.push(DisplayItem::Rect {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            radii: CornerRadii::default(),
+            color: Color::from_hex_rgb(0x008000),
+        });
+        let green = rasterize(&list);
+        assert_eq!(green.pixel(50, 50), Some([0, 128, 0, 255]));
+        assert_eq!(green.pixel(150, 50), Some([255, 255, 255, 255]));
+    }
+}
