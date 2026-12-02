@@ -61,17 +61,42 @@ pub struct LoadedPage {
 }
 
 /// Load `input` (see [`resolve_input`]) with a [`HeadlessPage`] whose
-/// viewport is `size` CSS px, and paint the whole canvas.
+/// viewport is `size` CSS px at `device_pixel_ratio` (used for `srcset`
+/// and resolution media queries), and paint the whole canvas.
+///
+/// Runs on a thread with the engine's tab stack size
+/// ([`ferrite_engine::TAB_STACK_SIZE`]): layout recurses once per box-tree
+/// level, and the main thread's stack is smaller on some platforms.
 pub fn load_page(
     input: &str,
     text: Arc<dyn TextMeasurer>,
     size: (f32, f32),
+    device_pixel_ratio: f32,
+) -> anyhow::Result<LoadedPage> {
+    let input = input.to_owned();
+    std::thread::Builder::new()
+        .name("ferrite-headless".into())
+        .stack_size(ferrite_engine::TAB_STACK_SIZE)
+        .spawn(move || load_page_on_this_thread(&input, text, size, device_pixel_ratio))
+        .context("spawning the headless page thread")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("the headless page thread panicked"))?
+}
+
+fn load_page_on_this_thread(
+    input: &str,
+    text: Arc<dyn TextMeasurer>,
+    size: (f32, f32),
+    device_pixel_ratio: f32,
 ) -> anyhow::Result<LoadedPage> {
     let url = resolve_input(input);
     let net = NetService::new(NetConfig::default())
         .map_err(|err| anyhow::anyhow!("cannot start the network service: {err}"))?;
     let (width, height) = size;
     let mut page = HeadlessPage::new(text, Some(net), Size::new(width, height));
+    if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
+        page.set_device_pixel_ratio(device_pixel_ratio);
+    }
     let started = Instant::now();
     page.load_url(&url)
         .map_err(|err| anyhow::anyhow!("loading {url}: {err}"))?;
@@ -151,7 +176,7 @@ pub fn screenshot(options: &ScreenshotOptions) -> anyhow::Result<(u32, u32)> {
     let platform = gpui_platform::current_platform(true);
     let text = Arc::new(GpuiTextSystem::new(platform.text_system()));
     let list = match &options.url {
-        Some(input) => load_page(input, text.clone(), options.size)?.list,
+        Some(input) => load_page(input, text.clone(), options.size, options.scale)?.list,
         None => Arc::new(demo_display_list(&*text, options.size.0)),
     };
     let params = frame_params(&list, screenshot_viewport(&list, options), options.scale);
