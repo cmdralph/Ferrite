@@ -192,7 +192,7 @@ impl<'a> ParseCx<'a> {
         }
     }
 
-    fn for_longhand(ctx: &'a ParserContext, l: L) -> Self {
+    pub(crate) fn for_longhand(ctx: &'a ParserContext, l: L) -> Self {
         Self {
             ctx,
             quirky_length: ctx.quirks && l.flags() & longhands::QL != 0,

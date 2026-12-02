@@ -22,11 +22,13 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use smallvec::SmallVec;
+
 use ferrite_gfx::{FamilyName, FontStretch, FontWeight, GenericFamily, TextMeasurer};
 
 use super::content::compute_counters;
 use super::custom::{
-    CustomDecl, SUBSTITUTION_BUDGET, compute_custom_properties, substitute_in_value,
+    CustomDecl, PtrMap, SUBSTITUTION_BUDGET, compute_custom_properties, substitute_in_value,
 };
 use super::effects::{SpecTransform, compute_filters, compute_transform};
 use super::font::{
@@ -200,14 +202,14 @@ impl UnitResolver for Units<'_> {
 
 #[derive(Clone, Debug, Default)]
 struct BgLists {
-    images: Vec<Option<ImageValue>>,
-    x: Vec<LengthPercentage>,
-    y: Vec<LengthPercentage>,
-    size: Vec<BackgroundSize>,
-    repeat: Vec<(BackgroundRepeatKeyword, BackgroundRepeatKeyword)>,
-    attach: Vec<BackgroundAttachment>,
-    origin: Vec<BoxArea>,
-    clip: Vec<BoxArea>,
+    images: SmallVec<[Option<ImageValue>; 2]>,
+    x: SmallVec<[LengthPercentage; 2]>,
+    y: SmallVec<[LengthPercentage; 2]>,
+    size: SmallVec<[BackgroundSize; 2]>,
+    repeat: SmallVec<[(BackgroundRepeatKeyword, BackgroundRepeatKeyword); 2]>,
+    attach: SmallVec<[BackgroundAttachment; 2]>,
+    origin: SmallVec<[BoxArea; 2]>,
+    clip: SmallVec<[BoxArea; 2]>,
 }
 
 impl BgLists {
@@ -224,10 +226,17 @@ impl BgLists {
         }
     }
 
-    /// One layer per image; other lists repeat as needed (Backgrounds 3
-    /// §2.1).
-    fn to_layers(&self) -> Vec<BackgroundLayer> {
-        let n = self.images.len().max(1);
+    /// The layer at `k`: one layer per image; other lists repeat as needed
+    /// (Backgrounds 3 §2.1).
+    fn layer(&self, k: usize) -> BackgroundLayer {
+        self.layers_from(k, k + 1).pop().unwrap_or_default()
+    }
+
+    fn layer_count(&self) -> usize {
+        self.images.len().max(1)
+    }
+
+    fn layers_from(&self, from: usize, to: usize) -> Vec<BackgroundLayer> {
         fn pick<T>(v: &[T], k: usize) -> Option<usize> {
             if v.is_empty() {
                 None
@@ -236,7 +245,7 @@ impl BgLists {
             }
         }
         let d = BackgroundLayer::default();
-        (0..n)
+        (from..to)
             .map(|k| BackgroundLayer {
                 image: self.images.get(k).cloned().flatten(),
                 position: PositionValue {
@@ -273,6 +282,28 @@ impl BgLists {
 /// Initial `medium` border/outline width (Backgrounds 3 §3.2).
 const MEDIUM_WIDTH: f32 = 3.0;
 
+/// A `var()`-containing value after substitution and parsing: `None` when
+/// invalid at computed-value time, `Err` when it became a CSS-wide keyword.
+type ShorthandResult = Option<Result<Expanded, CssWideKeyword>>;
+
+/// A substituted and parsed `var()` value. It depends only on the unparsed
+/// value, the element's custom properties and quirks mode, so elements
+/// that share a custom property map (inheritance shares the `Arc`) share
+/// the result. Entries hold both `Arc`s, so their addresses stay unique
+/// while cached.
+struct VarCacheEntry {
+    unparsed: Arc<UnparsedValue>,
+    custom: Arc<crate::computed::CustomProperties>,
+    result: ShorthandResult,
+}
+
+thread_local! {
+    static VAR_CACHE: std::cell::RefCell<PtrMap<(usize, usize, bool), VarCacheEntry>> =
+        std::cell::RefCell::new(PtrMap::default());
+}
+
+const VAR_CACHE_MAX: usize = 2048;
+
 struct Computer<'a> {
     style: ComputedStyle,
     parent: &'a ComputedStyle,
@@ -285,8 +316,6 @@ struct Computer<'a> {
     /// `translate`, `rotate`, `scale` when declared.
     individual: [Option<Option<SpecTransform>>; 3],
     budget: Cell<usize>,
-    /// Shorthands re-parsed after `var()` substitution, per unparsed value.
-    shorthand_cache: Vec<(Arc<UnparsedValue>, Option<Expanded>)>,
 }
 
 macro_rules! set {
@@ -898,7 +927,7 @@ impl<'a> Computer<'a> {
                 set!(self.style, background, [color], v);
             }
             (L::BackgroundImage, S::Images(list)) => {
-                let v: Vec<Option<ImageValue>> = self.with_cx(|cx| {
+                let v: SmallVec<[Option<ImageValue>; 2]> = self.with_cx(|cx| {
                     list.iter()
                         .map(|i| i.as_ref().and_then(|i| i.compute(cx)))
                         .collect()
@@ -906,7 +935,8 @@ impl<'a> Computer<'a> {
                 self.bg().images = v;
             }
             (L::BackgroundPositionX | L::BackgroundPositionY, S::LengthList(list)) => {
-                let v: Vec<LengthPercentage> = list.iter().map(|l| self.length(l)).collect();
+                let v: SmallVec<[LengthPercentage; 2]> =
+                    list.iter().map(|l| self.length(l)).collect();
                 if l == L::BackgroundPositionX {
                     self.bg().x = v;
                 } else {
@@ -914,7 +944,7 @@ impl<'a> Computer<'a> {
                 }
             }
             (L::BackgroundSize, S::BgSizes(list)) => {
-                let v: Vec<BackgroundSize> = list
+                let v: SmallVec<[BackgroundSize; 2]> = list
                     .iter()
                     .map(|s| match s {
                         SpecBgSize::Cover => BackgroundSize::Cover,
@@ -928,10 +958,14 @@ impl<'a> Computer<'a> {
                     .collect();
                 self.bg().size = v;
             }
-            (L::BackgroundRepeat, S::Repeats(list)) => self.bg().repeat = list.to_vec(),
-            (L::BackgroundAttachment, S::Attachments(list)) => self.bg().attach = list.to_vec(),
-            (L::BackgroundOrigin, S::Boxes(list)) => self.bg().origin = list.to_vec(),
-            (L::BackgroundClip, S::Boxes(list)) => self.bg().clip = list.to_vec(),
+            (L::BackgroundRepeat, S::Repeats(list)) => {
+                self.bg().repeat = SmallVec::from_slice(list)
+            }
+            (L::BackgroundAttachment, S::Attachments(list)) => {
+                self.bg().attach = SmallVec::from_slice(list)
+            }
+            (L::BackgroundOrigin, S::Boxes(list)) => self.bg().origin = SmallVec::from_slice(list),
+            (L::BackgroundClip, S::Boxes(list)) => self.bg().clip = SmallVec::from_slice(list),
             // --- text decoration etc. ---
             (L::TextDecorationLine, S::DecorationLine(d)) => {
                 set!(self.style, text_reset, [text_decoration_line], *d)
@@ -1316,41 +1350,64 @@ impl<'a> Computer<'a> {
         l: L,
         u: &Arc<UnparsedValue>,
     ) -> Option<Result<Specified, CssWideKeyword>> {
-        let tokens = substitute_in_value(&u.tokens, &self.style.custom, &self.budget).ok()?;
-        if let Some(kw) = CssWideKeyword::from_values(&tokens) {
-            return Some(Err(kw));
-        }
-        let pctx = ParserContext {
-            base_url: u.base_url.clone(),
-            quirks: self.ctx.quirks,
-        };
-        match u.from_shorthand {
-            None => {
-                let mut ex = super::parse_value(super::PropId::Longhand(l), &tokens, &pctx)?;
-                ex.pop().and_then(|(_, v)| v).map(Ok)
+        fn pick(r: &ShorthandResult, l: L) -> Option<Result<Specified, CssWideKeyword>> {
+            match r.as_ref()? {
+                Err(kw) => Some(Err(*kw)),
+                Ok(expanded) => match expanded.iter().find(|(k, _)| *k == l)? {
+                    (_, Some(v)) => Some(Ok(v.clone())),
+                    (_, None) => Some(Err(CssWideKeyword::Initial)),
+                },
             }
-            Some(sh) => {
-                let cached = self
-                    .shorthand_cache
-                    .iter()
-                    .find(|(k, _)| Arc::ptr_eq(k, u))
-                    .map(|(_, v)| v.clone());
-                let expanded = match cached {
-                    Some(e) => e,
-                    None => {
-                        let e = lookup(sh).and_then(|id| super::parse_value(id, &tokens, &pctx));
-                        self.shorthand_cache.push((Arc::clone(u), e.clone()));
-                        e
-                    }
-                };
-                let expanded = expanded?;
-                match expanded.into_iter().find(|(k, _)| *k == l) {
-                    Some((_, Some(v))) => Some(Ok(v)),
-                    Some((_, None)) => Some(Err(CssWideKeyword::Initial)),
-                    None => None,
+        }
+        let key = (
+            Arc::as_ptr(u) as usize,
+            Arc::as_ptr(&self.style.custom) as usize,
+            self.ctx.quirks,
+        );
+        let hit = VAR_CACHE.with(|c| {
+            c.borrow().get(&key).and_then(|e| {
+                (Arc::ptr_eq(&e.unparsed, u) && Arc::ptr_eq(&e.custom, &self.style.custom))
+                    .then(|| pick(&e.result, l))
+            })
+        });
+        if let Some(r) = hit {
+            return r;
+        }
+        let result: ShorthandResult = (|| {
+            let tokens = substitute_in_value(&u.tokens, &self.style.custom, &self.budget).ok()?;
+            if let Some(kw) = CssWideKeyword::from_values(&tokens) {
+                return Some(Err(kw));
+            }
+            let pctx = ParserContext {
+                base_url: u.base_url.clone(),
+                quirks: self.ctx.quirks,
+            };
+            match u.from_shorthand {
+                None => {
+                    let cx = super::ParseCx::for_longhand(&pctx, l);
+                    let mut i = super::input::Input::new(&tokens);
+                    let v = super::longhands::parse_longhand(l, &mut i, &cx).ok()?;
+                    Some(Ok(vec![(l, Some(v))]))
                 }
+                Some(sh) => super::parse_value(lookup(sh)?, &tokens, &pctx).map(Ok),
             }
-        }
+        })();
+        let picked = pick(&result, l);
+        VAR_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() >= VAR_CACHE_MAX {
+                c.clear();
+            }
+            c.insert(
+                key,
+                VarCacheEntry {
+                    unparsed: Arc::clone(u),
+                    custom: Arc::clone(&self.style.custom),
+                    result,
+                },
+            );
+        });
+        picked
     }
 
     fn apply_declared(&mut self, l: L, value: &DeclaredValue) {
@@ -1393,8 +1450,22 @@ impl<'a> Computer<'a> {
         set!(self.style, border, [outline_width], ow);
 
         if let Some(bg) = self.bg.take() {
-            let layers = bg.to_layers();
-            if *self.style.background.layers != *layers {
+            let n = bg.layer_count();
+            let current = &self.style.background.layers;
+            // Most elements have one layer equal to the current one
+            // (`background: none`, `background: #fff`): compare before
+            // allocating.
+            let same =
+                current.len() == n && (n > 1 || current.first().is_some_and(|l| *l == bg.layer(0)));
+            let layers = if same && n > 1 {
+                let all = bg.layers_from(0, n);
+                if **current == *all { None } else { Some(all) }
+            } else if same {
+                None
+            } else {
+                Some(bg.layers_from(0, n))
+            };
+            if let Some(layers) = layers {
                 Arc::make_mut(&mut self.style.background).layers = Arc::from(layers);
             }
         }
@@ -1452,16 +1523,18 @@ impl<'a> Computer<'a> {
         };
         set!(self.style, box_, [display], blockified);
 
-        // `align-self`/`justify-self: auto` take the parent's
+        // `align-self`/`justify-self: auto` behave as the parent's
         // `align-items`/`justify-items` (Box Alignment 3 §6.1, §6.2).
+        // Resolved here when that is not `normal`; a remaining `auto`
+        // behaves as `normal`, and keeping it lets the group stay shared.
         if self.has_parent {
-            if self.style.flex_grid.align_self == Align::Auto {
-                let v = self.parent.flex_grid.align_items;
-                set!(self.style, flex_grid, [align_self], v);
+            let items = self.parent.flex_grid.align_items;
+            if self.style.flex_grid.align_self == Align::Auto && items != Align::Normal {
+                set!(self.style, flex_grid, [align_self], items);
             }
-            if self.style.flex_grid.justify_self == Align::Auto {
-                let v = self.parent.flex_grid.justify_items;
-                set!(self.style, flex_grid, [justify_self], v);
+            let items = self.parent.flex_grid.justify_items;
+            if self.style.flex_grid.justify_self == Align::Auto && items != Align::Normal {
+                set!(self.style, flex_grid, [justify_self], items);
             }
         }
     }
@@ -1638,12 +1711,11 @@ pub(crate) fn compute_style(
         bg: None,
         individual: [None, None, None],
         budget: Cell::new(SUBSTITUTION_BUDGET),
-        shorthand_cache: Vec::new(),
     };
 
     // 1. Cascaded value per property: the last declaration wins.
     let mut seen = Seen::default();
-    let mut winners: Vec<(L, usize)> = Vec::with_capacity(decls.len().min(64));
+    let mut winners: SmallVec<[(L, usize); 64]> = SmallVec::new();
     let mut custom_seen: HashMap<&str, ()> = HashMap::new();
     let mut customs: Vec<usize> = Vec::new();
     for (idx, ad) in decls.iter().enumerate().rev() {
@@ -1676,8 +1748,7 @@ pub(crate) fn compute_style(
             list.push((Arc::clone(name), resolved));
         }
         let parent_custom = Arc::clone(&c.style.custom);
-        let map = compute_custom_properties(&list, &parent_custom, &c.budget);
-        if map != *parent_custom {
+        if let Some(map) = compute_custom_properties(&list, &parent_custom, &c.budget) {
             c.style.custom = Arc::new(map);
         }
     }
@@ -1691,7 +1762,7 @@ pub(crate) fn compute_style(
     if has_logical {
         let wm = c.style.inherited.writing_mode;
         let dir = c.style.inherited.direction;
-        let mut merged: Vec<(L, usize)> = Vec::with_capacity(winners.len());
+        let mut merged: SmallVec<[(L, usize); 64]> = SmallVec::new();
         for &(l, idx) in &winners {
             let p = to_physical(l, wm, dir);
             if let Some(slot) = merged.iter_mut().find(|(q, _)| *q == p) {

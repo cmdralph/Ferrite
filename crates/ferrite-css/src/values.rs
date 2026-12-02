@@ -962,7 +962,9 @@ pub enum FlexWrap {
 /// `align-self`, `justify-items`, `justify-self` (Box Alignment 3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Align {
-    /// `normal` (for *-self: `auto` resolves to the parent's *-items at computed time).
+    /// `normal` (for *-self: `auto` resolves to the parent's *-items at
+    /// computed time when that is not `normal`; an `Auto` left in a
+    /// computed `align_self`/`justify_self` behaves as `normal`).
     #[default]
     Normal,
     Auto,
