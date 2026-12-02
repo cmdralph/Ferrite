@@ -371,7 +371,8 @@ mod tests {
 
     use super::*;
     use crate::messages::{CursorKind, Modifiers, MouseButton};
-    use ferrite_dom::{ElementState, NodeId};
+    use ferrite_dom::{ElementState, NodeFlags, NodeId};
+    use ferrite_gfx::Rect;
     use ferrite_gfx::test_font::AhemFont;
 
     fn page(html: &str) -> HeadlessPage {
@@ -653,6 +654,87 @@ mod tests {
         assert!(
             !by_url.contains_key(&*hidden_url),
             "display: none subtrees are not fetched"
+        );
+    }
+
+    /// Images that arrive after the first layout invalidate exactly what
+    /// uses them: `<img>`, `list-style-image` and `content: url()` users
+    /// are marked `LAYOUT_DIRTY` (their boxes change), `background-image`
+    /// users `PAINT_DIRTY`; the next update lays out and paints them.
+    #[test]
+    fn arriving_images_dirty_their_users() {
+        let (img_url, list_url, before_url, bg_url) =
+            (png_url(4, 3), png_url(5, 5), png_url(6, 2), png_url(7, 7));
+        let html = format!(
+            "<!DOCTYPE html><style>\
+             body {{ margin: 0; font: 10px/10px Ahem }}\
+             ul {{ margin: 0; padding-left: 40px; list-style-image: url('{list_url}') }}\
+             #before::before {{ content: url('{before_url}') }}\
+             #bg {{ width: 20px; height: 20px; background-image: url('{bg_url}') }}\
+             </style>\
+             <img id=img src='{img_url}'>\
+             <ul><li id=li>x</li></ul>\
+             <p id=before></p>\
+             <div id=bg></div>"
+        );
+        let mut p = HeadlessPage::new(Arc::new(AhemFont), None, Size::new(800.0, 600.0));
+        let url = Url::parse("https://example.test/").unwrap();
+        // Commit and lay out before any image has arrived.
+        p.engine.load_html_document(&html, url);
+        let _ = p.render();
+        let img = id(&p, "img");
+        let li = id(&p, "li");
+        let before = id(&p, "before");
+        let bg = id(&p, "bg");
+        assert!(p.image_resources().by_node.is_empty());
+        assert!(p.image_resources().by_url.is_empty());
+        let img_box = p.layout().border_boxes(img);
+        assert!(
+            img_box.first().is_none_or(|r| r.width() != 4.0),
+            "{img_box:?}"
+        );
+        p.wait_until_loaded();
+        let flags = |n: NodeId| p.engine.page.doc.node(n).flags;
+        assert!(flags(img).contains(NodeFlags::LAYOUT_DIRTY));
+        assert!(flags(li).contains(NodeFlags::LAYOUT_DIRTY));
+        assert!(flags(before).contains(NodeFlags::LAYOUT_DIRTY));
+        assert!(flags(bg).contains(NodeFlags::PAINT_DIRTY));
+        assert!(!flags(bg).contains(NodeFlags::LAYOUT_DIRTY));
+        assert!(p.engine.page.needs_update());
+        let list = p.render();
+        assert!(!p.engine.page.needs_update());
+        let img_box = p.layout().border_boxes(img);
+        assert_eq!(
+            img_box.first().map(|r| (r.width(), r.height())),
+            Some((4.0, 3.0))
+        );
+        let painted: Vec<(ImageKey, Rect)> = list
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ferrite_paint::DisplayItem::Image { image, rect, .. } => Some((*image, *rect)),
+                _ => None,
+            })
+            .collect();
+        let key = |u: &str| p.image_resources().by_url.get(u).map(|l| l.key);
+        let img_key = p.image_resources().by_node.get(&img).map(|l| l.key);
+        for (what, k, size) in [
+            ("img", img_key, (4.0, 3.0)),
+            ("list-style-image", key(&list_url), (5.0, 5.0)),
+            ("content: url()", key(&before_url), (6.0, 2.0)),
+        ] {
+            let k = k.unwrap_or_else(|| panic!("{what} not loaded"));
+            assert!(
+                painted
+                    .iter()
+                    .any(|(i, r)| *i == k && (r.width(), r.height()) == size),
+                "{what}: {painted:?}"
+            );
+        }
+        let bg_key = key(&bg_url).unwrap();
+        assert!(
+            painted.iter().any(|(i, _)| *i == bg_key),
+            "background: {painted:?}"
         );
     }
 

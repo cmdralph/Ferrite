@@ -210,7 +210,16 @@ impl EngineRenderer {
                 page.load_html(&p.html, url.as_str());
             }
         }
-        Ok((page.render(), note))
+        let list = page.render();
+        // The engine records its reports in the page's own log (each
+        // document processed inside `CompatLog::scope` of that log), so
+        // they never reach the harness's scope directly: re-report them
+        // here, inside the run's scope, so they join the document's
+        // "area: feature" list.
+        for entry in page.compat().entries() {
+            compat::report(entry.area, &entry.feature, &entry.detail);
+        }
+        Ok((list, note))
     }
 }
 
@@ -244,6 +253,40 @@ mod tests {
     use super::*;
     use ferrite_gfx::CornerRadii;
     use ferrite_paint::DisplayItem;
+
+    /// The engine's own compat reports (made inside its per-page log)
+    /// reach the run's per-document list, for documents loaded by URL and
+    /// preprocessed ones alike.
+    #[test]
+    fn engine_compat_reports_are_collected() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrite-render-compat-{}", std::process::id()));
+        let reftests = dir.join("reftests");
+        std::fs::create_dir_all(&reftests).unwrap();
+        std::fs::create_dir_all(dir.join("data").join("wpt")).unwrap();
+        let html = "<!DOCTYPE html><script>1</script><iframe></iframe><p>x</p>";
+        std::fs::write(reftests.join("compat.html"), html).unwrap();
+        let locations = Locations::new(&dir).unwrap();
+        let mut renderer = EngineRenderer::new(locations).unwrap();
+        for load in [Load::Url, Load::PreprocessHtml] {
+            let doc = Doc {
+                id: "ferrite/compat.html".into(),
+                load,
+            };
+            let rendered = renderer.render(&doc).unwrap();
+            for expected in [
+                "script: script (not executed before Milestone 4)",
+                "html: embedded content (iframe/object/embed) not rendered",
+            ] {
+                assert!(
+                    rendered.compat.iter().any(|c| c == expected),
+                    "{load:?}: {:?}",
+                    rendered.compat
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn canvas_color_is_composited_over_white() {
