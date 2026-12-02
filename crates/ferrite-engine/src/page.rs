@@ -415,6 +415,41 @@ impl Page {
         &self.styles
     }
 
+    /// Images available to layout.
+    pub(crate) fn resources(&self) -> &ImageResources {
+        &self.resources
+    }
+
+    /// Decoded images by key.
+    pub(crate) fn decoded_images(&self) -> &BTreeMap<ImageKey, Arc<ImageData>> {
+        &self.decoded
+    }
+
+    /// URLs of the linked style sheets that are loaded and applied, in
+    /// document order (inline sheets are listed as `inline`).
+    pub(crate) fn applied_stylesheets(&self) -> Vec<String> {
+        self.sheets
+            .iter()
+            .filter(|s| s.enabled && s.media_matches && s.sheet.is_some())
+            .map(|s| match &s.source {
+                SheetSource::Inline => "inline".to_string(),
+                SheetSource::Linked { url } => url.to_string(),
+            })
+            .collect()
+    }
+
+    /// URLs of `@import`ed sheets that loaded.
+    pub(crate) fn loaded_imports(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .imports
+            .iter()
+            .filter(|(_, loaded)| **loaded)
+            .map(|(u, _)| u.to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
     pub(crate) fn content_size(&self) -> Size {
         self.content_size
     }

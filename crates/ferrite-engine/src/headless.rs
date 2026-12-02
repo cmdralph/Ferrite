@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use ferrite_css::StyleMap;
 use ferrite_dom::Document;
-use ferrite_gfx::{CompatLog, Size, TextMeasurer};
-use ferrite_layout::LayoutTree;
+use ferrite_gfx::{CompatLog, ImageData, ImageKey, Size, TextMeasurer};
+use ferrite_layout::{ImageResources, LayoutTree};
 use ferrite_net::NetService;
 use ferrite_paint::DisplayList;
 use url::Url;
@@ -203,6 +203,28 @@ impl HeadlessPage {
         self.engine.page.layout_tree()
     }
 
+    /// Decoded images known to layout (`<img>` by element, CSS images by
+    /// URL), with density-corrected sizes.
+    pub fn image_resources(&self) -> &ImageResources {
+        self.engine.page.resources()
+    }
+
+    /// A decoded image by key.
+    pub fn image(&self, key: ImageKey) -> Option<Arc<ImageData>> {
+        self.engine.page.decoded_images().get(&key).cloned()
+    }
+
+    /// The style sheets applied to the document, in order (linked sheets
+    /// by URL, `<style>` elements as `inline`).
+    pub fn stylesheets(&self) -> Vec<String> {
+        self.engine.page.applied_stylesheets()
+    }
+
+    /// `@import`ed sheets that loaded (sorted URLs).
+    pub fn imported_stylesheets(&self) -> Vec<String> {
+        self.engine.page.loaded_imports()
+    }
+
     /// Canvas size from the last layout.
     pub fn content_size(&self) -> Size {
         self.engine.page.content_size()
@@ -298,5 +320,181 @@ impl Engine {
             self.commit_parsed_html(doc, url);
             self.page.timings.parse = parse;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Engine behaviour that needs hit testing in the full pipeline,
+    //! exercised directly on the engine (the layout placeholder hit-tests
+    //! nothing yet): links, `:hover`/`:active`, cursors, `:target`.
+
+    use super::*;
+    use crate::messages::{CursorKind, Modifiers, MouseButton};
+    use ferrite_dom::{ElementState, NodeId};
+    use ferrite_gfx::test_font::AhemFont;
+
+    fn page(html: &str) -> HeadlessPage {
+        let mut p = HeadlessPage::new(Arc::new(AhemFont), None, Size::new(800.0, 600.0));
+        p.load_html(html, "https://example.test/dir/page");
+        p.sink.take();
+        p
+    }
+
+    fn id(p: &HeadlessPage, id: &str) -> NodeId {
+        let doc = &p.engine.page.doc;
+        doc.get_element_by_id(doc.root(), id).unwrap()
+    }
+
+    fn has_state(p: &HeadlessPage, node: NodeId, bit: ElementState) -> bool {
+        p.engine.page.doc.element(node).unwrap().state.contains(bit)
+    }
+
+    fn click(p: &mut HeadlessPage, link_id: &str) {
+        let node = id(p, link_id);
+        let (link, url) = p.engine.page.link_for(node).unwrap();
+        // As `Engine::handle` would: inside the document's compat scope.
+        let log = p.compat.clone();
+        log.scope(Some(p.engine.page.url_arc()), || {
+            p.engine
+                .follow_link(link, url, MouseButton::Left, Modifiers::default())
+        });
+        p.wait_until_loaded();
+    }
+
+    const LINKS: &str = "<base target=_self>\
+        <p id=target>t</p><a id=named name=n>n</a>\
+        <a id=frag href='#target'><span id=inner>x</span></a>\
+        <a id=totop href='#top'>top</a>\
+        <a id=name href='#n'>n</a>\
+        <a id=internal href='ferrite://compat'>c</a>\
+        <a id=file href='file:///etc/passwd'>f</a>\
+        <a id=data href='data:text/html,hi'>d</a>\
+        <a id=js href='javascript:alert(1)'>j</a>\
+        <a id=blank href='other' target=_blank>b</a>\
+        <svg><a id=svg href='#target'><text>s</text></a></svg>";
+
+    #[test]
+    fn link_resolution() {
+        let p = page(LINKS);
+        let inner = id(&p, "inner");
+        let (link, url) = p.engine.page.link_for(inner).unwrap();
+        assert_eq!(link, id(&p, "frag"));
+        assert_eq!(url.as_str(), "https://example.test/dir/page#target");
+        let (_, svg) = p.engine.page.link_for(id(&p, "svg")).unwrap();
+        assert_eq!(svg.as_str(), "https://example.test/dir/page#target");
+        assert!(p.engine.page.link_for(id(&p, "target")).is_none());
+    }
+
+    #[test]
+    fn fragment_links_set_target_and_history() {
+        let mut p = page(LINKS);
+        click(&mut p, "frag");
+        assert_eq!(p.url(), "https://example.test/dir/page#target");
+        let target = id(&p, "target");
+        assert!(has_state(&p, target, ElementState::TARGET));
+        let events = p.sink.take();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            EngineEvent::HistoryChanged {
+                can_go_back: true,
+                ..
+            }
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::NavigationStarted { .. }))
+        );
+        // `#n` finds <a name=n>; :target moves.
+        click(&mut p, "name");
+        assert!(!has_state(&p, target, ElementState::TARGET));
+        let named = id(&p, "named");
+        assert!(has_state(&p, named, ElementState::TARGET));
+        // `#top` scrolls to the top and clears :target.
+        click(&mut p, "totop");
+        assert!(!has_state(&p, named, ElementState::TARGET));
+        assert!(
+            p.sink
+                .take()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::ScrolledTo(_)))
+        );
+    }
+
+    #[test]
+    fn web_content_cannot_open_privileged_urls() {
+        for link in ["internal", "file", "data"] {
+            let mut p = page(LINKS);
+            click(&mut p, link);
+            let events = p.sink.take();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, EngineEvent::NavigationStarted { .. })),
+                "{link}: {events:?}"
+            );
+            assert_eq!(p.url(), "https://example.test/dir/page");
+        }
+    }
+
+    #[test]
+    fn javascript_links_and_blank_targets_are_reported() {
+        let mut p = page(LINKS);
+        click(&mut p, "js");
+        assert_eq!(p.url(), "https://example.test/dir/page");
+        click(&mut p, "blank");
+        let features: Vec<String> = p
+            .compat()
+            .entries()
+            .iter()
+            .map(|e| e.feature.to_string())
+            .collect();
+        assert!(
+            features.iter().any(|f| f.contains("javascript: URL")),
+            "{features:?}"
+        );
+        assert!(
+            features.iter().any(|f| f.contains("link target")),
+            "{features:?}"
+        );
+        // The _blank link navigated this tab (offline: an error page).
+        assert_eq!(p.url(), "https://example.test/dir/other");
+    }
+
+    #[test]
+    fn hover_and_active_chains() {
+        let mut p = page(LINKS);
+        let inner = id(&p, "inner");
+        let chain = p.engine.page.element_chain(Some(inner));
+        assert_eq!(chain.len(), 4, "span, a, body, html");
+        p.engine.page.move_state(&[], &chain, ElementState::HOVER);
+        for &n in &chain {
+            assert!(has_state(&p, n, ElementState::HOVER));
+        }
+        let target = id(&p, "target");
+        let other = p.engine.page.element_chain(Some(target));
+        p.engine
+            .page
+            .move_state(&chain, &other, ElementState::HOVER);
+        assert!(!has_state(&p, inner, ElementState::HOVER));
+        assert!(has_state(&p, target, ElementState::HOVER));
+        let body = p.engine.page.doc.body().unwrap();
+        assert!(has_state(&p, body, ElementState::HOVER));
+        // State changes invalidate style and repaint.
+        assert!(p.engine.page.needs_update());
+        let _ = p.render();
+        assert!(!p.engine.page.needs_update());
+    }
+
+    #[test]
+    fn cursors() {
+        let p = page(LINKS);
+        let inner = Some(id(&p, "inner"));
+        let page = &p.engine.page;
+        assert_eq!(page.cursor_for(inner, true, true), CursorKind::Pointer);
+        assert_eq!(page.cursor_for(inner, true, false), CursorKind::Text);
+        assert_eq!(page.cursor_for(inner, false, false), CursorKind::Default);
+        assert_eq!(page.cursor_for(None, false, false), CursorKind::Default);
     }
 }

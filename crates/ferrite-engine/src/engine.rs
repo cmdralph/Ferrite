@@ -508,7 +508,7 @@ impl Engine {
             url: url.to_string(),
         });
         self.load_finished_sent = false;
-        self.progress = 0.0;
+        self.progress = 0.05;
         self.send(EngineEvent::LoadProgress(0.05));
         match url.scheme() {
             "about" => {
@@ -1374,7 +1374,7 @@ impl Engine {
     }
 
     /// HTML §4.6.4 "follow the hyperlink".
-    fn follow_link(
+    pub(crate) fn follow_link(
         &mut self,
         link: ferrite_dom::NodeId,
         url: Url,
