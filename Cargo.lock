@@ -1552,11 +1552,13 @@ dependencies = [
 name = "ferrite-paint"
 version = "0.1.0"
 dependencies = [
+ "ferrite-compositor",
  "ferrite-css",
  "ferrite-dom",
  "ferrite-gfx",
  "ferrite-layout",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

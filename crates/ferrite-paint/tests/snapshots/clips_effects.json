@@ -1,0 +1,529 @@
+{
+  "items": [
+    {
+      "Border": {
+        "rect": {
+          "origin": {
+            "x": 0.0,
+            "y": 0.0
+          },
+          "size": {
+            "width": 150.0,
+            "height": 100.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 10.0,
+            "height": 10.0
+          },
+          "top_right": {
+            "width": 10.0,
+            "height": 10.0
+          },
+          "bottom_right": {
+            "width": 10.0,
+            "height": 10.0
+          },
+          "bottom_left": {
+            "width": 10.0,
+            "height": 10.0
+          }
+        },
+        "top": {
+          "width": 2.0,
+          "color": {
+            "r": 0.0,
+            "g": 0.0,
+            "b": 0.0,
+            "a": 1.0
+          },
+          "style": "Solid"
+        },
+        "right": {
+          "width": 2.0,
+          "color": {
+            "r": 0.0,
+            "g": 0.0,
+            "b": 0.0,
+            "a": 1.0
+          },
+          "style": "Solid"
+        },
+        "bottom": {
+          "width": 2.0,
+          "color": {
+            "r": 0.0,
+            "g": 0.0,
+            "b": 0.0,
+            "a": 1.0
+          },
+          "style": "Solid"
+        },
+        "left": {
+          "width": 2.0,
+          "color": {
+            "r": 0.0,
+            "g": 0.0,
+            "b": 0.0,
+            "a": 1.0
+          },
+          "style": "Solid"
+        }
+      }
+    },
+    {
+      "PushClip": {
+        "rect": {
+          "origin": {
+            "x": 200.0,
+            "y": 0.0
+          },
+          "size": {
+            "width": 100.0,
+            "height": 60.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 6.0,
+            "height": 6.0
+          },
+          "top_right": {
+            "width": 6.0,
+            "height": 6.0
+          },
+          "bottom_right": {
+            "width": 6.0,
+            "height": 6.0
+          },
+          "bottom_left": {
+            "width": 6.0,
+            "height": 6.0
+          }
+        }
+      }
+    },
+    {
+      "PushScrollFrame": {
+        "id": 42,
+        "clip": {
+          "origin": {
+            "x": 200.0,
+            "y": 0.0
+          },
+          "size": {
+            "width": 100.0,
+            "height": 60.0
+          }
+        },
+        "content_size": {
+          "width": 100.0,
+          "height": 100.0
+        },
+        "offset": {
+          "x": 0.0,
+          "y": 25.0
+        }
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "origin": {
+            "x": 200.0,
+            "y": 0.0
+          },
+          "size": {
+            "width": 100.0,
+            "height": 50.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "top_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_left": {
+            "width": 0.0,
+            "height": 0.0
+          }
+        },
+        "color": {
+          "r": 1.0,
+          "g": 0.0,
+          "b": 0.0,
+          "a": 1.0
+        }
+      }
+    },
+    "PopScrollFrame",
+    "PopClip",
+    {
+      "PushClip": {
+        "rect": {
+          "origin": {
+            "x": 2.0,
+            "y": 2.0
+          },
+          "size": {
+            "width": 146.0,
+            "height": 96.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 8.0,
+            "height": 8.0
+          },
+          "top_right": {
+            "width": 8.0,
+            "height": 8.0
+          },
+          "bottom_right": {
+            "width": 8.0,
+            "height": 8.0
+          },
+          "bottom_left": {
+            "width": 8.0,
+            "height": 8.0
+          }
+        }
+      }
+    },
+    {
+      "PushStackingContext": {
+        "bounds": {
+          "origin": {
+            "x": -21.0,
+            "y": -21.0
+          },
+          "size": {
+            "width": 101.0,
+            "height": 101.0
+          }
+        },
+        "transform": {
+          "a": 2.0,
+          "b": 0.0,
+          "c": 0.0,
+          "d": 0.5,
+          "e": -20.0,
+          "f": 65.0
+        },
+        "opacity": 0.5,
+        "blend_mode": "Normal",
+        "filters": [],
+        "id": 2952790016,
+        "fixed": false
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "origin": {
+            "x": -20.0,
+            "y": -20.0
+          },
+          "size": {
+            "width": 100.0,
+            "height": 100.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "top_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_left": {
+            "width": 0.0,
+            "height": 0.0
+          }
+        },
+        "color": {
+          "r": 0.0,
+          "g": 0.0,
+          "b": 1.0,
+          "a": 1.0
+        }
+      }
+    },
+    {
+      "PushStackingContext": {
+        "bounds": {
+          "origin": {
+            "x": -10.0,
+            "y": -10.0
+          },
+          "size": {
+            "width": 20.0,
+            "height": 20.0
+          }
+        },
+        "transform": {
+          "a": 1.0,
+          "b": 0.0,
+          "c": 0.0,
+          "d": 1.0,
+          "e": 0.0,
+          "f": 0.0
+        },
+        "opacity": 1.0,
+        "blend_mode": "Multiply",
+        "filters": [
+          {
+            "Blur": 2.0
+          },
+          {
+            "DropShadow": {
+              "offset": {
+                "x": 2.0,
+                "y": 2.0
+              },
+              "blur": 1.0,
+              "color": {
+                "r": 0.0,
+                "g": 0.0,
+                "b": 0.0,
+                "a": 1.0
+              }
+            }
+          },
+          {
+            "Grayscale": 0.5
+          }
+        ],
+        "id": 3221225472,
+        "fixed": false
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "origin": {
+            "x": -10.0,
+            "y": -10.0
+          },
+          "size": {
+            "width": 20.0,
+            "height": 20.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "top_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_left": {
+            "width": 0.0,
+            "height": 0.0
+          }
+        },
+        "color": {
+          "r": 1.0,
+          "g": 1.0,
+          "b": 0.0,
+          "a": 1.0
+        }
+      }
+    },
+    "PopStackingContext",
+    "PopStackingContext",
+    "PopClip",
+    {
+      "PushClip": {
+        "rect": {
+          "origin": {
+            "x": 200.0,
+            "y": 0.0
+          },
+          "size": {
+            "width": 100.0,
+            "height": 60.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 6.0,
+            "height": 6.0
+          },
+          "top_right": {
+            "width": 6.0,
+            "height": 6.0
+          },
+          "bottom_right": {
+            "width": 6.0,
+            "height": 6.0
+          },
+          "bottom_left": {
+            "width": 6.0,
+            "height": 6.0
+          }
+        }
+      }
+    },
+    {
+      "PushScrollFrame": {
+        "id": 42,
+        "clip": {
+          "origin": {
+            "x": 200.0,
+            "y": 0.0
+          },
+          "size": {
+            "width": 100.0,
+            "height": 60.0
+          }
+        },
+        "content_size": {
+          "width": 100.0,
+          "height": 100.0
+        },
+        "offset": {
+          "x": 0.0,
+          "y": 25.0
+        }
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "origin": {
+            "x": 200.0,
+            "y": 50.0
+          },
+          "size": {
+            "width": 100.0,
+            "height": 50.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "top_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_left": {
+            "width": 0.0,
+            "height": 0.0
+          }
+        },
+        "color": {
+          "r": 0.0,
+          "g": 1.0,
+          "b": 0.0,
+          "a": 1.0
+        }
+      }
+    },
+    "PopScrollFrame",
+    "PopClip",
+    {
+      "PushStackingContext": {
+        "bounds": {
+          "origin": {
+            "x": 0.0,
+            "y": 250.0
+          },
+          "size": {
+            "width": 400.0,
+            "height": 50.0
+          }
+        },
+        "transform": {
+          "a": 1.0,
+          "b": 0.0,
+          "c": 0.0,
+          "d": 1.0,
+          "e": 0.0,
+          "f": 0.0
+        },
+        "opacity": 1.0,
+        "blend_mode": "Normal",
+        "filters": [],
+        "id": 8053063680,
+        "fixed": true
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "origin": {
+            "x": 0.0,
+            "y": 250.0
+          },
+          "size": {
+            "width": 400.0,
+            "height": 50.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "top_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_left": {
+            "width": 0.0,
+            "height": 0.0
+          }
+        },
+        "color": {
+          "r": 0.2,
+          "g": 0.2,
+          "b": 0.2,
+          "a": 1.0
+        }
+      }
+    },
+    "PopStackingContext"
+  ],
+  "canvas_size": {
+    "width": 400.0,
+    "height": 300.0
+  },
+  "canvas_color": {
+    "r": 1.0,
+    "g": 1.0,
+    "b": 1.0,
+    "a": 1.0
+  }
+}
