@@ -793,7 +793,13 @@ fn finish(
     // Shaping: per text item, per bidi level run, split at forced breaks and
     // tabs (which are not shaped) and at MAX_SHAPE_CHUNK.
     let mut cum = vec![0.0f32; n + 1];
-    let mut segs: Vec<Seg> = Vec::new();
+    // Usually one shaped segment per text item.
+    let mut segs: Vec<Seg> = Vec::with_capacity(
+        p.items
+            .iter()
+            .filter(|it| matches!(it, Item::Text(_)))
+            .count(),
+    );
     let mut tabs: Vec<Tab> = Vec::new();
     let mut shaped_count = 0u32;
     let text = std::mem::take(&mut p.text);
