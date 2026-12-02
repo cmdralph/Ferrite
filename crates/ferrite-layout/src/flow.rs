@@ -28,7 +28,7 @@
 
 use std::sync::Arc;
 
-use ferrite_css::values::{Direction, DisplayInside, Float, Position, Size};
+use ferrite_css::values::{Direction, DisplayInside, Float, Position, Size, TextAlign};
 use ferrite_css::{ComputedStyle, values::Display};
 use ferrite_dom::{Document, NodeId};
 use ferrite_gfx::compat::{self, CompatArea};
@@ -456,6 +456,12 @@ impl<'a> Layouter<'a> {
 
     /// Horizontal geometry (CSS 2.1 §10.3) and specified vertical sizes.
     pub(crate) fn geometry(&mut self, id: BoxId, cb: Cb, mode: WidthMode) -> Geometry {
+        // The containing block's `text-align`, for HTML's legacy alignment
+        // of block children (`-webkit-center` etc., HTML §15.3.3).
+        let parent_align = self
+            .b(id)
+            .parent
+            .map(|p| self.b(p).style.inherited.text_align);
         let b = self.b(id);
         let st = &b.style;
         let bd = border(st);
@@ -526,6 +532,30 @@ impl<'a> Layouter<'a> {
                         // Over-wide: auto margins are treated as zero.
                         ml = Some(ml.unwrap_or(0.0));
                         mr = Some(mr.unwrap_or(0.0));
+                    }
+                    // HTML §15.3.3 "align descendants": under `<center>`,
+                    // `align=center` and friends (text-align: -webkit-center
+                    // / -webkit-left / -webkit-right on the containing
+                    // block), a block child whose horizontal margins are both
+                    // non-auto is aligned within the available width with its
+                    // margins kept, as WebKit, Blink and Gecko do.
+                    if let (Some(l), Some(r), Some(align)) = (ml, mr, parent_align) {
+                        let free = a - used - l - r;
+                        if free > 0.0 {
+                            match align {
+                                TextAlign::WebkitCenter => {
+                                    ml = Some(l + free / 2.0);
+                                    mr = Some(r + free / 2.0);
+                                }
+                                TextAlign::WebkitRight if !rtl => {
+                                    ml = Some(l + free);
+                                }
+                                TextAlign::WebkitLeft if rtl => {
+                                    mr = Some(r + free);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     match (ml, mr) {
                         (None, None) => {
