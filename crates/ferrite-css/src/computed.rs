@@ -412,6 +412,9 @@ impl Default for FlexGridGroup {
 pub struct ContentGroup {
     pub content: Content,
     pub counter_reset: Arc<[CounterChange]>,
+    /// The `reversed()` entries of `counter-reset` (also in
+    /// `counter_reset`).
+    pub counter_reset_reversed: Arc<[ReversedCounterReset]>,
     pub counter_increment: Arc<[CounterChange]>,
     pub counter_set: Arc<[CounterChange]>,
     pub table_layout: TableLayout,

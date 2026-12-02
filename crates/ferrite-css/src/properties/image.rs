@@ -926,6 +926,7 @@ mod tests {
         let ctx = ParserContext {
             base_url: Some(Arc::from("https://example.org/css/site.css")),
             quirks: false,
+            ..ParserContext::default()
         };
         let cx = ParseCx::new(&ctx);
         let v = parse_component_values(s);

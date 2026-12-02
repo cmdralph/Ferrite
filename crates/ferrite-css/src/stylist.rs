@@ -224,23 +224,28 @@ pub struct RestyleStats {
     pub rules_matched: u32,
 }
 
-static UA_SHEET: LazyLock<Arc<Stylesheet>> = LazyLock::new(|| {
-    Arc::new(Stylesheet::parse(
-        properties::user_agent_stylesheet(),
-        None,
-        Origin::UserAgent,
-        false,
-    ))
-});
+/// Parse a built-in sheet. Its parse-time compat reports (values that are
+/// parsed but not rendered, such as `content-visibility: hidden` for
+/// `hidden=until-found`) describe the UA sheet, not the page being
+/// styled when the sheet is first needed, so they go to a private log.
+fn ua_sheet(css: &str, quirks: bool) -> Arc<Stylesheet> {
+    ferrite_gfx::compat::CompatLog::new().scope(None, || {
+        let parsed = rules::parse_sheet_with(css, None, quirks, true);
+        Arc::new(Stylesheet {
+            url: None,
+            origin: Some(Origin::UserAgent),
+            rules: parsed.rules,
+            media: None,
+            uses_viewport_units: parsed.uses_viewport_units,
+        })
+    })
+}
 
-static QUIRKS_SHEET: LazyLock<Arc<Stylesheet>> = LazyLock::new(|| {
-    Arc::new(Stylesheet::parse(
-        properties::quirks_mode_stylesheet(),
-        None,
-        Origin::UserAgent,
-        true,
-    ))
-});
+static UA_SHEET: LazyLock<Arc<Stylesheet>> =
+    LazyLock::new(|| ua_sheet(properties::user_agent_stylesheet(), false));
+
+static QUIRKS_SHEET: LazyLock<Arc<Stylesheet>> =
+    LazyLock::new(|| ua_sheet(properties::quirks_mode_stylesheet(), true));
 
 /// Maximum size of the style sharing cache.
 const SHARING_CACHE_SIZE: usize = 32;

@@ -246,6 +246,7 @@ longhands! {
     WebkitLineClamp "-webkit-line-clamp" RP;
     WebkitBoxDirection "-webkit-box-direction" RP;
     WhiteSpaceTrim "white-space-trim" RP;
+    FieldSizing "field-sizing" RP;
     // --- generated content & tables -------------------------------------
     TableLayout "table-layout";
     Content "content";
@@ -451,7 +452,7 @@ pub(crate) enum Specified {
     Attachments(Arc<[BackgroundAttachment]>),
     Boxes(Arc<[BoxArea]>),
     Content(SpecContent),
-    Counters(Arc<[(Arc<str>, Option<SpecNumber>)]>),
+    Counters(Arc<[super::content::SpecCounter]>),
     /// `None` = auto.
     Quotes(Option<Quotes>),
     DecorationLine(TextDecorationLine),
@@ -485,6 +486,10 @@ pub(crate) enum Specified {
     LineStyle(LineStyle),
     OutlineStyle(OutlineStyle),
     TextAlign(TextAlign),
+    /// `-internal-center-or-inherit` (UA sheets only): `center` when the
+    /// parent's `text-align` is its initial value, else the parent's
+    /// value (HTML §15.3.8 `th`; Gecko's `-moz-center-or-inherit`).
+    TextAlignCenterOrInherit,
     WhiteSpaceCollapse(WhiteSpaceCollapse),
     TextWrapMode(TextWrapMode),
     TextTransform(TextTransform),
@@ -1566,7 +1571,13 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
             ],
         )?),
         L::TextWrapStyle => one_of(i, &["auto", "balance", "stable", "pretty"])?,
-        L::TextAlign => S::TextAlign(parse_text_align(i, false)?),
+        L::TextAlign => {
+            if cx.ctx.user_agent && i.try_ident("-internal-center-or-inherit") {
+                S::TextAlignCenterOrInherit
+            } else {
+                S::TextAlign(parse_text_align(i, false)?)
+            }
+        }
         L::TextAlignLast => S::TextAlign(parse_text_align(i, true)?),
         L::TextJustify => one_of(
             i,
@@ -2032,6 +2043,8 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
         }
         L::Contain => parse_contain(i)?,
         L::ContentVisibility => one_of(i, &["visible", "auto", "hidden"])?,
+        // CSS UI 4 §7.2 (initial `fixed`).
+        L::FieldSizing => one_of(i, &["fixed", "content"])?,
         L::ContainIntrinsicWidth | L::ContainIntrinsicHeight => {
             if !i.try_ident("none") {
                 let _ = i.try_ident("auto");

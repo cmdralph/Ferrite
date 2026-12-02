@@ -162,6 +162,10 @@ pub struct ParserContext {
     pub base_url: Option<Arc<str>>,
     /// Quirks mode affects a few parsing rules (unitless lengths, hashless colors).
     pub quirks: bool,
+    /// Parsing a built-in user-agent sheet: internal values that only the
+    /// HTML rendering rules need (`text-align: -internal-center-or-inherit`)
+    /// are accepted. Never set for page or user sheets.
+    pub user_agent: bool,
 }
 
 /// Why a declaration was rejected (logged to ferrite://compat).
@@ -426,13 +430,14 @@ fn longhand_decl(l: L, value: DeclaredValue) -> PropertyDeclaration {
 
 /// Whether the value could only be the initial keyword of a parse-only
 /// property (so there is nothing to report).
-fn is_trivially_initial(values: &[ComponentValue]) -> bool {
+fn is_trivially_initial(id: PropId, values: &[ComponentValue]) -> bool {
     let mut it = values.iter().filter(|v| !v.is_whitespace());
     match (it.next(), it.next()) {
         (Some(ComponentValue::Token(Token::Ident(s))), None) => {
             ["normal", "auto", "none", "visible", "initial"]
                 .iter()
                 .any(|k| s.eq_ignore_ascii_case(k))
+                || (id == PropId::Longhand(L::FieldSizing) && s.eq_ignore_ascii_case("fixed"))
         }
         _ => false,
     }
@@ -482,7 +487,7 @@ pub fn parse_declaration(
             .collect());
     }
     let expanded = parse_value(id, &decl.value, ctx).ok_or(PropertyParseError::InvalidValue)?;
-    if !is_trivially_initial(&decl.value) {
+    if !is_trivially_initial(id, &decl.value) {
         let reportable = match id {
             PropId::Longhand(l) => l.flags() & RP != 0,
             PropId::Shorthand(sh) => sh.longhands().iter().all(|l| l.flags() & RP != 0),

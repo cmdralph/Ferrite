@@ -336,6 +336,68 @@ fn dir_auto_follows_inserted_text() {
     assert_eq!(dir(&p, "leaf"), Direction::Ltr);
 }
 
+/// HTML §15.3.8: a th is centered only when its parent's computed
+/// `text-align` is the initial value; otherwise it inherits (whether the
+/// row's alignment comes from an `align` hint or from author CSS). The UA
+/// sheet's internal keyword is not available to pages.
+#[test]
+fn th_alignment_follows_the_parent() {
+    use ferrite_css::values::TextAlign;
+    let html = r#"<!DOCTYPE html><html><body>
+        <table><tr><th id=plain>a</th></tr><tr align=right><th id=hinted>b</th></tr>
+        <tr><th id=own align=left>c</th></tr></table>
+        <table id=t2><tr><th id=authored>d</th></tr></table>
+        <div><span id=page style="text-align: -internal-center-or-inherit"></span></div>
+        </body></html>"#;
+    let p = Page::new(html, "#t2 tr { text-align: left }");
+    let align = |id: &str| p.styles.get(p.id(id)).unwrap().inherited.text_align;
+    assert_eq!(align("plain"), TextAlign::Center);
+    assert_eq!(align("hinted"), TextAlign::WebkitRight);
+    assert_eq!(align("own"), TextAlign::WebkitLeft);
+    assert_eq!(align("authored"), TextAlign::Left);
+    assert_eq!(align("page"), TextAlign::Start);
+}
+
+/// The generic `monospace` family has its own medium size (13px where the
+/// default is 16px, as in every browser): elements whose family is
+/// exactly `monospace` and whose size derives from a keyword (`medium`,
+/// inherited, `em`/`%` of one) use it; a non-generic first family or an
+/// explicit length keeps the size.
+#[test]
+fn monospace_generic_font_size() {
+    let html = r#"<!DOCTYPE html><html><body>
+        <p><code id=code>a</code> <kbd id=kbd>b</kbd> <samp id=samp>c</samp> <tt id=tt>d</tt></p>
+        <pre id=pre>e <b id=bold>f</b></pre>
+        <h1><code id=h1code>g</code></h1>
+        <p><code id=mm>h</code></p>
+        <div id=px style="font-size: 20px"><code id=pxcode>i</code></div>
+        <code id=own style="font-size: 15px">j</code>
+        </body></html>"#;
+    let p = Page::new(html, "#mm { font-family: monospace, monospace }");
+    let size = |id: &str| p.styles.get(p.id(id)).unwrap().font_size();
+    for id in ["code", "kbd", "samp", "tt", "pre", "bold"] {
+        assert_eq!(size(id), 13.0, "{id}");
+    }
+    // `h1` is 2em of medium: its monospace code is 2em of 13px.
+    assert_eq!(size("h1code"), 26.0);
+    assert_eq!(size("mm"), 16.0);
+    assert_eq!(size("pxcode"), 20.0);
+    assert_eq!(size("own"), 15.0);
+}
+
+/// Milestone 2 runs no scripts: `@media (scripting)` is false, so the UA
+/// sheet's `noscript { display: none }` does not apply (HTML §15.3.1).
+#[test]
+fn noscript_renders_without_scripting() {
+    use ferrite_css::values::Display;
+    let p = Page::new(
+        "<!DOCTYPE html><html><body><noscript id=n><p>x</p></noscript></body></html>",
+        "",
+    );
+    let n = p.id("n");
+    assert_ne!(p.styles.get(n).unwrap().display(), Display::None);
+}
+
 #[test]
 fn children_change() {
     let mut p = Page::new(PAGE, "li:first-child { --a: 1 }");

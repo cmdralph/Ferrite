@@ -59,6 +59,7 @@ fn exercise(css: &str) {
         let pctx = ParserContext {
             base_url: Some(Arc::from("https://example.org/")),
             quirks,
+            ..ParserContext::default()
         };
         let decls: Vec<PropertyDeclaration> = parse_declaration_list(css)
             .iter()

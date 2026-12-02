@@ -12,7 +12,16 @@ use super::input::{Input, MAX_LIST_ITEMS, PResult, ParseError};
 use super::numeric::{SpecNumber, parse_integer};
 use super::{CompCx, ParseCx};
 use crate::computed::Quotes;
-use crate::values::{Content, ContentItem, CounterChange, ListStyleType};
+use crate::values::{Content, ContentItem, CounterChange, ListStyleType, ReversedCounterReset};
+
+/// One specified `counter-*` entry.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpecCounter {
+    pub name: Arc<str>,
+    pub value: Option<SpecNumber>,
+    /// Written `reversed(<counter-name>)` (`counter-reset` only).
+    pub reversed: bool,
+}
 
 const COUNTER_STYLES: &[(&str, ListStyleType)] = &[
     ("disc", ListStyleType::Disc),
@@ -236,30 +245,38 @@ pub(crate) fn parse_quotes(i: &mut Input<'_>) -> PResult<Option<Quotes>> {
     Ok(Some(Arc::from(pairs)))
 }
 
-/// `counter-reset`/`counter-increment`/`counter-set: [ <counter-name>
-/// <integer>? ]+ | none` (Lists 3 §4.1–§4.3); `reversed(name)` in
-/// `counter-reset` is reported and treated as a plain reset.
+/// `counter-reset: [ <counter-name> <integer>? | <reversed-counter-name>
+/// <integer>? ]+ | none` and `counter-increment`/`counter-set: [
+/// <counter-name> <integer>? ]+ | none` (CSS Lists 3 §4.1–§4.3;
+/// `<reversed-counter-name> = reversed( <counter-name> )` only in
+/// `counter-reset`).
 pub(crate) fn parse_counters(
     i: &mut Input<'_>,
     cx: &ParseCx<'_>,
     allow_reversed: bool,
-) -> PResult<Vec<(Arc<str>, Option<SpecNumber>)>> {
+) -> PResult<Vec<SpecCounter>> {
     if i.try_ident("none") {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
     loop {
-        let name = if allow_reversed
+        let reversed = allow_reversed
             && i.peek_function_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("reversed"))
-        {
+                .is_some_and(|n| n.eq_ignore_ascii_case("reversed"));
+        let name = if reversed {
             let (_, args) = i.expect_function()?;
-            report(
-                CompatArea::Css,
-                "reversed() counters",
-                "treated as a normal reset",
-            );
-            Input::parse_nested(args, |a| parse_custom_ident(a, &["none"]))?
+            let name = Input::parse_nested(args, |a| parse_custom_ident(a, &["none"]))?;
+            if &*name != "list-item" {
+                // Layout counts down only `list-item` (the HTML `<ol
+                // reversed>` case); other reversed counters are reset
+                // normally there.
+                report(
+                    CompatArea::Css,
+                    "reversed() counters other than list-item",
+                    "counted upwards",
+                );
+            }
+            name
         } else {
             match parse_custom_ident(i, &["none"]) {
                 Ok(n) => n,
@@ -267,7 +284,11 @@ pub(crate) fn parse_counters(
             }
         };
         let value = parse_integer(i, cx, None).ok();
-        out.push((name, value));
+        out.push(SpecCounter {
+            name,
+            value,
+            reversed,
+        });
         if out.len() > MAX_LIST_ITEMS {
             return Err(ParseError);
         }
@@ -278,13 +299,25 @@ pub(crate) fn parse_counters(
     Ok(out)
 }
 
+/// The `reversed()` entries of a computed `counter-reset` (CSS Lists 3
+/// §4.1), in order.
+pub(crate) fn compute_reversed(list: &[SpecCounter]) -> Arc<[ReversedCounterReset]> {
+    list.iter()
+        .filter(|c| c.reversed)
+        .map(|c| ReversedCounterReset {
+            name: Arc::clone(&c.name),
+            has_value: c.value.is_some(),
+        })
+        .collect()
+}
+
 pub(crate) fn compute_counters(
-    list: &[(Arc<str>, Option<SpecNumber>)],
+    list: &[SpecCounter],
     default: i32,
     cx: &CompCx<'_>,
 ) -> Arc<[CounterChange]> {
     list.iter()
-        .map(|(name, v)| CounterChange {
+        .map(|SpecCounter { name, value: v, .. }| CounterChange {
             name: Arc::clone(name),
             value: v.as_ref().map_or(default, |n| {
                 let f = n.compute(cx.units);
@@ -335,7 +368,14 @@ mod tests {
     fn counters_and_quotes() {
         let c = with("chapter section 2", |i, cx| parse_counters(i, cx, true)).unwrap();
         assert_eq!(c.len(), 2);
-        assert!(c[1].1.is_some());
+        assert!(c[1].value.is_some());
+        let r = with("reversed(list-item) 4 a", |i, cx| {
+            parse_counters(i, cx, true)
+        })
+        .unwrap();
+        assert!(r[0].reversed && r[0].value.is_some() && !r[1].reversed);
+        assert!(with("reversed(list-item)", |i, cx| parse_counters(i, cx, false)).is_none());
+        assert!(with("reversed(none)", |i, cx| parse_counters(i, cx, true)).is_none());
         assert!(with("none 1", |i, cx| parse_counters(i, cx, true)).is_none());
         assert!(
             with("\"«\" \"»\" \"‹\" \"›\"", |i, _| parse_quotes(i))

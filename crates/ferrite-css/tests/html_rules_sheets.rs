@@ -2,14 +2,11 @@
 //! (`ferrite_css::html_rules`): they parse cleanly with the CSS Syntax
 //! parser, and every declaration is accepted by the property parser.
 //!
-//! The property check needs the real `properties::parse_declaration` and
-//! is `#[ignore]`d until the properties work is merged:
+//! The property check prints every dropped declaration:
 //!
 //! ```text
-//! cargo test -p ferrite-css --test html_rules_sheets -- --ignored --nocapture
+//! cargo test -p ferrite-css --test html_rules_sheets -- --nocapture
 //! ```
-//!
-//! It prints every dropped declaration.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -165,8 +162,13 @@ fn quirks_sheet_is_well_formed() {
 
 /// Run every declaration of `css` through the property parser and return
 /// the rejected ones as `line N: selector { name: value }`.
-fn rejected(css: &str) -> (usize, Vec<String>) {
-    let ctx = ParserContext::default();
+fn rejected(css: &str, quirks: bool) -> (usize, Vec<String>) {
+    // As the stylist parses the built-in sheets.
+    let ctx = ParserContext {
+        quirks,
+        user_agent: true,
+        ..ParserContext::default()
+    };
     let mut total = 0;
     let mut failures = Vec::new();
     for rule in style_rules(css) {
@@ -187,9 +189,8 @@ fn rejected(css: &str) -> (usize, Vec<String>) {
 }
 
 #[test]
-#[ignore = "needs the real properties::parse_declaration (PROPERTIES agent)"]
 fn ua_sheet_has_no_dropped_declarations() {
-    let (total, failures) = rejected(user_agent_stylesheet());
+    let (total, failures) = rejected(user_agent_stylesheet(), false);
     for f in &failures {
         println!("{f}");
     }
@@ -198,9 +199,8 @@ fn ua_sheet_has_no_dropped_declarations() {
 }
 
 #[test]
-#[ignore = "needs the real properties::parse_declaration (PROPERTIES agent)"]
 fn quirks_sheet_has_no_dropped_declarations() {
-    let (total, failures) = rejected(quirks_mode_stylesheet());
+    let (total, failures) = rejected(quirks_mode_stylesheet(), true);
     for f in &failures {
         println!("{f}");
     }

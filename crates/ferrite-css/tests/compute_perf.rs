@@ -24,6 +24,7 @@ fn rule(origin: Origin, css: &str) -> Rule {
     let ctx = ParserContext {
         base_url: Some(Arc::from("https://en.wikipedia.org/w/load.php")),
         quirks: false,
+        ..ParserContext::default()
     };
     let mut decls = Vec::new();
     for raw in parse_declaration_list(css) {
@@ -275,6 +276,7 @@ fn parse_declarations_throughput() {
     let ctx = ParserContext {
         base_url: Some(Arc::from("https://en.wikipedia.org/w/load.php")),
         quirks: false,
+        ..ParserContext::default()
     };
     let mut best = std::time::Duration::MAX;
     let mut count = 0;

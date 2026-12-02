@@ -27,6 +27,7 @@ impl Block {
         let ctx = ParserContext {
             base_url: Some(Arc::from("https://example.org/a/b.css")),
             quirks: false,
+            ..ParserContext::default()
         };
         for raw in parse_declaration_list(css) {
             if let Ok(list) = parse_declaration(&raw, &ctx) {
@@ -758,6 +759,41 @@ fn grid_and_flex() {
         s.flex_grid.grid_column_end,
         GridLine::Line(0, Some(Arc::from("foo")))
     );
+}
+
+/// `counter-reset: reversed()` (CSS Lists 3 §4.1) keeps its reversed
+/// entries, with whether an initial value was given (the HTML `<ol
+/// reversed start>` hint gives one; without one layout computes it).
+#[test]
+fn reversed_counters() {
+    let s = child("counter-reset: reversed(list-item) 4 chapter reversed(x)");
+    let names: Vec<(&str, i32)> = s
+        .content
+        .counter_reset
+        .iter()
+        .map(|c| (&*c.name, c.value))
+        .collect();
+    assert_eq!(names, vec![("list-item", 4), ("chapter", 0), ("x", 0)]);
+    assert_eq!(
+        *s.content.counter_reset_reversed,
+        [
+            ReversedCounterReset {
+                name: Arc::from("list-item"),
+                has_value: true
+            },
+            ReversedCounterReset {
+                name: Arc::from("x"),
+                has_value: false
+            },
+        ]
+    );
+    // `counter-reset` is not inherited; `inherit` copies both parts.
+    let c = style_with(Some(&s), "");
+    assert!(c.content.counter_reset_reversed.is_empty());
+    let c = style_with(Some(&s), "counter-reset: inherit");
+    assert_eq!(c.content.counter_reset_reversed.len(), 2);
+    let c = style_with(Some(&s), "counter-reset: list-item");
+    assert!(c.content.counter_reset_reversed.is_empty());
 }
 
 #[test]
