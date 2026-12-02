@@ -151,10 +151,24 @@ impl Stylesheet {
 
 /// Computed styles for every element of a document, plus pseudo-elements.
 /// Text nodes have no entry: they use their parent element's style.
+///
+/// Restyles keep an element's (and pseudo-element's) `Arc` when its
+/// computed values did not change, so consumers can compare styles by
+/// pointer ([`Arc::ptr_eq`]) to skip unchanged elements.
 #[derive(Clone, Debug, Default)]
 pub struct StyleMap {
     elements: Vec<Option<Arc<ComputedStyle>>>,
     pseudos: HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+    /// Per node (by arena index): bit `pseudo_index(p)` is set when `p`
+    /// has a style in `pseudos`.
+    pseudo_bits: Vec<u8>,
+}
+
+/// Bits of the pseudo-elements [`StyleMap::has_pseudo`] counts: every
+/// pseudo-element except the `::selection` highlight, which never
+/// generates or changes boxes (CSS Pseudo 4 §3).
+fn box_pseudo_bits() -> u8 {
+    !(1 << pseudo_index(PseudoElement::Selection))
 }
 
 impl StyleMap {
@@ -183,26 +197,57 @@ impl StyleMap {
         self.clear_pseudos_of(node);
     }
 
+    fn pseudo_bits_of(&self, node: NodeId) -> u8 {
+        self.pseudo_bits.get(node.index()).copied().unwrap_or(0)
+    }
+
     /// Style for `::before`, `::after`, `::marker`, … if it generates a box.
     pub fn pseudo(&self, node: NodeId, pseudo: PseudoElement) -> Option<&Arc<ComputedStyle>> {
+        if self.pseudo_bits_of(node) & (1 << pseudo_index(pseudo)) == 0 {
+            return None;
+        }
         self.pseudos.get(&(node, pseudo))
     }
 
+    /// Whether `node` has a style for any pseudo-element that can
+    /// generate or change boxes (`::before`, `::after`, `::marker`,
+    /// `::first-line`, `::first-letter`, `::placeholder`; not
+    /// `::selection`). O(1): a per-node bit set.
+    pub fn has_pseudo(&self, node: NodeId) -> bool {
+        self.pseudo_bits_of(node) & box_pseudo_bits() != 0
+    }
+
     pub fn set_pseudo(&mut self, node: NodeId, pseudo: PseudoElement, style: Arc<ComputedStyle>) {
+        let i = node.index();
+        if self.pseudo_bits.len() <= i {
+            self.pseudo_bits.resize(i + 1, 0);
+        }
+        if let Some(b) = self.pseudo_bits.get_mut(i) {
+            *b |= 1 << pseudo_index(pseudo);
+        }
         self.pseudos.insert((node, pseudo), style);
     }
 
     /// Remove one pseudo-element style.
     pub fn remove_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
+        if let Some(b) = self.pseudo_bits.get_mut(node.index()) {
+            *b &= !(1 << pseudo_index(pseudo));
+        }
         self.pseudos.remove(&(node, pseudo));
     }
 
     pub fn clear_pseudos_of(&mut self, node: NodeId) {
-        if self.pseudos.is_empty() {
+        let Some(b) = self.pseudo_bits.get_mut(node.index()) else {
+            return;
+        };
+        let bits = std::mem::take(b);
+        if bits == 0 {
             return;
         }
         for p in PSEUDO_ELEMENTS {
-            self.pseudos.remove(&(node, p));
+            if bits & (1 << pseudo_index(p)) != 0 {
+                self.pseudos.remove(&(node, p));
+            }
         }
     }
 
@@ -825,6 +870,22 @@ fn group_change<T: PartialEq>(a: &Arc<T>, b: &Arc<T>) -> bool {
     !Arc::ptr_eq(a, b) && **a != **b
 }
 
+/// Equal computed values, comparing shared groups by pointer first.
+fn same_style(a: &Arc<ComputedStyle>, b: &Arc<ComputedStyle>) -> bool {
+    Arc::ptr_eq(a, b)
+        || (a.pseudo == b.pseudo
+            && !group_change(&a.font, &b.font)
+            && !group_change(&a.inherited, &b.inherited)
+            && !group_change(&a.custom, &b.custom)
+            && !group_change(&a.box_, &b.box_)
+            && !group_change(&a.spacing, &b.spacing)
+            && !group_change(&a.border, &b.border)
+            && !group_change(&a.background, &b.background)
+            && !group_change(&a.text_reset, &b.text_reset)
+            && !group_change(&a.flex_grid, &b.flex_grid)
+            && !group_change(&a.content, &b.content))
+}
+
 /// Compare two styles group by group.
 fn style_change(old: &ComputedStyle, new: &ComputedStyle) -> Change {
     let mut change = Change::None;
@@ -967,6 +1028,7 @@ impl<'a> RestylePass<'a> {
                     parent_style.as_ref(),
                     flex_parent,
                     is_root,
+                    old.as_ref(),
                     styles,
                 );
                 match &old {
@@ -995,7 +1057,9 @@ impl<'a> RestylePass<'a> {
                     self.root_font_size = new.font_size();
                 }
                 self.record_changes(child, parent, old.as_ref(), &new);
-                styles.set(child, new.clone());
+                if old.as_ref().is_none_or(|o| !Arc::ptr_eq(o, &new)) {
+                    styles.set(child, new.clone());
+                }
                 new
             } else {
                 match old {
@@ -1060,12 +1124,18 @@ impl<'a> RestylePass<'a> {
         parent_style: Option<&Arc<ComputedStyle>>,
         flex_parent: bool,
         is_root: bool,
+        old: Option<&Arc<ComputedStyle>>,
         styles: &mut StyleMap,
     ) -> Arc<ComputedStyle> {
         let doc = self.doc;
         if let Some(i) = self.restyled.get_mut(e.index()) {
             *i = true;
         }
+        // An unchanged style keeps its `Arc` (consumers compare pointers).
+        let keep = |new: Arc<ComputedStyle>| match old {
+            Some(o) if same_style(o, &new) => o.clone(),
+            _ => new,
+        };
         let old_pseudos: Vec<(PseudoElement, Arc<ComputedStyle>)> = PSEUDO_ELEMENTS
             .iter()
             .filter_map(|&p| styles.pseudo(e, p).map(|s| (p, s.clone())))
@@ -1080,7 +1150,7 @@ impl<'a> RestylePass<'a> {
         {
             self.stats.elements_reused += 1;
             self.apply_pseudos(e, &old_pseudos, &pseudos, styles);
-            return style;
+            return keep(style);
         }
 
         self.stats.elements_styled += 1;
@@ -1120,12 +1190,12 @@ impl<'a> RestylePass<'a> {
             prefers_dark: self.device.prefers_dark,
             device_pixel_ratio: self.device.device_pixel_ratio,
         };
-        let style = Arc::new(properties::compute_style(
+        let style = keep(Arc::new(properties::compute_style(
             &decls,
             parent_style.map(|s| &**s),
             flex_parent,
             &ctx,
-        ));
+        )));
         drop(decls);
         self.matched = matched;
 
@@ -1153,6 +1223,12 @@ impl<'a> RestylePass<'a> {
     }
 
     /// Store an element's new pseudo-element styles and record box changes.
+    ///
+    /// Pseudo-elements have no nodes: layout keeps their styles in the
+    /// boxes it builds for them, so any change of a pseudo-element's
+    /// computed values marks the element `LAYOUT_DIRTY` (paint-only
+    /// changes included), even when the element's own style is unchanged.
+    /// Unchanged pseudo-element styles keep their `Arc`.
     fn apply_pseudos(
         &mut self,
         e: NodeId,
@@ -1160,7 +1236,7 @@ impl<'a> RestylePass<'a> {
         new: &[(PseudoElement, Arc<ComputedStyle>)],
         styles: &mut StyleMap,
     ) {
-        let mut change = Change::None;
+        let mut changed = false;
         let mut boxes_changed = false;
         for &p in &PSEUDO_ELEMENTS {
             let o = old.iter().find(|(q, _)| *q == p).map(|(_, s)| s);
@@ -1174,30 +1250,26 @@ impl<'a> RestylePass<'a> {
                     ) {
                         boxes_changed = true;
                     }
-                    change = change.max(Change::Layout);
+                    changed = true;
                 }
                 (Some(o), Some(n)) => {
-                    if !Arc::ptr_eq(o, n) {
-                        change = change.max(style_change(o, n));
+                    if same_style(o, n) {
+                        // Keep the stored `Arc`.
+                        continue;
                     }
+                    changed = true;
                 }
             }
             match n {
                 Some(s) => styles.set_pseudo(e, p, s.clone()),
-                None => {
-                    if o.is_some() {
-                        styles.remove_pseudo(e, p);
-                    }
-                }
+                None => styles.remove_pseudo(e, p),
             }
         }
         if boxes_changed {
             self.marks
                 .push((e, NodeFlags::CHILDREN_DIRTY | NodeFlags::LAYOUT_DIRTY));
-        } else if change == Change::Layout {
+        } else if changed {
             self.marks.push((e, NodeFlags::LAYOUT_DIRTY));
-        } else if change == Change::Paint {
-            self.marks.push((e, NodeFlags::PAINT_DIRTY));
         }
     }
 

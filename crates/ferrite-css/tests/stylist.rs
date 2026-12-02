@@ -336,6 +336,143 @@ fn dir_auto_follows_inserted_text() {
     assert_eq!(dir(&p, "leaf"), Direction::Ltr);
 }
 
+fn clear_layout_bits(p: &mut Page) {
+    let all: Vec<NodeId> = p.doc.descendants(p.doc.root()).collect();
+    for n in all {
+        p.doc.clear_node_flags(
+            n,
+            NodeFlags::LAYOUT_DIRTY
+                | NodeFlags::DESCENDANT_LAYOUT_DIRTY
+                | NodeFlags::PAINT_DIRTY
+                | NodeFlags::CHILDREN_DIRTY,
+        );
+    }
+}
+
+/// Layout compares styles by pointer: a restyle that recomputes elements
+/// without changing their values keeps their `Arc`s (elements and
+/// pseudo-elements); only the element whose values changed gets a new one.
+#[test]
+fn unchanged_styles_keep_their_arcs() {
+    let css = ".on p { display: block; color: black } .on { font-weight: normal } \
+               .on #p2 { color: red } p::before { content: 'x' } li::marker { color: black }";
+    let mut p = Page::new(PAGE, css);
+    let before: Vec<(NodeId, Arc<ferrite_css::ComputedStyle>)> = p
+        .elements()
+        .into_iter()
+        .map(|n| (n, p.styles.get(n).unwrap().clone()))
+        .collect();
+    let pseudo = |p: &Page, id: &str, which| p.styles.pseudo(p.id(id), which).cloned().unwrap();
+    use ferrite_css::PseudoElement::{Before, Marker};
+    let p1_before = pseudo(&p, "p1", Before);
+    let l1_marker = pseudo(&p, "l1", Marker);
+    p.set_class("main", "content on");
+    let stats = p.restyle();
+    assert!(
+        stats.elements_styled + stats.elements_reused >= 4,
+        "{stats:?}"
+    );
+    let p2 = p.id("p2");
+    for (n, old) in &before {
+        let new = p.styles.get(*n).unwrap();
+        if *n == p2 {
+            assert!(!Arc::ptr_eq(old, new), "p2's color changed");
+        } else {
+            assert!(Arc::ptr_eq(old, new), "{n:?} got a new Arc");
+        }
+    }
+    assert!(Arc::ptr_eq(&p1_before, &pseudo(&p, "p1", Before)));
+    assert!(Arc::ptr_eq(&l1_marker, &pseudo(&p, "l1", Marker)));
+    // A full restyle (sheet change) recomputes everything; still the same
+    // values, so still the same pointers.
+    p.stylist.invalidate_sheets();
+    p.restyle();
+    assert!(Arc::ptr_eq(
+        &before[0].1,
+        p.styles.get(before[0].0).unwrap()
+    ));
+    assert!(Arc::ptr_eq(&p1_before, &pseudo(&p, "p1", Before)));
+}
+
+/// A change of only a pseudo-element's style (its element's own style is
+/// unchanged) marks the element `LAYOUT_DIRTY`: layout keeps
+/// pseudo-element styles in their boxes. Appearing/disappearing
+/// pseudo-elements also mark `CHILDREN_DIRTY`.
+#[test]
+fn pseudo_element_only_changes_mark_layout_dirty() {
+    let css = "p::before { content: 'a' } .on p::before { color: red } \
+               .gen p::after { content: 'b' } .on li::marker { color: blue }";
+    let mut p = Page::new(PAGE, css);
+    let p1 = p.id("p1");
+    let l1 = p.id("l1");
+    let own = p.styles.get(p1).unwrap().clone();
+    clear_layout_bits(&mut p);
+    p.set_class("main", "content on");
+    p.restyle();
+    assert!(Arc::ptr_eq(&own, p.styles.get(p1).unwrap()));
+    let flags = p.doc.node(p1).flags;
+    assert!(flags.contains(NodeFlags::LAYOUT_DIRTY), "{flags:?}");
+    assert!(!flags.contains(NodeFlags::CHILDREN_DIRTY), "{flags:?}");
+    // ::marker: `.on li::marker` does not match (no `.on` ancestor).
+    assert!(!p.doc.node(l1).flags.contains(NodeFlags::LAYOUT_DIRTY));
+
+    clear_layout_bits(&mut p);
+    p.set_class("main", "content on gen");
+    p.restyle();
+    let flags = p.doc.node(p1).flags;
+    assert!(
+        flags.contains(NodeFlags::LAYOUT_DIRTY | NodeFlags::CHILDREN_DIRTY),
+        "{flags:?}"
+    );
+    assert!(
+        p.styles
+            .pseudo(p1, ferrite_css::PseudoElement::After)
+            .is_some()
+    );
+
+    // Marker-only change on list items.
+    clear_layout_bits(&mut p);
+    let own = p.styles.get(l1).unwrap().clone();
+    p.set_class("list", "on");
+    p.restyle();
+    assert!(Arc::ptr_eq(&own, p.styles.get(l1).unwrap()));
+    // `.on li::marker` needs an `.on` ancestor of the li: the ul.
+    assert!(p.doc.node(l1).flags.contains(NodeFlags::LAYOUT_DIRTY));
+}
+
+/// `StyleMap::has_pseudo`: O(1), counts the pseudo-elements that can
+/// generate boxes, not `::selection`.
+#[test]
+fn has_pseudo_tracks_pseudo_element_styles() {
+    use ferrite_css::PseudoElement;
+    let mut p = Page::new(
+        PAGE,
+        "#p1::before { content: 'x' } ::selection { color: red }",
+    );
+    assert!(p.styles.has_pseudo(p.id("p1")));
+    assert!(
+        p.styles.has_pseudo(p.id("l1")),
+        "list items have a ::marker"
+    );
+    let p2 = p.id("p2");
+    assert!(p.styles.pseudo(p2, PseudoElement::Selection).is_some());
+    assert!(!p.styles.has_pseudo(p2), "::selection does not count");
+    // The pseudo-element goes away when the rule stops matching.
+    let p1 = p.id("p1");
+    p.doc.element_mut(p1).unwrap().set_attr(atoms::ID, "q1");
+    p.stylist
+        .invalidate_attribute_change(&mut p.doc, p1, &atoms::ID, Some("p1"), Some("q1"));
+    p.restyle();
+    assert!(!p.styles.has_pseudo(p1));
+    assert!(p.styles.pseudo(p1, PseudoElement::Before).is_none());
+    let mut map = StyleMap::new();
+    map.set_pseudo(p1, PseudoElement::After, p.styles.get(p1).unwrap().clone());
+    assert!(map.has_pseudo(p1));
+    map.remove(p1);
+    assert!(!map.has_pseudo(p1));
+    assert!(!map.has_pseudo(NodeId::from_u32(1_000_000).unwrap()));
+}
+
 /// HTML §15.3.8: a th is centered only when its parent's computed
 /// `text-align` is the initial value; otherwise it inherits (whether the
 /// row's alignment comes from an `align` hint or from author CSS). The UA
