@@ -146,8 +146,20 @@ pub(crate) struct ParsedSheet {
 
 /// Parse a whole stylesheet into rules.
 pub(crate) fn parse_sheet(css: &str, base_url: Option<&str>, quirks: bool) -> ParsedSheet {
+    parse_sheet_with(css, base_url, quirks, false)
+}
+
+/// [`parse_sheet`], with `user_agent` set for the built-in UA sheets
+/// ([`ParserContext::user_agent`]).
+pub(crate) fn parse_sheet_with(
+    css: &str,
+    base_url: Option<&str>,
+    quirks: bool,
+    user_agent: bool,
+) -> ParsedSheet {
     let raw = crate::parser::parse_stylesheet(css);
     let mut p = RuleParser::new(base_url, quirks);
+    p.ctx.user_agent = user_agent;
     let rules = p.top_level(&raw);
     ParsedSheet {
         rules,

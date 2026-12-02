@@ -274,10 +274,10 @@ td, th { padding: 1px; }
 th { font-weight: bold; }
 
 /* The spec's rule matches th elements whose parent's computed text-align is
-   its initial value. Selectors cannot test that: this rule centers every th,
-   and the hints give a th `text-align: inherit` when its row or row group has
-   an align attribute. */
-th { text-align: center; }
+   its initial value, which selectors cannot test. The internal keyword
+   computes to center in that case and inherits otherwise (Gecko's
+   -moz-center-or-inherit); only UA sheets accept it. */
+th { text-align: -internal-center-or-inherit; }
 
 caption { text-align: center; }
 thead, tbody, tfoot, table > tr { vertical-align: middle; }

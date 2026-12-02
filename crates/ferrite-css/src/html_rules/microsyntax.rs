@@ -104,7 +104,7 @@ impl Dimension {
 
 /// HTML §2.3.4.4 "rules for parsing dimension values". `None` is failure.
 /// Huge values are kept finite (they saturate at `f64::MAX`; callers
-/// format them through [`px`] / [`Dimension::to_css`], which clamp).
+/// format them through `px` / [`Dimension::to_css`], which clamp).
 pub fn parse_dimension(input: &str) -> Option<Dimension> {
     // Steps 2-3.
     let b = skip_ascii_ws(input).as_bytes();

@@ -937,6 +937,17 @@ pub struct CounterChange {
     pub value: i32,
 }
 
+/// A `counter-reset` entry written `reversed(<counter-name>)` (CSS Lists 3
+/// §4.1): the counter counts down. The entry is also in `counter_reset`;
+/// its value there is the initial value when `has_value`, and otherwise
+/// (0) the initial value is computed from the elements in the counter's
+/// scope (CSS Lists 3 §4.4.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReversedCounterReset {
+    pub name: Arc<str>,
+    pub has_value: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Flexbox & grid & alignment (CSS Flexbox 1, Grid 1, Box Alignment 3)
 // ---------------------------------------------------------------------------

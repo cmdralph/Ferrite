@@ -1,10 +1,6 @@
 //! Presentational hints (HTML §15) on parsed documents: every mapping of
-//! `ferrite_css::html_rules::hint_declarations`, element by element.
-//!
-//! The integration with the property parser (`presentational_hints`) needs
-//! the real `properties::parse_declaration` and is `#[ignore]`d until it is
-//! merged; run it with `cargo test -p ferrite-css --test html_rules_hints --
-//! --ignored`.
+//! `ferrite_css::html_rules::hint_declarations`, element by element, and
+//! their integration with the property parser (`presentational_hints`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -373,9 +369,9 @@ fn cells_rows_and_row_groups() {
         ("border-inline-style", "solid"),
         ("padding", "3px"),
     ];
-    let mut th = vec![("text-align", "inherit")];
-    th.extend(cell_borders);
-    assert_eq!(hints(&doc, nth(&doc, "th", 0)), expect(&th));
+    // The th's alignment comes from the UA sheet's
+    // `-internal-center-or-inherit`, not from a hint.
+    assert_eq!(hints(&doc, nth(&doc, "th", 0)), expect(&cell_borders));
     let mut td = vec![
         ("text-align", "-webkit-right"),
         ("vertical-align", "top"),
@@ -400,8 +396,11 @@ fn cells_rows_and_row_groups() {
     assert!(hints(&doc, nth(&doc, "tbody", 0)).is_empty());
 }
 
+/// Row-group hints; the th inherits the alignment through the UA sheet's
+/// `-internal-center-or-inherit` (see `tests/stylist.rs`), so it gets no
+/// hint of its own unless it has an `align` attribute.
 #[test]
-fn th_inherits_alignment_from_an_aligned_row_group() {
+fn th_in_an_aligned_row_group() {
     let doc = parse(&std_mode(
         "<table><thead align=left valign=bottom height=20><tr><th>a</th></tr></thead>\
          <tbody><tr><th align=right>b</th><th>c</th></tr></tbody></table>",
@@ -414,10 +413,7 @@ fn th_inherits_alignment_from_an_aligned_row_group() {
             ("height", "20px"),
         ])
     );
-    assert_eq!(
-        hints(&doc, nth(&doc, "th", 0)),
-        expect(&[("text-align", "inherit")])
-    );
+    assert!(hints(&doc, nth(&doc, "th", 0)).is_empty());
     assert_eq!(
         hints(&doc, nth(&doc, "th", 1)),
         expect(&[("text-align", "-webkit-right")])
@@ -942,11 +938,24 @@ fn many_attributes_on_one_element() {
 
 // --- integration with the property parser ----------------------------------------------------------
 
+/// Approximations the hint mappings report on purpose (HTML §15 features
+/// that are rendered differently), with the reason.
+const EXPECTED_COMPAT: &[(&str, &str)] = &[
+    (
+        "align=middle on replaced elements",
+        "HTML §15.4.3 centers the box on the parent's baseline; \
+         vertical-align: middle is the documented approximation",
+    ),
+    (
+        "marquee",
+        "no animation: marquee is a static inline-block (HTML §15.5.13)",
+    ),
+];
+
 /// Every hint the mappings can produce is accepted by
-/// `properties::parse_declaration`. Fails until the properties work is
-/// merged (the placeholder rejects everything).
+/// `properties::parse_declaration`, and nothing but the expected
+/// approximations is reported to the compat log.
 #[test]
-#[ignore = "needs the real properties::parse_declaration (PROPERTIES agent)"]
 fn every_hint_parses() {
     let html = "<body bgcolor=red text=blue link=green alink=red background=b.png marginheight=1
         marginwidth=2><a href=x>a</a><div align=center><center>c</center></div>
@@ -1003,12 +1012,16 @@ fn every_hint_parses() {
         parsed >= produced,
         "{parsed} longhands from {produced} hints"
     );
-    assert!(log.entries().is_empty(), "{:?}", log.entries());
+    let unexpected: Vec<_> = log
+        .entries()
+        .into_iter()
+        .filter(|e| !EXPECTED_COMPAT.iter().any(|(f, _)| *f == &*e.feature))
+        .collect();
+    assert!(unexpected.is_empty(), "{unexpected:?}");
 }
 
 /// `url()` hints resolve against the document base URL.
 #[test]
-#[ignore = "needs the real properties::parse_declaration (PROPERTIES agent)"]
 fn background_hint_uses_the_document_base_url() {
     let mut doc = parse("<body background=img/bg.png>");
     doc.base_url = Some(Arc::from("https://example.test/dir/page.html"));

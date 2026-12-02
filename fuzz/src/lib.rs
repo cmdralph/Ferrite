@@ -11,6 +11,8 @@
 
 pub mod compositor;
 pub mod css;
+pub mod css_cascade;
+pub mod css_properties;
 pub mod dom_check;
 pub mod html;
 pub mod known;
@@ -30,6 +32,8 @@ pub const TARGETS: &[(&str, Harness)] = &[
     ("net_cookies", net::cookies),
     ("compositor_display_list", compositor::display_list),
     ("css_parser", css::parser),
+    ("css_properties", css_properties::properties),
+    ("css_cascade", css_cascade::cascade),
 ];
 
 /// The harness for a cargo-fuzz target name.

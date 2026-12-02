@@ -292,6 +292,305 @@ fn has_invalidation_reaches_anchors() {
     assert!(!d.contains(&"side".to_owned()));
 }
 
+/// `:dir()` and auto directionality (HTML §3.2.6.4): text inserted under
+/// a `dir=auto` element changes the directionality of its whole subtree
+/// (the UA sheet's `[dir]:dir(rtl) { direction: rtl }`), while ancestors
+/// without a content-dependent direction are not restyled.
+#[test]
+fn dir_auto_follows_inserted_text() {
+    use ferrite_css::values::Direction;
+    let html = r#"<!DOCTYPE html><html><body><div id=outer>
+        <div id=auto dir=auto><p id=inner dir=x><span id=leaf></span></p></div>
+        <p id=other dir=x></p></div></body></html>"#;
+    let mut p = Page::new(html, "");
+    let dir = |p: &Page, id: &str| p.styles.get(p.id(id)).unwrap().inherited.direction;
+    assert_eq!(dir(&p, "auto"), Direction::Ltr);
+    assert_eq!(dir(&p, "inner"), Direction::Ltr);
+    let leaf = p.id("leaf");
+    let text = p.doc.create_text("\u{5e9}\u{5dc}\u{5d5}\u{5dd}");
+    p.doc.append_child(leaf, text).unwrap();
+    p.stylist.invalidate_children_change(&mut p.doc, leaf);
+    let dirty = p.dirty();
+    assert!(dirty.contains(&"auto".to_owned()), "{dirty:?}");
+    assert!(dirty.contains(&"inner".to_owned()), "{dirty:?}");
+    for unaffected in ["html", "body", "outer", "other"] {
+        assert!(!dirty.contains(&unaffected.to_owned()), "{dirty:?}");
+    }
+    p.restyle();
+    assert_eq!(dir(&p, "auto"), Direction::Rtl);
+    assert_eq!(dir(&p, "inner"), Direction::Rtl);
+    assert_eq!(dir(&p, "leaf"), Direction::Rtl);
+    assert_eq!(dir(&p, "other"), Direction::Ltr);
+
+    // A `dir` attribute on a descendant removes its text from the scan.
+    let inner = p.id("inner");
+    p.doc
+        .element_mut(inner)
+        .unwrap()
+        .set_attr(atoms::DIR, "ltr");
+    p.stylist
+        .invalidate_attribute_change(&mut p.doc, inner, &atoms::DIR, Some("x"), Some("ltr"));
+    assert!(p.dirty().contains(&"auto".to_owned()));
+    p.restyle();
+    assert_eq!(dir(&p, "auto"), Direction::Ltr);
+    assert_eq!(dir(&p, "leaf"), Direction::Ltr);
+}
+
+fn clear_layout_bits(p: &mut Page) {
+    let all: Vec<NodeId> = p.doc.descendants(p.doc.root()).collect();
+    for n in all {
+        p.doc.clear_node_flags(
+            n,
+            NodeFlags::LAYOUT_DIRTY
+                | NodeFlags::DESCENDANT_LAYOUT_DIRTY
+                | NodeFlags::PAINT_DIRTY
+                | NodeFlags::CHILDREN_DIRTY,
+        );
+    }
+}
+
+/// Layout compares styles by pointer: a restyle that recomputes elements
+/// without changing their values keeps their `Arc`s (elements and
+/// pseudo-elements); only the element whose values changed gets a new one.
+#[test]
+fn unchanged_styles_keep_their_arcs() {
+    let css = ".on p { display: block; color: black } .on { font-weight: normal } \
+               .on #p2 { color: red } p::before { content: 'x' } li::marker { color: black }";
+    let mut p = Page::new(PAGE, css);
+    let before: Vec<(NodeId, Arc<ferrite_css::ComputedStyle>)> = p
+        .elements()
+        .into_iter()
+        .map(|n| (n, p.styles.get(n).unwrap().clone()))
+        .collect();
+    let pseudo = |p: &Page, id: &str, which| p.styles.pseudo(p.id(id), which).cloned().unwrap();
+    use ferrite_css::PseudoElement::{Before, Marker};
+    let p1_before = pseudo(&p, "p1", Before);
+    let l1_marker = pseudo(&p, "l1", Marker);
+    p.set_class("main", "content on");
+    let stats = p.restyle();
+    assert!(
+        stats.elements_styled + stats.elements_reused >= 4,
+        "{stats:?}"
+    );
+    let p2 = p.id("p2");
+    for (n, old) in &before {
+        let new = p.styles.get(*n).unwrap();
+        if *n == p2 {
+            assert!(!Arc::ptr_eq(old, new), "p2's color changed");
+        } else {
+            assert!(Arc::ptr_eq(old, new), "{n:?} got a new Arc");
+        }
+    }
+    assert!(Arc::ptr_eq(&p1_before, &pseudo(&p, "p1", Before)));
+    assert!(Arc::ptr_eq(&l1_marker, &pseudo(&p, "l1", Marker)));
+    // A full restyle (sheet change) recomputes everything; still the same
+    // values, so still the same pointers.
+    p.stylist.invalidate_sheets();
+    p.restyle();
+    assert!(Arc::ptr_eq(
+        &before[0].1,
+        p.styles.get(before[0].0).unwrap()
+    ));
+    assert!(Arc::ptr_eq(&p1_before, &pseudo(&p, "p1", Before)));
+}
+
+/// A change of only a pseudo-element's style (its element's own style is
+/// unchanged) marks the element `LAYOUT_DIRTY`: layout keeps
+/// pseudo-element styles in their boxes. Appearing/disappearing
+/// pseudo-elements also mark `CHILDREN_DIRTY`.
+#[test]
+fn pseudo_element_only_changes_mark_layout_dirty() {
+    let css = "p::before { content: 'a' } .on p::before { color: red } \
+               .gen p::after { content: 'b' } .on li::marker { color: blue }";
+    let mut p = Page::new(PAGE, css);
+    let p1 = p.id("p1");
+    let l1 = p.id("l1");
+    let own = p.styles.get(p1).unwrap().clone();
+    clear_layout_bits(&mut p);
+    p.set_class("main", "content on");
+    p.restyle();
+    assert!(Arc::ptr_eq(&own, p.styles.get(p1).unwrap()));
+    let flags = p.doc.node(p1).flags;
+    assert!(flags.contains(NodeFlags::LAYOUT_DIRTY), "{flags:?}");
+    assert!(!flags.contains(NodeFlags::CHILDREN_DIRTY), "{flags:?}");
+    // ::marker: `.on li::marker` does not match (no `.on` ancestor).
+    assert!(!p.doc.node(l1).flags.contains(NodeFlags::LAYOUT_DIRTY));
+
+    clear_layout_bits(&mut p);
+    p.set_class("main", "content on gen");
+    p.restyle();
+    let flags = p.doc.node(p1).flags;
+    assert!(
+        flags.contains(NodeFlags::LAYOUT_DIRTY | NodeFlags::CHILDREN_DIRTY),
+        "{flags:?}"
+    );
+    assert!(
+        p.styles
+            .pseudo(p1, ferrite_css::PseudoElement::After)
+            .is_some()
+    );
+
+    // Marker-only change on list items.
+    clear_layout_bits(&mut p);
+    let own = p.styles.get(l1).unwrap().clone();
+    p.set_class("list", "on");
+    p.restyle();
+    assert!(Arc::ptr_eq(&own, p.styles.get(l1).unwrap()));
+    // `.on li::marker` needs an `.on` ancestor of the li: the ul.
+    assert!(p.doc.node(l1).flags.contains(NodeFlags::LAYOUT_DIRTY));
+}
+
+/// `StyleMap::has_pseudo`: O(1), counts the pseudo-elements that can
+/// generate boxes, not `::selection`.
+#[test]
+fn has_pseudo_tracks_pseudo_element_styles() {
+    use ferrite_css::PseudoElement;
+    let mut p = Page::new(
+        PAGE,
+        "#p1::before { content: 'x' } ::selection { color: red }",
+    );
+    assert!(p.styles.has_pseudo(p.id("p1")));
+    assert!(
+        p.styles.has_pseudo(p.id("l1")),
+        "list items have a ::marker"
+    );
+    let p2 = p.id("p2");
+    assert!(p.styles.pseudo(p2, PseudoElement::Selection).is_some());
+    assert!(!p.styles.has_pseudo(p2), "::selection does not count");
+    // The pseudo-element goes away when the rule stops matching.
+    let p1 = p.id("p1");
+    p.doc.element_mut(p1).unwrap().set_attr(atoms::ID, "q1");
+    p.stylist
+        .invalidate_attribute_change(&mut p.doc, p1, &atoms::ID, Some("p1"), Some("q1"));
+    p.restyle();
+    assert!(!p.styles.has_pseudo(p1));
+    assert!(p.styles.pseudo(p1, PseudoElement::Before).is_none());
+    let mut map = StyleMap::new();
+    map.set_pseudo(p1, PseudoElement::After, p.styles.get(p1).unwrap().clone());
+    assert!(map.has_pseudo(p1));
+    map.remove(p1);
+    assert!(!map.has_pseudo(p1));
+    assert!(!map.has_pseudo(NodeId::from_u32(1_000_000).unwrap()));
+}
+
+/// HTML §15.3.8: a th is centered only when its parent's computed
+/// `text-align` is the initial value; otherwise it inherits (whether the
+/// row's alignment comes from an `align` hint or from author CSS). The UA
+/// sheet's internal keyword is not available to pages.
+#[test]
+fn th_alignment_follows_the_parent() {
+    use ferrite_css::values::TextAlign;
+    let html = r#"<!DOCTYPE html><html><body>
+        <table><tr><th id=plain>a</th></tr><tr align=right><th id=hinted>b</th></tr>
+        <tr><th id=own align=left>c</th></tr></table>
+        <table id=t2><tr><th id=authored>d</th></tr></table>
+        <div><span id=page style="text-align: -internal-center-or-inherit"></span></div>
+        </body></html>"#;
+    let p = Page::new(html, "#t2 tr { text-align: left }");
+    let align = |id: &str| p.styles.get(p.id(id)).unwrap().inherited.text_align;
+    assert_eq!(align("plain"), TextAlign::Center);
+    assert_eq!(align("hinted"), TextAlign::WebkitRight);
+    assert_eq!(align("own"), TextAlign::WebkitLeft);
+    assert_eq!(align("authored"), TextAlign::Left);
+    assert_eq!(align("page"), TextAlign::Start);
+}
+
+/// The generic `monospace` family has its own medium size (13px where the
+/// default is 16px, as in every browser): elements whose family is
+/// exactly `monospace` and whose size derives from a keyword (`medium`,
+/// inherited, `em`/`%` of one) use it; a non-generic first family or an
+/// explicit length keeps the size.
+#[test]
+fn monospace_generic_font_size() {
+    let html = r#"<!DOCTYPE html><html><body>
+        <p><code id=code>a</code> <kbd id=kbd>b</kbd> <samp id=samp>c</samp> <tt id=tt>d</tt></p>
+        <pre id=pre>e <b id=bold>f</b></pre>
+        <h1><code id=h1code>g</code></h1>
+        <p><code id=mm>h</code></p>
+        <div id=px style="font-size: 20px"><code id=pxcode>i</code></div>
+        <code id=own style="font-size: 15px">j</code>
+        </body></html>"#;
+    let p = Page::new(html, "#mm { font-family: monospace, monospace }");
+    let size = |id: &str| p.styles.get(p.id(id)).unwrap().font_size();
+    for id in ["code", "kbd", "samp", "tt", "pre", "bold"] {
+        assert_eq!(size(id), 13.0, "{id}");
+    }
+    // `h1` is 2em of medium: its monospace code is 2em of 13px.
+    assert_eq!(size("h1code"), 26.0);
+    assert_eq!(size("mm"), 16.0);
+    assert_eq!(size("pxcode"), 20.0);
+    assert_eq!(size("own"), 15.0);
+}
+
+/// `quotes: auto` (the initial value) uses the marks of the element's
+/// content language (CSS Generated Content 3 §4.1); explicit `quotes`
+/// win, and `none` gives none.
+#[test]
+fn quotes_follow_the_content_language() {
+    use ferrite_css::matching::element_language;
+    let html = r#"<!DOCTYPE html><html lang=en><body>
+        <p lang=de-DE><q id=de>a <q id=de2>b</q></q></p>
+        <p lang=ja><q id=ja>c</q></p><p><q id=en>d</q></p>
+        <p lang=fr><q id=custom style="quotes: '<' '>'">e</q><q id=none style="quotes: none">f</q></p>
+        </body></html>"#;
+    let p = Page::new(html, "");
+    let pair = |id: &str, depth| {
+        let n = p.id(id);
+        p.styles
+            .get(n)
+            .unwrap()
+            .quote_pair(element_language(&p.doc, n), depth)
+            .map(|(o, c)| format!("{o}{c}"))
+    };
+    assert_eq!(pair("de", 0).as_deref(), Some("„“"));
+    assert_eq!(pair("de2", 1).as_deref(), Some("‚‘"));
+    assert_eq!(pair("ja", 0).as_deref(), Some("「」"));
+    assert_eq!(pair("en", 3).as_deref(), Some("‘’"));
+    assert_eq!(pair("custom", 2).as_deref(), Some("<>"));
+    assert_eq!(pair("none", 0), None);
+}
+
+/// Milestone 2 runs no scripts: `@media (scripting)` is false, so the UA
+/// sheet's `noscript { display: none }` does not apply (HTML §15.3.1).
+#[test]
+fn noscript_renders_without_scripting() {
+    use ferrite_css::values::Display;
+    let p = Page::new(
+        "<!DOCTYPE html><html><body><noscript id=n><p>x</p></noscript></body></html>",
+        "",
+    );
+    let n = p.id("n");
+    assert_ne!(p.styles.get(n).unwrap().display(), Display::None);
+}
+
+/// Quirks mode (HTML §15.3.9): the margins of the first and last
+/// substantial children of body/td/th collapse to zero through hints that
+/// depend on siblings, so inserting or removing a sibling restyles the
+/// children even though no selector depends on the child list. (Found by
+/// the `css_cascade` fuzzer, `fuzz/regressions/css_cascade/`.)
+#[test]
+fn quirks_margin_hints_follow_sibling_changes() {
+    use ferrite_css::values::LengthPercentageOrAuto;
+    let mut p = Page::new("<html><body><p id=a>x</p><p id=b>y</p></body></html>", "");
+    assert_eq!(p.doc.quirks_mode(), ferrite_dom::QuirksMode::Quirks);
+    let top = |p: &Page, id: &str| p.styles.get(p.id(id)).unwrap().spacing.margin[0].clone();
+    assert_eq!(top(&p, "a"), LengthPercentageOrAuto::zero());
+    assert_ne!(top(&p, "b"), LengthPercentageOrAuto::zero());
+    let a = p.id("a");
+    let body = p.doc.body().unwrap();
+    p.doc.detach(a);
+    p.stylist.invalidate_children_change(&mut p.doc, body);
+    p.restyle();
+    assert_eq!(top(&p, "b"), LengthPercentageOrAuto::zero());
+    // And back: a new first child takes the collapsed margin.
+    let d = p.doc.create_html_element("div", &[("id", "d")]);
+    let b = p.id("b");
+    p.doc.insert_before(body, d, Some(b)).unwrap();
+    p.stylist.invalidate_children_change(&mut p.doc, body);
+    p.restyle();
+    assert_ne!(top(&p, "b"), LengthPercentageOrAuto::zero());
+}
+
 #[test]
 fn children_change() {
     let mut p = Page::new(PAGE, "li:first-child { --a: 1 }");
@@ -383,12 +682,21 @@ fn sheet_media_attribute() {
     let mut s = Stylist::new(Device::default());
     s.set_author_sheets(vec![Arc::new(sheet)]);
     let p1 = doc.get_element_by_id(doc.root(), "p1").unwrap();
-    assert!(s.applicable_declarations(&doc, p1, None).is_empty());
+    // The UA sheet's `p` rules always apply; only the author sheet is
+    // restricted by its media list.
+    let author = |s: &mut Stylist| {
+        s.applicable_declarations(&doc, p1, None)
+            .into_iter()
+            .filter(|e| e.origin == Origin::Author)
+            .count()
+    };
+    assert_eq!(author(&mut s), 0);
+    assert!(!s.applicable_declarations(&doc, p1, None).is_empty());
     s.set_device(Device {
         media_type_print: true,
         ..Device::default()
     });
-    assert_eq!(s.applicable_declarations(&doc, p1, None).len(), 1);
+    assert_eq!(author(&mut s), 1);
 }
 
 #[test]

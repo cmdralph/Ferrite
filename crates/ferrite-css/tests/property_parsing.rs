@@ -441,6 +441,11 @@ const CASES: &[(&str, &[&str], &[&str])] = &[
     ),
     ("content-visibility", &["auto", "hidden"], &["collapse"]),
     (
+        "field-sizing",
+        &["fixed", "content"],
+        &["auto", "fixed content"],
+    ),
+    (
         "contain-intrinsic-width",
         &["none", "auto 300px", "100px"],
         &["auto"],

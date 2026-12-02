@@ -81,7 +81,7 @@ pub fn presentational_hints(doc: &Document, element: NodeId) -> Vec<PropertyDecl
             let parsed = if name == "background-image" {
                 let ctx = ParserContext {
                     base_url: doc.base_url.clone(),
-                    quirks: false,
+                    ..ParserContext::default()
                 };
                 parse_hint(name, &value, &ctx)
             } else {

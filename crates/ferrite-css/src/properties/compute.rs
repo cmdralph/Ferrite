@@ -26,7 +26,7 @@ use smallvec::SmallVec;
 
 use ferrite_gfx::{FamilyName, FontStretch, FontWeight, GenericFamily, TextMeasurer};
 
-use super::content::compute_counters;
+use super::content::{compute_counters, compute_reversed};
 use super::custom::{
     CustomDecl, PtrMap, SUBSTITUTION_BUDGET, compute_custom_properties, substitute_in_value,
 };
@@ -656,6 +656,13 @@ impl<'a> Computer<'a> {
                 };
                 set!(self.style, inherited, [text_align], v);
             }
+            (L::TextAlign, S::TextAlignCenterOrInherit) => {
+                let v = match self.parent.inherited.text_align {
+                    TextAlign::Start => TextAlign::Center,
+                    other => other,
+                };
+                set!(self.style, inherited, [text_align], v);
+            }
             (L::TextAlignLast, S::TextAlign(a)) => {
                 let v = if *a == TextAlign::MatchParent {
                     match self.parent.inherited.text_align_last {
@@ -867,7 +874,11 @@ impl<'a> Computer<'a> {
                 let default = if l == L::CounterIncrement { 1 } else { 0 };
                 let v = self.with_cx(|cx| compute_counters(list, default, cx));
                 match l {
-                    L::CounterReset => set!(self.style, content, [counter_reset], v),
+                    L::CounterReset => {
+                        set!(self.style, content, [counter_reset], v);
+                        let r = compute_reversed(list);
+                        set!(self.style, content, [counter_reset_reversed], r);
+                    }
                     L::CounterIncrement => set!(self.style, content, [counter_increment], v),
                     _ => set!(self.style, content, [counter_set], v),
                 }
@@ -1197,7 +1208,10 @@ impl<'a> Computer<'a> {
             L::MaskImage => cp!(dst, src, box_, [mask_image]),
             L::TableLayout => cp!(dst, src, content, [table_layout]),
             L::Content => cp!(dst, src, content, [content]),
-            L::CounterReset => cp!(dst, src, content, [counter_reset]),
+            L::CounterReset => {
+                cp!(dst, src, content, [counter_reset]);
+                cp!(dst, src, content, [counter_reset_reversed]);
+            }
             L::CounterIncrement => cp!(dst, src, content, [counter_increment]),
             L::CounterSet => cp!(dst, src, content, [counter_set]),
             L::OutlineWidth => {
@@ -1393,6 +1407,7 @@ impl<'a> Computer<'a> {
             let pctx = ParserContext {
                 base_url: u.base_url.clone(),
                 quirks: self.ctx.quirks,
+                ..ParserContext::default()
             };
             match u.from_shorthand {
                 None => {

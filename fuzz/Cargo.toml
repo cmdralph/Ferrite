@@ -102,3 +102,17 @@ path = "fuzz_targets/css_parser.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "css_properties"
+path = "fuzz_targets/css_properties.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "css_cascade"
+path = "fuzz_targets/css_cascade.rs"
+test = false
+doc = false
+bench = false

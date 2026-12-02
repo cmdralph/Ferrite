@@ -412,6 +412,9 @@ impl Default for FlexGridGroup {
 pub struct ContentGroup {
     pub content: Content,
     pub counter_reset: Arc<[CounterChange]>,
+    /// The `reversed()` entries of `counter-reset` (also in
+    /// `counter_reset`).
+    pub counter_reset_reversed: Arc<[ReversedCounterReset]>,
     pub counter_increment: Arc<[CounterChange]>,
     pub counter_set: Arc<[CounterChange]>,
     pub table_layout: TableLayout,
@@ -549,6 +552,22 @@ impl ComputedStyle {
     }
     pub fn background_color(&self) -> Color {
         self.background.color.resolve(self.inherited.color)
+    }
+
+    /// The quotation marks `open-quote`/`close-quote` use at nesting
+    /// `depth` (CSS Generated Content 3 §4.1, §4.2): the pair of the
+    /// `quotes` list at that depth (its last pair beyond the end), or for
+    /// `quotes: auto` the marks of `lang`, the element's content language
+    /// ([`crate::matching::element_language`]; see [`crate::quotes`]).
+    /// `None` for `quotes: none`.
+    pub fn quote_pair(&self, lang: &str, depth: usize) -> Option<(&str, &str)> {
+        match &self.inherited.quotes {
+            Some(q) => q.get(depth).or_else(|| q.last()).map(|(o, c)| (&**o, &**c)),
+            None => {
+                let marks = crate::quotes::auto_quotes(lang);
+                marks.get(depth.min(1)).map(|&(o, c)| (o, c))
+            }
+        }
     }
 }
 

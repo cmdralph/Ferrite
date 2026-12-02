@@ -17,6 +17,7 @@
 //! - [`properties`]: property tables, value parsing, computation
 //! - [`html_rules`]: HTML §15 rendering rules (UA sheet, quirks sheet, presentational hints)
 //! - [`values`]: computed-value types
+//! - [`quotes`]: `quotes: auto` marks by content language (CLDR)
 //! - [`computed`]: [`ComputedStyle`], the contract consumed by layout and paint
 //!
 //! # CSS syntax API
@@ -93,6 +94,9 @@
 //! | Devtools: why does this element look like this? | [`Stylist::applicable_declarations`] → [`CascadeEntry`] list in cascade order |
 //! | `querySelector`-style matching | [`SelectorList::parse`] + [`matching::matches_list`] |
 //! | `@font-face` | [`Stylist::font_faces`] |
+//! | Skip unchanged elements | [`StyleMap`] keeps an element's `Arc<ComputedStyle>` across restyles when its values did not change: compare with `Arc::ptr_eq` |
+//! | Does an element have `::before`/`::after`/`::marker`/... styles? | [`StyleMap::has_pseudo`] (O(1)), then [`StyleMap::pseudo`] |
+//! | `open-quote`/`close-quote` marks | [`ComputedStyle::quote_pair`] with [`matching::element_language`] (`quotes: auto` uses [`quotes::auto_quotes`]) |
 //!
 //! Unsupported CSS (unknown at-rules, `@container` contents, unknown
 //! pseudo-classes, pseudo-elements without rendering, unknown media
@@ -109,6 +113,7 @@ pub mod matching;
 pub mod media;
 pub mod parser;
 pub mod properties;
+pub mod quotes;
 pub mod rules;
 pub mod selectors;
 pub mod stylist;

@@ -309,7 +309,7 @@ pub fn hint_declarations(doc: &Document, element: NodeId) -> Vec<Hint> {
             }
         }
         Kind::Table => table(el, &mut out),
-        Kind::Td | Kind::Th => cell(doc, element, el, kind, quirks, &mut out),
+        Kind::Td | Kind::Th => cell(doc, element, el, quirks, &mut out),
         Kind::Textarea => textarea(el, &mut out),
         Kind::Tr => {
             table_part(el, false, &mut out);
@@ -733,11 +733,6 @@ fn table_part(el: &ElementData, cell: bool, out: &mut Vec<Hint>) {
     }
 }
 
-/// Whether an `align` value would set `text-align` on a table part.
-fn is_table_part_align(v: &str) -> bool {
-    v.eq_ignore_ascii_case("absmiddle") || legacy_text_align(v).is_some()
-}
-
 /// The table of a `tr` whose parent is a `table`, or a `thead`/`tbody`/
 /// `tfoot` child of a `table` (the structure the §15.3.8 selectors use).
 fn row_table(doc: &Document, tr: NodeId) -> Option<NodeId> {
@@ -760,40 +755,11 @@ fn parent_table_rules(doc: &Document, element: NodeId) -> Option<&str> {
     attr(t, "rules")
 }
 
-fn cell(
-    doc: &Document,
-    element: NodeId,
-    el: &ElementData,
-    kind: Kind,
-    quirks: bool,
-    out: &mut Vec<Hint>,
-) {
+fn cell(doc: &Document, element: NodeId, el: &ElementData, quirks: bool, out: &mut Vec<Hint>) {
+    // A th centers only when its parent's computed text-align is initial
+    // (§15.3.8): the UA sheet's `-internal-center-or-inherit` handles row
+    // and row-group alignment, whether from hints or author CSS.
     let row = doc.parent(element).filter(|&p| is_html(doc, p, &atoms::TR));
-    // The UA's `th { text-align: center }` stands for "th whose parent's
-    // computed text-align is initial" (§15.3.8). When the row or its row
-    // group has an align hint, the parent's value is not initial, so the
-    // th inherits instead.
-    if kind == Kind::Th
-        && !attr(el, "align").is_some_and(is_table_part_align)
-        && let Some(row) = row
-    {
-        let row_aligned = |id: NodeId| {
-            html_element(doc, id)
-                .and_then(|e| attr(e, "align"))
-                .is_some_and(is_table_part_align)
-        };
-        let group_aligned = doc
-            .parent(row)
-            .filter(|&g| {
-                html_element(doc, g).is_some_and(|e| {
-                    [atoms::THEAD, atoms::TBODY, atoms::TFOOT].contains(&e.name.local)
-                })
-            })
-            .is_some_and(row_aligned);
-        if row_aligned(row) || group_aligned {
-            push(out, "text-align", "inherit");
-        }
-    }
     table_part(el, true, out);
     if has_attr(el, "nowrap") {
         // In quirks mode a nowrap cell with a width that is a (nonzero)

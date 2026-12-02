@@ -79,6 +79,11 @@ impl Scope {
     /// the whole document): form-group pseudo-classes (`:checked` on
     /// options, `:default`, radio `:indeterminate`).
     pub const FORM_SUBTREE: Scope = Scope(32);
+    /// The subtree of the nearest auto-directionality element (`dir=auto`,
+    /// `<bdi>`) whose content scan sees the element's position (HTML
+    /// §3.2.6.4): `:dir()` dependencies on text and on `dir` attributes of
+    /// descendants. Filtered by the subject features.
+    pub const DIR_AUTO_ROOT: Scope = Scope(64);
 
     #[inline]
     pub fn contains(self, o: Scope) -> bool {
@@ -249,6 +254,10 @@ pub struct Invalidation {
     pub scope: Scope,
     /// Filters `DESCENDANTS` and `SIBLING_DESCENDANTS`.
     pub features: Features,
+    /// The subjects of the dependencies with `SELF` or `ANCESTORS` scope:
+    /// filters `ANCESTORS` (whose attributes did not change), and `SELF`
+    /// in [`apply_unchanged`].
+    pub self_features: Features,
 }
 
 impl Invalidation {
@@ -261,6 +270,7 @@ impl Invalidation {
         Invalidation {
             scope,
             features: Features::any(),
+            self_features: Features::any(),
         }
     }
 
@@ -273,16 +283,23 @@ impl Invalidation {
             return;
         }
         if o.scope
-            .intersects(Scope::DESCENDANTS | Scope::SIBLING_DESCENDANTS)
+            .intersects(Scope::DESCENDANTS | Scope::SIBLING_DESCENDANTS | Scope::DIR_AUTO_ROOT)
         {
             self.features.merge(&o.features);
+        }
+        if o.scope.intersects(Scope::SELF | Scope::ANCESTORS) {
+            self.self_features.merge(&o.self_features);
         }
         self.scope |= o.scope;
     }
 
     fn add(&mut self, scope: Scope, subject: &SubjectKey) {
-        if scope.intersects(Scope::DESCENDANTS | Scope::SIBLING_DESCENDANTS) {
+        if scope.intersects(Scope::DESCENDANTS | Scope::SIBLING_DESCENDANTS | Scope::DIR_AUTO_ROOT)
+        {
             self.features.add(subject);
+        }
+        if scope.intersects(Scope::SELF | Scope::ANCESTORS) {
+            self.self_features.add(subject);
         }
         self.scope |= scope;
     }
@@ -314,13 +331,17 @@ fn compose(inner: Scope, outer: Scope) -> Scope {
         Scope::SIBLING_DESCENDANTS,
         Scope::ANCESTORS,
         Scope::FORM_SUBTREE,
+        Scope::DIR_AUTO_ROOT,
     ] {
         if !outer.contains(bit) {
             continue;
         }
         r |= if inner == Scope::SELF {
             bit
-        } else if bit == Scope::ANCESTORS || bit == Scope::FORM_SUBTREE {
+        } else if bit == Scope::ANCESTORS
+            || bit == Scope::FORM_SUBTREE
+            || bit == Scope::DIR_AUTO_ROOT
+        {
             // Conservative: the dependency is somewhere around elements
             // that themselves need a wide invalidation.
             bit | Scope::DESCENDANTS
@@ -525,12 +546,19 @@ impl InvalidationMap {
                 t.attr(&atoms::LANG, eff | Scope::DESCENDANTS, subject);
             }
             Simple::Dir(_) => {
+                // The directionality (HTML §3.2.6.4) of an element depends
+                // on its `dir` attribute and its ancestors' (descendants
+                // inherit it), on the value of an `input dir=auto`, on the
+                // text of a `textarea dir=auto`, and on the text that the
+                // nearest `dir=auto`/`bdi` ancestor's content scan sees:
+                // a `dir` attribute change also adds or removes the
+                // element from that scan.
                 let t = self.target(cx.has);
-                let wide = eff | Scope::DESCENDANTS | Scope::ANCESTORS;
+                let wide = eff | Scope::DESCENDANTS | Scope::DIR_AUTO_ROOT;
                 t.attr(&atoms::DIR, wide, subject);
                 t.attr(&atoms::TYPE, eff, subject);
-                t.attr(&atoms::VALUE, eff | Scope::ANCESTORS, subject);
-                t.structural.add(eff | Scope::ANCESTORS, subject);
+                t.attr(&atoms::VALUE, eff, subject);
+                t.structural.add(eff | Scope::DIR_AUTO_ROOT, subject);
             }
             Simple::LocalName { .. }
             | Simple::Namespace(_)
@@ -855,11 +883,84 @@ pub fn apply(doc: &mut Document, e: NodeId, inv: &Invalidation, quirks: bool) {
             s = next_element_sibling(doc, x);
         }
     }
+    if scope.contains(Scope::DIR_AUTO_ROOT)
+        && let Some(p) = doc.parent(e)
+        && let Some(root) = dir_auto_root(doc, p)
+    {
+        // The root's directionality may change: invalidate as if the root
+        // itself had changed, plus its subtree.
+        let positional =
+            Scope::SELF | Scope::DESCENDANTS | Scope::SIBLINGS | Scope::SIBLING_DESCENDANTS;
+        let at_root = Invalidation {
+            scope: Scope(scope.0 & positional.0) | Scope::SELF | Scope::DESCENDANTS,
+            features: inv.features.clone(),
+            self_features: Features::any(),
+        };
+        apply(doc, root, &at_root, quirks);
+    }
     if scope.contains(Scope::ANCESTORS) {
-        let ids: Vec<NodeId> = doc.ancestors(e).skip(1).collect();
+        // An ancestor's own attributes did not change, so only ancestors
+        // that can match one of the subjects need restyling.
+        let ids: Vec<NodeId> = doc
+            .ancestors(e)
+            .skip(1)
+            .filter(|&a| {
+                doc.element(a)
+                    .is_some_and(|d| inv.self_features.matches(d, quirks))
+            })
+            .collect();
         for a in ids {
             mark(doc, a);
         }
+    }
+}
+
+/// The nearest auto-directionality element whose content scan (HTML
+/// §3.2.6.4 "auto directionality", as `matching::directionality` runs it)
+/// sees text at `start`'s position, starting at `start` itself: `None`
+/// when an explicit `dir=ltr`/`rtl`, or a `script`/`style`/`textarea`
+/// boundary, comes first.
+fn dir_auto_root(doc: &Document, start: NodeId) -> Option<NodeId> {
+    for a in doc.ancestors(start) {
+        let d = doc.element(a)?;
+        if d.name.ns != ferrite_dom::Namespace::Html {
+            continue;
+        }
+        let dir = d.get_attr(&atoms::DIR);
+        let is = |k: &str| dir.is_some_and(|v| v.eq_ignore_ascii_case(k));
+        if is("auto") {
+            return Some(a);
+        }
+        if is("ltr")
+            || is("rtl")
+            || [atoms::SCRIPT, atoms::STYLE, atoms::TEXTAREA].contains(&d.name.local)
+        {
+            return None;
+        }
+        if d.name.local == atoms::BDI {
+            return Some(a);
+        }
+    }
+    None
+}
+
+/// [`apply`] for an element whose own attributes and state did not change
+/// (a child-list change of its parent, or of itself): `SELF` is filtered
+/// by the subject features too, since the element can only start or stop
+/// matching selectors whose subject it can match.
+pub fn apply_unchanged(doc: &mut Document, e: NodeId, inv: &Invalidation, quirks: bool) {
+    if inv.scope.contains(Scope::SELF)
+        && !doc
+            .element(e)
+            .is_some_and(|d| inv.self_features.matches(d, quirks))
+    {
+        let rest = Invalidation {
+            scope: Scope(inv.scope.0 & !Scope::SELF.0),
+            ..inv.clone()
+        };
+        apply(doc, e, &rest, quirks);
+    } else {
+        apply(doc, e, inv, quirks);
     }
 }
 

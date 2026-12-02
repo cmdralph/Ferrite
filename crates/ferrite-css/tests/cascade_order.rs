@@ -221,7 +221,19 @@ fn origins() {
     assert_eq!(f.winner("x", "--b").as_deref(), Some("user"));
     assert_eq!(f.winner("x", "--c").as_deref(), Some("user"));
     let e = f.entries("x");
-    let origins: Vec<(Origin, bool)> = e.iter().map(|e| (e.origin, e.important)).collect();
+    // The UA sheet's own declarations for `div` (`display`, `unicode-bidi`)
+    // come first: normal UA declarations have the lowest priority.
+    let custom = |e: &&CascadeEntry| matches!(e.declaration, PropertyDeclaration::Custom { .. });
+    assert!(
+        e.iter()
+            .take_while(|e| !custom(e))
+            .all(|e| e.origin == Origin::UserAgent && !e.important)
+    );
+    let origins: Vec<(Origin, bool)> = e
+        .iter()
+        .filter(custom)
+        .map(|e| (e.origin, e.important))
+        .collect();
     // Ascending: normal user, normal author, important author, important user.
     assert_eq!(
         origins,
@@ -340,10 +352,19 @@ fn pseudo_element_rules() {
         value_of(&before[0].declaration, "--a").as_deref(),
         Some("before")
     );
+    // `::marker` only has the UA sheet's `::marker` rule (CSS Lists 3
+    // §3.1), whose selector matches every element's marker.
     let marker = f
         .stylist
         .applicable_declarations(&f.doc, x, Some(PseudoElement::Marker));
-    assert!(marker.is_empty());
+    assert!(!marker.is_empty());
+    assert!(marker.iter().all(|e| e.origin == Origin::UserAgent
+        && matches!(&e.source, DeclarationSource::Rule { selector, .. } if selector.ends_with("::marker"))));
+    assert!(
+        marker
+            .iter()
+            .all(|e| value_of(&e.declaration, "--a").is_none())
+    );
 }
 
 #[test]
