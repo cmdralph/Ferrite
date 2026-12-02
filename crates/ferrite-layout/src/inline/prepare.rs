@@ -55,14 +55,7 @@ pub(crate) fn metrics_for(
     l: &mut Layouter<'_>,
     style: &ComputedStyle,
 ) -> (FontId, FontMetrics, f32, f32) {
-    let font = l.font(style);
-    let size = font_size(style);
-    let m = l.text.metrics(l.ctx.text, font, size);
-    let normal = m.ascent + m.descent + m.line_gap;
-    // CSS Inline 3 §4 / CSS 2.1 §10.8.1: `normal` uses the font metrics;
-    // numbers and lengths as computed. Negative values are invalid.
-    let lh = non_neg(style.font.line_height.resolve(size, normal));
-    (font, m, lh, size)
+    l.font_info(style)
 }
 
 pub(crate) fn font_size(style: &ComputedStyle) -> f32 {
@@ -297,6 +290,57 @@ pub(crate) fn prepared(l: &mut Layouter<'_>, id: BoxId) -> Arc<PreparedIfc> {
     p
 }
 
+/// Growable buffers in which a [`PreparedIfc`] is built, kept by the
+/// [`Layouter`] across inline formatting contexts: the prepared data, which
+/// is cached per box, is then allocated once at its final size instead of
+/// growing (and copying) step by step.
+#[derive(Default)]
+pub(crate) struct PrepareBufs {
+    text: String,
+    items: Vec<Item>,
+    boxes: Vec<IBox>,
+    flags: Vec<u8>,
+    src_maps: Vec<(u32, u32)>,
+    runs: Vec<(u32, u32)>,
+    wbr: Vec<u32>,
+    atomics: Vec<u32>,
+    map: Vec<(u32, u32)>,
+}
+
+impl PrepareBufs {
+    /// A builder's [`PreparedIfc`] whose growable parts are these buffers.
+    fn lend(&mut self, root: IBox) -> PreparedIfc {
+        let mut boxes = std::mem::take(&mut self.boxes);
+        boxes.clear();
+        boxes.push(root);
+        let mut p = PreparedIfc::empty(boxes);
+        p.text = std::mem::take(&mut self.text);
+        p.items = std::mem::take(&mut self.items);
+        p.flags = std::mem::take(&mut self.flags);
+        p.src_maps = std::mem::take(&mut self.src_maps);
+        p.runs = std::mem::take(&mut self.runs);
+        p
+    }
+
+    /// Replace the lent buffers of `p` by exact-size copies and take the
+    /// buffers back (emptied, capacity kept).
+    fn reclaim(&mut self, p: &mut PreparedIfc) {
+        fn exact<T>(v: &mut Vec<T>, keep: &mut Vec<T>) {
+            let mut out = Vec::with_capacity(v.len());
+            out.append(v);
+            *keep = std::mem::replace(v, out);
+        }
+        let text = p.text.as_str().to_owned();
+        self.text = std::mem::replace(&mut p.text, text);
+        self.text.clear();
+        exact(&mut p.items, &mut self.items);
+        exact(&mut p.boxes, &mut self.boxes);
+        exact(&mut p.flags, &mut self.flags);
+        exact(&mut p.src_maps, &mut self.src_maps);
+        exact(&mut p.runs, &mut self.runs);
+    }
+}
+
 struct Builder<'s> {
     p: PreparedIfc,
     ws: WsState,
@@ -310,6 +354,8 @@ struct Builder<'s> {
     first_letter: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>, NodeId)>,
     /// Text styles derived for the first-line variant, by original pointer.
     derived: Vec<(usize, Arc<ComputedStyle>)>,
+    /// Source map of the text being processed (reused across texts).
+    map: Vec<(u32, u32)>,
 }
 
 impl Builder<'_> {
@@ -384,16 +430,24 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId, variant: &Variant) -> PreparedIfc {
             .unwrap_or_else(|| container_orig.clone());
         (s, origin, n)
     });
+    let mut pool = l.prepare_bufs.take().unwrap_or_default();
+    let mut wbr = std::mem::take(&mut pool.wbr);
+    wbr.clear();
+    let mut atomics = std::mem::take(&mut pool.atomics);
+    atomics.clear();
+    let mut map = std::mem::take(&mut pool.map);
+    map.clear();
     let mut bld = Builder {
-        p: PreparedIfc::empty(root),
+        p: pool.lend(root),
         ws: WsState::default(),
-        wbr: Vec::new(),
-        atomics: Vec::new(),
+        wbr,
+        atomics,
         truncated: false,
         container: container_orig.clone(),
         variant,
         first_letter,
         derived: Vec::new(),
+        map,
     };
     // Iterative walk: (box, next child index, ibox index).
     let mut stack: Vec<(BoxId, usize, u32)> = vec![(id, 0, 0)];
@@ -492,7 +546,9 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId, variant: &Variant) -> PreparedIfc {
             }
         }
     }
-    finish(l, bld, &container)
+    let p = finish(l, bld, &container, &mut pool);
+    l.prepare_bufs = Some(pool);
+    p
 }
 
 /// Item-level flag bits of a text style.
@@ -530,14 +586,14 @@ fn push_text(
         return;
     };
     let start = bld.p.text.len();
-    let mut map = Vec::new();
-    let res = whitespace::process(&src, &style, &mut bld.p.text, &mut bld.ws, &mut map);
+    bld.map.clear();
+    let res = whitespace::process(&src, &style, &mut bld.p.text, &mut bld.ws, &mut bld.map);
     let end = bld.p.text.len();
     if end == start {
         return;
     }
     let map_start = len32(bld.p.src_maps.len());
-    bld.p.src_maps.extend_from_slice(&map);
+    bld.p.src_maps.extend_from_slice(&bld.map);
     let map_end = len32(bld.p.src_maps.len());
     // `::first-letter`: split off the first letter as a synthetic box.
     let mut split: Option<(usize, usize, Arc<ComputedStyle>)> = None;
@@ -641,12 +697,15 @@ fn push_text(
         && style.inherited.text_wrap_mode == TextWrapMode::Wrap;
     let sub = bld.p.text.get(start..end).unwrap_or("");
     let mut content = false;
+    // Every byte starts with the item's flags; spaces, tabs and other word
+    // separators are then marked (continuation bytes keep the item's).
     let flags = &mut bld.p.flags;
-    flags.reserve(end - start);
+    let base = flags.len();
+    flags.resize(base + sub.len(), base_flags);
+    let out = flags.get_mut(base..).unwrap_or(&mut []);
     let bytes = sub.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if b < 0x80 {
             // ASCII fast path.
             let f = match b {
@@ -665,15 +724,17 @@ fn push_text(
                 }
                 _ => {
                     content = true;
-                    base_flags
+                    i += 1;
+                    continue;
                 }
             };
-            flags.push(f);
+            if let Some(slot) = out.get_mut(i) {
+                *slot = f;
+            }
             i += 1;
             continue;
         }
         let Some(ch) = sub.get(i..).and_then(|s| s.chars().next()) else {
-            flags.push(base_flags);
             i += 1;
             continue;
         };
@@ -684,9 +745,8 @@ fn push_text(
             f |= F_SEP;
         }
         content = true;
-        flags.push(f);
-        for _ in 1..ch.len_utf8() {
-            flags.push(base_flags);
+        if let Some(slot) = out.get_mut(i) {
+            *slot = f;
         }
         i += ch.len_utf8();
     }
@@ -695,11 +755,17 @@ fn push_text(
     }
 }
 
-fn finish(l: &mut Layouter<'_>, bld: Builder<'_>, container: &ComputedStyle) -> PreparedIfc {
+fn finish(
+    l: &mut Layouter<'_>,
+    bld: Builder<'_>,
+    container: &ComputedStyle,
+    pool: &mut PrepareBufs,
+) -> PreparedIfc {
     let Builder {
         mut p,
         wbr,
         atomics,
+        map,
         ..
     } = bld;
     let n = p.text.len();
@@ -727,10 +793,17 @@ fn finish(l: &mut Layouter<'_>, bld: Builder<'_>, container: &ComputedStyle) -> 
     // Shaping: per text item, per bidi level run, split at forced breaks and
     // tabs (which are not shaped) and at MAX_SHAPE_CHUNK.
     let mut cum = vec![0.0f32; n + 1];
-    let mut segs: Vec<Seg> = Vec::new();
+    // Usually one shaped segment per text item.
+    let mut segs: Vec<Seg> = Vec::with_capacity(
+        p.items
+            .iter()
+            .filter(|it| matches!(it, Item::Text(_)))
+            .count(),
+    );
     let mut tabs: Vec<Tab> = Vec::new();
     let mut shaped_count = 0u32;
     let text = std::mem::take(&mut p.text);
+    let any_shy = text.contains('\u{00AD}');
     for ii in 0..p.items.len() {
         let Some(Item::Text(t)) = p.items.get(ii) else {
             continue;
@@ -817,7 +890,7 @@ fn finish(l: &mut Layouter<'_>, bld: Builder<'_>, container: &ComputedStyle) -> 
             a = b;
         }
         let seg_end = len32(segs.len());
-        let has_shy = text.get(rs..re).is_some_and(|s| s.contains('\u{00AD}'));
+        let has_shy = any_shy && text.get(rs..re).is_some_and(|s| s.contains('\u{00AD}'));
         let hyphen = if has_shy {
             let mut cnt = 0;
             let h = l
@@ -854,6 +927,10 @@ fn finish(l: &mut Layouter<'_>, bld: Builder<'_>, container: &ComputedStyle) -> 
         wbr: &wbr,
         atomics: &atomics,
     });
+    pool.reclaim(&mut p);
+    pool.wbr = wbr;
+    pool.atomics = atomics;
+    pool.map = map;
     p
 }
 
@@ -864,6 +941,23 @@ fn add_advances(adv: &mut [f32], text: &str, a: usize, s: &ShapedText, t: &TextI
     let glyphs = &s.glyphs;
     let spacing = t.letter_spacing != 0.0 || t.word_spacing != (0.0, 0.0);
     let bytes = text.as_bytes();
+    // Fast path: ASCII without spacing, one glyph per byte in order (no
+    // ASCII character in a shaped segment is invisible).
+    if !spacing
+        && bytes
+            .get(a..a + glyphs.len())
+            .is_some_and(|seg| seg.is_ascii())
+        && glyphs
+            .iter()
+            .enumerate()
+            .all(|(k, g)| g.cluster as usize == k)
+        && let Some(slots) = adv.get_mut(a..a + glyphs.len())
+    {
+        for (slot, g) in slots.iter_mut().zip(glyphs) {
+            *slot += g.advance;
+        }
+        return;
+    }
     let mut i = 0;
     while i < glyphs.len() {
         let cl = glyphs[i].cluster;

@@ -11,7 +11,7 @@
 //!   contribute their own min/max-content contributions; floats sit beside
 //!   each other at max-content.
 
-use super::line::{Cursor, Meas, hyphen_width, skip_leading, trim_end};
+use super::line::{Cursor, LayoutBufs, Meas, hyphen_width, skip_leading, trim_end};
 use super::{F_NOWRAP, F_OW_ANY, Item, PreparedIfc, prepared};
 use crate::box_tree::BoxId;
 use crate::flow::{IntrinsicSizes, Layouter};
@@ -20,16 +20,22 @@ use crate::style::{clamp_len, non_neg};
 /// Min-/max-content widths of the inline content of `id`.
 pub(crate) fn intrinsic(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
     let p = prepared(l, id);
-    let mut amin = vec![0.0f32; p.items.len()];
-    let mut amax = vec![0.0f32; p.items.len()];
+    let mut amin = Vec::new();
+    let mut amax = Vec::new();
+    if p.items.iter().any(|it| matches!(it, Item::Atomic { .. })) {
+        amin.resize(p.items.len(), 0.0f32);
+        amax.resize(p.items.len(), 0.0f32);
+    }
     let mut float_min = 0.0f32;
     let mut float_max = 0.0f32;
     for (ii, it) in p.items.iter().enumerate() {
         match it {
             Item::Atomic { id: a, .. } => {
                 let c = l.contribution(*a);
-                amin[ii] = c.min;
-                amax[ii] = c.max;
+                if let (Some(lo), Some(hi)) = (amin.get_mut(ii), amax.get_mut(ii)) {
+                    *lo = c.min;
+                    *hi = c.max;
+                }
             }
             Item::Float { id: f, .. } => {
                 let c = l.contribution(*f);
@@ -44,23 +50,31 @@ pub(crate) fn intrinsic(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
         ferrite_css::values::LengthPercentage::Calc(c) => clamp_len(c.eval(0.0)),
         ferrite_css::values::LengthPercentage::Percent(_) => 0.0,
     };
-    let (mut min, mut max) = measure(&p, &amin, &amax, indent);
+    let mut bufs = l.inline_bufs.take().unwrap_or_default();
+    let (mut min, mut max) = measure(&p, &amin, &amax, indent, &mut bufs);
     if let Some(p1) = &p.first_line {
-        let (a, b) = measure(p1, &amin, &amax, indent);
+        let (a, b) = measure(p1, &amin, &amax, indent, &mut bufs);
         min = min.max(a);
         max = max.max(b);
     }
+    l.inline_bufs = Some(bufs);
     IntrinsicSizes {
         min: non_neg(min.max(float_min)),
         max: non_neg(max.max(min) + float_max),
     }
 }
 
-fn measure(p: &PreparedIfc, amin: &[f32], amax: &[f32], indent: f32) -> (f32, f32) {
+fn measure(
+    p: &PreparedIfc,
+    amin: &[f32],
+    amax: &[f32],
+    indent: f32,
+    bufs: &mut LayoutBufs,
+) -> (f32, f32) {
     let wmin = |i: usize| amin.get(i).copied().unwrap_or(0.0);
     let wmax = |i: usize| amax.get(i).copied().unwrap_or(0.0);
-    let mmin = Meas::new(p, 0.0, &wmin);
-    let mmax = Meas::new(p, 0.0, &wmax);
+    let mmin = Meas::with_bufs(p, 0.0, &wmin, &mut bufs.meas0);
+    let mmax = Meas::with_bufs(p, 0.0, &wmax, &mut bufs.meas1);
     let n = p.text.len();
     let mut min = 0.0f32;
     let mut max = 0.0f32;
@@ -117,5 +131,7 @@ fn measure(p: &PreparedIfc, amin: &[f32], amax: &[f32], indent: f32) -> (f32, f3
         max = max.max(mmax.total_extras());
         min = min.max(mmin.total_extras());
     }
+    mmin.recycle(&mut bufs.meas0);
+    mmax.recycle(&mut bufs.meas1);
     (min, max)
 }

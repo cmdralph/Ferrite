@@ -55,7 +55,7 @@ use ferrite_dom::NodeId;
 use ferrite_gfx::{FontId, FontMetrics, Rect, ShapedText, SideOffsets};
 
 pub(crate) use intrinsic::intrinsic;
-pub(crate) use line::layout;
+pub(crate) use line::{LayoutBufs, layout};
 pub(crate) use prepare::prepared;
 pub(crate) use text::TextCache;
 
@@ -210,11 +210,12 @@ pub(crate) struct PreparedIfc {
 }
 
 impl PreparedIfc {
-    pub(crate) fn empty(root: IBox) -> Self {
+    /// Empty content with these inline boxes (the root box first).
+    pub(crate) fn empty(boxes: Vec<IBox>) -> Self {
         Self {
             text: String::new(),
             items: Vec::new(),
-            boxes: vec![root],
+            boxes,
             segs: Vec::new(),
             cum: Vec::new(),
             flags: Vec::new(),

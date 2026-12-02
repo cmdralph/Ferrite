@@ -1561,6 +1561,7 @@ dependencies = [
  "ferrite-css",
  "ferrite-dom",
  "ferrite-gfx",
+ "ferrite-html",
  "ferrite-layout",
  "serde",
  "serde_json",

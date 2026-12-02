@@ -9,12 +9,17 @@
 //!    one their box holds (this also catches paint-only style changes,
 //!    which do not set ancestor bits but still change the styles fragments
 //!    carry), elements that gained a box, and images marked `LAYOUT_DIRTY`.
-//!    The walk compares pointers only, so it costs well under a millisecond
-//!    for 50k elements.
+//!    The walk compares pointers; only when a style `Arc` changed are the
+//!    values compared (memoized per style group): a full restyle, such as
+//!    the one after a viewport change, gives every element a new `Arc`
+//!    with mostly unchanged values, and those elements keep their boxes
+//!    and cached fragments (see `pseudo_boxes_unchanged` for the
+//!    pseudo-element conditions).
 //! 2. Each stale node maps to a *rebuild target*: the nearest element whose
 //!    principal box is a block container (or table part) that keeps its
 //!    box type. Its children are rebuilt by the box builder, reusing the
-//!    box subtrees of clean block-level children unchanged.
+//!    box subtrees of clean block-level children that contain no stale
+//!    node.
 //! 3. The caches of rebuilt boxes and of every box-tree ancestor of a stale
 //!    or `LAYOUT_DIRTY` node are cleared, so layout recomputes exactly the
 //!    paths from changed boxes to the root while reusing the cached
@@ -26,14 +31,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use ferrite_css::StyleMap;
-use ferrite_css::values::Display;
+use ferrite_css::values::{Display, ListStylePosition};
+use ferrite_css::{ComputedStyle, PseudoElement, StyleMap};
 use ferrite_dom::{Document, NodeData, NodeFlags, NodeId, atoms};
 
 use crate::ImageResources;
 use crate::box_tree::build::{Builder, MAX_DEPTH};
 use crate::box_tree::{BoxId, BoxKind, BoxTree};
 use crate::flow::BoxCache;
+use crate::fxhash::FxHashMap;
 
 pub(crate) enum UpdateResult {
     Done { built: u32 },
@@ -115,6 +121,11 @@ pub(crate) fn update(
         }
         false
     };
+    // Elements whose style `Arc` changed but whose computed values did not
+    // (a full restyle, e.g. after a viewport change, recomputes every
+    // style): their boxes take the new `Arc` and stay.
+    let mut same = StyleEq::default();
+    let mut adopt: Vec<(BoxId, Arc<ComputedStyle>)> = Vec::new();
     // Scan the node arena (cache-friendly, no traversal stack); only nodes
     // whose boxes are stale are examined further.
     let count = u32::try_from(doc.len()).unwrap_or(u32::MAX);
@@ -135,8 +146,21 @@ pub(crate) fn update(
                 let mut stale = false;
                 match (pb, style) {
                     (Some(b), Some(s)) => {
-                        if tree.get(b).is_some_and(|x| !Arc::ptr_eq(&x.style, s)) {
-                            stale = true;
+                        if let Some(x) = tree.get(b)
+                            && !Arc::ptr_eq(&x.style, s)
+                        {
+                            let keep = if flags.intersects(RESTYLE_MARKS) || !same.eq(&x.style, s) {
+                                None
+                            } else {
+                                pseudo_boxes_unchanged(tree, b, styles, n, &mut same)
+                            };
+                            match keep {
+                                Some(pseudos) => {
+                                    adopt.push((b, s.clone()));
+                                    adopt.extend(pseudos);
+                                }
+                                None => stale = true,
+                            }
                         }
                         if flags.contains(NodeFlags::LAYOUT_DIRTY) {
                             if el.is_html(&atoms::IMG) || el.is_html(&atoms::INPUT) {
@@ -173,12 +197,30 @@ pub(crate) fn update(
             targets.push(n);
         }
     }
+    for (b, s) in adopt {
+        if let Some(x) = tree.boxes.get_mut(b.idx()) {
+            x.style = s;
+        }
+    }
     targets.extend(
         generated_changed
             .iter()
             .copied()
             .filter(|&n| doc.get(n).is_some() && doc.is_connected(n)),
     );
+    // A reused old subtree must not contain a stale node (a paint-only
+    // style change sets no ancestor bits; a style `Arc` that compared equal
+    // was adopted): mark the stale nodes and their ancestors.
+    let mut stale_paths: HashSet<NodeId> = HashSet::new();
+    for &t in &targets {
+        let mut cur = Some(t);
+        while let Some(c) = cur {
+            if !stale_paths.insert(c) {
+                break;
+            }
+            cur = doc.parent(c);
+        }
+    }
     if targets.is_empty() {
         for b in invalidate {
             clear_cache_upwards(tree, caches, b);
@@ -220,6 +262,7 @@ pub(crate) fn update(
         let depth = doc.ancestors(t).count();
         let mut builder = Builder::new(doc, styles, images, tree);
         builder.reuse = true;
+        builder.stale_paths = Some(&stale_paths);
         builder.rebuild_children(b, t, depth);
         built = built.saturating_add(builder.built);
         if caches.len() < tree.boxes.len() {
@@ -231,6 +274,149 @@ pub(crate) fn update(
         clear_cache_upwards(tree, caches, b);
     }
     UpdateResult::Done { built }
+}
+
+/// Dirty bits the stylist sets on an element whose own style, or whose
+/// pseudo-elements' styles or boxes, changed.
+const RESTYLE_MARKS: NodeFlags =
+    NodeFlags(NodeFlags::LAYOUT_DIRTY.0 | NodeFlags::PAINT_DIRTY.0 | NodeFlags::CHILDREN_DIRTY.0);
+
+/// For an element whose own style kept its values: do its pseudo-element
+/// boxes stay valid too? Returns the pseudo boxes whose new style to adopt,
+/// or `None` to rebuild the element.
+///
+/// - `::before` / `::after` (the style map only holds those that generate
+///   a box): their boxes, among the element box's children or the children
+///   of its anonymous children, must exist and keep their values.
+/// - An outside `::marker` box must keep its values; without one (a
+///   `list-style: none` item) nothing depends on the marker style. Whether
+///   there is a marker, and its text, come from the generated-content pass,
+///   whose changes rebuild the item.
+/// - Elements with `::first-line`, `::first-letter` or `::placeholder`
+///   styles, or an inside marker, are rebuilt (conservatively).
+///
+/// Pseudo boxes that appear or disappear come with `CHILDREN_DIRTY` from
+/// the stylist.
+fn pseudo_boxes_unchanged(
+    tree: &BoxTree,
+    b: BoxId,
+    styles: &StyleMap,
+    n: NodeId,
+    same: &mut StyleEq,
+) -> Option<Vec<(BoxId, Arc<ComputedStyle>)>> {
+    let rebuilt = [
+        PseudoElement::FirstLine,
+        PseudoElement::FirstLetter,
+        PseudoElement::Placeholder,
+    ];
+    if rebuilt.into_iter().any(|p| styles.pseudo(n, p).is_some()) {
+        return None;
+    }
+    let x = tree.get(b)?;
+    let mut adopt = Vec::new();
+    for p in [PseudoElement::Before, PseudoElement::After] {
+        let Some(ps) = styles.pseudo(n, p) else {
+            continue;
+        };
+        let is_it = |c: BoxId| {
+            tree.get(c)
+                .is_some_and(|cb| cb.node == Some(n) && cb.pseudo == Some(p))
+        };
+        let mut found = false;
+        for &c in &x.children {
+            let Some(cb) = tree.get(c) else {
+                continue;
+            };
+            let candidates: Box<dyn Iterator<Item = BoxId>> = if cb.node.is_none() {
+                Box::new(cb.children.iter().copied())
+            } else {
+                Box::new(std::iter::once(c))
+            };
+            for k in candidates {
+                if !is_it(k) {
+                    continue;
+                }
+                let kb = tree.get(k)?;
+                if !(Arc::ptr_eq(&kb.style, ps) || same.eq(&kb.style, ps)) {
+                    return None;
+                }
+                adopt.push((k, ps.clone()));
+                found = true;
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    if let Some(ms) = styles.pseudo(n, PseudoElement::Marker) {
+        match x.marker {
+            Some(m) => {
+                let mb = tree.get(m)?;
+                if !(Arc::ptr_eq(&mb.style, ms) || same.eq(&mb.style, ms)) {
+                    return None;
+                }
+                adopt.push((m, ms.clone()));
+            }
+            None if x.style.inherited.list_style_position == ListStylePosition::Outside => {}
+            None => return None,
+        }
+    }
+    Some(adopt)
+}
+
+/// Value equality of computed styles, group by group: groups with the same
+/// `Arc` are equal without a look, and comparisons of distinct groups are
+/// memoized by their addresses (restyles share group `Arc`s widely, e.g.
+/// one custom-property map per inheritance chain). Both styles stay alive
+/// for the whole update, so the addresses are stable.
+#[derive(Default)]
+struct StyleEq {
+    memo: FxHashMap<(u8, usize, usize), bool>,
+}
+
+impl StyleEq {
+    fn group<T: PartialEq>(&mut self, tag: u8, a: &Arc<T>, b: &Arc<T>) -> bool {
+        if Arc::ptr_eq(a, b) {
+            return true;
+        }
+        let k = (tag, Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+        if let Some(&v) = self.memo.get(&k) {
+            return v;
+        }
+        let v = **a == **b;
+        if self.memo.len() < 1 << 16 {
+            self.memo.insert(k, v);
+        }
+        v
+    }
+
+    fn eq(&mut self, a: &ComputedStyle, b: &ComputedStyle) -> bool {
+        // Exhaustive: a new style group must be compared here too.
+        let ComputedStyle {
+            font,
+            inherited,
+            custom,
+            box_,
+            spacing,
+            border,
+            background,
+            text_reset,
+            flex_grid,
+            content,
+            pseudo,
+        } = a;
+        *pseudo == b.pseudo
+            && self.group(0, font, &b.font)
+            && self.group(1, inherited, &b.inherited)
+            && self.group(2, custom, &b.custom)
+            && self.group(3, box_, &b.box_)
+            && self.group(4, spacing, &b.spacing)
+            && self.group(5, border, &b.border)
+            && self.group(6, background, &b.background)
+            && self.group(7, text_reset, &b.text_reset)
+            && self.group(8, flex_grid, &b.flex_grid)
+            && self.group(9, content, &b.content)
+    }
 }
 
 /// Does `n`'s new style still produce the same kind of principal box

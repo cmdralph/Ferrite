@@ -527,3 +527,62 @@ fn unsupported_features_are_reported() {
             .all(|e| e.area == ferrite_gfx::CompatArea::Paint)
     );
 }
+
+/// CSS Masking 1 §7.1: mask layers whose images are not available are
+/// transparent black, so an icon drawn as `background-color` through an
+/// (unloaded, typically SVG) mask image paints nothing instead of a solid
+/// square; its descendants are masked too. Gradient masks and loaded mask
+/// images are not applied (reported): the element paints unmasked.
+#[test]
+fn unavailable_mask_images_mask_the_element_out() {
+    let masked = |layers: Vec<ImageValue>| {
+        let mut st = St::block().bg(RED);
+        Arc::make_mut(&mut st.0.box_).mask_image = Arc::from(layers);
+        st
+    };
+    let scene = |layers: Vec<ImageValue>| {
+        tree(
+            root(vec![
+                block(
+                    10,
+                    r(0.0, 0.0, 20.0, 20.0),
+                    &masked(layers),
+                    vec![block(
+                        11,
+                        r(0.0, 0.0, 10.0, 10.0),
+                        &St::block().bg(BLUE),
+                        vec![],
+                    )],
+                ),
+                block(12, r(0.0, 30.0, 20.0, 20.0), &St::block().bg(GREEN), vec![]),
+            ]),
+            400.0,
+            400.0,
+        )
+    };
+    let svg = || ImageValue::Url(Arc::from("https://example.test/icon.svg"));
+    let log = ferrite_gfx::CompatLog::new();
+    log.scope(None, || {
+        let list = build(&scene(vec![svg()]));
+        assert_eq!(rect_colors(&list), vec![GREEN]);
+    });
+    assert!(
+        log.entries()
+            .iter()
+            .any(|e| &*e.feature == "mask-image with images that are not loaded")
+    );
+    // A loaded mask image, or a gradient layer, leaves something visible:
+    // the mask is not applied. (The mask makes a stacking context, painted
+    // after the in-flow green block, CSS 2.1 Appendix E.)
+    let inputs = image_inputs("https://example.test/mask.png", 4, 4);
+    let png = ImageValue::Url(Arc::from("https://example.test/mask.png"));
+    let list = build_with(&scene(vec![png]), &inputs);
+    assert_eq!(rect_colors(&list), vec![GREEN, RED, BLUE]);
+    let gradient = ImageValue::Gradient(Arc::new(Gradient::Linear {
+        direction: LinearDirection::Angle(std::f32::consts::PI),
+        items: vec![],
+        repeating: false,
+    }));
+    let list = build(&scene(vec![svg(), gradient]));
+    assert_eq!(rect_colors(&list), vec![GREEN, RED, BLUE]);
+}

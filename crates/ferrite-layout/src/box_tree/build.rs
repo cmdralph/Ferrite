@@ -7,6 +7,7 @@
 //! operation. Recursion follows DOM depth and is capped at [`MAX_DEPTH`];
 //! deeper content generates no boxes and is reported to the compat log.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use ferrite_css::values::{
@@ -40,6 +41,9 @@ pub(crate) struct Builder<'a> {
     /// Reuse the boxes of clean block-level element children (incremental
     /// rebuilds only).
     pub reuse: bool,
+    /// Nodes whose boxes, or boxes of whose descendants, are stale (stale
+    /// nodes and their ancestors): their old subtrees are never reused.
+    pub stale_paths: Option<&'a HashSet<NodeId>>,
     /// Old boxes reused by this build (not to be killed).
     pub reused: Vec<BoxId>,
     pub built: u32,
@@ -91,6 +95,7 @@ impl<'a> Builder<'a> {
             images,
             tree,
             reuse: false,
+            stale_paths: None,
             reused: Vec::new(),
             built: 0,
             depth_reported: false,
@@ -180,6 +185,11 @@ impl<'a> Builder<'a> {
             // rather than guess.
             return None;
         }
+        // About one box per node (text runs and elements; anonymous boxes
+        // roughly balance the nodes without boxes): no step-by-step regrowth
+        // of the arena.
+        self.tree.boxes.reserve(self.doc.len());
+        self.tree.by_node.reserve(self.doc.len() + 1);
         // The root is always block-level and establishes a BFC.
         Some(self.build_element(root_el, &style, Outer::Block, 0))
     }
@@ -679,6 +689,7 @@ impl<'a> Builder<'a> {
                 if self.reuse
                     && matches!(outer, Outer::Block | Outer::Float | Outer::Abspos)
                     && !doc.node(node).flags.intersects(ANY_DIRTY)
+                    && !self.stale_paths.is_some_and(|s| s.contains(&node))
                     && let Some(old) = self.tree.principal(node)
                     && let Some(ob) = self.tree.get(old)
                     && ob.live

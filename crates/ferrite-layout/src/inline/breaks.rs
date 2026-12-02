@@ -141,6 +141,12 @@ pub(crate) fn compute(inp: &BreakInput<'_>) -> Vec<Brk> {
     let n = text.len();
     let mut out: Vec<Brk> = Vec::with_capacity(n / 5 + 4);
     let bytes = text.as_bytes();
+    // Without `nowrap` text or boxes no opportunity is suppressed, and
+    // without `keep-all` none is removed between letters: skip the
+    // per-opportunity checks (most content).
+    let any_flag = inp.flags.iter().fold(0u8, |a, f| a | f);
+    let check_nowrap = any_flag & F_NOWRAP != 0 || inp.boxes.iter().any(|b| b.nowrap);
+    let check_keep_all = any_flag & F_KEEP_ALL != 0;
     for (pos, opp) in unicode_linebreak::linebreaks(text) {
         if pos == 0 || pos >= n {
             continue;
@@ -155,11 +161,12 @@ pub(crate) fn compute(inp: &BreakInput<'_>) -> Vec<Brk> {
             });
             continue;
         }
-        if inp.nowrap_at(pos) {
+        if check_nowrap && inp.nowrap_at(pos) {
             continue;
         }
         // keep-all: no break between two letter-like characters.
-        if let Some((bs, cb)) = before
+        if check_keep_all
+            && let Some((bs, cb)) = before
             && inp.flags.get(bs).is_some_and(|f| f & F_KEEP_ALL != 0)
             && let Some(ca) = text.get(pos..).and_then(|s| s.chars().next())
             && letter_like(break_property(cb as u32))
@@ -175,7 +182,7 @@ pub(crate) fn compute(inp: &BreakInput<'_>) -> Vec<Brk> {
     }
     let mut extra: Vec<u32> = Vec::new();
     // break-all: opportunities between letters (§5.2).
-    let any_break_all = inp.flags.iter().any(|f| f & F_BREAK_ALL != 0);
+    let any_break_all = any_flag & F_BREAK_ALL != 0;
     if any_break_all {
         let mut prev: Option<(usize, BreakClass, bool)> = None;
         for (i, c) in text.char_indices() {

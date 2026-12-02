@@ -23,3 +23,5 @@ workspace = true
 # rendered with the software backend.
 ferrite-compositor.workspace = true
 serde_json.workspace = true
+# The real-page benchmark (tests/perf.rs) parses HTML.
+ferrite-html.workspace = true

@@ -102,9 +102,34 @@ pub(crate) fn process(
         WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
     );
     let bytes = src.as_bytes();
+    out.reserve(src.len());
     let mut last_plain: Option<char> = None;
     let mut i = 0usize;
     while i < src.len() {
+        // Fast path: a run of characters other than white space, copied
+        // as is (white space bytes are ASCII, so the run ends on a char
+        // boundary; no transform applies).
+        if tt == TextTransform::None
+            && bytes
+                .get(i)
+                .is_some_and(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            let j = bytes
+                .get(i..)
+                .and_then(|r| {
+                    r.iter()
+                        .position(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                })
+                .map_or(src.len(), |k| i + k);
+            if let Some(run) = src.get(i..j) {
+                st.prev_space = false;
+                push_seg(map, out.len() - base, i);
+                out.push_str(run);
+                last_plain = run.chars().next_back();
+                i = j;
+                continue;
+            }
+        }
         let Some(c) = src.get(i..).and_then(|s| s.chars().next()) else {
             break;
         };
@@ -238,6 +263,17 @@ mod tests {
             run("a\u{200B}\nb", WhiteSpaceCollapse::Collapse).0,
             "a\u{200B}b"
         );
+    }
+
+    #[test]
+    fn runs_with_multibyte_text_keep_the_source_map() {
+        let (out, map) = run("  héllo  wörld\n日本 ", WhiteSpaceCollapse::Collapse);
+        assert_eq!(out, " héllo wörld 日本 ");
+        // A new segment starts wherever the output-to-source offset
+        // changes: after each collapsed run of spaces.
+        assert_eq!(map, vec![(0, 0), (1, 2), (8, 10)]);
+        let (out, _) = run("a\u{200B}\nb", WhiteSpaceCollapse::Collapse);
+        assert_eq!(out, "a\u{200B}b");
     }
 
     #[test]

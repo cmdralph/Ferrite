@@ -32,7 +32,7 @@ use ferrite_css::values::{Direction, DisplayInside, Float, Position, Size, TextA
 use ferrite_css::{ComputedStyle, values::Display};
 use ferrite_dom::{Document, NodeId};
 use ferrite_gfx::compat::{self, CompatArea};
-use ferrite_gfx::{FontId, Point, Rect, SideOffsets};
+use ferrite_gfx::{FontId, FontMetrics, Point, Rect, SideOffsets};
 
 use crate::box_tree::{BoxId, BoxKind, BoxTree, LayoutBox, Outer};
 use crate::float::{FloatContext, FloatSide};
@@ -295,7 +295,11 @@ pub(crate) struct Layouter<'a> {
     /// Element whose overflow was propagated to the viewport (its used
     /// overflow is `visible`, CSS Overflow 3 §3.3).
     pub propagated_overflow: Option<NodeId>,
-    pub fonts: crate::fxhash::FxHashMap<usize, FontId>,
+    pub fonts: crate::fxhash::FxHashMap<usize, (FontId, FontMetrics, f32, f32)>,
+    /// Inline layout buffers reused across inline formatting contexts.
+    pub(crate) inline_bufs: Option<Box<inline::LayoutBufs>>,
+    /// Buffers for preparing inline content (crate::inline::prepare).
+    pub(crate) prepare_bufs: Option<Box<inline::prepare::PrepareBufs>>,
     depth: usize,
 }
 
@@ -323,6 +327,8 @@ impl<'a> Layouter<'a> {
             stats: LayoutStats::default(),
             propagated_overflow: None,
             fonts: crate::fxhash::FxHashMap::default(),
+            inline_bufs: None,
+            prepare_bufs: None,
             depth: 0,
         }
     }
@@ -345,15 +351,25 @@ impl<'a> Layouter<'a> {
         &mut self.caches[i]
     }
 
-    /// Font for a style (cached per `FontGroup` allocation for this pass).
-    pub(crate) fn font(&mut self, style: &ComputedStyle) -> FontId {
+    /// Font, metrics, used line height and font size of a style: they
+    /// depend on the font group alone, so they are cached per `FontGroup`
+    /// allocation for this pass (the styles outlive it).
+    pub(crate) fn font_info(&mut self, style: &ComputedStyle) -> (FontId, FontMetrics, f32, f32) {
         let k = Arc::as_ptr(&style.font) as usize;
         if let Some(f) = self.fonts.get(&k) {
             return *f;
         }
-        let f = self.ctx.text.resolve_font(&style.font.descriptor());
-        self.fonts.insert(k, f);
-        f
+        let font = self.ctx.text.resolve_font(&style.font.descriptor());
+        let size = inline::prepare::font_size(style);
+        let m = self.text.metrics(self.ctx.text, font, size);
+        let normal = m.ascent + m.descent + m.line_gap;
+        // CSS Inline 3 §4 / CSS 2.1 §10.8.1: `normal` uses the font
+        // metrics; numbers and lengths as computed. Negative values are
+        // invalid.
+        let lh = non_neg(style.font.line_height.resolve(size, normal));
+        let info = (font, m, lh, size);
+        self.fonts.insert(k, info);
+        info
     }
 
     /// Used overflow values (after viewport propagation).
@@ -454,14 +470,18 @@ impl<'a> Layouter<'a> {
         }
     }
 
+    /// The containing block's `text-align`, for HTML's legacy alignment of
+    /// block-level children (`-webkit-center` etc., HTML §15.3.3; see
+    /// [`resolve_auto_margins`]).
+    fn parent_align(&self, id: BoxId) -> Option<TextAlign> {
+        self.b(id)
+            .parent
+            .map(|p| self.b(p).style.inherited.text_align)
+    }
+
     /// Horizontal geometry (CSS 2.1 §10.3) and specified vertical sizes.
     pub(crate) fn geometry(&mut self, id: BoxId, cb: Cb, mode: WidthMode) -> Geometry {
-        // The containing block's `text-align`, for HTML's legacy alignment
-        // of block children (`-webkit-center` etc., HTML §15.3.3).
-        let parent_align = self
-            .b(id)
-            .parent
-            .map(|p| self.b(p).style.inherited.text_align);
+        let parent_align = self.parent_align(id);
         let b = self.b(id);
         let st = &b.style;
         let bd = border(st);
@@ -469,7 +489,6 @@ impl<'a> Layouter<'a> {
         let pbh = pb_h(&pd, &bd);
         let pbv = pb_v(&pd, &bd);
         let m = margins(st, cb.width);
-        let rtl = st.inherited.direction == Direction::Rtl;
         let avail = match mode {
             WidthMode::Fill(a)
             | WidthMode::Shrink(a)
@@ -526,54 +545,16 @@ impl<'a> Layouter<'a> {
                 let auto_width = specified.is_none()
                     && (w - non_neg(a - ml.unwrap_or(0.0) - mr.unwrap_or(0.0) - pbh)).abs() < 0.001;
                 if !auto_width {
-                    let used = w + pbh;
-                    let fixed = ml.unwrap_or(0.0) + mr.unwrap_or(0.0);
-                    if used + fixed > a {
-                        // Over-wide: auto margins are treated as zero.
-                        ml = Some(ml.unwrap_or(0.0));
-                        mr = Some(mr.unwrap_or(0.0));
-                    }
-                    // HTML §15.3.3 "align descendants": under `<center>`,
-                    // `align=center` and friends (text-align: -webkit-center
-                    // / -webkit-left / -webkit-right on the containing
-                    // block), a block child whose horizontal margins are both
-                    // non-auto is aligned within the available width with its
-                    // margins kept, as WebKit, Blink and Gecko do.
-                    if let (Some(l), Some(r), Some(align)) = (ml, mr, parent_align) {
-                        let free = a - used - l - r;
-                        if free > 0.0 {
-                            match align {
-                                TextAlign::WebkitCenter => {
-                                    ml = Some(l + free / 2.0);
-                                    mr = Some(r + free / 2.0);
-                                }
-                                TextAlign::WebkitRight if !rtl => {
-                                    ml = Some(l + free);
-                                }
-                                TextAlign::WebkitLeft if rtl => {
-                                    mr = Some(r + free);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    match (ml, mr) {
-                        (None, None) => {
-                            let each = (a - used) / 2.0;
-                            ml = Some(each);
-                            mr = Some(each);
-                        }
-                        (None, Some(r)) => ml = Some(a - used - r),
-                        (Some(l), None) => mr = Some(a - used - l),
-                        (Some(l), Some(r)) => {
-                            // Over-constrained: the end margin gives way.
-                            if rtl {
-                                ml = Some(a - used - r);
-                            } else {
-                                mr = Some(a - used - l);
-                            }
-                        }
-                    }
+                    let (l, r) = resolve_auto_margins(
+                        ml,
+                        mr,
+                        a,
+                        w + pbh,
+                        st.inherited.direction,
+                        parent_align,
+                    );
+                    ml = Some(l);
+                    mr = Some(r);
                 }
                 w
             }
@@ -928,11 +909,19 @@ impl<'a> Layouter<'a> {
         let (out, x, y) = if seq.floats.clear_below(y0) {
             let out = self.layout_independent(id, cb, WidthMode::Fill(cb.width), None);
             let w = out.frag.border_box.width();
-            let (ml, _) = resolve_auto_margins(m[3], m[1], cb.width, w, st.inherited.direction);
+            let (ml, _) = resolve_auto_margins(
+                m[3],
+                m[1],
+                cb.width,
+                w,
+                st.inherited.direction,
+                self.parent_align(id),
+            );
             (out, cb_left + ml, y0)
         } else {
             let ml = m[3].unwrap_or(0.0);
             let mr = m[1].unwrap_or(0.0);
+            let parent_align = self.parent_align(id);
             let mut y = y0;
             let mut probe_h = 0.0;
             let mut guard = seq.floats.count() + 2;
@@ -950,18 +939,30 @@ impl<'a> Layouter<'a> {
                 );
                 let w = out.frag.border_box.width();
                 let h = out.frag.border_box.height();
+                // Auto margins (and legacy alignment) share out the space
+                // left beside the floats, as in Blink and Gecko; `left` and
+                // `right` already include the non-auto margins.
+                let (dx, _) = resolve_auto_margins(
+                    m[3].map(|_| 0.0),
+                    m[1].map(|_| 0.0),
+                    non_neg(right - left),
+                    w,
+                    st.inherited.direction,
+                    parent_align,
+                );
+                let x = left + dx.max(0.0);
                 let (l2, r2) = seq.floats.available_inline_space(y, h, cb_left, cb_right);
-                let fits = l2 <= left + 0.01 && r2 + 0.01 >= left + w;
+                let fits = l2 <= x + 0.01 && r2 + 0.01 >= x + w;
                 guard = guard.saturating_sub(1);
                 if fits || guard == 0 {
-                    break (out, left, y);
+                    break (out, x, y);
                 }
                 match seq.floats.next_bottom(y, h.max(1.0)) {
                     Some(nb) if nb > y => {
                         y = nb;
                         probe_h = h;
                     }
-                    _ => break (out, left, y),
+                    _ => break (out, x, y),
                 }
             }
         };
@@ -1371,31 +1372,55 @@ static FALLBACK_BOX: std::sync::LazyLock<LayoutBox> = std::sync::LazyLock::new(|
     live: false,
 });
 
-/// Resolve auto horizontal margins of a block-level box of border-box
-/// width `w` in a containing block of width `avail` (CSS 2.1 §10.3.3).
+/// Resolve the horizontal margins of a block-level box of border-box width
+/// `w` in a containing block of width `avail` (CSS 2.1 §10.3.3): auto
+/// margins take the free space (centering when both are auto; treated as
+/// zero when the box is over-wide), and an over-constrained end margin
+/// gives way.
+///
+/// `parent_align` is the containing block's `text-align`: with HTML's
+/// legacy values (`-webkit-center` / `-webkit-left` / `-webkit-right`, set
+/// by `<center>`, `align=center` and friends) a box whose margins are both
+/// non-auto is aligned within the free space with its margins kept (HTML
+/// §15.3.3 "align descendants"), as WebKit, Blink and Gecko do for every
+/// block-level box (tables and replaced elements included).
 pub(crate) fn resolve_auto_margins(
     ml: Option<f32>,
     mr: Option<f32>,
     avail: f32,
     w: f32,
     direction: Direction,
+    parent_align: Option<TextAlign>,
 ) -> (f32, f32) {
+    let rtl = direction == Direction::Rtl;
     let fixed = ml.unwrap_or(0.0) + mr.unwrap_or(0.0);
-    if w + fixed > avail {
-        let l = ml.unwrap_or(0.0);
-        let r = mr.unwrap_or(0.0);
-        return if direction == Direction::Rtl {
-            (avail - w - r, r)
-        } else {
-            (l, avail - w - l)
-        };
+    let (mut ml, mut mr) = if w + fixed > avail {
+        // Over-wide: auto margins are treated as zero.
+        (Some(ml.unwrap_or(0.0)), Some(mr.unwrap_or(0.0)))
+    } else {
+        (ml, mr)
+    };
+    if let (Some(l), Some(r), Some(align)) = (ml, mr, parent_align) {
+        let free = avail - w - l - r;
+        if free > 0.0 {
+            match align {
+                TextAlign::WebkitCenter => {
+                    ml = Some(l + free / 2.0);
+                    mr = Some(r + free / 2.0);
+                }
+                TextAlign::WebkitRight if !rtl => ml = Some(l + free),
+                TextAlign::WebkitLeft if rtl => mr = Some(r + free),
+                _ => {}
+            }
+        }
     }
     match (ml, mr) {
         (None, None) => ((avail - w) / 2.0, (avail - w) / 2.0),
         (None, Some(r)) => (avail - w - r, r),
         (Some(l), None) => (l, avail - w - l),
+        // Over-constrained: the end margin gives way.
         (Some(l), Some(r)) => {
-            if direction == Direction::Rtl {
+            if rtl {
                 (avail - w - r, r)
             } else {
                 (l, avail - w - l)
@@ -1472,34 +1497,38 @@ pub(crate) fn overflow_of(
         non_neg(h - border.top - border.bottom),
     );
     let mut r = pad;
-    // Explicit stack over (fragment, offset) so deep inline nesting cannot
-    // recurse. Box fragments contribute their own precomputed overflow.
-    let mut stack: Vec<(&Fragment, f32, f32)> = children.iter().map(|c| (c, 0.0, 0.0)).collect();
-    while let Some((f, dx, dy)) = stack.pop() {
+    // Box fragments contribute their own precomputed overflow, so only line
+    // boxes are looked into (their children are boxes and text runs).
+    let add = |r: Rect, f: &Fragment, dx: f32, dy: f32| match f {
+        Fragment::Box(b) => {
+            let bb = b.border_box.translate(dx, dy);
+            let r = union_nonempty(r, bb);
+            let child_clip = !matches!(
+                (b.style.box_.overflow_x, b.style.box_.overflow_y),
+                (
+                    ferrite_css::values::Overflow::Visible,
+                    ferrite_css::values::Overflow::Visible
+                )
+            ) && b.scroll_id.is_some();
+            if child_clip {
+                r
+            } else {
+                union_nonempty(r, b.scrollable_overflow.translate(bb.min_x(), bb.min_y()))
+            }
+        }
+        Fragment::Text(t) => union_nonempty(r, t.rect.translate(dx, dy)),
+        // Lines never contain lines.
+        Fragment::Line(_) => r,
+    };
+    for f in children {
         match f {
-            Fragment::Box(b) => {
-                let bb = b.border_box.translate(dx, dy);
-                r = union_nonempty(r, bb);
-                let child_clip = !matches!(
-                    (b.style.box_.overflow_x, b.style.box_.overflow_y),
-                    (
-                        ferrite_css::values::Overflow::Visible,
-                        ferrite_css::values::Overflow::Visible
-                    )
-                ) && b.scroll_id.is_some();
-                if !child_clip {
-                    r = union_nonempty(r, b.scrollable_overflow.translate(bb.min_x(), bb.min_y()));
-                }
-            }
             Fragment::Line(l) => {
-                let o = l.rect.translate(dx, dy);
+                let o = l.rect.origin;
                 for c in &l.children {
-                    stack.push((c, o.min_x(), o.min_y()));
+                    r = add(r, c, o.x, o.y);
                 }
             }
-            Fragment::Text(t) => {
-                r = union_nonempty(r, t.rect.translate(dx, dy));
-            }
+            f => r = add(r, f, 0.0, 0.0),
         }
     }
     if clip {

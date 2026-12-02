@@ -223,3 +223,92 @@ fn wikipedia_scale_build_time() {
         assert!(best < Duration::from_millis(20), "{best:?}");
     }
 }
+
+/// A real page through the CSS stylist, layout (Ahem text) and the
+/// display-list builder, with its inline `<style>` sheets plus an optional
+/// external stylesheet file:
+///
+/// ```text
+/// FERRITE_LAYOUT_PAGE=page.html FERRITE_LAYOUT_CSS=all.css \
+///   cargo test --release -p ferrite-paint --test perf -- --ignored real_page --nocapture
+/// ```
+#[test]
+#[ignore = "benchmark; needs FERRITE_LAYOUT_PAGE"]
+fn real_page_build_time() {
+    use ferrite_css::properties::Origin;
+    use ferrite_css::{Device, StyleMap, Stylesheet, Stylist};
+    use ferrite_gfx::test_font::AhemFont;
+    use ferrite_layout::{ImageResources, LayoutContext, LayoutTree};
+    let Ok(path) = std::env::var("FERRITE_LAYOUT_PAGE") else {
+        eprintln!("FERRITE_LAYOUT_PAGE not set; skipping");
+        return;
+    };
+    let html = String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned();
+    let mut doc = ferrite_html::parse_document(&html, &Default::default());
+    let quirks = doc.quirks_mode() == ferrite_dom::QuirksMode::Quirks;
+    let mut sheets = Vec::new();
+    if let Ok(css_path) = std::env::var("FERRITE_LAYOUT_CSS") {
+        let css =
+            String::from_utf8_lossy(&std::fs::read(css_path).unwrap_or_default()).into_owned();
+        sheets.push(Arc::new(Stylesheet::parse(
+            &css,
+            None,
+            Origin::Author,
+            quirks,
+        )));
+    }
+    let style_tags: Vec<_> = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.is_html_element(n, &ferrite_dom::atoms::STYLE))
+        .collect();
+    for n in style_tags {
+        let css = doc.text_content(n);
+        sheets.push(Arc::new(Stylesheet::parse(
+            &css,
+            None,
+            Origin::Author,
+            quirks,
+        )));
+    }
+    let viewport = ferrite_gfx::Size::new(1280.0, 900.0);
+    let mut stylist = Stylist::new(Device {
+        viewport,
+        ..Device::default()
+    });
+    stylist.set_author_sheets(sheets);
+    let mut styles = StyleMap::new();
+    stylist.restyle(&mut doc, &mut styles, &AhemFont);
+    let resources = ImageResources::default();
+    let mut layout = LayoutTree::new();
+    layout.layout(
+        &mut doc,
+        &LayoutContext {
+            styles: &styles,
+            text: &AhemFont,
+            images: &resources,
+            viewport,
+        },
+    );
+    let images = std::collections::BTreeMap::new();
+    let scroll_offsets = std::collections::HashMap::new();
+    let mut best = Duration::MAX;
+    let mut items = 0;
+    for _ in 0..10 {
+        let start = Instant::now();
+        let list = ferrite_paint::build_display_list(&ferrite_paint::PaintContext {
+            doc: &doc,
+            styles: &styles,
+            layout: &layout,
+            images: &images,
+            resources: &resources,
+            scroll_offsets: &scroll_offsets,
+            visible: r(0.0, 0.0, 1280.0, 900.0),
+        });
+        best = best.min(start.elapsed());
+        items = list.items.len();
+    }
+    println!(
+        "real page: {path}: {items} display items, canvas height {}: best of 10 = {best:?}",
+        layout.content_size().height
+    );
+}

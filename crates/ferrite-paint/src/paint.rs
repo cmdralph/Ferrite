@@ -12,7 +12,7 @@ use ferrite_layout::fragment::BoxFragment;
 
 use crate::border::{BoxGeom, border_item, box_shadows, outline_item};
 use crate::display_list::{DisplayItem, StackingContext};
-use crate::effects::context_params;
+use crate::effects::{context_params, masked_out};
 use crate::emit::Emitter;
 use crate::stacking::{Item, NodeIdx, PaintTree, Part};
 use crate::util::Reporter;
@@ -83,6 +83,9 @@ impl Painter<'_, '_> {
         self.em.set_clip(node.clip, tree);
         let mut pushed = false;
         if node.real {
+            if masked_out(node.frag, self.env.resources, self.rep) {
+                return;
+            }
             let Some(params) = context_params(node.frag, node.origin, self.rep) else {
                 // Not rendered: opacity 0 or a non-invertible transform
                 // (CSS Transforms 1 §6).

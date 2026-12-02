@@ -1012,3 +1012,132 @@ fn deeply_nested_tables() {
     let _ = BoxFragmentKind::Block;
     let _ = PseudoElement::Before;
 }
+
+// ---------------------------------------------------------------------------
+// Horizontal placement of the table box (CSS 2.1 §17.4, §10.3.3; HTML §15.3.3)
+// ---------------------------------------------------------------------------
+
+/// Hacker News: `<center><table width="85%">` with no auto margins is
+/// centered by `<center>`'s `text-align: -webkit-center` (HTML §15.3.3
+/// "align descendants"), with the table's own margins kept.
+#[test]
+fn legacy_center_aligns_tables_with_fixed_margins() {
+    let rules = |align: TextAlign| {
+        vec![
+            rule("center", move |s| {
+                b(s).display = Display::BLOCK;
+                inh(s).text_align = align;
+            }),
+            rule("#t", |s| {
+                wpct(s, 85.0);
+                margin(s, 0.0, 0.0, 0.0, 10.0);
+            }),
+            rule("#t2", |s| {
+                width(s, 100.0);
+                b(s).box_sizing = BoxSizing::BorderBox;
+            }),
+            rule("td", |s| height(s, 10.0)),
+        ]
+    };
+    let html = "<body><center><table id=t><tr><td>x</td></tr></table>\
+                <table id=t2><tr><td>y</td></tr></table></center></body>";
+    let l = layout_with(
+        html,
+        &rules(TextAlign::WebkitCenter),
+        GSize::new(1000.0, 600.0),
+        Default::default(),
+    );
+    let t = l.rect("t");
+    assert_eq!(t.width(), 850.0, "85% of the containing block");
+    // Free space 1000 - 850 - 10 = 140 is split; the margin is kept.
+    close(t.x(), 10.0 + 70.0);
+    let t2 = l.rect("t2");
+    assert_eq!(t2.width(), 100.0);
+    close(t2.x(), 450.0);
+
+    let l = layout_with(
+        html,
+        &rules(TextAlign::WebkitRight),
+        GSize::new(1000.0, 600.0),
+        Default::default(),
+    );
+    close(l.rect("t").max_x(), 1000.0);
+    close(l.rect("t2").max_x(), 1000.0);
+
+    // Plain `center` (inline content alignment) does not move blocks.
+    let l = layout_with(
+        html,
+        &rules(TextAlign::Center),
+        GSize::new(1000.0, 600.0),
+        Default::default(),
+    );
+    close(l.rect("t").x(), 10.0);
+    close(l.rect("t2").x(), 0.0);
+}
+
+/// Legacy alignment also applies to captioned tables (the wrapper box is
+/// placed) and to tables nested in cells.
+#[test]
+fn legacy_center_aligns_wrapped_and_nested_tables() {
+    let l = layout_with(
+        "<body><center><table id=t><caption>c</caption><tr><td id=cell>\
+         <table id=inner><tr><td>z</td></tr></table></td></tr></table></center></body>",
+        &[
+            rule("center", |s| {
+                b(s).display = Display::BLOCK;
+                inh(s).text_align = TextAlign::WebkitCenter;
+            }),
+            rule("#t", |s| width(s, 400.0)),
+            rule("#inner", |s| width(s, 100.0)),
+        ],
+        GSize::new(1000.0, 600.0),
+        Default::default(),
+    );
+    let t = l.rect("t");
+    assert_eq!(t.width(), 400.0);
+    close(t.x(), 300.0);
+    // The cell inherits -webkit-center, so the inner table is centered in it.
+    let cell = l.rect("cell");
+    let inner = l.rect("inner");
+    close(inner.x() - cell.x(), (cell.width() - 100.0) / 2.0);
+}
+
+/// Auto margins center a table (CSS 2.1 §17.4: the wrapper box takes the
+/// table's margins and is placed by §10.3.3), also when a float shortens
+/// the line: the free space beside the float is shared, as in Blink and
+/// Gecko.
+#[test]
+fn auto_margins_center_tables_beside_floats() {
+    fn auto_margins(s: &mut ComputedStyle) {
+        width(s, 300.0);
+        sp(s).margin = [
+            mpx(0.0),
+            LengthPercentageOrAuto::Auto,
+            mpx(0.0),
+            LengthPercentageOrAuto::Auto,
+        ];
+    }
+    let l = layout(
+        "<body><div id=f></div><table id=t><tr><td>x</td></tr></table>\
+         <table id=t2><tr><td>y</td></tr></table></body>",
+        &[
+            rule("#f", |s| {
+                b(s).float = Float::Left;
+                width(s, 200.0);
+                height(s, 20.0);
+            }),
+            rule("#t", auto_margins),
+            rule("#t2", auto_margins),
+            rule("td", |s| height(s, 30.0)),
+        ],
+    );
+    let t = l.rect("t");
+    assert_eq!(t.width(), 300.0);
+    // Beside the float: 600px are left, 300 free, 150 on each side.
+    close(t.x(), 200.0 + 150.0);
+    assert_eq!(t.y(), 0.0);
+    // Below the float: centered in the whole 800px.
+    let t2 = l.rect("t2");
+    close(t2.x(), 250.0);
+    assert!(t2.y() >= 20.0);
+}

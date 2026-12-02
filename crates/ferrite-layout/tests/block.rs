@@ -378,3 +378,34 @@ fn overflow_propagates_to_viewport_and_canvas_size() {
         ferrite_gfx::Size::new(2000.0, 3000.0)
     );
 }
+
+/// HTML §15.3.3: block-level children with non-auto margins are aligned by
+/// `text-align: -webkit-center` on their containing block, whether they are
+/// ordinary blocks or establish an independent formatting context.
+#[test]
+fn legacy_center_aligns_bfc_roots_and_replaced_blocks() {
+    let l = layout(
+        "<body><div id=c><div id=a></div><div id=bfc></div><img id=img></div></body>",
+        &[
+            rule("#c", |s| inh(s).text_align = TextAlign::WebkitCenter),
+            rule("#a", |s| {
+                width(s, 200.0);
+                height(s, 10.0);
+            }),
+            rule("#bfc", |s| {
+                width(s, 100.0);
+                height(s, 10.0);
+                b(s).overflow_x = Overflow::Hidden;
+                b(s).overflow_y = Overflow::Hidden;
+            }),
+            rule("#img", |s| {
+                b(s).display = Display::BLOCK;
+                width(s, 40.0);
+                height(s, 40.0);
+            }),
+        ],
+    );
+    assert_eq!(l.rect("a").x(), 300.0);
+    assert_eq!(l.rect("bfc").x(), 350.0);
+    assert_eq!(l.rect("img").x(), 380.0);
+}

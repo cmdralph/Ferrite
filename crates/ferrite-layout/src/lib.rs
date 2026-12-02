@@ -67,10 +67,17 @@
 //! `tests/robustness.rs`); parser-built documents (≤ 512 levels) fit in 8 MiB.
 //!
 //! Performance (tests/perf.rs, 51k elements / 1.4 MB of HTML, Ahem font):
-//! the first layout is dominated by allocation (boxes, prepared inline
-//! content, fragments); a one-leaf text change relays out only the path to
-//! the root and replays every other box from its cache (a few ms); a
-//! no-op layout costs one scan of the node arena.
+//! the first layout is dominated by preparing inline content (white space,
+//! shaping-cache lookups, advances, break opportunities; about 40%) and by
+//! building fragments (about 30%), about 38 ms in release on a quiet
+//! machine; a one-leaf text change relays out only the path to the root
+//! and replays every other box from its cache (a few ms); a no-op layout
+//! costs one scan of the node arena. Scratch buffers live in the
+//! `Layouter` for one pass (inline layout, measurement and preparation
+//! reuse them across formatting contexts); prepared inline content is
+//! built in them and then stored at its exact size. `real_page` in
+//! tests/perf.rs measures a saved page with its stylesheets (full layout,
+//! width change, restyling viewport change).
 //!
 //! # Work left to the next layout agents
 //!
