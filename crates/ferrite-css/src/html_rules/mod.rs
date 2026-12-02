@@ -37,6 +37,8 @@
 pub mod hints;
 pub mod microsyntax;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ferrite_dom::{Document, NodeId};
@@ -62,35 +64,87 @@ pub use hints::{Hint, hint_declarations};
 /// [`properties::parse_declaration`]; `url()` values resolve against
 /// [`Document::base_url`]. A value the property code rejects is reported
 /// to the compat log and skipped.
+///
+/// Pages repeat the same few hints thousands of times (`cellpadding` on
+/// every cell, link colors on every link), so parsed hints are kept in a
+/// small per-thread cache keyed by property and value text (except `url()`
+/// values, which depend on the document's base URL).
 pub fn presentational_hints(doc: &Document, element: NodeId) -> Vec<PropertyDeclaration> {
     let hints = hint_declarations(doc, element);
     if hints.is_empty() {
         return Vec::new();
     }
-    let ctx = ParserContext {
-        base_url: doc.base_url.clone(),
-        // Hint values are generated with units and '#'; quirks-mode value
-        // parsing never applies to them.
-        quirks: false,
-    };
     let mut out = Vec::with_capacity(hints.len());
-    for (name, value) in hints {
-        let raw = RawDeclaration {
-            name: Arc::from(name),
-            value: parse_component_values(&value),
-            important: false,
-            line: 0,
-        };
-        match properties::parse_declaration(&raw, &ctx) {
-            Ok(decls) => out.extend(decls),
-            Err(_) => compat::report(
-                CompatArea::Css,
-                &format!("presentational hint rejected: {name}"),
-                &value,
-            ),
+    HINT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for (name, value) in hints {
+            let parsed = if name == "background-image" {
+                let ctx = ParserContext {
+                    base_url: doc.base_url.clone(),
+                    quirks: false,
+                };
+                parse_hint(name, &value, &ctx)
+            } else {
+                cache.get_or_parse(name, &value)
+            };
+            match parsed {
+                Some(decls) => out.extend(decls.iter().cloned()),
+                None => compat::report(
+                    CompatArea::Css,
+                    &format!("presentational hint rejected: {name}"),
+                    &value,
+                ),
+            }
         }
-    }
+    });
     out
+}
+
+/// Distinct parsed hints kept per thread (see [`presentational_hints`]).
+const HINT_CACHE_CAPACITY: usize = 4096;
+
+/// Parsed hints by property and value text; `None` caches a rejection.
+#[derive(Default)]
+struct HintCache {
+    entries: usize,
+    by_property: HashMap<&'static str, HashMap<String, ParsedHint>>,
+}
+
+type ParsedHint = Option<Arc<[PropertyDeclaration]>>;
+
+impl HintCache {
+    fn get_or_parse(&mut self, name: &'static str, value: &str) -> ParsedHint {
+        if let Some(hit) = self.by_property.get(name).and_then(|m| m.get(value)) {
+            return hit.clone();
+        }
+        let parsed = parse_hint(name, value, &ParserContext::default());
+        if self.entries >= HINT_CACHE_CAPACITY {
+            self.by_property.clear();
+            self.entries = 0;
+        }
+        self.entries += 1;
+        self.by_property
+            .entry(name)
+            .or_default()
+            .insert(value.to_owned(), parsed.clone());
+        parsed
+    }
+}
+
+thread_local! {
+    static HINT_CACHE: RefCell<HintCache> = RefCell::new(HintCache::default());
+}
+
+/// Parse one hint. Hint values are generated with units and `#`, so
+/// quirks-mode value parsing never applies (`ctx.quirks` is false).
+fn parse_hint(name: &str, value: &str, ctx: &ParserContext) -> ParsedHint {
+    let raw = RawDeclaration {
+        name: Arc::from(name),
+        value: parse_component_values(value),
+        important: false,
+        line: 0,
+    };
+    properties::parse_declaration(&raw, ctx).ok().map(Arc::from)
 }
 
 /// The user-agent style sheet source (HTML §15 "Rendering", see `ua.css`).
