@@ -100,9 +100,13 @@ pub struct InheritedGroup {
     pub text_align_last: TextAlign,
     pub text_indent: LengthPercentage,
     pub text_transform: TextTransform,
-    /// `None` = `normal`.
+    /// `None` = `normal`; otherwise px. Percentages (CSS Text 4 §8.2:
+    /// relative to the used font-size) are resolved against this element's
+    /// font size when computed, so an inherited percentage keeps the
+    /// ancestor's px value.
     pub letter_spacing: Option<f32>,
-    /// Extra word spacing in px (`normal` = 0).
+    /// Extra word spacing (`normal` = 0). Percentages are of the used
+    /// font-size (CSS Text 4 §8.1), not of the space width.
     pub word_spacing: LengthPercentage,
     pub tab_size: f32,
     pub direction: Direction,
