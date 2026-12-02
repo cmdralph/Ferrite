@@ -34,10 +34,11 @@
 //! sheet's `::marker` defaults (`white-space: pre`, `text-transform:
 //! none`).
 //!
-//! Images (`list-style-image`, `content: url()`) are resolved when boxes
-//! are built: when one finishes loading the engine must mark an element
-//! dirty (any DOM dirty bit bumps the document generation, which reruns
-//! the pass and rebuilds the affected boxes).
+//! Images (`list-style-image`, `content: url()`) take part only when
+//! available in `ImageResources::by_url` at the time of the pass: when one
+//! finishes loading, the engine must mark the elements using it (or any
+//! element) `LAYOUT_DIRTY`, which reruns the pass; the changed pieces then
+//! rebuild the affected boxes.
 //!
 //! Not supported (reported): `content` on elements (element replacement),
 //! gradients in `content`/`list-style-image`, author `@counter-style`

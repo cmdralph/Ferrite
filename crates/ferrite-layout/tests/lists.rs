@@ -533,6 +533,61 @@ fn attribute_change_updates_generated_content() {
 }
 
 #[test]
+fn images_that_load_later_appear_after_relayout() {
+    let rules = || {
+        let mut r = list_rules();
+        r.push(rule("li", |s| {
+            inh(s).list_style_image = Some(ImageValue::Url(Arc::from("https://x.test/m.png")))
+        }));
+        r.push(pseudo_rule("#p", PseudoElement::Before, |s| {
+            content(s).content = items(vec![ContentItem::Image(ImageValue::Url(Arc::from(
+                "https://x.test/b.png",
+            )))]);
+        }));
+        r
+    };
+    let mut l = layout(
+        "<body><ul><li id=a>a</li></ul><p id=p>text</p></body>",
+        &rules(),
+    );
+    let has_image = |l: &Laid| {
+        let (f, _) = l.frag("p");
+        let mut stack: Vec<Fragment> = f.children.clone();
+        while let Some(c) = stack.pop() {
+            match c {
+                Fragment::Box(b) => {
+                    if matches!(b.kind, BoxFragmentKind::Replaced(_)) {
+                        return true;
+                    }
+                    stack.extend(b.children.iter().cloned());
+                }
+                Fragment::Line(line) => stack.extend(line.children.iter().cloned()),
+                Fragment::Text(_) => {}
+            }
+        }
+        false
+    };
+    assert_eq!(marker_text(&l, "a"), "\u{2022} ", "fallback while loading");
+    assert!(!has_image(&l));
+    for (url, key) in [("https://x.test/m.png", 1), ("https://x.test/b.png", 2)] {
+        l.images.by_url.insert(
+            Arc::from(url),
+            LoadedImage {
+                key: ImageKey(key),
+                width: 8,
+                height: 8,
+            },
+        );
+    }
+    let (a, p) = (l.id("a"), l.id("p"));
+    l.doc.mark_dirty(a, NodeFlags::LAYOUT_DIRTY);
+    l.doc.mark_dirty(p, NodeFlags::LAYOUT_DIRTY);
+    l.relayout();
+    assert_eq!(marker_text(&l, "a"), " ", "image + space");
+    assert!(has_image(&l));
+}
+
+#[test]
 fn hostile_counters_and_deep_lists() {
     // Saturating counter arithmetic.
     let l = layout(

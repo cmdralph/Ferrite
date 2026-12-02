@@ -587,12 +587,17 @@ impl<'a> Pass<'a> {
                 ContentItem::NoCloseQuote => {
                     self.quote_depth = self.quote_depth.saturating_sub(1);
                 }
-                ContentItem::Image(ImageValue::Url(u)) => {
+                // Only available images generate boxes (an image that is
+                // still loading or failed renders nothing); recording
+                // availability here makes a later load change the pieces,
+                // which rebuilds the boxes.
+                ContentItem::Image(ImageValue::Url(u)) if self.images.by_url.contains_key(u) => {
                     if !text.is_empty() {
                         pieces.push(Piece::Text(std::mem::take(&mut text).into()));
                     }
                     pieces.push(Piece::Image(u.clone()));
                 }
+                ContentItem::Image(ImageValue::Url(_)) => {}
                 ContentItem::Image(ImageValue::Gradient(_)) => compat::report(
                     CompatArea::Layout,
                     "content: <gradient>",
