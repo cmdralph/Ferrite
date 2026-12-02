@@ -44,6 +44,18 @@ pub(super) struct Edges {
     pub m: SideOffsets,
 }
 
+impl Edges {
+    const ZERO: Edges = Edges {
+        start: 0.0,
+        end: 0.0,
+        left: 0.0,
+        right: 0.0,
+        bd: SideOffsets::ZERO,
+        pd: SideOffsets::ZERO,
+        m: SideOffsets::ZERO,
+    };
+}
+
 pub(super) fn ibox_edges(b: &IBox, cb_w: f32) -> Edges {
     let bd = border(&b.style);
     let pd = padding(&b.style, cb_w);
@@ -112,7 +124,16 @@ impl<'a> Meas<'a> {
     ) -> Self {
         let mut edges = std::mem::take(&mut bufs.edges);
         edges.clear();
-        edges.extend(p.boxes.iter().map(|b| ibox_edges(b, cb_w)));
+        // The root inline box is the block container itself: its border
+        // and padding are not inline edges (it has no Start/End items and
+        // no piece in a line's box tree).
+        edges.extend(p.boxes.iter().enumerate().map(|(i, b)| {
+            if i == 0 {
+                Edges::ZERO
+            } else {
+                ibox_edges(b, cb_w)
+            }
+        }));
         let n = u32::try_from(p.text.len()).unwrap_or(u32::MAX);
         let ex = &mut bufs.ex;
         ex.clear();
@@ -230,15 +251,10 @@ impl<'a> Meas<'a> {
     }
 
     pub(super) fn edge(&self, ibox: u32) -> Edges {
-        self.edges.get(ibox as usize).copied().unwrap_or(Edges {
-            start: 0.0,
-            end: 0.0,
-            left: 0.0,
-            right: 0.0,
-            bd: SideOffsets::ZERO,
-            pd: SideOffsets::ZERO,
-            m: SideOffsets::ZERO,
-        })
+        self.edges
+            .get(ibox as usize)
+            .copied()
+            .unwrap_or(Edges::ZERO)
     }
 }
 

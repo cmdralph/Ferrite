@@ -298,6 +298,8 @@ pub(crate) struct Layouter<'a> {
     pub fonts: crate::fxhash::FxHashMap<usize, FontId>,
     /// Inline layout buffers reused across inline formatting contexts.
     pub(crate) inline_bufs: Option<Box<inline::LayoutBufs>>,
+    /// Buffers for preparing inline content (crate::inline::prepare).
+    pub(crate) prepare_bufs: Option<Box<inline::prepare::PrepareBufs>>,
     depth: usize,
 }
 
@@ -326,6 +328,7 @@ impl<'a> Layouter<'a> {
             propagated_overflow: None,
             fonts: crate::fxhash::FxHashMap::default(),
             inline_bufs: None,
+            prepare_bufs: None,
             depth: 0,
         }
     }

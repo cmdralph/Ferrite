@@ -297,6 +297,57 @@ pub(crate) fn prepared(l: &mut Layouter<'_>, id: BoxId) -> Arc<PreparedIfc> {
     p
 }
 
+/// Growable buffers in which a [`PreparedIfc`] is built, kept by the
+/// [`Layouter`] across inline formatting contexts: the prepared data, which
+/// is cached per box, is then allocated once at its final size instead of
+/// growing (and copying) step by step.
+#[derive(Default)]
+pub(crate) struct PrepareBufs {
+    text: String,
+    items: Vec<Item>,
+    boxes: Vec<IBox>,
+    flags: Vec<u8>,
+    src_maps: Vec<(u32, u32)>,
+    runs: Vec<(u32, u32)>,
+    wbr: Vec<u32>,
+    atomics: Vec<u32>,
+    map: Vec<(u32, u32)>,
+}
+
+impl PrepareBufs {
+    /// A builder's [`PreparedIfc`] whose growable parts are these buffers.
+    fn lend(&mut self, root: IBox) -> PreparedIfc {
+        let mut boxes = std::mem::take(&mut self.boxes);
+        boxes.clear();
+        boxes.push(root);
+        let mut p = PreparedIfc::empty(boxes);
+        p.text = std::mem::take(&mut self.text);
+        p.items = std::mem::take(&mut self.items);
+        p.flags = std::mem::take(&mut self.flags);
+        p.src_maps = std::mem::take(&mut self.src_maps);
+        p.runs = std::mem::take(&mut self.runs);
+        p
+    }
+
+    /// Replace the lent buffers of `p` by exact-size copies and take the
+    /// buffers back (emptied, capacity kept).
+    fn reclaim(&mut self, p: &mut PreparedIfc) {
+        fn exact<T>(v: &mut Vec<T>, keep: &mut Vec<T>) {
+            let mut out = Vec::with_capacity(v.len());
+            out.append(v);
+            *keep = std::mem::replace(v, out);
+        }
+        let text = p.text.as_str().to_owned();
+        self.text = std::mem::replace(&mut p.text, text);
+        self.text.clear();
+        exact(&mut p.items, &mut self.items);
+        exact(&mut p.boxes, &mut self.boxes);
+        exact(&mut p.flags, &mut self.flags);
+        exact(&mut p.src_maps, &mut self.src_maps);
+        exact(&mut p.runs, &mut self.runs);
+    }
+}
+
 struct Builder<'s> {
     p: PreparedIfc,
     ws: WsState,
@@ -386,17 +437,24 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId, variant: &Variant) -> PreparedIfc {
             .unwrap_or_else(|| container_orig.clone());
         (s, origin, n)
     });
+    let mut pool = l.prepare_bufs.take().unwrap_or_default();
+    let mut wbr = std::mem::take(&mut pool.wbr);
+    wbr.clear();
+    let mut atomics = std::mem::take(&mut pool.atomics);
+    atomics.clear();
+    let mut map = std::mem::take(&mut pool.map);
+    map.clear();
     let mut bld = Builder {
-        p: PreparedIfc::empty(root),
+        p: pool.lend(root),
         ws: WsState::default(),
-        wbr: Vec::new(),
-        atomics: Vec::new(),
+        wbr,
+        atomics,
         truncated: false,
         container: container_orig.clone(),
         variant,
         first_letter,
         derived: Vec::new(),
-        map: Vec::new(),
+        map,
     };
     // Iterative walk: (box, next child index, ibox index).
     let mut stack: Vec<(BoxId, usize, u32)> = vec![(id, 0, 0)];
@@ -495,7 +553,9 @@ fn prepare(l: &mut Layouter<'_>, id: BoxId, variant: &Variant) -> PreparedIfc {
             }
         }
     }
-    finish(l, bld, &container)
+    let p = finish(l, bld, &container, &mut pool);
+    l.prepare_bufs = Some(pool);
+    p
 }
 
 /// Item-level flag bits of a text style.
@@ -698,11 +758,17 @@ fn push_text(
     }
 }
 
-fn finish(l: &mut Layouter<'_>, bld: Builder<'_>, container: &ComputedStyle) -> PreparedIfc {
+fn finish(
+    l: &mut Layouter<'_>,
+    bld: Builder<'_>,
+    container: &ComputedStyle,
+    pool: &mut PrepareBufs,
+) -> PreparedIfc {
     let Builder {
         mut p,
         wbr,
         atomics,
+        map,
         ..
     } = bld;
     let n = p.text.len();
@@ -857,6 +923,10 @@ fn finish(l: &mut Layouter<'_>, bld: Builder<'_>, container: &ComputedStyle) -> 
         wbr: &wbr,
         atomics: &atomics,
     });
+    pool.reclaim(&mut p);
+    pool.wbr = wbr;
+    pool.atomics = atomics;
+    pool.map = map;
     p
 }
 
