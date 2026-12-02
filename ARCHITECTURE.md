@@ -215,11 +215,12 @@ topmost display item). `crates/ferrite/tests/compare_backends.rs` runs it
 under `cargo test` with thresholds in `ferrite::backend_diff`
 (see TESTING.md); it skips where there is no GUI session.
 
-Known GPUI differences: GPUI snaps quads, sprites and content masks to whole
-device pixels (the software backend anti-aliases fractional edges). On
-macOS GPUI dilates light-coloured glyphs; `GlyphRasterRequest.dilation`
-carries the level (`GlyphRasterizer::dilation_for_color`) so the software
-glyph path matches.
+Parity rules: both backends snap axis-aligned fills, borders, image
+destinations and rectangular clips to device pixels as GPUI does (rotated
+and skewed content stays anti-aliased), and on macOS the software glyph path
+applies GPUI's light-text dilation (`GlyphRasterRequest.dilation`,
+`GlyphRasterizer::dilation_for_color`). `--compare-backends DIR --url URL
+[--viewports N]` checks real pages the same way.
 
 **Culling.** `Driver::composite_shared` indexes a list once (`ListIndex`:
 per-range bounds) and skips whole structural ranges outside the viewport;

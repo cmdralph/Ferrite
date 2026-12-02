@@ -4,7 +4,7 @@ Pass rates per suite, updated after every milestone. A number here may only
 go down with an explanation in the same commit: suites with a floor
 (`PASS_FLOOR`, reftest baselines) fail `cargo test` on a silent regression.
 
-**Last updated:** 2026-12-01 (end of Milestone 1)
+**Last updated:** 2026-12-02 (end of Milestone 2)
 **Host:** macOS arm64, Rust 1.99.1. Windows is type-checked only (see
 `docs/BUILDING-WINDOWS.md`).
 
@@ -22,6 +22,10 @@ go down with an explanation in the same commit: suites with a floor
 | WPT forgiving-base64 | WPT | **80 / 80** | same |
 | WPT MIME type parsing | WPT | **74 / 74** | same |
 | Public Suffix List test vectors | publicsuffix/list `tests/test_psl.txt` | all pass | `psl.rs` unit test |
+| css-parsing-tests (syntax: component values, declarations, rules, stylesheets, bytes, blocks, An+B, unicode-range) | SimonSapin/css-parsing-tests `203ce36b` | **293 / 314**; the other 21 are allowlisted where the current CSS Syntax spec changed (each with a reason) | `crates/ferrite-css/tests/css_parsing_tests.rs`, `PASS_FLOOR = 293` |
+| css-parsing-tests colors (CSS Color 3/4/5, 13 files) | same | **8054 / 8061**; the 7 allowlisted need `@color-profile` | `crates/ferrite-css/tests/color_parsing.rs` |
+| HTML §15 UA and quirks style sheets | `crates/ferrite-css/src/html_rules/` | 0 of 258 and 0 of 14 declarations dropped | `tests/html_rules_sheets.rs` |
+| HTML presentational hints | HTML §15 | every generated hint parses | `tests/html_rules_hints.rs` |
 
 The six failing tree-construction tests need a script-enabled
 `document.write` / `<script>` execution model (Milestone 4).
@@ -30,98 +34,98 @@ The six failing tree-construction tests need a script-enabled
 
 ## Reftests (WPT and Ferrite)
 
-Last full run: 2026-12-02 (UTC) at `a6db8dee`, release build, 3 workers, 9127 tests in 18 s. Every font is Ahem; 800×600 viewport; software compositor.
+Last full run: 2026-12-02 (UTC) at `583972b7`, release build, 8 workers, 9127 tests in 2 s. Every font is Ahem; 800×600 viewport; software compositor.
 
-**Engine canary: blank.** The engine painted nothing, so tests whose renders are all blank count as FAIL ("all blank" column) instead of trivially passing.
+Engine canary: paints. 47 PASS rest on blank-vs-blank equality (legitimate for "no red" references; sanity-check with `wpt show`).
 
 | Directory | Tests | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | all blank | PASS / run |
 |---|---|---|---|---|---|---|---|---|
-| css/CSS2 | 6257 | **0** | 5932 | 0 | 0 | 325 | 5932 | 0.0% |
-| css/css-flexbox | 1029 | **0** | 955 | 0 | 0 | 74 | 955 | 0.0% |
-| css/css-grid | 1799 | **0** | 1636 | 0 | 0 | 163 | 1636 | 0.0% |
-| css/reference | 3 | **0** | 3 | 0 | 0 | 0 | 3 | 0.0% |
+| css/CSS2 | 6257 | **5074** | 858 | 0 | 0 | 325 | 1 | 85.5% |
+| css/css-flexbox | 1029 | **255** | 700 | 0 | 0 | 74 | 16 | 26.7% |
+| css/css-grid | 1799 | **537** | 1099 | 0 | 0 | 163 | 30 | 32.8% |
+| css/reference | 3 | **1** | 2 | 0 | 0 | 0 | 0 | 33.3% |
 | dom | 5 | **0** | 0 | 0 | 0 | 5 | 0 | - |
-| ferrite | 12 | **0** | 12 | 0 | 0 | 0 | 12 | 0.0% |
-| html/syntax | 22 | **0** | 20 | 0 | 0 | 2 | 20 | 0.0% |
-| **Total** | 9127 | **0** | 8558 | 0 | 0 | 569 | 8558 | 0.0% |
+| ferrite | 12 | **12** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| html/syntax | 22 | **11** | 9 | 0 | 0 | 2 | 0 | 55.0% |
+| **Total** | 9127 | **5890** | 2668 | 0 | 0 | 569 | 47 | 68.8% |
 
 <details><summary>Per subdirectory</summary>
 
 | Directory | Tests | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | all blank | PASS / run |
 |---|---|---|---|---|---|---|---|---|
-| css/CSS2 | 13 | **0** | 13 | 0 | 0 | 0 | 13 | 0.0% |
-| css/CSS2/abspos | 29 | **0** | 25 | 0 | 0 | 4 | 25 | 0.0% |
-| css/CSS2/backgrounds | 339 | **0** | 333 | 0 | 0 | 6 | 333 | 0.0% |
-| css/CSS2/bidi-text | 105 | **0** | 105 | 0 | 0 | 0 | 105 | 0.0% |
-| css/CSS2/borders | 506 | **0** | 504 | 0 | 0 | 2 | 504 | 0.0% |
-| css/CSS2/box | 17 | **0** | 17 | 0 | 0 | 0 | 17 | 0.0% |
-| css/CSS2/box-display | 120 | **0** | 86 | 0 | 0 | 34 | 86 | 0.0% |
-| css/CSS2/cascade | 32 | **0** | 31 | 0 | 0 | 1 | 31 | 0.0% |
-| css/CSS2/cascade-import | 8 | **0** | 1 | 0 | 0 | 7 | 1 | 0.0% |
-| css/CSS2/colors | 19 | **0** | 19 | 0 | 0 | 0 | 19 | 0.0% |
-| css/CSS2/css1 | 164 | **0** | 164 | 0 | 0 | 0 | 164 | 0.0% |
-| css/CSS2/css21-errata | 9 | **0** | 9 | 0 | 0 | 0 | 9 | 0.0% |
-| css/CSS2/csswg-issues | 3 | **0** | 3 | 0 | 0 | 0 | 3 | 0.0% |
-| css/CSS2/floats | 127 | **0** | 118 | 0 | 0 | 9 | 118 | 0.0% |
-| css/CSS2/floats-clear | 214 | **0** | 211 | 0 | 0 | 3 | 211 | 0.0% |
-| css/CSS2/fonts | 160 | **0** | 159 | 0 | 0 | 1 | 159 | 0.0% |
-| css/CSS2/generated-content | 226 | **0** | 205 | 0 | 0 | 21 | 205 | 0.0% |
-| css/CSS2/linebox | 191 | **0** | 191 | 0 | 0 | 0 | 191 | 0.0% |
-| css/CSS2/lists | 156 | **0** | 155 | 0 | 0 | 1 | 155 | 0.0% |
-| css/CSS2/margin-padding-clear | 683 | **0** | 683 | 0 | 0 | 0 | 683 | 0.0% |
-| css/CSS2/media | 17 | **0** | 17 | 0 | 0 | 0 | 17 | 0.0% |
-| css/CSS2/normal-flow | 792 | **0** | 738 | 0 | 0 | 54 | 738 | 0.0% |
-| css/CSS2/other-formats | 1 | **0** | 1 | 0 | 0 | 0 | 1 | 0.0% |
-| css/CSS2/positioning | 520 | **0** | 513 | 0 | 0 | 7 | 513 | 0.0% |
-| css/CSS2/sec5 | 23 | **0** | 23 | 0 | 0 | 0 | 23 | 0.0% |
-| css/CSS2/selectors | 479 | **0** | 468 | 0 | 0 | 11 | 468 | 0.0% |
-| css/CSS2/stacking-context | 7 | **0** | 3 | 0 | 0 | 4 | 3 | 0.0% |
-| css/CSS2/syntax | 275 | **0** | 275 | 0 | 0 | 0 | 275 | 0.0% |
-| css/CSS2/tables | 373 | **0** | 250 | 0 | 0 | 123 | 250 | 0.0% |
-| css/CSS2/text | 410 | **0** | 388 | 0 | 0 | 22 | 388 | 0.0% |
-| css/CSS2/ui | 52 | **0** | 52 | 0 | 0 | 0 | 52 | 0.0% |
-| css/CSS2/values | 25 | **0** | 25 | 0 | 0 | 0 | 25 | 0.0% |
-| css/CSS2/visudet | 38 | **0** | 37 | 0 | 0 | 1 | 37 | 0.0% |
-| css/CSS2/visufx | 53 | **0** | 49 | 0 | 0 | 4 | 49 | 0.0% |
-| css/CSS2/visuren | 39 | **0** | 31 | 0 | 0 | 8 | 31 | 0.0% |
-| css/CSS2/zindex | 31 | **0** | 29 | 0 | 0 | 2 | 29 | 0.0% |
-| css/CSS2/zorder | 1 | **0** | 1 | 0 | 0 | 0 | 1 | 0.0% |
-| css/css-flexbox | 913 | **0** | 850 | 0 | 0 | 63 | 850 | 0.0% |
-| css/css-flexbox/abspos | 32 | **0** | 30 | 0 | 0 | 2 | 30 | 0.0% |
-| css/css-flexbox/alignment | 8 | **0** | 8 | 0 | 0 | 0 | 8 | 0.0% |
-| css/css-flexbox/balance | 40 | **0** | 33 | 0 | 0 | 7 | 33 | 0.0% |
-| css/css-flexbox/flex-lines | 4 | **0** | 4 | 0 | 0 | 0 | 4 | 0.0% |
-| css/css-flexbox/intrinsic-size | 28 | **0** | 26 | 0 | 0 | 2 | 26 | 0.0% |
-| css/css-flexbox/order | 4 | **0** | 4 | 0 | 0 | 0 | 4 | 0.0% |
-| css/css-grid | 63 | **0** | 45 | 0 | 0 | 18 | 45 | 0.0% |
-| css/css-grid/abspos | 153 | **0** | 143 | 0 | 0 | 10 | 143 | 0.0% |
-| css/css-grid/alignment | 169 | **0** | 158 | 0 | 0 | 11 | 158 | 0.0% |
+| css/CSS2 | 13 | **9** | 4 | 0 | 0 | 0 | 0 | 69.2% |
+| css/CSS2/abspos | 29 | **15** | 10 | 0 | 0 | 4 | 0 | 60.0% |
+| css/CSS2/backgrounds | 339 | **321** | 12 | 0 | 0 | 6 | 0 | 96.4% |
+| css/CSS2/bidi-text | 105 | **74** | 31 | 0 | 0 | 0 | 0 | 70.5% |
+| css/CSS2/borders | 506 | **491** | 13 | 0 | 0 | 2 | 0 | 97.4% |
+| css/CSS2/box | 17 | **16** | 1 | 0 | 0 | 0 | 0 | 94.1% |
+| css/CSS2/box-display | 120 | **75** | 11 | 0 | 0 | 34 | 0 | 87.2% |
+| css/CSS2/cascade | 32 | **28** | 3 | 0 | 0 | 1 | 0 | 90.3% |
+| css/CSS2/cascade-import | 8 | **1** | 0 | 0 | 0 | 7 | 0 | 100.0% |
+| css/CSS2/colors | 19 | **19** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| css/CSS2/css1 | 164 | **147** | 17 | 0 | 0 | 0 | 0 | 89.6% |
+| css/CSS2/css21-errata | 9 | **5** | 4 | 0 | 0 | 0 | 0 | 55.6% |
+| css/CSS2/csswg-issues | 3 | **0** | 3 | 0 | 0 | 0 | 0 | 0.0% |
+| css/CSS2/floats | 127 | **86** | 32 | 0 | 0 | 9 | 0 | 72.9% |
+| css/CSS2/floats-clear | 214 | **168** | 43 | 0 | 0 | 3 | 0 | 79.6% |
+| css/CSS2/fonts | 160 | **138** | 21 | 0 | 0 | 1 | 0 | 86.8% |
+| css/CSS2/generated-content | 226 | **191** | 14 | 0 | 0 | 21 | 0 | 93.2% |
+| css/CSS2/linebox | 191 | **183** | 8 | 0 | 0 | 0 | 0 | 95.8% |
+| css/CSS2/lists | 156 | **135** | 20 | 0 | 0 | 1 | 0 | 87.1% |
+| css/CSS2/margin-padding-clear | 683 | **639** | 44 | 0 | 0 | 0 | 0 | 93.6% |
+| css/CSS2/media | 17 | **17** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| css/CSS2/normal-flow | 792 | **681** | 57 | 0 | 0 | 54 | 0 | 92.3% |
+| css/CSS2/other-formats | 1 | **1** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| css/CSS2/positioning | 520 | **411** | 102 | 0 | 0 | 7 | 0 | 80.1% |
+| css/CSS2/sec5 | 23 | **22** | 1 | 0 | 0 | 0 | 0 | 95.7% |
+| css/CSS2/selectors | 479 | **224** | 244 | 0 | 0 | 11 | 1 | 47.9% |
+| css/CSS2/stacking-context | 7 | **1** | 2 | 0 | 0 | 4 | 0 | 33.3% |
+| css/CSS2/syntax | 275 | **251** | 24 | 0 | 0 | 0 | 0 | 91.3% |
+| css/CSS2/tables | 373 | **216** | 34 | 0 | 0 | 123 | 0 | 86.4% |
+| css/CSS2/text | 410 | **364** | 24 | 0 | 0 | 22 | 0 | 93.8% |
+| css/CSS2/ui | 52 | **37** | 15 | 0 | 0 | 0 | 0 | 71.2% |
+| css/CSS2/values | 25 | **25** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| css/CSS2/visudet | 38 | **21** | 16 | 0 | 0 | 1 | 0 | 56.8% |
+| css/CSS2/visufx | 53 | **5** | 44 | 0 | 0 | 4 | 0 | 10.2% |
+| css/CSS2/visuren | 39 | **28** | 3 | 0 | 0 | 8 | 0 | 90.3% |
+| css/CSS2/zindex | 31 | **29** | 0 | 0 | 0 | 2 | 0 | 100.0% |
+| css/CSS2/zorder | 1 | **0** | 1 | 0 | 0 | 0 | 0 | 0.0% |
+| css/css-flexbox | 913 | **206** | 644 | 0 | 0 | 63 | 14 | 24.2% |
+| css/css-flexbox/abspos | 32 | **20** | 10 | 0 | 0 | 2 | 1 | 66.7% |
+| css/css-flexbox/alignment | 8 | **5** | 3 | 0 | 0 | 0 | 0 | 62.5% |
+| css/css-flexbox/balance | 40 | **13** | 20 | 0 | 0 | 7 | 1 | 39.4% |
+| css/css-flexbox/flex-lines | 4 | **0** | 4 | 0 | 0 | 0 | 0 | 0.0% |
+| css/css-flexbox/intrinsic-size | 28 | **10** | 16 | 0 | 0 | 2 | 0 | 38.5% |
+| css/css-flexbox/order | 4 | **1** | 3 | 0 | 0 | 0 | 0 | 25.0% |
+| css/css-grid | 63 | **26** | 19 | 0 | 0 | 18 | 5 | 57.8% |
+| css/css-grid/abspos | 153 | **37** | 106 | 0 | 0 | 10 | 0 | 25.9% |
+| css/css-grid/alignment | 169 | **15** | 143 | 0 | 0 | 11 | 0 | 9.5% |
 | css/css-grid/animation | 2 | **0** | 0 | 0 | 0 | 2 | 0 | - |
-| css/css-grid/grid-definition | 42 | **0** | 37 | 0 | 0 | 5 | 37 | 0.0% |
-| css/css-grid/grid-items | 195 | **0** | 159 | 0 | 0 | 36 | 159 | 0.0% |
-| css/css-grid/grid-lanes | 953 | **0** | 894 | 0 | 0 | 59 | 894 | 0.0% |
-| css/css-grid/grid-model | 55 | **0** | 51 | 0 | 0 | 4 | 51 | 0.0% |
-| css/css-grid/implicit-grids | 3 | **0** | 2 | 0 | 0 | 1 | 2 | 0.0% |
-| css/css-grid/layout-algorithm | 45 | **0** | 43 | 0 | 0 | 2 | 43 | 0.0% |
-| css/css-grid/placement | 17 | **0** | 16 | 0 | 0 | 1 | 16 | 0.0% |
-| css/css-grid/subgrid | 102 | **0** | 88 | 0 | 0 | 14 | 88 | 0.0% |
-| css/reference | 3 | **0** | 3 | 0 | 0 | 0 | 3 | 0.0% |
+| css/css-grid/grid-definition | 42 | **5** | 32 | 0 | 0 | 5 | 0 | 13.5% |
+| css/css-grid/grid-items | 195 | **43** | 116 | 0 | 0 | 36 | 0 | 27.0% |
+| css/css-grid/grid-lanes | 953 | **323** | 571 | 0 | 0 | 59 | 20 | 36.1% |
+| css/css-grid/grid-model | 55 | **32** | 19 | 0 | 0 | 4 | 0 | 62.7% |
+| css/css-grid/implicit-grids | 3 | **0** | 2 | 0 | 0 | 1 | 0 | 0.0% |
+| css/css-grid/layout-algorithm | 45 | **18** | 25 | 0 | 0 | 2 | 0 | 41.9% |
+| css/css-grid/placement | 17 | **1** | 15 | 0 | 0 | 1 | 0 | 6.2% |
+| css/css-grid/subgrid | 102 | **37** | 51 | 0 | 0 | 14 | 5 | 42.0% |
+| css/reference | 3 | **1** | 2 | 0 | 0 | 0 | 0 | 33.3% |
 | dom | 1 | **0** | 0 | 0 | 0 | 1 | 0 | - |
 | dom/nodes | 4 | **0** | 0 | 0 | 0 | 4 | 0 | - |
-| ferrite/block | 2 | **0** | 2 | 0 | 0 | 0 | 2 | 0.0% |
-| ferrite/borders | 2 | **0** | 2 | 0 | 0 | 0 | 2 | 0.0% |
-| ferrite/colors | 3 | **0** | 3 | 0 | 0 | 0 | 3 | 0.0% |
-| ferrite/margins | 2 | **0** | 2 | 0 | 0 | 0 | 2 | 0.0% |
-| ferrite/text | 3 | **0** | 3 | 0 | 0 | 0 | 3 | 0.0% |
-| html/syntax/charset | 22 | **0** | 20 | 0 | 0 | 2 | 20 | 0.0% |
+| ferrite/block | 2 | **2** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| ferrite/borders | 2 | **2** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| ferrite/colors | 3 | **3** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| ferrite/margins | 2 | **2** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| ferrite/text | 3 | **3** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| html/syntax/charset | 22 | **11** | 9 | 0 | 0 | 2 | 0 | 55.0% |
 
 </details>
 
 NOTRUN reasons: script (457), reftest-wait (needs script) (88), missing reference (14), print reftest (4), flag interact (3), flag animated (1), flag userstyle (1), needs wptserve (.sub.) (1).
 
-Most frequent `ferrite://compat` reports in non-passing tests: `html: XHTML parsed as HTML` (6179).
+Most frequent `ferrite://compat` reports in non-passing tests: `html: XHTML parsed as HTML` (1153), `layout: display: grid (laid out as block)` (1021), `layout: display: flex (laid out as block)` (844), `css: value of display` (572), `css: vertical writing modes` (286), `css: subgrid` (224), `css: property fit-tolerance` (199), `css: property grid-lanes-direction` (118), `css: property grid-lanes-pack` (76), `css: text-orientation` (68).
 
-Baseline: `tests/baselines/wpt-reftests.txt` (0 PASS). `wpt run` exits non-zero when one of them does not pass.
+Baseline: `tests/baselines/wpt-reftests.txt` (5890 PASS). `wpt run` exits non-zero when one of them does not pass.
 
 How to run (release build recommended; see `tests/README.md`):
 
@@ -148,7 +152,7 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenera
 ## Fuzzing
 
 cargo-fuzz 0.13.2 on nightly 1.102.0 (2026-11-30), `-timeout=10 -rss_limit_mb=2048`.
-Each target ran for at least 5 minutes, most several times:
+Each target ran for at least 5 minutes, most several times (10 targets):
 
 | Target | Approx. executions | Findings |
 |---|---|---|
@@ -158,53 +162,102 @@ Each target ran for at least 5 minutes, most several times:
 | `net_data_url` | 350 K | harness bug only |
 | `net_url` | 1.25 M | PSL single-label exception inconsistency (fixed) |
 | `net_cookies` | 250 K | none |
-| `compositor_display_list` | 35 K | driver ignored non-finite viewports (fixed); tiny scale slow (fixed: clamped) |
+| `compositor_display_list` | 35 K + 45 K | driver ignored non-finite viewports (fixed); tiny scale slow (fixed: clamped); large blur with a small clip slow (fixed) |
+| `css_parser` | 930 K | `--` followed by `>` serialized as `-->` (fixed) |
+| `css_properties` | 1.8 M | none |
+| `css_cascade` | 250 K | quirks-mode sibling-dependent hints not invalidated on child-list changes (fixed) |
 
 All reproducers live in `fuzz/regressions/` and are replayed on stable Rust
 by `cargo test --release --manifest-path fuzz/Cargo.toml` together with the
-645 seed inputs; `KNOWN_FAILING` is empty. Open performance note: group
-layers for large-offset `drop-shadow` filters are oversized (bounded, kept as
-a slow-input guard).
+seed corpora (`fuzz/corpus/`, tracked in git); `KNOWN_FAILING` is empty.
 
 ## Backend comparison (GPUI vs software)
 
-`ferrite --compare-backends DIR` on the extended demo page, macOS, scale
-factor 2 (`crates/ferrite/tests/compare_backends.rs` runs it under
-`cargo test` at 800×600):
+`ferrite --compare-backends DIR [--url URL]` renders the same display list
+with both backends viewport by viewport (macOS, scale factor 2). Both
+backends snap axis-aligned edges and rectangular clips to device pixels, and
+the software glyph path applies GPUI's light-text dilation.
 
-| Metric | 1024×768 window | Limit |
-|---|---|---|
-| Max channel delta | 95 | n/a |
-| Pixels differing by > 2 | 0.563% | n/a |
-| Pixels differing by > 8 | 0.421% | 1.5% |
-| Pixels differing by > 32 | 0.054% | 0.25% |
-| Worst non-text region, > 32 | 0.26% | 2% |
-| Worst text region, > 32 | 11.35% | 25% |
-| Software fallback layers drawn through GPUI | max delta 1 | n/a |
+Demo page (`crates/ferrite/tests/compare_backends.rs` runs it under
+`cargo test`; limits in `ferrite::backend_diff::DEFAULT_THRESHOLDS`):
 
-About 94% of the remaining large differences come from GPUI dilating
-light-coloured glyphs on macOS, which the software glyph path does not do
-yet. The rest is GPUI snapping fractional edges to device pixels.
+| Metric | Milestone 1 | Milestone 2 | Limit |
+|---|---|---|---|
+| Max channel delta | 95 | 64 | n/a |
+| Pixels differing by > 8 | 0.421% | 0.031% | 0.5% |
+| Pixels differing by > 32 | 0.054% | 0.002% | 0.05% |
+| Worst non-text region, > 32 | 0.26% | 0.074% | 2% |
+| Worst text region, > 32 | 11.35% | 0.000% | 2% |
+
+Real pages, first 4 viewports of a 1024×768 window (`--url`, `--viewports 4`):
+
+| Site | Max delta | > 2 | > 8 | > 32 | Verdict |
+|---|---|---|---|---|---|
+| Wikipedia (Rust article) | 28 | 0.036% | 0.031% | 0.000% | PASS |
+| Hacker News | 18 | 0.001% | 0.000% | 0.000% | PASS |
+| docs.rs | 12 | 0.013% | 0.000% | 0.000% | PASS |
+| lobste.rs | 46 | 0.065% | 0.032% | 0.000% | PASS |
+| BBC News | 1 | 0.000% | 0.000% | 0.000% | PASS |
+| The Guardian | 35 | 0.023% | 0.007% | 0.000% | PASS |
+
 Thresholds are measured only on macOS at scale 2.
 
 ## Unit and integration tests
 
-`cargo test --workspace`: **483 passed, 0 failed, 16 ignored** (the ignored
-tests need the network, a quiet machine, or a local benchmark page).
-`cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo test --workspace`: **1185 passed, 0 failed, 32 ignored** (the ignored
+tests are benchmarks or timing probes, or need the network or a local page).
+`cargo test --release --manifest-path fuzz/Cargo.toml` (fuzz regressions and
+seed corpora): pass. `cargo clippy --workspace --all-targets -- -D warnings`
+(also with `-p ferrite --features gpui-capture`) and
 `cargo fmt --all -- --check` are clean.
 
-## Live sites (network layer only in Milestone 1)
+GUI behaviour verified by automated interaction against real engine threads
+(GPUI test platform, `crates/ferrite-ui/src/engine_gui_tests.rs`): typing a
+URL and Enter; title, URL and security state; hover status and cursor;
+clicking links (also after scrolling 3100 px); back/forward by keyboard;
+wheel and keyboard scrolling; zoom 200% with relayout; new/close tab; error
+pages. The platform cursor change itself is verified by inspection only.
 
-Release-mode `ferrite-net` fetches, all HTTP 200: en.wikipedia.org (h2,
-261 KB), news.ycombinator.com (HTTP/1.1, 32.5 KB), docs.rs (h2), github.com
-(h2, 538 KB), lobste.rs (h2), theguardian.com (h2, 1.43 MB), bbc.com/news
-(h2, 375 KB). `http://github.com` (port 80) could not be reached from the
-test network; `curl` fails the same way. Rendering these sites starts in
-Milestone 2.
+## Live sites (Milestone 2)
+
+Release build, `ferrite --screenshot OUT.png --url URL --size 1280x900`,
+macOS arm64, times in ms. Restyle, layout and paint are cumulative engine
+totals; "Load" covers network and subresources.
+
+| Site | Load | Parse | Restyle | Layout | Paint | Subresources requested/failed | What renders |
+|---|---|---|---|---|---|---|---|
+| Wikipedia, Rust article | 1170 | 18 | 31 | 107 | 1 | 33 / 9 (all SVG) | Article fully readable: infobox, floated thumbnails, references, code. Header, tabs and TOC stack (flex/grid laid out as blocks). |
+| Wikipedia, Main Page | 749 | 4 | 9 | 58 | 0 | 27 / 5 (SVG) | Content boxes render well; the two columns stack (flex). |
+| Wikipedia, Falcon 9 launch list (3 MB) | 1207 | 41 | 50 | 92 | 3 | 22 / 7 (SVG) | Readable; 30k display items. |
+| Hacker News | 1738 | 2 | 14 | 11 | 0 | 4 / 2 (SVG) | Near pixel-correct; centered table matches Chrome. Logo and vote arrows are SVG. |
+| docs.rs | 324 | 0 | 19 | 21 | 0 | 3 / 0 | Readable; header menu and release rows stack (flex); icon-font glyphs show as boxes (`@font-face` is Milestone 10). |
+| GitHub | 680 | 4 | 50 | 14 | 0 | 48 / 0 | Readable but stacked (flex/grid heavy); the hero is `opacity: 0` until JS runs. |
+| lobste.rs | 1235 | 3 | 8 | 19 | 0 | 32 / 2 (SVG) | Story list renders well; header nav stacks (flex). |
+| BBC News | 318 | 3 | 5 | 23 | 0 | 22 / 0 | Readable; grid layouts stack and images grow to full width. |
+| The Guardian | 921 | 5 | 46 | 14 | 1 | 120 / 0 | Readable; grid/flex layouts stack (canvas 112k px tall). |
+
+Every failed subresource is an SVG image (unsupported until Milestone 10).
+A Shift_JIS page (aozora.gr.jp) decodes correctly. GUI scrolling frame
+times (release, 240 frames, 40 px per frame): Wikipedia mean 0.59 ms, p95
+1.27 ms, max 2.22 ms; Guardian mean 0.32 ms, p95 1.13 ms, max 4.05 ms.
+
+## Performance (release)
+
+| Measure | Result | Target |
+|---|---|---|
+| Full restyle, 52k elements, 3000 rules | 20.9 ms | < 100 ms |
+| Incremental restyle after one class change | 0.02 ms | < 2 ms |
+| Full layout, 51k-element article (Ahem) | 37.5 ms | < 50 ms |
+| Relayout after a window resize, Falcon 9 page | 12.9 ms | n/a |
+| Display list build, Falcon 9 page (31k items) | about 6 ms | < 20 ms |
+| HTML parse, 1.08 MB Wikipedia page | 16.6 ms | n/a |
+| CSS parse, Wikipedia vector-2022 CSS (194 KB) | 2.9 ms | n/a |
 
 ## Release build
 
-`cargo build --release -p ferrite` (thin LTO, `codegen-units = 1`, strip):
-2 min 10 s from a warm dependency cache on macOS arm64 (10 cores), an
-8.3 MB binary. `ferrite --screenshot` renders the demo page headlessly.
+`cargo build --release -p ferrite` (thin LTO, `codegen-units = 1`, strip)
+on macOS arm64 (10 cores): 2 min 10 s from a warm dependency cache at the
+end of Milestone 1. At the end of Milestone 2 the binary is 17.2 MB (8.3 MB
+at the end of Milestone 1), and an incremental release rebuild after engine
+changes takes about 43 s. `ferrite --screenshot --url URL` renders live
+pages headlessly; `ferrite URL` opens the browser window.
