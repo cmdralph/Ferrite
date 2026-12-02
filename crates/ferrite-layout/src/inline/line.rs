@@ -20,7 +20,8 @@ use super::breaks::Brk;
 use super::fragments::{self, LineGeo};
 use super::prepare::metrics_for;
 use super::{
-    F_COLLAPSIBLE, F_HANG, F_OW_ANY, F_OW_BW, IBox, IfcOutput, Item, PreparedIfc, Tab, prepared,
+    F_COLLAPSIBLE, F_HANG, F_NOWRAP, F_OW_ANY, F_OW_BW, IBox, IfcOutput, Item, PreparedIfc, Tab,
+    prepared,
 };
 use crate::box_tree::BoxId;
 use crate::flow::{BoxOutput, Cb, Layouter, Seq, WidthMode};
@@ -356,7 +357,8 @@ pub(super) fn find_break(m: &Meas<'_>, s: usize, avail: f32, indent: f32, x0: f3
 /// one cluster. Clusters (zero-advance continuations) are not split.
 fn emergency(m: &Meas<'_>, s: usize, e: usize, avail: f32, x0: f32) -> Option<usize> {
     let p = m.p;
-    if p.flag(s) & (F_OW_ANY | F_OW_BW) == 0 {
+    // overflow-wrap only applies where wrapping is allowed at all.
+    if p.flag(s) & (F_OW_ANY | F_OW_BW) == 0 || p.flag(s) & F_NOWRAP != 0 {
         return None;
     }
     let sub = p.text.get(s..e)?;

@@ -12,7 +12,7 @@
 //!   each other at max-content.
 
 use super::line::{Cursor, Meas, hyphen_width, skip_leading, trim_end};
-use super::{F_OW_ANY, Item, PreparedIfc, prepared};
+use super::{F_NOWRAP, F_OW_ANY, Item, PreparedIfc, prepared};
 use crate::box_tree::BoxId;
 use crate::flow::{IntrinsicSizes, Layouter};
 use crate::style::{clamp_len, non_neg};
@@ -73,7 +73,7 @@ fn measure(p: &PreparedIfc, amin: &[f32], amax: &[f32], indent: f32) -> (f32, f3
         let s2 = skip_leading(p, seg_start, pos);
         let fe = trim_end(p, s2, pos, true).max(s2);
         let ind = if first_seg { indent } else { 0.0 };
-        let any = (s2..fe).any(|i| p.flag(i) & F_OW_ANY != 0);
+        let any = (s2..fe).any(|i| p.flag(i) & (F_OW_ANY | F_NOWRAP) == F_OW_ANY);
         if any {
             // Every cluster boundary is an opportunity.
             let mut a = s2;

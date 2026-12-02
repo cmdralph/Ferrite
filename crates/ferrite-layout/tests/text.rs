@@ -282,6 +282,27 @@ fn overflow_wrap_and_min_content() {
 }
 
 #[test]
+fn overflow_wrap_does_not_break_nowrap_text() {
+    let l = layout(
+        "<body><div id=d>aaaaaa bb</div><div id=m>aaaa</div></body>",
+        &[
+            rule("#d", |s| {
+                width(s, 30.0);
+                inh(s).overflow_wrap = OverflowWrap::Anywhere;
+                inh(s).text_wrap_mode = TextWrapMode::NoWrap;
+            }),
+            rule("#m", |s| {
+                b(s).width = ferrite_css::values::Size::MinContent;
+                inh(s).overflow_wrap = OverflowWrap::Anywhere;
+                inh(s).text_wrap_mode = TextWrapMode::NoWrap;
+            }),
+        ],
+    );
+    assert_eq!(l.line_texts("d"), vec!["aaaaaa bb"]);
+    assert_eq!(l.rect("m").width(), 40.0);
+}
+
+#[test]
 fn soft_hyphen_shows_a_hyphen_when_broken() {
     let l = layout(
         "<body><div id=d>aaa\u{AD}bbb</div><div id=w>aaa\u{AD}bbb</div></body>",
