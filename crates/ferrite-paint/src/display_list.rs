@@ -230,6 +230,12 @@ pub struct StackingContext {
     pub filters: Vec<Filter>,
     /// Stable identity for layer caching (e.g. derived from the DOM node id).
     pub id: u64,
+    /// Fixed-position content (CSS Position 3 §2.3): positioned against the
+    /// viewport, so the compositor does not move it with the root scroll
+    /// offset. Only meaningful on a top-level context (nested inside other
+    /// stacking contexts it is ignored).
+    #[serde(default)]
+    pub fixed: bool,
 }
 
 impl StackingContext {

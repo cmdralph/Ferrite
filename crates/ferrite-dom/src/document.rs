@@ -22,6 +22,13 @@ pub struct Document {
     /// mutation that can change the root of a node whose root is a Document
     /// or DocumentFragment (which never gain a parent).
     detach_count: u64,
+    /// The document's URL (DOM §4.5 "URL"), set by the engine. `None` for
+    /// documents not created by navigation (fragments, tests).
+    pub url: Option<std::sync::Arc<str>>,
+    /// The document base URL (HTML §2.4.1: the first `<base href>` resolved
+    /// against the URL, else the URL), kept up to date by the engine. Used
+    /// to resolve URLs in presentational hints and inline styles.
+    pub base_url: Option<std::sync::Arc<str>>,
 }
 
 impl Default for Document {
@@ -49,6 +56,8 @@ impl Document {
             quirks_mode: QuirksMode::NoQuirks,
             generation: 0,
             detach_count: 0,
+            url: None,
+            base_url: None,
         };
         d.alloc(NodeData::Document);
         d

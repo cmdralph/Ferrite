@@ -328,6 +328,7 @@ fn showcase() -> DisplayList {
         blend_mode: BlendMode::Normal,
         filters: vec![],
         id: 1,
+        fixed: false,
     }));
     text(&mut dl, "ROT", 0.0, 20.0, 20.0, hex(0x00897B));
     dl.push(DisplayItem::PopStackingContext);
@@ -358,6 +359,7 @@ fn showcase() -> DisplayList {
             blend_mode: blend,
             filters,
             id,
+            fixed: false,
         })
     };
     // Group opacity vs per-item opacity.
@@ -443,6 +445,7 @@ fn showcase() -> DisplayList {
         blend_mode: BlendMode::Normal,
         filters: vec![],
         id: 5,
+        fixed: false,
     }));
     dl.push(DisplayItem::PushClip {
         rect: Rect::new(-50.0, -50.0, 100.0, 100.0),

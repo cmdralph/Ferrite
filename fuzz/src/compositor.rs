@@ -240,6 +240,7 @@ impl Gen<'_, '_> {
             blend_mode: self.r.pick(&BLEND_MODES).copied().unwrap_or_default(),
             filters,
             id: u64::from(self.r.u8()),
+            fixed: false,
         }
     }
 

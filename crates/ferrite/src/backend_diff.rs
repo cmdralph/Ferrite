@@ -850,6 +850,7 @@ mod tests {
             blend_mode: BlendMode::Normal,
             filters: Vec::new(),
             id: 1,
+            fixed: false,
         }));
         list.push(rect(0.0, 0.0, 10.0, 10.0));
         list.push(DisplayItem::PopStackingContext);
@@ -860,6 +861,7 @@ mod tests {
             blend_mode: BlendMode::Normal,
             filters: Vec::new(),
             id: 2,
+            fixed: false,
         }));
         list.push(rect(0.0, 20.0, 10.0, 10.0));
         list.push(rect(0.0, 25.0, 10.0, 10.0));
@@ -913,6 +915,7 @@ mod tests {
             blend_mode: BlendMode::Normal,
             filters: Vec::new(),
             id: 3,
+            fixed: false,
         }));
         list.push(rect(0.0, 0.0, 10.0, 10.0));
         let r = regions(&list, &GPUI_CAPABILITIES);

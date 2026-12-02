@@ -18,7 +18,10 @@
 //! - Floats are children of the fragment of the block formatting context
 //!   root that placed them. Absolutely positioned boxes are children of
 //!   their containing block's fragment. Fixed-position boxes are children
-//!   of the root and carry `BoxFragmentKind::Fixed` positioning info.
+//!   of the root fragment, positioned against the initial containing block;
+//!   paint recognizes them by `style.box_.position == Position::Fixed` and
+//!   emits them in a `StackingContext` with `fixed: true` so they do not move
+//!   with the root scroll.
 //! - Paint derives stacking order (CSS 2.1 Appendix E) from each fragment's
 //!   `style` (position, z-index, float, opacity, ...), not from tree order.
 

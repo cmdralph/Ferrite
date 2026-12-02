@@ -216,6 +216,7 @@ fn hostile_list() -> DisplayList {
                 Filter::Contrast(1e30),
             ],
             id: i as u64,
+            fixed: false,
         }));
         dl.push(rect(Rect::new(0.0, 0.0, 30.0, 30.0), RED));
     }

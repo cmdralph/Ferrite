@@ -124,6 +124,7 @@ pub fn context(
         blend_mode: blend,
         filters,
         id: 1,
+        fixed: false,
     })
 }
 

@@ -787,6 +787,7 @@ mod tests {
             blend_mode: BlendMode::Normal,
             filters: vec![],
             id: 7,
+            fixed: false,
         }));
         dl.push(rect(0.0));
         dl.push(DisplayItem::PopStackingContext);
