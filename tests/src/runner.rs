@@ -272,7 +272,10 @@ impl<R: Renderer> Runner<R> {
             }
             Ok(passed) => {
                 result.status = if passed { Status::Pass } else { Status::Fail };
-                if let Some(e) = &eval.error {
+                // A document that failed to load only matters when the
+                // test did not pass anyway (another match reference may
+                // have matched).
+                if let Some(e) = eval.error.as_ref().filter(|_| !passed) {
                     // The engine catches its own panics and reports them
                     // as a crashed load ("crashed: …"): that is a CRASH,
                     // not a rendering difference.
