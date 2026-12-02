@@ -6,6 +6,14 @@
 //!   values), An+B (§6), `unicode-range` values
 //! - [`encoding`]: decoding stylesheet bytes (CSS Syntax 3 §3.2)
 //! - [`stylist`]: public entry point ([`Stylist`], [`StyleMap`], [`Stylesheet`], [`Device`])
+//! - [`selectors`]: Selectors 4 parsing, specificity and serialization
+//! - [`matching`]: right-to-left selector matching (HTML pseudo-classes)
+//! - [`bloom`]: the ancestor Bloom filter used during restyle
+//! - [`cascade`]: rule buckets, layers and cascade ordering ([`cascade::CascadeEntry`] debug API)
+//! - [`rules`]: the typed rule tree (nesting, `@media`, `@supports`, `@layer`, `@import`, `@font-face`)
+//! - [`media`]: media queries ([`MediaList`])
+//! - [`supports`]: `@supports` conditions
+//! - [`invalidation`]: style invalidation maps
 //! - [`properties`]: property tables, value parsing, computation
 //! - [`html_rules`]: HTML §15 rendering rules (UA sheet, quirks sheet, presentational hints)
 //! - [`values`]: computed-value types
@@ -71,24 +79,35 @@
 //! `eq_ignore_ascii_case` ([`syntax::Token::is_ident`]); they keep the case
 //! the author wrote.
 
+pub mod bloom;
+pub mod cascade;
 pub mod computed;
 pub mod encoding;
 pub mod html_rules;
+pub mod invalidation;
+pub mod matching;
+pub mod media;
 pub mod parser;
 pub mod properties;
+pub mod rules;
+pub mod selectors;
 pub mod stylist;
+pub mod supports;
 pub mod syntax;
 pub mod tokenizer;
 pub mod values;
 
+pub use cascade::{CascadeEntry, DeclarationSource};
 pub use computed::{ComputedStyle, PseudoElement};
 pub use encoding::decode_stylesheet_bytes;
+pub use media::MediaList;
 pub use parser::{
     BlockContents, BlockItem, RawRule, SyntaxError, parse_anb, parse_block_contents,
     parse_comma_separated_component_values, parse_component_value, parse_component_values,
     parse_declaration, parse_declaration_list, parse_rule, parse_rule_list, parse_stylesheet,
     parse_unicode_ranges,
 };
+pub use selectors::{SelectorList, Specificity};
 pub use stylist::{Device, FontFaceRule, RestyleStats, StyleMap, Stylesheet, Stylist};
 pub use syntax::{ComponentValue, RawDeclaration, Token};
 pub use tokenizer::tokenize;

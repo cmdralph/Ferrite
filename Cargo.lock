@@ -1458,7 +1458,11 @@ dependencies = [
  "encoding_rs",
  "ferrite-dom",
  "ferrite-gfx",
+ "ferrite-html",
  "serde_json",
+ "smallvec",
+ "unicode-bidi",
+ "url",
 ]
 
 [[package]]

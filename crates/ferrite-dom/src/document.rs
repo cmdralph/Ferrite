@@ -432,6 +432,15 @@ impl Document {
         }
     }
 
+    /// Clear dirty bits on one node only (O(1); the incremental restyle
+    /// clears exactly the nodes it visited). Like [`Self::clear_dirty`],
+    /// this is bookkeeping, not a mutation: the generation is unchanged.
+    pub fn clear_node_flags(&mut self, id: NodeId, flags: NodeFlags) {
+        if let Some(n) = self.nodes.get_mut(id.index()) {
+            n.flags.remove(flags);
+        }
+    }
+
     /// Clear dirty bits on a whole subtree (after restyle/relayout).
     pub fn clear_dirty(&mut self, root: NodeId, flags: NodeFlags) {
         let ids: Vec<NodeId> = self.descendants(root).collect();

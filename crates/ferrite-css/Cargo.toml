@@ -11,9 +11,13 @@ publish.workspace = true
 ferrite-dom.workspace = true
 ferrite-gfx.workspace = true
 encoding_rs.workspace = true
+url.workspace = true
+unicode-bidi.workspace = true
+smallvec.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+ferrite-html.workspace = true
 
 [lints]
 workspace = true
