@@ -29,6 +29,7 @@ ferrite-gfx = { path = "../crates/ferrite-gfx" }
 ferrite-paint = { path = "../crates/ferrite-paint" }
 # The software backend only: no GPUI in the fuzz build.
 ferrite-compositor = { path = "../crates/ferrite-compositor", default-features = false }
+ferrite-css = { path = "../crates/ferrite-css" }
 # Same pin as the workspace; used to name encodings in assertions.
 encoding_rs = "=0.8.44"
 
@@ -91,6 +92,13 @@ bench = false
 [[bin]]
 name = "compositor_display_list"
 path = "fuzz_targets/compositor_display_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "css_parser"
+path = "fuzz_targets/css_parser.rs"
 test = false
 doc = false
 bench = false

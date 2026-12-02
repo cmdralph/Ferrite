@@ -10,6 +10,7 @@
 //! coming out of the code under test is a finding in its own right.
 
 pub mod compositor;
+pub mod css;
 pub mod dom_check;
 pub mod html;
 pub mod known;
@@ -28,6 +29,7 @@ pub const TARGETS: &[(&str, Harness)] = &[
     ("net_url", net::url),
     ("net_cookies", net::cookies),
     ("compositor_display_list", compositor::display_list),
+    ("css_parser", css::parser),
 ];
 
 /// The harness for a cargo-fuzz target name.

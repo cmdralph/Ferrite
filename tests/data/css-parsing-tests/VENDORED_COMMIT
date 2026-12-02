@@ -1,0 +1,9 @@
+Source: SimonSapin/css-parsing-tests (main branch)
+Commit: 203ce36bffd617db7f118c551e32794561fb273d (2025-09-24)
+
+Vendored: LICENSE (CC0), README.rst and every non-color *.json test file.
+Not vendored: the color_*.json files and generate_color_json.py (they test
+CSS Color value parsing and belong to the properties/values tests).
+
+There is no urange.json at this commit (the unicode-range cases live in
+component_value_list.json); see crates/ferrite-css/tests/css_parsing_tests.rs.
