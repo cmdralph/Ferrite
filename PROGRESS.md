@@ -9,14 +9,14 @@
 work pauses in a fully saved state once Milestone 2 is merged, verified and
 committed. On resuming, continue with Milestone 3.
 
-Milestone 2 in-flight state, while its workflow runs:
-- `main` at `c925ac8b` holds every contract the agents build against.
-- Each agent works in its own git worktree under `.claude/worktrees/` and
-  commits to its own branch (`git worktree list`, `git branch`).
-- Integration still to do: merge the branches into `main` (CSS syntax first,
-  then cascade, properties and HTML rules; layout core, then inline and
-  tables; then paint, engine, UI, reftests and compositor), resolve
-  conflicts, run tests, clippy and fmt, check the live sites, update
+Milestone 2 in-flight state:
+- All 12 build branches are merged into `main` (`fd4f0a27`). Live sites
+  render end to end (Wikipedia, Hacker News, docs.rs, GitHub, lobste.rs, BBC,
+  the Guardian).
+- An integration round (4 agents: CSS, engine, layout+paint, UI) runs in
+  worktrees under `.claude/worktrees/` on branches `worktree-wf_38e4f881-*`.
+  Next: merge them, run the full WPT reftest suite (`wpt run`, then
+  `wpt update-baselines --last-run` and `wpt update-testing-md`), update
   TESTING.md, PROGRESS.md and ARCHITECTURE.md, and commit.
 
 ## Milestone status

@@ -1,0 +1,8 @@
+	// ===BEGIN ICANN DOMAINS===
+com
+*.ck
+!www.ck
+uk
+co.uk
+// ===BEGIN PRIVATE DOMAINS===
+github.io
