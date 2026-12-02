@@ -230,3 +230,76 @@ fn compute_50k_styles() {
         assert!(best.as_millis() < 50, "50k styles took {best:?}");
     }
 }
+
+/// Parsing declarations (the property layer only: tokens and component
+/// values come from the syntax layer) for a stylesheet-sized workload.
+#[test]
+fn parse_declarations_throughput() {
+    let samples = [
+        "color: #202122",
+        "background-color: rgba(0, 0, 0, 0.05)",
+        "margin: 0.5em 0 1em 0",
+        "padding: 0 0 0 1.6em",
+        "font-family: 'Linux Libertine', 'Georgia', 'Times', serif",
+        "font: bold 0.875rem/1.6 sans-serif",
+        "border: 1px solid #a2a9b1",
+        "border-radius: 2px 2px 0 0",
+        "background: url(/w/skins/Vector/images/bullet-icon.svg) no-repeat left 0.5em top 0.6em / 5px",
+        "background-image: linear-gradient(to bottom, rgba(255,255,255,0) 0%, #fff 50%)",
+        "display: flex",
+        "flex: 1 1 auto",
+        "grid-template-columns: repeat(auto-fill, minmax(12em, 1fr))",
+        "width: calc(100% - 2em)",
+        "max-width: 60em",
+        "box-shadow: 0 1px 1px rgba(0, 0, 0, 0.15), inset 0 0 0 1px #c8ccd1",
+        "transition: color 100ms ease, background-color 100ms ease",
+        "text-decoration: underline dotted",
+        "line-height: 1.6",
+        "white-space: nowrap",
+        "transform: translateY(-50%) rotate(45deg)",
+        "color: var(--color-base, #202122)",
+        "--background-color-interactive: #eaecf0",
+        "font-size: clamp(1rem, 2vw + 0.5rem, 1.5rem)",
+        "-webkit-user-select: none",
+        "list-style: none",
+        "overflow: hidden auto",
+        "position: sticky",
+        "z-index: 3",
+        "content: \"\\2022\" counter(list-item) \". \"",
+    ];
+    let one: String = (0..1000)
+        .map(|i| format!("{}; ", samples[i % samples.len()]))
+        .collect();
+    let css = one.repeat(30);
+    let raw = parse_declaration_list(&css);
+    let ctx = ParserContext {
+        base_url: Some(Arc::from("https://en.wikipedia.org/w/load.php")),
+        quirks: false,
+    };
+    let mut best = std::time::Duration::MAX;
+    let mut count = 0;
+    for _ in 0..3 {
+        let start = Instant::now();
+        count = 0;
+        for d in &raw {
+            if let Ok(v) = parse_declaration(d, &ctx) {
+                count += v.len();
+            }
+        }
+        best = best.min(start.elapsed());
+    }
+    println!(
+        "parse_declaration: {} declarations -> {count} longhands in {:.2} ms ({:.0} ns/declaration)",
+        raw.len(),
+        best.as_secs_f64() * 1000.0,
+        best.as_nanos() as f64 / raw.len() as f64
+    );
+    assert!(count > raw.len());
+    if !cfg!(debug_assertions) {
+        assert!(
+            best.as_millis() < 100,
+            "{} declarations took {best:?}",
+            raw.len()
+        );
+    }
+}

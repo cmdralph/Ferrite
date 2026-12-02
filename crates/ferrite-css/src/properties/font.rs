@@ -90,6 +90,10 @@ pub(crate) const SYSTEM_FONTS: &[&str] = &[
     "message-box",
     "small-caption",
     "status-bar",
+    // Non-standard keywords used by browser UA sheets for form controls.
+    "-webkit-small-control",
+    "-webkit-control",
+    "-webkit-mini-control",
 ];
 
 /// Size of system fonts (the platform UI font size).

@@ -1713,9 +1713,13 @@ pub(crate) fn compute_style(
         budget: Cell::new(SUBSTITUTION_BUDGET),
     };
 
-    // 1. Cascaded value per property: the last declaration wins.
+    // 1. Cascaded value per property: the last declaration wins. The few
+    // properties others depend on (phases 0-4) are kept apart, sorted by
+    // phase, so the common properties are visited once.
     let mut seen = Seen::default();
+    let mut early: SmallVec<[(u8, L, usize); 8]> = SmallVec::new();
     let mut winners: SmallVec<[(L, usize); 64]> = SmallVec::new();
+    let mut has_logical = false;
     let mut custom_seen: HashMap<&str, ()> = HashMap::new();
     let mut customs: Vec<usize> = Vec::new();
     for (idx, ad) in decls.iter().enumerate().rev() {
@@ -1724,7 +1728,14 @@ pub(crate) fn compute_style(
                 if let Some(l) = L::from_index(id.0)
                     && seen.insert(l)
                 {
-                    winners.push((l, idx));
+                    let ph = phase(l);
+                    if ph < 5 {
+                        let at = early.iter().position(|e| e.0 > ph).unwrap_or(early.len());
+                        early.insert(at, (ph, l, idx));
+                    } else {
+                        has_logical |= l.flags() & LG != 0;
+                        winners.push((l, idx));
+                    }
                 }
             }
             PropertyDeclaration::Custom { name, .. } => {
@@ -1734,7 +1745,6 @@ pub(crate) fn compute_style(
             }
         }
     }
-    winners.reverse();
 
     // 2. Custom properties.
     if !customs.is_empty() {
@@ -1753,13 +1763,24 @@ pub(crate) fn compute_style(
         }
     }
 
-    // 3. Logical properties map onto their physical slots once
-    // writing-mode and direction are known.
-    for &(l, idx) in winners.iter().filter(|(l, _)| phase(*l) == 0) {
+    // 3. Early properties: writing-mode and direction (phase 0), then
+    // color-scheme and font-family, the other font properties,
+    // line-height and color.
+    let mut monospace_checked = false;
+    for &(ph, l, idx) in &early {
+        if ph > 2 && !monospace_checked {
+            c.monospace_fixup();
+            monospace_checked = true;
+        }
         c.apply_winner(decls, l, idx, None);
     }
-    let has_logical = winners.iter().any(|(l, _)| l.flags() & LG != 0);
-    if has_logical {
+    if !monospace_checked {
+        c.monospace_fixup();
+    }
+
+    // 4. Logical properties map onto their physical slots now that
+    // writing-mode and direction are known; the later declaration wins.
+    let mapping = if has_logical {
         let wm = c.style.inherited.writing_mode;
         let dir = c.style.inherited.direction;
         let mut merged: SmallVec<[(L, usize); 64]> = SmallVec::new();
@@ -1774,29 +1795,14 @@ pub(crate) fn compute_style(
             }
         }
         winners = merged;
-    }
-    let mapping = if has_logical {
-        Some((c.style.inherited.writing_mode, c.style.inherited.direction))
+        Some((wm, dir))
     } else {
         None
     };
 
-    // 4. Everything else, in dependency order.
-    for ph in 1..=5u8 {
-        for &(l, idx) in winners.iter().filter(|(l, _)| phase(*l) == ph) {
-            c.apply_winner(decls, l, idx, mapping);
-        }
-        if ph == 2 && !c.font_size_declared {
-            // A keyword-derived inherited size follows a change to or from
-            // the monospace default size.
-            let fam_mono = is_monospace(&c.style.font.family);
-            if fam_mono != is_monospace(&c.parent.font.family)
-                && let Some((k, f)) = c.parent.font.keyword_size
-            {
-                let size = keyword_size(k, medium_for(&c.style.font.family)) * f;
-                c.set_font_size(size, Some((k, f)));
-            }
-        }
+    // 5. Everything else.
+    for &(l, idx) in &winners {
+        c.apply_winner(decls, l, idx, mapping);
     }
 
     c.finish(parent_is_flex_or_grid);
@@ -1804,6 +1810,21 @@ pub(crate) fn compute_style(
 }
 
 impl Computer<'_> {
+    /// When `font-size` was not declared, a keyword-derived inherited size
+    /// follows a change of family to or from the 13px monospace default.
+    fn monospace_fixup(&mut self) {
+        if self.font_size_declared {
+            return;
+        }
+        let fam_mono = is_monospace(&self.style.font.family);
+        if fam_mono != is_monospace(&self.parent.font.family)
+            && let Some((k, f)) = self.parent.font.keyword_size
+        {
+            let size = keyword_size(k, medium_for(&self.style.font.family)) * f;
+            self.set_font_size(size, Some((k, f)));
+        }
+    }
+
     fn apply_winner(
         &mut self,
         decls: &[ApplicableDeclaration<'_>],

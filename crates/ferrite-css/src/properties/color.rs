@@ -1233,8 +1233,11 @@ pub(crate) fn system_color(name: &str) -> Option<Color> {
         ("window", 0xffffff),
         ("windowframe", 0x767676),
         ("windowtext", 0x000000),
-        // Widely used non-standard alias.
+        // Widely used non-standard aliases (browsers' UA sheets and pages).
         ("-webkit-link", 0x0000ee),
+        ("-webkit-focus-ring-color", 0x101010),
+        ("-webkit-activelink", 0xff0000),
+        ("-webkit-text", 0x000000),
     ];
     SYSTEM
         .iter()

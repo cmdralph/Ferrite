@@ -737,7 +737,7 @@ pub(crate) fn parse_shorthand(sh: Sh, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PR
                         return Err(ParseError);
                     }
                 }
-                Ok(())
+                if n == 0 { Err(ParseError) } else { Ok(()) }
             })?;
             ls.iter().map(|l| (*l, Some(Specified::Unstored))).collect()
         }
@@ -766,7 +766,7 @@ pub(crate) fn parse_shorthand(sh: Sh, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PR
                         return Err(ParseError);
                     }
                 }
-                Ok(())
+                if n == 0 { Err(ParseError) } else { Ok(()) }
             })?;
             ls.iter().map(|l| (*l, Some(Specified::Unstored))).collect()
         }
@@ -775,8 +775,31 @@ pub(crate) fn parse_shorthand(sh: Sh, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PR
             four(&vals)?;
             ls.iter().map(|l| (*l, Some(Specified::Unstored))).collect()
         }
-        Sh::OverscrollBehavior | Sh::ContainIntrinsicSize => {
+        Sh::OverscrollBehavior => {
             let _ = repeat_longhand(i, cx, ls[0], 2)?;
+            ls.iter().map(|l| (*l, Some(Specified::Unstored))).collect()
+        }
+        Sh::ContainIntrinsicSize => {
+            // `[ auto? [ none | <length [0,∞]> ] ]{1,2}` (Sizing 4 §6.2).
+            let mut groups = 0;
+            while groups < 2 {
+                let ok = i
+                    .try_parse(|i| {
+                        let _ = i.try_ident("auto");
+                        if i.try_ident("none") {
+                            return Ok(());
+                        }
+                        parse_length(i, cx, Range::NonNegative).map(|_| ())
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+                groups += 1;
+            }
+            if groups == 0 {
+                return Err(ParseError);
+            }
             ls.iter().map(|l| (*l, Some(Specified::Unstored))).collect()
         }
         Sh::Container => {
