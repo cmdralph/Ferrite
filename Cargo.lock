@@ -1577,6 +1577,20 @@ version = "0.1.0"
 [[package]]
 name = "ferrite-tests"
 version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "ferrite-compositor",
+ "ferrite-dom",
+ "ferrite-engine",
+ "ferrite-gfx",
+ "ferrite-html",
+ "ferrite-net",
+ "ferrite-paint",
+ "rayon",
+ "serde",
+ "serde_json",
+ "url",
+]
 
 [[package]]
 name = "ferrite-ui"

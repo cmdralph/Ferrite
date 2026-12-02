@@ -1,0 +1,17 @@
+# Ferrite's own reftests, run by the same harness as WPT (`wpt run ferrite`).
+# Format: <relation> <test> <reference> [fuzzy=maxDifference;totalPixels]
+#   relation: == (must match) or != (must differ); paths relative to this directory.
+# Test ids are ferrite/<test path>. Every font is Ahem; viewport 800x600.
+
+== block/stacking-001.html block/stacking-001-ref.html
+== block/auto-width-001.html block/auto-width-001-ref.html
+== margins/collapse-siblings-001.html margins/collapse-siblings-001-ref.html
+== margins/body-default-001.html margins/body-default-001-ref.html
+== colors/notations-001.html colors/notations-001-ref.html
+== colors/canvas-propagation-001.html colors/canvas-propagation-001-ref.html
+!= colors/mismatch-001.html colors/mismatch-001-notref.html
+== borders/solid-001.html borders/solid-001-ref.html
+== borders/side-widths-001.html borders/side-widths-001-ref.html
+== text/ahem-box-001.html text/ahem-box-001-ref.html
+== text/ahem-wrap-001.html text/ahem-wrap-001-ref.html
+== text/ahem-descender-001.html text/ahem-descender-001-ref.html

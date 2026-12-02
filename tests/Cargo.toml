@@ -1,12 +1,32 @@
 [package]
 name = "ferrite-tests"
+description = "Reftest harness and WPT runner (software compositor, Ahem font)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "wpt"
+path = "src/bin/wpt.rs"
+
 [dependencies]
+ferrite-engine.workspace = true
+ferrite-compositor.workspace = true
+ferrite-paint.workspace = true
+ferrite-gfx.workspace = true
+ferrite-html.workspace = true
+ferrite-dom.workspace = true
+ferrite-net.workspace = true
+url.workspace = true
+encoding_rs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
 
 [lints]
 workspace = true
