@@ -522,6 +522,34 @@ fn monospace_generic_font_size() {
     assert_eq!(size("own"), 15.0);
 }
 
+/// `quotes: auto` (the initial value) uses the marks of the element's
+/// content language (CSS Generated Content 3 §4.1); explicit `quotes`
+/// win, and `none` gives none.
+#[test]
+fn quotes_follow_the_content_language() {
+    use ferrite_css::matching::element_language;
+    let html = r#"<!DOCTYPE html><html lang=en><body>
+        <p lang=de-DE><q id=de>a <q id=de2>b</q></q></p>
+        <p lang=ja><q id=ja>c</q></p><p><q id=en>d</q></p>
+        <p lang=fr><q id=custom style="quotes: '<' '>'">e</q><q id=none style="quotes: none">f</q></p>
+        </body></html>"#;
+    let p = Page::new(html, "");
+    let pair = |id: &str, depth| {
+        let n = p.id(id);
+        p.styles
+            .get(n)
+            .unwrap()
+            .quote_pair(element_language(&p.doc, n), depth)
+            .map(|(o, c)| format!("{o}{c}"))
+    };
+    assert_eq!(pair("de", 0).as_deref(), Some("„“"));
+    assert_eq!(pair("de2", 1).as_deref(), Some("‚‘"));
+    assert_eq!(pair("ja", 0).as_deref(), Some("「」"));
+    assert_eq!(pair("en", 3).as_deref(), Some("‘’"));
+    assert_eq!(pair("custom", 2).as_deref(), Some("<>"));
+    assert_eq!(pair("none", 0), None);
+}
+
 /// Milestone 2 runs no scripts: `@media (scripting)` is false, so the UA
 /// sheet's `noscript { display: none }` does not apply (HTML §15.3.1).
 #[test]

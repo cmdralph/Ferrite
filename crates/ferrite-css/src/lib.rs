@@ -17,6 +17,7 @@
 //! - [`properties`]: property tables, value parsing, computation
 //! - [`html_rules`]: HTML §15 rendering rules (UA sheet, quirks sheet, presentational hints)
 //! - [`values`]: computed-value types
+//! - [`quotes`]: `quotes: auto` marks by content language (CLDR)
 //! - [`computed`]: [`ComputedStyle`], the contract consumed by layout and paint
 //!
 //! # CSS syntax API
@@ -109,6 +110,7 @@ pub mod matching;
 pub mod media;
 pub mod parser;
 pub mod properties;
+pub mod quotes;
 pub mod rules;
 pub mod selectors;
 pub mod stylist;
