@@ -519,6 +519,15 @@ fn fallback_layers_match_native_rendering() {
         radii: CornerRadii::uniform(12.0),
     });
     dl.push(rect(Rect::new(0.0, 0.0, 120.0, 120.0), RED));
+    // Two items: not foldable into one rounded item, so a fallback layer.
+    dl.push(rect(Rect::new(30.0, 30.0, 40.0, 40.0), YELLOW));
+    dl.push(DisplayItem::PopClip);
+    // One fill in a rounded clip: folded into a rounded rect (native).
+    dl.push(DisplayItem::PushClip {
+        rect: Rect::new(70.0, 62.0, 40.0, 6.0),
+        radii: CornerRadii::uniform(3.0),
+    });
+    dl.push(rect(Rect::new(0.0, 0.0, 120.0, 120.0), GREEN));
     dl.push(DisplayItem::PopClip);
     dl.push(group(
         Rect::new(60.0, 10.0, 50.0, 50.0),
