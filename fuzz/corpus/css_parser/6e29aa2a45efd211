@@ -1,0 +1,1 @@
+@import url(foo.css) screen; @charset "utf-8"; @layer a, b; @layer a { p { c: d } }

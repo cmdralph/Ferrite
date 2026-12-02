@@ -1,0 +1,1 @@
+:root { --x: { a: b } c; --y:; --z: [({})] !important } p { width: calc(100% - var(--x, 2px)) }
