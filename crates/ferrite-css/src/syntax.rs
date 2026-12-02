@@ -164,6 +164,8 @@ pub fn serialize_token(t: &Token, out: &mut String) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     Ident,
+    /// The ident `--`: followed by `>` it would read as `-->`.
+    DashDashIdent,
     Function,
     Url,
     BadUrl,
@@ -181,6 +183,7 @@ enum Class {
 
 fn class_of(t: &Token) -> Class {
     match t {
+        Token::Ident(s) if &**s == "--" => Class::DashDashIdent,
         Token::Ident(_) => Class::Ident,
         Token::Function(_) => Class::Function,
         Token::Url(_) => Class::Url,
@@ -203,7 +206,7 @@ fn needs_comment(a: Class, b: Class) -> bool {
     // Column index in the table: ident, function, url, bad url, -, number,
     // percentage, dimension, CDC, (, *, %.
     let col = match b {
-        Class::Ident => 0,
+        Class::Ident | Class::DashDashIdent => 0,
         Class::Function => 1,
         Class::Url => 2,
         Class::BadUrl => 3,
@@ -215,14 +218,16 @@ fn needs_comment(a: Class, b: Class) -> bool {
         Class::OpenParen => 9,
         Class::Delim('*') => 10,
         Class::Delim('%') => 11,
-        // Not in the table: `<` `!` could otherwise start `<!--`; a
+        // Not in the table: `<` `!` could otherwise start `<!--`, the
+        // ident `--` followed by `>` would read as `-->`, and a
         // unicode-range followed by `?` would extend it.
         Class::Delim('!') => return a == Class::Delim('<'),
+        Class::Delim('>') => return a == Class::DashDashIdent,
         Class::Delim('?') => return a == Class::UnicodeRange,
         _ => return false,
     };
     match a {
-        Class::Ident => col <= 9,
+        Class::Ident | Class::DashDashIdent => col <= 9,
         Class::AtKeyword
         | Class::Hash
         | Class::Dimension
@@ -516,6 +521,8 @@ mod tests {
             "+/**/5",
             "//**/*",
             "<!/**/-->",
+            "--/**/>",
+            "<!/**/--",
             "url(a\\)b) url(a\\ b) url(\\\"x)",
             "url(()",
             "\"a\nb",
