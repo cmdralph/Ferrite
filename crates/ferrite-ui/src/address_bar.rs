@@ -147,6 +147,11 @@ impl AddressBar {
         self.focus.is_focused(window)
     }
 
+    /// Window bounds of the text area painted last frame.
+    pub fn text_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.last_bounds
+    }
+
     /// Show the tab's URL and security state. Edits in progress are kept;
     /// otherwise the text follows the URL (a focused field with everything
     /// selected stays fully selected).

@@ -19,5 +19,10 @@ image.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
 
+[dev-dependencies]
+# `TestAppContext` / `VisualTestContext`: drive the window with simulated
+# keystrokes and mouse events in unit tests (src/gui_tests.rs).
+gpui = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

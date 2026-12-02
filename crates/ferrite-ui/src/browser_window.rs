@@ -1560,6 +1560,10 @@ fn icon_button(
 }
 
 #[cfg(test)]
+#[path = "gui_tests.rs"]
+mod gui_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
