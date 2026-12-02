@@ -11,6 +11,7 @@ publish.workspace = true
 ferrite-dom.workspace = true
 ferrite-gfx.workspace = true
 encoding_rs.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

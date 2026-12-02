@@ -55,6 +55,12 @@ pub struct FontGroup {
     pub stretch: FontStretch,
     pub variant_caps: FontVariantCaps,
     pub line_height: LineHeight,
+    /// When the size came from an absolute-size keyword (possibly scaled
+    /// by `em`/`%`/`larger`/`smaller` since): the keyword (0 = xx-small …
+    /// 7 = xxx-large) and the factor. Lets a change of family to
+    /// `monospace` recompute the size against the 13px monospace default
+    /// (CSS Fonts 4 §2.5, as browsers do).
+    pub(crate) keyword_size: Option<(u8, f32)>,
 }
 
 impl Default for FontGroup {
@@ -67,6 +73,7 @@ impl Default for FontGroup {
             stretch: FontStretch::NORMAL,
             variant_caps: FontVariantCaps::Normal,
             line_height: LineHeight::Normal,
+            keyword_size: Some((3, 1.0)),
         }
     }
 }
@@ -120,6 +127,11 @@ pub struct InheritedGroup {
     /// `-webkit-text-fill-color`-free world: caret color resolves to `color` when `None`.
     pub caret_color: Option<ColorValue>,
     pub accent_color: Option<ColorValue>,
+    /// `color-scheme` (CSS Color Adjust 1).
+    pub color_scheme: ColorScheme,
+    /// `tab-size` given as a `<length>` (px); `tab_size` (a number of
+    /// spaces) applies when this is `None`.
+    pub tab_size_length: Option<f32>,
 }
 
 impl Default for InheritedGroup {
@@ -129,7 +141,7 @@ impl Default for InheritedGroup {
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             text_wrap_mode: TextWrapMode::Wrap,
             text_align: TextAlign::Start,
-            text_align_last: TextAlign::Start,
+            text_align_last: TextAlign::Auto,
             text_indent: LengthPercentage::ZERO,
             text_transform: TextTransform::None,
             letter_spacing: None,
@@ -154,6 +166,8 @@ impl Default for InheritedGroup {
             image_rendering: ImageRenderingValue::Auto,
             caret_color: None,
             accent_color: None,
+            color_scheme: ColorScheme::default(),
+            tab_size_length: None,
         }
     }
 }
@@ -201,6 +215,8 @@ pub struct BoxGroup {
     /// `contain: paint` / `layout` bits relevant to stacking & layout boundaries.
     pub contain_paint: bool,
     pub contain_layout: bool,
+    /// `appearance` / `-webkit-appearance` (CSS UI 4 §7.1).
+    pub appearance: Appearance,
 }
 
 impl Default for BoxGroup {
@@ -244,6 +260,7 @@ impl Default for BoxGroup {
             user_select: UserSelect::Auto,
             contain_paint: false,
             contain_layout: false,
+            appearance: Appearance::Auto,
         }
     }
 }
@@ -436,6 +453,11 @@ impl ComputedStyle {
     /// Initial values of every property (shared groups; cheap).
     pub fn initial() -> Self {
         INITIAL.clone()
+    }
+
+    /// The shared initial style, without cloning.
+    pub(crate) fn initial_ref() -> &'static ComputedStyle {
+        &INITIAL
     }
 
     /// Start a child's style: inherited groups shared with the parent, reset

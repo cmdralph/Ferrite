@@ -1459,6 +1459,7 @@ dependencies = [
  "ferrite-dom",
  "ferrite-gfx",
  "serde_json",
+ "url",
 ]
 
 [[package]]
