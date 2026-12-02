@@ -355,7 +355,26 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
             .to_owned(),
     ];
     let text = report.to_text(&regions, &DEFAULT_THRESHOLDS, &header);
-    let failures = report.failures(&regions, &DEFAULT_THRESHOLDS);
+    let mut failures = report.failures(&regions, &DEFAULT_THRESHOLDS);
+    // Fixed content must sit at the same viewport position in every GPUI
+    // capture (CSS Position 3 §2.3), whatever the scroll offset.
+    let (probe, expected) = backend_diff::fixed_badge_probe(w);
+    let expected = expected.to_rgba8();
+    for capture in &job.captures {
+        let at = (
+            (probe.x * scale).round().max(0.0) as u32,
+            (probe.y * scale).round().max(0.0) as u32,
+        );
+        let got = capture.image.pixel(at.0, at.1);
+        let close = got.is_some_and(|p| (0..3).all(|c| p[c].abs_diff(expected[c]) <= 8));
+        if !close {
+            failures.push(format!(
+                "the GPUI capture at scroll y = {} shows {got:?} at the fixed badge's dot \
+                 (viewport {probe:?}), not {expected:?}",
+                capture.scroll.y
+            ));
+        }
+    }
 
     let dir = &job.options.out_dir;
     write_png(&dir.join("gpui.png"), &gpui)?;

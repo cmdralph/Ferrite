@@ -515,6 +515,23 @@ pub const DEFAULT_THRESHOLDS: Thresholds = Thresholds {
     min_region_pixels: 400,
 };
 
+/// The fixed badge of [`append_compositor_checks`], in viewport CSS px, for
+/// a page `width` CSS px wide.
+fn fixed_badge(width: f32) -> Rect {
+    Rect::new((width - 152.0).max(0.0), 12.0, 136.0, 40.0)
+}
+
+/// Where every viewport capture of a page with [`append_compositor_checks`]
+/// must show the fixed badge's green dot (viewport CSS px), and its color:
+/// a capture that does not shows fixed content moving with the scroll.
+pub fn fixed_badge_probe(width: f32) -> (Point, Color) {
+    let badge = fixed_badge(width);
+    (
+        Point::new(badge.x() + 20.0, badge.y() + 20.0),
+        rgb(0x46a758),
+    )
+}
+
 /// Height (CSS px) of the strip [`append_compositor_checks`] adds.
 pub const CHECKS_HEIGHT: f32 = 320.0;
 
@@ -701,7 +718,7 @@ pub fn append_compositor_checks(list: &mut DisplayList) {
     let _ = y;
 
     // The fixed badge, painted last (on top), at the viewport's top right.
-    let badge = Rect::new((width - 152.0).max(0.0), 12.0, 136.0, 40.0);
+    let badge = fixed_badge(width);
     list.push(DisplayItem::PushStackingContext(StackingContext {
         bounds: badge,
         transform: Transform2D::IDENTITY,
