@@ -444,7 +444,7 @@ struct OpenSpan {
 ///
 /// Entries the driver cannot cull by a static extent (top-level fixed
 /// contexts, whose extent moves with the scroll offset, and stray pops) end
-/// or poison their span.
+/// the open span and belong to none, so the walk always visits them.
 pub struct ListIndex {
     pops: Vec<usize>,
     /// `span id + 1` for items that start a span, 0 elsewhere.

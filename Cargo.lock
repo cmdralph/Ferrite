@@ -1442,6 +1442,7 @@ dependencies = [
  "ferrite-gfx",
  "ferrite-paint",
  "gpui",
+ "gpui_platform",
  "image",
  "tiny-skia",
  "tracing",
