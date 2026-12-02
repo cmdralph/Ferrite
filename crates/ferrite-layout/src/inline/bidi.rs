@@ -52,7 +52,18 @@ pub(crate) fn has_rtl_or_controls(text: &str) -> bool {
         return false;
     }
     text.chars().any(|c| {
-        c >= '\u{0590}'
+        // Only these blocks hold R, AL, AN or explicit controls; skipping
+        // the rest avoids a table search per CJK (or other) character.
+        let candidate = matches!(c,
+            '\u{0590}'..='\u{08FF}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FB1D}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+            | '\u{10800}'..='\u{10FFF}'
+            | '\u{1E800}'..='\u{1EFFF}');
+        candidate
             && matches!(
                 bidi_class(c),
                 BidiClass::R

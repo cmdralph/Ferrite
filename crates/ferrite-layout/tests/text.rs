@@ -1126,6 +1126,93 @@ fn intrinsic_sizes_include_inline_edges_and_atomics() {
     assert_eq!(intrinsic_case(500.0), 125.0);
 }
 
+/// A measurer like a platform shaper: digits come from a fallback face
+/// (half-width), and right-to-left text is returned in visual order with
+/// decreasing clusters (as CoreText does).
+struct FallbackShaper;
+
+impl ferrite_gfx::TextMeasurer for FallbackShaper {
+    fn resolve_font(&self, _: &ferrite_gfx::FontDescriptor) -> ferrite_gfx::FontId {
+        ferrite_gfx::FontId(0)
+    }
+    fn metrics(&self, f: ferrite_gfx::FontId, size: f32) -> ferrite_gfx::FontMetrics {
+        ferrite_gfx::test_font::AhemFont.metrics(f, size)
+    }
+    fn shape(&self, text: &str, _: ferrite_gfx::FontId, size: f32) -> ferrite_gfx::ShapedText {
+        let rtl = text.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c));
+        let mut glyphs: Vec<ferrite_gfx::ShapedGlyph> = text
+            .char_indices()
+            .map(|(i, c)| {
+                let digit = c.is_ascii_digit();
+                ferrite_gfx::ShapedGlyph {
+                    id: ferrite_gfx::GlyphId(c as u32),
+                    font: ferrite_gfx::FontId(u32::from(digit)),
+                    x: 0.0,
+                    y: 0.0,
+                    advance: if digit { size / 2.0 } else { size },
+                    cluster: i as u32,
+                    is_color: false,
+                }
+            })
+            .collect();
+        if rtl {
+            glyphs.reverse();
+        }
+        let mut x = 0.0;
+        for g in &mut glyphs {
+            g.x = x;
+            x += g.advance;
+        }
+        ferrite_gfx::ShapedText { glyphs, width: x }
+    }
+}
+
+#[test]
+fn fallback_runs_and_platform_rtl_order() {
+    let html = "<body><div id=d>ab12cd</div><div id=h>xy אבג</div></body>";
+    let mut doc = parse(html);
+    let styles = style(&doc, &[]);
+    let images = ferrite_layout::ImageResources::default();
+    let ctx = ferrite_layout::LayoutContext {
+        styles: &styles,
+        text: &FallbackShaper,
+        images: &images,
+        viewport: GSize::new(800.0, 600.0),
+    };
+    let mut tree = ferrite_layout::LayoutTree::new();
+    tree.layout(&mut doc, &ctx);
+    let find_lines = |id: &str| {
+        let n = doc.get_element_by_id(doc.root(), id).unwrap();
+        let (f, _) = find(tree.fragments(), n).unwrap();
+        f.children
+            .iter()
+            .filter_map(|c| match c {
+                Fragment::Line(l) => Some(l.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let lines = find_lines("d");
+    let ts = texts(&lines[0]);
+    assert_eq!(ts.len(), 1);
+    let t = &ts[0].1;
+    // One fragment, three runs: primary, fallback (digits), primary.
+    let fonts: Vec<u32> = t.runs.iter().map(|r| r.font.0).collect();
+    assert_eq!(fonts, vec![0, 1, 0]);
+    assert_eq!(t.rect.width(), 50.0);
+    assert_eq!(t.runs[2].glyphs[0].x, 30.0);
+    // The platform's visual order is kept (not reversed twice).
+    let lines = find_lines("h");
+    assert_eq!(visual(&lines[0]), "xy גבא");
+    // Hit testing on the right-to-left run: the right half of its
+    // rightmost glyph (א, bytes 3..5 of the text) is before it.
+    let tn = doc
+        .first_child(doc.get_element_by_id(doc.root(), "h").unwrap())
+        .unwrap();
+    let hit = tree.hit_test(Point::new(58.0, 15.0)).unwrap();
+    assert_eq!(hit.text_offset, Some((tn, 3)));
+}
+
 #[test]
 fn shaping_cache_survives_relayout_and_text_changes_reshape_only_their_run() {
     let mut l = layout(

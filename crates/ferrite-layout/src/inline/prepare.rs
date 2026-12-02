@@ -687,9 +687,12 @@ fn finish(l: &mut Layouter<'_>, bld: Builder<'_>, container: &ComputedStyle) -> 
         p.levels = lv.levels;
         p.paras = lv.paras;
     }
-    if p.text.chars().any(|c| {
-        matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1780}'..='\u{17FF}' | '\u{1000}'..='\u{109F}')
-    }) {
+    // (Thai, Lao, Myanmar and Khmer are 3-byte UTF-8: lead byte 0xE0/0xE1.)
+    if p.text.bytes().any(|b| b == 0xE0 || b == 0xE1)
+        && p.text.chars().any(|c| {
+            matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1780}'..='\u{17FF}' | '\u{1000}'..='\u{109F}')
+        })
+    {
         compat::report(
             CompatArea::Layout,
             "dictionary line breaking (Thai, Lao, Khmer, Myanmar)",
