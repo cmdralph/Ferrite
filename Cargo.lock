@@ -1511,6 +1511,7 @@ dependencies = [
  "ferrite-css",
  "ferrite-dom",
  "ferrite-gfx",
+ "ferrite-html",
  "smallvec",
  "tracing",
  "unicode-bidi",
