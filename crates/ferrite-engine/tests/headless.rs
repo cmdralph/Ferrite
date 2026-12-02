@@ -320,3 +320,86 @@ fn text_and_image_documents_from_data_urls() {
         .unwrap();
     assert_eq!((img.width, img.height), (5, 7));
 }
+
+/// Deep markup: `levels` repetitions of `open` (the parser caps the DOM at
+/// 512 levels; anonymous boxes make the box tree deeper than the DOM).
+fn deep_markup(open: &str, levels: usize) -> String {
+    let mut html = String::from("<!DOCTYPE html><body>");
+    for _ in 0..levels {
+        html.push_str(open);
+    }
+    html.push_str("deep");
+    html
+}
+
+const DEEP_OPENERS: &[&str] = &[
+    "<div>",
+    "<span><div>",
+    "<table><tr><td>",
+    "<div style='float:left'>",
+    "<span style='display:inline-block'>",
+    "<ol><li>",
+    "<div style='position:absolute'>",
+    "<div style='overflow:auto;max-height:400px'>",
+    "<b><i><u>",
+];
+
+#[test]
+fn deep_markup_renders_on_a_tab_sized_stack() {
+    std::thread::Builder::new()
+        .stack_size(ferrite_engine::TAB_STACK_SIZE)
+        .spawn(|| {
+            for open in DEEP_OPENERS {
+                let mut page = offline();
+                page.load_html(&deep_markup(open, 1000), "https://example.test/");
+                let list = page.render();
+                assert!(list.validate().is_ok(), "{open}");
+                assert!(page.content_size().height > 0.0, "{open}");
+                assert!(!page.dump_layout().is_empty());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn noscript_content_renders_as_markup() {
+    // Scripting is disabled in Milestone 2 (the parser's scripting flag is
+    // off, HTML §13.2.4.5), so <noscript> content is parsed as markup, in
+    // <head> ("in head noscript") and in <body>, and rendered.
+    let html = "<!DOCTYPE html><head><noscript><style>#n { color: rgb(0 0 7) }</style>\
+                <link rel=stylesheet href='data:text/css,p{}'></noscript></head>\
+                <body style='margin:0;font:10px/10px Ahem'><noscript><p id=n>visible <b id=b>bold</b></p></noscript>";
+    let check = |page: &mut HeadlessPage| {
+        let _ = page.render();
+        let doc = page.document();
+        let n = by_id(doc, "n");
+        let b = by_id(doc, "b");
+        assert!(doc.is_html_element(b, &ferrite_dom::atoms::B));
+        let color = page.styles().get(n).unwrap().inherited.color;
+        assert_eq!(color, ferrite_gfx::Color::from_rgba8(0, 0, 7, 255));
+        let boxes = page.layout().border_boxes(n);
+        assert!(
+            boxes.iter().any(|r| r.height() > 0.0),
+            "<noscript> content is laid out: {boxes:?}"
+        );
+        assert_eq!(page.stylesheets().len(), 2, "{:?}", page.stylesheets());
+    };
+    let mut page = offline();
+    page.load_html(html, "https://example.test/");
+    check(&mut page);
+    // The network path (`parse_document_bytes`) uses the same options.
+    let mut page = offline();
+    let encoded: String = html
+        .chars()
+        .map(|c| match c {
+            '#' => "%23".to_string(),
+            ' ' => "%20".to_string(),
+            '%' => "%25".to_string(),
+            c => c.to_string(),
+        })
+        .collect();
+    page.load_url(&format!("data:text/html,{encoded}")).unwrap();
+    check(&mut page);
+}

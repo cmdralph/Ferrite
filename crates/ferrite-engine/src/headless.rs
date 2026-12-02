@@ -794,4 +794,116 @@ mod tests {
         assert_eq!(d.viewport, Size::new(500.0, 250.0));
         assert_eq!(d.device_pixel_ratio, 3.0);
     }
+
+    /// Nesting patterns for deep documents: each level appends these
+    /// elements, each inside the previous one.
+    const DEEP_PATTERNS: &[(&str, &[(&str, &str)])] = &[
+        ("div", &[("div", "")]),
+        ("block in inline", &[("span", ""), ("div", "")]),
+        (
+            "table",
+            &[("table", ""), ("tbody", ""), ("tr", ""), ("td", "")],
+        ),
+        ("float", &[("div", "float: left")]),
+        ("inline-block", &[("span", "display: inline-block")]),
+        ("list", &[("ol", ""), ("li", "")]),
+        ("abspos", &[("div", "position: absolute")]),
+        ("relative", &[("div", "position: relative; z-index: 1")]),
+        ("scroller", &[("div", "overflow: auto; max-height: 500px")]),
+        ("opacity", &[("div", "opacity: 0.9")]),
+        ("flex", &[("div", "display: flex")]),
+    ];
+
+    /// A document whose body nests `elements` elements following
+    /// `pattern`, with text at the bottom. Built through the DOM API, so
+    /// it is not limited by the parser's 512-level depth cap (script can
+    /// build such trees too).
+    fn deep_document(pattern: &[(&str, &str)], elements: usize) -> ferrite_dom::Document {
+        let mut doc = ferrite_dom::Document::new();
+        doc.set_quirks_mode(ferrite_dom::QuirksMode::NoQuirks);
+        let root = doc.root();
+        let html = doc.create_html_element("html", &[]);
+        let body = doc.create_html_element("body", &[]);
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        let mut parent = body;
+        for i in 0..elements {
+            let (tag, style) = pattern[i % pattern.len()];
+            let attrs: &[(&str, &str)] = if style.is_empty() {
+                &[]
+            } else {
+                &[("style", style)]
+            };
+            let el = doc.create_html_element(tag, attrs);
+            doc.append_child(parent, el).unwrap();
+            parent = el;
+        }
+        doc.append_text(parent, "deep").unwrap();
+        doc
+    }
+
+    /// The whole pipeline on one deep document: style, layout, paint,
+    /// hit testing, input, dumps, and dropping the trees.
+    fn run_deep(pattern: &[(&str, &str)], elements: usize) {
+        let mut p = HeadlessPage::new(Arc::new(AhemFont), None, Size::new(800.0, 600.0));
+        let url = Url::parse("https://example.test/deep").unwrap();
+        p.engine
+            .commit_parsed_html(deep_document(pattern, elements), url);
+        p.wait_until_loaded();
+        let list = p.render();
+        assert!(list.validate().is_ok());
+        for (x, y) in [(1.0, 1.0), (400.0, 300.0)] {
+            let event = crate::messages::InputEvent::MouseMove {
+                position: ferrite_gfx::Point::new(x, y),
+                modifiers: Modifiers::default(),
+            };
+            p.engine.handle(Msg::Command(EngineCommand::Input(event)));
+        }
+        let wheel = crate::messages::InputEvent::Wheel {
+            position: ferrite_gfx::Point::new(10.0, 10.0),
+            delta: ferrite_gfx::Point::new(0.0, 100.0),
+            modifiers: Modifiers::default(),
+        };
+        p.engine.handle(Msg::Command(EngineCommand::Input(wheel)));
+        let _ = p.render();
+        assert!(!p.dump_layout().is_empty());
+        assert!(!p.dump_styles().is_empty());
+        assert!(!p.dump_display_list().is_empty());
+        assert!(
+            !p.sink
+                .take()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Crashed { .. })),
+            "the engine crashed"
+        );
+        drop(p);
+    }
+
+    /// Layout recurses once per box-tree level (capped at 1000 levels by
+    /// the layout crate); everything else is iterative or bounded. Every
+    /// pattern at 1000 elements and at 3000 (beyond the cap) must run on a
+    /// thread with [`crate::TAB_STACK_SIZE`] in a debug build.
+    /// `FERRITE_DEEP_STACK=<bytes>` overrides the stack size, to measure
+    /// the real need.
+    #[test]
+    fn deep_documents() {
+        let stack = std::env::var("FERRITE_DEEP_STACK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(crate::TAB_STACK_SIZE);
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(|| {
+                for (name, pattern) in DEEP_PATTERNS {
+                    for elements in [1000, 3000] {
+                        let start = std::time::Instant::now();
+                        run_deep(pattern, elements);
+                        eprintln!("{name} × {elements}: {:?}", start.elapsed());
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

@@ -1035,3 +1035,49 @@ fn tls_failures_render_an_error_page() {
     assert_eq!(sink.titles(), vec!["Secure connection failed".to_string()]);
     assert_eq!(sink.committed_urls(), vec![url]);
 }
+
+/// Deep documents render in a tab thread ([`ferrite_engine::TAB_STACK_SIZE`]
+/// stack): layout recursion follows the box tree, up to its 1000-level cap.
+#[test]
+fn deep_documents_render_in_a_tab() {
+    let openers = [
+        "<div>",
+        "<span><div>",
+        "<table><tr><td>",
+        "<div style='float:left'>",
+        "<span style='display:inline-block'>",
+        "<div style='overflow:auto;max-height:400px'>",
+    ];
+    let server = Server::start(move |req| {
+        let i: usize = req.path.trim_start_matches('/').parse().unwrap_or(0);
+        let open = openers.get(i).copied().unwrap_or("<div>");
+        Resp::html(&format!(
+            "<!DOCTYPE html><title>deep {i}</title><body>{}deep",
+            open.repeat(1000)
+        ))
+    });
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    for i in 0..openers.len() {
+        load_and_paint(&t, &sink, &server.url(&format!("/{i}")));
+        move_to(&t, 5.0, 5.0);
+        input(
+            &t,
+            InputEvent::Wheel {
+                position: Point::new(5.0, 5.0),
+                delta: Point::new(0.0, 50.0),
+                modifiers: Modifiers::default(),
+            },
+        );
+        t.send(EngineCommand::ScrollTo(Point::new(0.0, 100.0)));
+        load_and_paint(&t, &sink, &server.url("/b"));
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Crashed { .. })),
+            "document {i} crashed the tab"
+        );
+    }
+    assert!(!t.is_finished());
+}
