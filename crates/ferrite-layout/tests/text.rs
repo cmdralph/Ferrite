@@ -634,6 +634,38 @@ fn vertical_align_keywords() {
 }
 
 #[test]
+fn css21_line_height_from_strut_and_inline_boxes() {
+    // CSS 2.1 §10.8.1: the line box spans the line-height boxes of the
+    // strut and every inline box. Root: font 10px, line-height 20px
+    // (half-leading 5: [-13, 7] around the baseline). The span: 20px font
+    // with line-height 20px (no leading: [-16, 4]). Line: [-16, 7] = 23.
+    let l = layout(
+        "<body><div id=d>x<span id=s>Y</span>z</div></body>",
+        &[
+            rule("#d", |s| font(s).line_height = LineHeight::Px(20.0)),
+            rule("#s", |s| font(s).size = 20.0),
+        ],
+    );
+    let line = &line_frags(&l, "d")[0];
+    assert_eq!(line.rect.height(), 23.0);
+    assert_eq!(line.baseline, 16.0);
+    // The span's content area (ascent 16) starts at the line top; the
+    // root's text sits on the shared baseline.
+    assert_eq!(l.rect("s"), r(10.0, 0.0, 20.0, 20.0));
+    assert_eq!(texts(line)[0].1.rect.y(), 8.0);
+    // A number line-height scales with each box's font: 1.5 → root
+    // [-10.5, 4.5], span [-21, 9]: 30px.
+    let l = layout(
+        "<body><div id=d>x<span id=s>Y</span>z</div></body>",
+        &[
+            rule("#d", |s| font(s).line_height = LineHeight::Number(1.5)),
+            rule("#s", |s| font(s).size = 20.0),
+        ],
+    );
+    assert_eq!(line_frags(&l, "d")[0].rect.height(), 30.0);
+}
+
+#[test]
 fn vertical_align_top_and_bottom_grow_the_line() {
     let case = |va: VerticalAlign| {
         let l = layout(
