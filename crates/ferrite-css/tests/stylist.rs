@@ -417,7 +417,8 @@ fn hostile_document_shapes() {
     let mut stylist = Stylist::new(Device::default());
     stylist.set_author_sheets(vec![Arc::new(Stylesheet::parse(
         ".a .b .a .b div { --x: 1 } li:nth-child(odd) { --y: 1 } li:nth-last-of-type(3) { --z: 1 } \
-         li:has(+ li) { --q: 1 } div:has(.nope) { --h: 1 } div:has(span) { --i: 1 }",
+         li:has(+ li) { --q: 1 } div:has(.nope) { --h: 1 } div:has(span) { --i: 1 } \
+         :is(.nope div) { --j: 1 } .nope :where(div) { --k: 1 }",
         None,
         Origin::Author,
         false,

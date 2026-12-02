@@ -799,6 +799,22 @@ fn compute_ancestor_hashes(compounds: &[Compound]) -> AncestorHashes {
             }
         }
     }
+    // `:is()`/`:where()`/`&` with a single selector, in any compound: the
+    // element matching that compound is the subject, an ancestor of it,
+    // or a sibling of one of those, so the inner selector's own ancestors
+    // are ancestors of the subject too (`:is(.missing div)` is rejected
+    // by the filter instead of walking a deep ancestor chain).
+    for c in compounds {
+        for s in c.simples.iter() {
+            if let Simple::Is(_, list) = s
+                && let [inner] = &*list.0
+            {
+                for &h in inner.ancestor_hashes.iter().filter(|&&h| h != 0) {
+                    push(h, &mut out);
+                }
+            }
+        }
+    }
     out
 }
 

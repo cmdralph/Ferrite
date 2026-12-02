@@ -1012,6 +1012,23 @@ mod tests {
     }
 
     #[test]
+    fn ancestor_hashes() {
+        use crate::bloom::hash_name;
+        let h = |s: &str| parse(s).unwrap().0[0].ancestor_hashes;
+        let has = |s: &str, name: &str| h(s).contains(&hash_name(name));
+        assert!(has(".a .b", "a"));
+        assert!(!has(".a .b", "b"));
+        assert!(has("#x > p", "x"));
+        assert!(!has(".a + .b", "a"));
+        assert!(has(".x .a + .b", "x"));
+        assert!(has(":is(.a .b) c", "a"));
+        assert!(has("c:where(#m span)", "m"));
+        assert!(!has(":is(.a .b, .c .d) e", "a"));
+        assert!(!has(":not(.a .b) c", "a"));
+        assert!(has("div span", "div"));
+    }
+
+    #[test]
     fn depth_limit() {
         let deep = "a ".repeat(MAX_SELECTOR_DEPTH + 10);
         assert_eq!(parse(&deep).unwrap_err(), SelectorError::TooComplex);
