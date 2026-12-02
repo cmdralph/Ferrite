@@ -17,10 +17,16 @@
 //!
 //! Siblings and cousins with identical matching inputs share one
 //! `Arc<ComputedStyle>` through a small style sharing cache: same parent
-//! style (by pointer), same name, attributes, state and presentational
-//! hints, and the same results for every selector whose matching can
-//! differ between such elements (structural pseudo-classes, sibling
-//! combinators, `:has()`, ...).
+//! style (by pointer; cousins only when both parents were styled in this
+//! pass), same name, state, classes, `style`/`lang`/`dir` attributes and
+//! presentational hints, equal ids unless no selector mentions them, and
+//! the same set of matching "revalidation" selectors: every selector whose
+//! result can differ between such elements (attribute selectors,
+//! attribute-dependent, structural and form pseudo-classes, sibling
+//! combinators, `:has()`). Elements with generated content and form
+//! controls also need identical attributes (`attr()`, control rendering).
+//! `tests/perf.rs` checks on real pages that elements sharing a style
+//! have identical cascades.
 //!
 //! After computing a style, the old and new styles are compared group by
 //! group: `LAYOUT_DIRTY` if a layout-affecting group changed,
@@ -510,7 +516,9 @@ impl Stylist {
     /// Invalidate after `parent`'s children list changed: inserted nodes
     /// need styles, and structural pseudo-classes (`:nth-child`, `:empty`,
     /// `:first-child`, ...), sibling combinators and `:has()` may change for
-    /// siblings and ancestors.
+    /// siblings and ancestors. Also call it after a text child's data
+    /// changes: `:empty`, `:dir(auto)` and `<textarea>`'s
+    /// `:placeholder-shown` depend on text.
     pub fn invalidate_children_change(&mut self, doc: &mut Document, parent: NodeId) {
         let quirks = doc.quirks_mode() == QuirksMode::Quirks;
         let children: Vec<NodeId> = doc.element_children(parent).collect();
