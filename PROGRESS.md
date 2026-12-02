@@ -3,6 +3,22 @@
 **Current milestone:** 2 (Static CSS rendering), starting
 **Last updated:** 2026-12-01
 
+## Resume here
+
+**Status (2026-12-01):** Milestone 2 is in progress. At the owner's request,
+work pauses in a fully saved state once Milestone 2 is merged, verified and
+committed. On resuming, continue with Milestone 3.
+
+Milestone 2 in-flight state, while its workflow runs:
+- `main` at `c925ac8b` holds every contract the agents build against.
+- Each agent works in its own git worktree under `.claude/worktrees/` and
+  commits to its own branch (`git worktree list`, `git branch`).
+- Integration still to do: merge the branches into `main` (CSS syntax first,
+  then cascade, properties and HTML rules; layout core, then inline and
+  tables; then paint, engine, UI, reftests and compositor), resolve
+  conflicts, run tests, clippy and fmt, check the live sites, update
+  TESTING.md, PROGRESS.md and ARCHITECTURE.md, and commit.
+
 ## Milestone status
 
 | # | Milestone | Status |
