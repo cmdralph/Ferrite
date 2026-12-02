@@ -157,23 +157,6 @@ pub fn compute_style(
     }
 }
 
-/// HTML presentational hints for an element (HTML §15.3 and the "maps to
-/// the pixel length property" rules): `bgcolor`, `width`, `height`,
-/// `align`, `valign`, `border`, `cellspacing`, `cellpadding`, `<font
-/// color/face/size>`, `hspace`/`vspace`, `nowrap`, `hidden`, `dir`,
-/// `<body text/link/...>`, and so on. They are author-origin declarations
-/// with zero specificity, placed before all other author declarations.
-pub fn presentational_hints(_doc: &Document, _element: NodeId) -> Vec<PropertyDeclaration> {
-    Vec::new()
-}
-
-/// The user-agent stylesheet source (HTML §15 "Rendering", plus forms and
-/// replaced elements).
-pub fn user_agent_stylesheet() -> &'static str {
-    ""
-}
-
-/// Quirks-mode-only UA additions (HTML §15.3.x "quirks mode" rules).
-pub fn quirks_mode_stylesheet() -> &'static str {
-    ""
-}
+// The HTML rendering rules (presentational hints, UA and quirks style
+// sheets) live in `crate::html_rules`; re-exported here for the cascade.
+pub use crate::html_rules::{presentational_hints, quirks_mode_stylesheet, user_agent_stylesheet};

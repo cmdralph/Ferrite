@@ -96,3 +96,9 @@ Release-mode `ferrite-net` fetches, all HTTP 200: en.wikipedia.org (h2,
 (h2, 375 KB). `http://github.com` (port 80) could not be reached from the
 test network; `curl` fails the same way. Rendering these sites starts in
 Milestone 2.
+
+## Release build
+
+`cargo build --release -p ferrite` (thin LTO, `codegen-units = 1`, strip):
+2 min 10 s from a warm dependency cache on macOS arm64 (10 cores), an
+8.3 MB binary. `ferrite --screenshot` renders the demo page headlessly.

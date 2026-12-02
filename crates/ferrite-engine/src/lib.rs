@@ -10,7 +10,7 @@ pub mod messages;
 
 use std::sync::Arc;
 
-use ferrite_gfx::{Size, TextMeasurer};
+use ferrite_gfx::{CompatLog, Size, TextMeasurer};
 use ferrite_net::NetService;
 use ferrite_paint::DisplayList;
 
@@ -31,6 +31,9 @@ pub struct EngineConfig {
     pub search_url: String,
     pub viewport: Size,
     pub device_pixel_ratio: f32,
+    /// Process-wide `ferrite://compat` log. Each tab scopes it to the
+    /// document it is processing (`CompatLog::scope`).
+    pub compat: CompatLog,
 }
 
 /// Handle to a running tab. Dropping it shuts the tab down.

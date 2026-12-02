@@ -2,7 +2,8 @@
 //!
 //! - [`syntax`]: CSS Syntax 3 tokens and component values
 //! - [`stylist`]: public entry point ([`Stylist`], [`StyleMap`], [`Stylesheet`], [`Device`])
-//! - [`properties`]: property tables, value parsing, computation, presentational hints, UA sheet
+//! - [`properties`]: property tables, value parsing, computation
+//! - [`html_rules`]: HTML §15 rendering rules (UA sheet, quirks sheet, presentational hints)
 //! - [`values`]: computed-value types
 //! - [`computed`]: [`ComputedStyle`], the contract consumed by layout and paint
 //!
@@ -11,6 +12,7 @@
 //! invalidation.
 
 pub mod computed;
+pub mod html_rules;
 pub mod properties;
 pub mod stylist;
 pub mod syntax;
