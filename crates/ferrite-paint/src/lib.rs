@@ -1,13 +1,27 @@
-//! Paint: turns the laid-out box tree into a GPUI-independent [`DisplayList`].
+//! Paint: turns the laid-out fragment tree into a GPUI-independent
+//! [`DisplayList`].
 //!
-//! Milestone 1 provides the display-list vocabulary; the builder that walks
-//! the layout tree (CSS 2.1 Appendix E painting order) lands in Milestone 2.
+//! - [`display_list`]: the display-list vocabulary shared with the
+//!   compositor backends.
+//! - [`builder`]: the display-list builder, walking the fragment tree in
+//!   CSS 2.1 Appendix E painting order (see its module docs).
+//! - [`demo`]: a showcase page built directly from display items.
 
+mod background;
+mod border;
 pub mod builder;
 pub mod demo;
 pub mod display_list;
+mod effects;
+mod emit;
+mod gradient;
+mod paint;
+mod replaced;
+mod stacking;
+mod text;
+mod util;
 
-pub use builder::{PaintContext, build_display_list};
+pub use builder::{PaintContext, PaintInput, build_display_list, build_from_fragments};
 pub use display_list::{
     BlendMode, Border, BorderSide, BorderStyle, BoxShadow, ConicGradient, DisplayItem, DisplayList,
     ExtendMode, Filter, Glyph, GlyphRun, GradientStop, ImageData, ImageKey, ImageRendering,

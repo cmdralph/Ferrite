@@ -1,0 +1,551 @@
+//! Backgrounds (CSS Backgrounds 3 §2–3): background color, layered
+//! background images and gradients with `background-size`, `-position`,
+//! `-repeat`, `-origin`, `-clip` and `-attachment`, and the canvas
+//! background (§2.11).
+
+use ferrite_css::ComputedStyle;
+use ferrite_css::values::{
+    BackgroundAttachment, BackgroundLayer, BackgroundRepeatKeyword, BackgroundSize, BoxArea,
+    ImageRenderingValue, ImageValue,
+};
+use ferrite_gfx::{CornerRadii, Point, Rect, Size};
+use ferrite_layout::fragment::BoxFragment;
+
+use crate::border::{BoxGeom, fill};
+use crate::display_list::{DisplayItem, ImageKey, ImageRendering};
+use crate::gradient::{GradientNote, GradientPaint, paint_gradient};
+use crate::paint::Painter;
+use crate::util::finite_or;
+
+/// Most tiles one background layer may emit (reported when exceeded).
+pub(crate) const MAX_TILES: u64 = 4096;
+/// Tiles are emitted only within the visible region grown by this much in
+/// every direction (at least; larger viewports grow it further).
+pub(crate) const TILE_MARGIN: f32 = 2048.0;
+
+impl BoxGeom {
+    /// A `<box>` area of the box and its corner radii (§2.7).
+    pub(crate) fn area(&self, a: BoxArea) -> (Rect, CornerRadii) {
+        match a {
+            BoxArea::BorderBox => (self.border_box, self.radii),
+            BoxArea::PaddingBox => (self.padding_box, self.inner),
+            BoxArea::ContentBox => (self.content_box, self.content_radii),
+        }
+    }
+}
+
+pub(crate) fn image_rendering(v: ImageRenderingValue) -> ImageRendering {
+    match v {
+        ImageRenderingValue::Auto => ImageRendering::Auto,
+        ImageRenderingValue::Smooth | ImageRenderingValue::HighQuality => ImageRendering::Smooth,
+        ImageRenderingValue::CrispEdges | ImageRenderingValue::Pixelated => {
+            ImageRendering::Pixelated
+        }
+    }
+}
+
+/// §3.9 `background-size`, including the `round` adjustment.
+pub(crate) fn tile_size(
+    size: &BackgroundSize,
+    area: Size,
+    intrinsic: Option<(f32, f32)>,
+    rx: BackgroundRepeatKeyword,
+    ry: BackgroundRepeatKeyword,
+) -> Size {
+    let aw = finite_or(area.width, 0.0).max(0.0);
+    let ah = finite_or(area.height, 0.0).max(0.0);
+    let intrinsic = intrinsic.filter(|&(w, h)| w > 0.0 && h > 0.0);
+    let ratio = intrinsic.map(|(w, h)| w / h);
+    let explicit = |w: Option<f32>, h: Option<f32>| -> Size {
+        match (w, h) {
+            (Some(w), Some(h)) => Size::new(w, h),
+            // "An auto value for one dimension is resolved by using the
+            // image's intrinsic ratio and the size of the other dimension,
+            // or failing that, using the image's intrinsic size, or failing
+            // that, treating it as 100%."
+            (Some(w), None) => Size::new(
+                w,
+                ratio
+                    .map(|r| w / r)
+                    .or(intrinsic.map(|i| i.1))
+                    .unwrap_or(ah),
+            ),
+            (None, Some(h)) => Size::new(
+                ratio
+                    .map(|r| h * r)
+                    .or(intrinsic.map(|i| i.0))
+                    .unwrap_or(aw),
+                h,
+            ),
+            (None, None) => intrinsic.map_or(Size::new(aw, ah), |(w, h)| Size::new(w, h)),
+        }
+    };
+    let res = |l: &Option<ferrite_css::values::LengthPercentage>, basis: f32| {
+        l.as_ref()
+            .map(|l| finite_or(l.resolve(basis), 0.0).max(0.0))
+    };
+    let (mut s, auto_w, auto_h) = match size {
+        BackgroundSize::Cover | BackgroundSize::Contain => {
+            let s = match intrinsic {
+                Some((iw, ih)) => {
+                    let k = if matches!(size, BackgroundSize::Cover) {
+                        (aw / iw).max(ah / ih)
+                    } else {
+                        (aw / iw).min(ah / ih)
+                    };
+                    Size::new(iw * k, ih * k)
+                }
+                None => Size::new(aw, ah),
+            };
+            (s, false, false)
+        }
+        BackgroundSize::Auto => (explicit(None, None), true, true),
+        BackgroundSize::Explicit(w, h) => {
+            (explicit(res(w, aw), res(h, ah)), w.is_none(), h.is_none())
+        }
+    };
+    let (w0, h0) = (s.width, s.height);
+    let round = BackgroundRepeatKeyword::Round;
+    if rx == round && s.width > 0.0 && aw > 0.0 {
+        s.width = aw / (aw / s.width).round().max(1.0);
+    }
+    if ry == round && s.height > 0.0 && ah > 0.0 {
+        s.height = ah / (ah / s.height).round().max(1.0);
+    }
+    // "If background-repeat is round for one dimension only and if
+    // background-size is auto for the other dimension, then there is a
+    // third step: that other dimension is scaled so that the original
+    // aspect ratio is restored."
+    if rx == round && ry != round && auto_h && w0 > 0.0 {
+        s.height = h0 * s.width / w0;
+    } else if ry == round && rx != round && auto_w && h0 > 0.0 {
+        s.width = w0 * s.height / h0;
+    }
+    s
+}
+
+/// Tile placement along one axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Axis {
+    pub start: f32,
+    pub step: f32,
+    pub count: u64,
+}
+
+/// §3.4 `background-repeat` for one axis: tiles covering `lo..hi` (the
+/// painting area) for a tile of `size` positioned at `pos` within the
+/// positioning area `area_lo..area_lo + area_len`.
+pub(crate) fn axis(
+    repeat: BackgroundRepeatKeyword,
+    lo: f32,
+    hi: f32,
+    area_lo: f32,
+    area_len: f32,
+    pos: f32,
+    size: f32,
+) -> Axis {
+    let single = Axis {
+        start: pos,
+        step: size,
+        count: 1,
+    };
+    let cover = |origin: f32, step: f32| -> Axis {
+        if !(step.is_finite() && step > 0.0) {
+            return single;
+        }
+        let k0 = ((lo - origin) / step).floor();
+        let start = origin + k0 * step;
+        let n = ((hi - start) / step).ceil().max(0.0);
+        Axis {
+            start,
+            step,
+            count: if n.is_finite() { n as u64 } else { 0 },
+        }
+    };
+    match repeat {
+        BackgroundRepeatKeyword::NoRepeat => single,
+        BackgroundRepeatKeyword::Repeat | BackgroundRepeatKeyword::Round => cover(pos, size),
+        BackgroundRepeatKeyword::Space => {
+            // "The image is repeated as often as will fit within the
+            // background positioning area without being clipped and then
+            // the images are spaced out to fill the area." With room for
+            // fewer than two, a single image is placed at its position.
+            let n = (area_len / size).floor();
+            if n >= 2.0 && n.is_finite() {
+                let gap = (area_len - n * size) / (n - 1.0);
+                cover(area_lo, size + gap)
+            } else {
+                single
+            }
+        }
+    }
+}
+
+/// Restrict an axis to tiles intersecting `lo..hi`.
+fn window(a: Axis, size: f32, lo: f32, hi: f32) -> Axis {
+    if a.count == 0 {
+        return a;
+    }
+    if a.count == 1 {
+        let hit = a.start < hi && a.start + size > lo;
+        return Axis {
+            count: u64::from(hit),
+            ..a
+        };
+    }
+    // Tile i spans start + i*step .. + size; it intersects lo..hi when
+    // i > (lo - size - start) / step and i < (hi - start) / step.
+    let i0 = (((lo - size - a.start) / a.step).floor() + 1.0).max(0.0);
+    let i1 = ((hi - a.start) / a.step)
+        .ceil()
+        .min(a.count as f32)
+        .max(0.0);
+    let (i0, i1) = (i0 as u64, i1 as u64);
+    Axis {
+        start: a.start + i0 as f32 * a.step,
+        step: a.step,
+        count: i1.saturating_sub(i0),
+    }
+}
+
+enum LayerImage<'g> {
+    Raster { key: ImageKey, w: u32, h: u32 },
+    Gradient(&'g ferrite_css::values::Gradient),
+}
+
+impl Painter<'_, '_> {
+    /// Background color and image layers of a box.
+    pub(crate) fn paint_background(&mut self, b: &BoxFragment, g: &BoxGeom) {
+        let style = &*b.style;
+        let bg = &style.background;
+        let color = style.background_color().sanitized();
+        if !color.is_transparent() {
+            // §2.10: the color is clipped like the bottom-most layer.
+            let clip = bg.layers.last().map_or(BoxArea::BorderBox, |l| l.clip);
+            let (area, radii) = g.area(clip);
+            self.em.leaf(fill(area, radii, color));
+        }
+        for layer in bg.layers.iter().rev() {
+            if layer.image.is_none() {
+                continue;
+            }
+            let (area, radii) = g.area(layer.clip);
+            let positioning = match layer.attachment {
+                BackgroundAttachment::Fixed => {
+                    self.rep.report(
+                        "background-attachment: fixed",
+                        "positioned against the viewport at the time of painting; does not stay fixed while scrolling",
+                    );
+                    self.env.viewport
+                }
+                BackgroundAttachment::Local if b.scroll_id.is_some() => {
+                    self.rep.report(
+                        "background-attachment: local",
+                        "painted as `scroll` on scroll containers",
+                    );
+                    g.area(layer.origin).0
+                }
+                _ => g.area(layer.origin).0,
+            };
+            self.paint_layer(layer, style, area, radii, positioning);
+        }
+    }
+
+    /// The root background images over the whole canvas, positioned
+    /// against the root element's box (§2.11.2).
+    pub(crate) fn paint_canvas_images(&mut self, root: &BoxFragment, origin: Point) {
+        let Some(style) = self.env.canvas_style else {
+            return;
+        };
+        let g = BoxGeom::new(root, origin);
+        let area = self.env.canvas_rect;
+        for layer in style.background.layers.iter().rev() {
+            if layer.image.is_none() {
+                continue;
+            }
+            let positioning = match layer.attachment {
+                BackgroundAttachment::Fixed => {
+                    self.rep.report(
+                        "background-attachment: fixed",
+                        "positioned against the viewport at the time of painting; does not stay fixed while scrolling",
+                    );
+                    self.env.viewport
+                }
+                _ => g.area(layer.origin).0,
+            };
+            self.paint_layer(layer, style, area, CornerRadii::ZERO, positioning);
+        }
+    }
+
+    /// One background image layer over the painting area `area` (rounded
+    /// by `radii`), positioned within `positioning`.
+    fn paint_layer(
+        &mut self,
+        layer: &BackgroundLayer,
+        style: &ComputedStyle,
+        area: Rect,
+        radii: CornerRadii,
+        positioning: Rect,
+    ) {
+        let Some(image) = &layer.image else {
+            return;
+        };
+        if area.is_empty() || !area.is_finite() || !positioning.is_finite() {
+            return;
+        }
+        let img = match image {
+            ImageValue::Url(url) => {
+                // Not (yet) loaded: the layer counts as `none` (§2.2).
+                let Some(li) = self.env.resources.by_url.get(url) else {
+                    return;
+                };
+                if !self.use_image(li.key) {
+                    return;
+                }
+                LayerImage::Raster {
+                    key: li.key,
+                    w: li.width,
+                    h: li.height,
+                }
+            }
+            ImageValue::Gradient(g) => LayerImage::Gradient(g),
+        };
+        let intrinsic = match img {
+            LayerImage::Raster { w, h, .. } if w > 0 && h > 0 => Some((w as f32, h as f32)),
+            _ => None,
+        };
+        let tile = tile_size(
+            &layer.size,
+            positioning.size,
+            intrinsic,
+            layer.repeat_x,
+            layer.repeat_y,
+        );
+        if !(tile.width > 0.0
+            && tile.height > 0.0
+            && tile.width.is_finite()
+            && tile.height.is_finite())
+        {
+            return;
+        }
+        // §3.6: percentages refer to (area size - image size).
+        let px = positioning.x()
+            + finite_or(
+                layer.position.x.resolve(positioning.width() - tile.width),
+                0.0,
+            );
+        let py = positioning.y()
+            + finite_or(
+                layer.position.y.resolve(positioning.height() - tile.height),
+                0.0,
+            );
+        let ax = axis(
+            layer.repeat_x,
+            area.min_x(),
+            area.max_x(),
+            positioning.x(),
+            positioning.width(),
+            px,
+            tile.width,
+        );
+        let ay = axis(
+            layer.repeat_y,
+            area.min_y(),
+            area.max_y(),
+            positioning.y(),
+            positioning.height(),
+            py,
+            tile.height,
+        );
+        let visible = self.em.visible();
+        let usable = visible.is_finite() && !visible.is_empty();
+        let margin = TILE_MARGIN.max(2.0 * visible.width().max(visible.height()));
+        let limit = |win: Rect| -> (Axis, Axis) {
+            (
+                window(ax, tile.width, win.min_x(), win.max_x()),
+                window(ay, tile.height, win.min_y(), win.max_y()),
+            )
+        };
+        let wide = if usable {
+            area.intersection(&visible.inflate(margin, margin))
+        } else {
+            Some(area)
+        };
+        let Some(wide) = wide else {
+            return;
+        };
+        let (mut wx, mut wy) = limit(wide);
+        if wx.count.saturating_mul(wy.count) > MAX_TILES && usable {
+            // Retry with the visible region only.
+            if let Some(narrow) = area.intersection(&visible) {
+                (wx, wy) = limit(narrow);
+            }
+        }
+        if wx.count == 0 || wy.count == 0 {
+            return;
+        }
+        if wx.count.saturating_mul(wy.count) > MAX_TILES {
+            self.rep.report(
+                "background-repeat: too many tiles",
+                "tiny repeated background tiles are capped; part of the area stays unpainted",
+            );
+            wx.count = wx.count.min(MAX_TILES);
+            wy.count = wy.count.min((MAX_TILES / wx.count.max(1)).max(1));
+        }
+        let single = wx.count == 1 && wy.count == 1;
+        let rendering = image_rendering(style.inherited.image_rendering);
+        let current = style.color();
+        match img {
+            LayerImage::Raster { key, .. } => {
+                for iy in 0..wy.count {
+                    for ix in 0..wx.count {
+                        let r = Rect::new(
+                            wx.start + ix as f32 * wx.step,
+                            wy.start + iy as f32 * wy.step,
+                            tile.width,
+                            tile.height,
+                        );
+                        if !r.intersects(&area) {
+                            continue;
+                        }
+                        self.em.leaf(DisplayItem::Image {
+                            rect: r,
+                            clip: area,
+                            radii,
+                            image: key,
+                            rendering,
+                        });
+                    }
+                }
+            }
+            LayerImage::Gradient(gr) => {
+                let first = Rect::new(wx.start, wy.start, tile.width, tile.height);
+                let covers = single
+                    && first.min_x() <= area.min_x()
+                    && first.min_y() <= area.min_y()
+                    && first.max_x() >= area.max_x()
+                    && first.max_y() >= area.max_y();
+                if covers {
+                    self.gradient_tile(gr, first, area, radii, current);
+                    return;
+                }
+                let clip = !radii.is_zero();
+                if clip {
+                    self.em.push_clip(area, radii);
+                }
+                for iy in 0..wy.count {
+                    for ix in 0..wx.count {
+                        let r = Rect::new(
+                            wx.start + ix as f32 * wx.step,
+                            wy.start + iy as f32 * wy.step,
+                            tile.width,
+                            tile.height,
+                        );
+                        if let Some(visible_part) = r.intersection(&area) {
+                            self.gradient_tile(gr, r, visible_part, CornerRadii::ZERO, current);
+                        }
+                    }
+                }
+                if clip {
+                    self.em.pop_clip();
+                }
+            }
+        }
+    }
+
+    fn gradient_tile(
+        &mut self,
+        g: &ferrite_css::values::Gradient,
+        tile: Rect,
+        rect: Rect,
+        radii: CornerRadii,
+        current: ferrite_gfx::Color,
+    ) {
+        let (paint, note) = paint_gradient(g, tile, rect, radii, current);
+        if note == GradientNote::TooManyRepeats {
+            self.rep.report(
+                "repeating-conic-gradient: too many repetitions",
+                "painted as its average color",
+            );
+        }
+        match paint {
+            GradientPaint::Item(item) => self.em.leaf(item),
+            GradientPaint::Solid(c) => {
+                if !c.is_transparent() {
+                    self.em.leaf(fill(rect, radii, c));
+                }
+            }
+            GradientPaint::Nothing => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrite_css::values::LengthPercentage;
+
+    const R: BackgroundRepeatKeyword = BackgroundRepeatKeyword::Repeat;
+
+    #[test]
+    fn size_keywords() {
+        let area = Size::new(200.0, 100.0);
+        let img = Some((50.0, 50.0));
+        assert_eq!(
+            tile_size(&BackgroundSize::Cover, area, img, R, R),
+            Size::new(200.0, 200.0)
+        );
+        assert_eq!(
+            tile_size(&BackgroundSize::Contain, area, img, R, R),
+            Size::new(100.0, 100.0)
+        );
+        assert_eq!(
+            tile_size(&BackgroundSize::Auto, area, img, R, R),
+            Size::new(50.0, 50.0)
+        );
+        // Gradients have no intrinsic size: auto is the positioning area.
+        assert_eq!(tile_size(&BackgroundSize::Auto, area, None, R, R), area);
+        // One auto dimension keeps the ratio.
+        let w = BackgroundSize::Explicit(Some(LengthPercentage::Px(20.0)), None);
+        assert_eq!(
+            tile_size(&w, area, Some((40.0, 10.0)), R, R),
+            Size::new(20.0, 5.0)
+        );
+    }
+
+    #[test]
+    fn round_adjusts_tile() {
+        let round = BackgroundRepeatKeyword::Round;
+        // 100 / 30 = 3.33 → 3 tiles of 33.33; height auto keeps the ratio.
+        let s = tile_size(
+            &BackgroundSize::Auto,
+            Size::new(100.0, 100.0),
+            Some((30.0, 30.0)),
+            round,
+            BackgroundRepeatKeyword::NoRepeat,
+        );
+        assert!((s.width - 100.0 / 3.0).abs() < 1e-3 && (s.height - 100.0 / 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn axis_repeat_and_space() {
+        let a = axis(R, 0.0, 100.0, 0.0, 100.0, 10.0, 30.0);
+        assert_eq!(a.start, -20.0);
+        assert_eq!(a.count, 4);
+        let s = axis(
+            BackgroundRepeatKeyword::Space,
+            0.0,
+            100.0,
+            0.0,
+            100.0,
+            0.0,
+            30.0,
+        );
+        // 3 tiles fit; gap (100 - 90) / 2 = 5.
+        assert_eq!(s.start, 0.0);
+        assert_eq!(s.step, 35.0);
+        assert_eq!(s.count, 3);
+        let w = window(a, 30.0, 50.0, 60.0);
+        assert_eq!((w.start, w.count), (40.0, 1));
+    }
+}

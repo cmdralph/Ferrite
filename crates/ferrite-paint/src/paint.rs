@@ -1,0 +1,286 @@
+//! Phase 2 of display-list construction: walk the [`PaintTree`] in CSS 2.1
+//! Appendix E order and emit display items.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ferrite_css::values::Visibility;
+use ferrite_dom::{Document, NodeId};
+use ferrite_gfx::{ImageData, ImageKey, Rect};
+use ferrite_layout::ImageResources;
+use ferrite_layout::fragment::BoxFragment;
+
+use crate::border::{BoxGeom, border_item, box_shadows, outline_item};
+use crate::display_list::{DisplayItem, StackingContext};
+use crate::effects::context_params;
+use crate::emit::Emitter;
+use crate::stacking::{Item, NodeIdx, PaintTree, Part};
+use crate::util::Reporter;
+
+/// Read-only inputs of phase 2.
+pub(crate) struct Env<'a> {
+    pub images: &'a BTreeMap<ImageKey, Arc<ImageData>>,
+    pub resources: &'a ImageResources,
+    pub doc: Option<&'a Document>,
+    /// The whole canvas (painting area of the root background).
+    pub canvas_rect: Rect,
+    /// The visible region in page coordinates (also the viewport used to
+    /// approximate `background-attachment: fixed`).
+    pub viewport: Rect,
+    /// Element whose background was propagated to the canvas.
+    pub canvas_node: Option<NodeId>,
+    pub canvas_style: Option<&'a ferrite_css::ComputedStyle>,
+}
+
+pub(crate) struct Painter<'a, 'f> {
+    pub env: &'a Env<'a>,
+    pub tree: &'a PaintTree<'f>,
+    pub em: Emitter,
+    pub rep: &'a mut Reporter,
+    /// The display list's image table.
+    pub images: BTreeMap<ImageKey, Arc<ImageData>>,
+    pub scratch: Vec<DisplayItem>,
+    /// Counter for ids of text-shadow blur groups.
+    pub effect_ids: u64,
+}
+
+impl Painter<'_, '_> {
+    pub(crate) fn is_visible(style: &ferrite_css::ComputedStyle) -> bool {
+        style.inherited.visibility == Visibility::Visible
+    }
+
+    /// Copy an image into the list's table; `false` when it is not decoded.
+    pub(crate) fn use_image(&mut self, key: ImageKey) -> bool {
+        if self.images.contains_key(&key) {
+            return true;
+        }
+        match self.env.images.get(&key) {
+            Some(data) => {
+                self.images.insert(key, Arc::clone(data));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Emit the outer or inset box shadows of a box.
+    fn shadows(&mut self, b: &BoxFragment, g: &BoxGeom, inset: bool) {
+        let mut items = std::mem::take(&mut self.scratch);
+        items.clear();
+        box_shadows(b, g, inset, &mut items);
+        for it in items.drain(..) {
+            self.em.leaf(it);
+        }
+        self.scratch = items;
+    }
+
+    /// Paint one painting node: a (pseudo) stacking context, §E.2 steps 1–10.
+    pub(crate) fn emit_node(&mut self, n: NodeIdx) {
+        let tree = self.tree;
+        let Some(node) = tree.nodes.get(n as usize) else {
+            return;
+        };
+        self.em.set_clip(node.clip, tree);
+        let mut pushed = false;
+        if node.real {
+            let Some(params) = context_params(node.frag, node.origin, self.rep) else {
+                // Not rendered: opacity 0 or a non-invertible transform
+                // (CSS Transforms 1 §6).
+                return;
+            };
+            let fixed = node.fixed && self.em.at_top_level();
+            if params.isolate {
+                self.rep.report(
+                    "isolation: isolate",
+                    "emitted as a pass-through stacking context; blend isolation depends on the compositor",
+                );
+            }
+            if !params.is_passthrough() || fixed || params.isolate {
+                let viewport = self.env.viewport;
+                let fixed_view =
+                    fixed.then(|| Rect::new(0.0, 0.0, viewport.width(), viewport.height()));
+                self.em.push_context(
+                    StackingContext {
+                        bounds: Rect::ZERO,
+                        transform: params.transform,
+                        opacity: params.opacity,
+                        blend_mode: params.blend,
+                        filters: params.filters,
+                        id: node.id,
+                        fixed,
+                    },
+                    fixed_view,
+                );
+                self.em.enter_base();
+                pushed = true;
+            }
+        }
+        // Step 1: the canvas background image.
+        if node.root {
+            self.paint_canvas_images(node.frag, node.origin);
+        }
+        // Step 2: the node's own background and borders.
+        if let Some(own) = node.own {
+            self.paint_item(own);
+        }
+        // Step 3: negative z-index stacking contexts.
+        for &(_, c) in &node.neg {
+            self.emit_node(c);
+        }
+        // Step 4: in-flow block-level descendants' backgrounds and borders.
+        for &it in &node.bg {
+            self.paint_item(it);
+        }
+        // Step 5: floats.
+        for &f in &node.floats {
+            self.emit_node(f);
+        }
+        // Steps 6–7: inline content, replaced content, atomic inlines.
+        for &it in &node.content {
+            self.paint_item(it);
+        }
+        // Step 8: positioned z-index auto/0 descendants, tree order.
+        for &c in &node.zero {
+            self.emit_node(c);
+        }
+        // Step 9: positive z-index stacking contexts.
+        for &(_, c) in &node.pos {
+            self.emit_node(c);
+        }
+        // Step 10: outlines.
+        for &it in &node.outlines {
+            self.paint_item(it);
+        }
+        if pushed {
+            self.em.set_clip(node.clip, tree);
+            self.em.exit_base();
+            self.em.pop_context();
+        }
+    }
+
+    fn paint_item(&mut self, item: Item<'_>) {
+        let tree = self.tree;
+        match item {
+            Item::Box {
+                frag,
+                origin,
+                clip,
+                part,
+            } => {
+                self.em.set_clip(clip, tree);
+                self.paint_box(frag, origin, part);
+            }
+            Item::Replaced { frag, origin, clip } => {
+                self.em.set_clip(clip, tree);
+                self.paint_replaced(frag, origin);
+            }
+            Item::Bullet { frag, origin, clip } => {
+                self.em.set_clip(clip, tree);
+                self.paint_bullet(frag, origin);
+            }
+            Item::Text {
+                frag,
+                origin,
+                clip,
+                deco,
+                line_baseline,
+            } => {
+                self.em.set_clip(clip, tree);
+                self.paint_text(frag, origin, deco, line_baseline);
+            }
+            Item::Outline { frag, origin, clip } => {
+                self.em.set_clip(clip, tree);
+                self.paint_outline(frag, origin);
+            }
+            Item::Node(n) => self.emit_node(n),
+            Item::Table(t) => self.paint_table(t),
+        }
+    }
+
+    /// Shadows, background and border of one box (CSS Backgrounds 3: outer
+    /// shadows, background color, background images bottom-up, inset
+    /// shadows, border).
+    fn paint_box(&mut self, b: &BoxFragment, origin: ferrite_gfx::Point, part: Part) {
+        let style = &*b.style;
+        if !Self::is_visible(style) {
+            return;
+        }
+        let g = BoxGeom::new(b, origin);
+        if part != Part::Border {
+            self.shadows(b, &g, false);
+            let propagated =
+                b.pseudo.is_none() && b.node.is_some() && b.node == self.env.canvas_node;
+            if !propagated {
+                self.paint_background(b, &g);
+            }
+            self.shadows(b, &g, true);
+        }
+        if part != Part::Background
+            && let Some(border) = border_item(b, &g)
+        {
+            if b.style.inherited.border_collapse == ferrite_css::values::BorderCollapse::Collapse
+                && matches!(
+                    b.style.display(),
+                    ferrite_css::values::Display::Internal(
+                        ferrite_css::values::DisplayInternal::TableCell
+                    )
+                )
+            {
+                self.rep.report(
+                    "border-collapse: collapse",
+                    "cell borders are painted per cell with the widths layout resolved",
+                );
+            }
+            self.em.leaf(border);
+        }
+    }
+
+    fn paint_outline(&mut self, b: &BoxFragment, origin: ferrite_gfx::Point) {
+        if !Self::is_visible(&b.style) {
+            return;
+        }
+        let g = BoxGeom::new(b, origin);
+        if let Some((item, auto)) = outline_item(b, &g) {
+            if auto {
+                self.rep
+                    .report("outline-style: auto", "drawn as a solid outline");
+            }
+            self.em.leaf(item);
+        }
+    }
+
+    /// CSS 2.1 §E.2 step 2 for tables (§17.5.1 layers): all backgrounds
+    /// bottom layer first, then all borders in tree order.
+    fn paint_table(&mut self, t: u32) {
+        let tree = self.tree;
+        let Some(layers) = tree.tables.get(t as usize) else {
+            return;
+        };
+        if let Some(table) = layers.table {
+            self.paint_part(table, Part::Background);
+        }
+        for list in [&layers.columns, &layers.groups, &layers.rows, &layers.cells] {
+            for &it in list {
+                self.paint_part(it, Part::Background);
+            }
+        }
+        if let Some(table) = layers.table {
+            self.paint_part(table, Part::Border);
+        }
+        for list in [&layers.groups, &layers.rows, &layers.cells] {
+            for &it in list {
+                self.paint_part(it, Part::Border);
+            }
+        }
+    }
+
+    fn paint_part(&mut self, it: Item<'_>, part: Part) {
+        if let Item::Box {
+            frag, origin, clip, ..
+        } = it
+        {
+            self.em.set_clip(clip, self.tree);
+            self.paint_box(frag, origin, part);
+        }
+    }
+}
