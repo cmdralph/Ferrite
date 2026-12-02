@@ -332,7 +332,16 @@ fn engine_events_update_the_chrome() {
     cx.update(|_, app| {
         let page = view.read(app).active_page().cloned();
         assert!(page.is_some_and(|p| p.loading && p.progress == 0.6));
+        let security = view.read(app).address_bar().read(app).security().cloned();
+        assert!(matches!(security, Some(SecurityState::Secure { .. })));
     });
+    // The progress bar spans 60% of the toolbar's width while loading.
+    let width = cx.update(|window, _| f32::from(window.viewport_size().width));
+    let bar = cx.debug_bounds("load-progress");
+    assert!(
+        bar.is_some_and(|b| (f32::from(b.size.width) - 0.6 * width).abs() < 1.0),
+        "{bar:?} in a window {width} wide"
+    );
 
     // Back is enabled by HistoryChanged.
     drain(&log, id);

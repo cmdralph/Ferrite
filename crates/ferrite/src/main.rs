@@ -162,7 +162,7 @@ fn run(options: Options) -> ExitCode {
 
             #[cfg(feature = "gpui-capture")]
             if let Some(path) = options.capture.clone() {
-                capture::schedule(window, path, options.frames, cx);
+                capture::schedule(window, path, options.frames, options.scroll_by, cx);
             }
             #[cfg(not(feature = "gpui-capture"))]
             let _ = window;
@@ -182,6 +182,7 @@ mod capture {
     use std::time::{Duration, Instant};
 
     use ferrite::{EXIT_ERROR, EXIT_UNAVAILABLE};
+    use ferrite_compositor::CompositeStats;
     use ferrite_ui::BrowserWindow;
     use gpui::{App, Window, WindowHandle};
 
@@ -203,13 +204,23 @@ mod capture {
     struct Job {
         path: PathBuf,
         frames: u32,
+        /// CSS px to scroll the active tab by before each measured frame.
+        scroll_by: Option<f32>,
+        /// Compositing work summed over the measured frames.
+        composite: CompositeStats,
         started: Instant,
         /// Frames left to draw after settling (`None` while settling).
         remaining: Option<u32>,
         got_frame: Rc<Cell<bool>>,
     }
 
-    pub fn schedule(window: WindowHandle<BrowserWindow>, path: PathBuf, frames: u32, cx: &mut App) {
+    pub fn schedule(
+        window: WindowHandle<BrowserWindow>,
+        path: PathBuf,
+        frames: u32,
+        scroll_by: Option<f32>,
+        cx: &mut App,
+    ) {
         let got_frame = Rc::new(Cell::new(false));
         let watchdog = got_frame.clone();
         cx.spawn(async move |cx| {
@@ -223,6 +234,8 @@ mod capture {
         let job = Job {
             path,
             frames: frames.max(MIN_FRAMES),
+            scroll_by,
+            composite: CompositeStats::default(),
             started: Instant::now(),
             remaining: None,
             got_frame,
@@ -263,7 +276,21 @@ mod capture {
                     finish(window, cx, &view, &job);
                     return;
                 }
-                Some(n) => job.remaining = Some(n - 1),
+                Some(n) => {
+                    job.remaining = Some(n - 1);
+                    // The frame just drawn was a measured one.
+                    if n < job.frames
+                        && let Some(stats) = view.read(cx).active_composite_stats()
+                    {
+                        job.composite.items_drawn += stats.items_drawn;
+                        job.composite.items_culled += stats.items_culled;
+                        job.composite.layers_rasterized += stats.layers_rasterized;
+                        job.composite.layers_reused += stats.layers_reused;
+                    }
+                    if let Some(dy) = job.scroll_by {
+                        view.update(cx, |view, cx| view.scroll_active_by(dy, cx));
+                    }
+                }
             }
             window.refresh();
             next_frame(window, job);
@@ -276,6 +303,12 @@ mod capture {
             (view.frame_summary(), view.tab_count())
         };
         eprintln!("ferrite: --capture: {tabs} tab(s); {summary}");
+        let c = job.composite;
+        eprintln!(
+            "ferrite: --capture: compositing over the measured frames: {} items drawn, {} culled, \
+             {} fallback layers rasterized, {} reused",
+            c.items_drawn, c.items_culled, c.layers_rasterized, c.layers_reused
+        );
         match write_capture(window, &job.path) {
             Ok((w, h)) => {
                 tracing::info!(path = %job.path.display(), width = w, height = h, "wrote capture");

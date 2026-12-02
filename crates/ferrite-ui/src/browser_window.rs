@@ -24,6 +24,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ferrite_compositor::CompositeStats;
 use ferrite_compositor::gpui_backend::{
     DisplayListElement, GpuiTextSystem, SurfaceState, WheelInput,
 };
@@ -127,6 +128,9 @@ pub struct BrowserWindow {
     frame_stats: Rc<RefCell<FrameStats>>,
     /// When the last batch of engine events was applied.
     last_engine_event: Instant,
+    /// Where the pointer is over the content area (window coordinates),
+    /// with the modifiers of its last move; `None` while it is elsewhere.
+    pointer: Option<(gpui::Point<Pixels>, Modifiers)>,
     renders: u64,
     /// Favicon textures to drop from GPUI's atlas once no frame shows them.
     retired_images: Vec<(u64, Arc<RenderImage>)>,
@@ -300,6 +304,7 @@ impl BrowserWindow {
             drag_pending: false,
             frame_stats: Rc::new(RefCell::new(FrameStats::default())),
             last_engine_event: Instant::now(),
+            pointer: None,
             renders: 0,
             retired_images: Vec::new(),
             _events: events,
@@ -364,6 +369,38 @@ impl BrowserWindow {
 
     pub fn address_bar(&self) -> &Entity<AddressBar> {
         &self.address_bar
+    }
+
+    /// Compositing statistics of the active tab's last frame.
+    pub fn active_composite_stats(&self) -> Option<CompositeStats> {
+        let tab = self.tabs.active()?;
+        tab.surface.try_borrow().ok().map(|s| s.last_stats())
+    }
+
+    /// Scroll the active tab's page down by `dy` CSS px (up when negative),
+    /// back to the top once the bottom was reached (`ferrite --capture
+    /// --scroll-by`, scrolling benchmarks).
+    pub fn scroll_active_by(&mut self, dy: f32, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let (Some(viewport), Some(list)) = (tab.viewport, tab.page.display_list.as_ref()) else {
+            return;
+        };
+        let max = (list.canvas_size.height - viewport.height).max(0.0);
+        let Ok(mut surface) = tab.surface.try_borrow_mut() else {
+            return;
+        };
+        let current = surface.scroll_position();
+        let y = if dy > 0.0 && current.y >= max - 0.5 {
+            0.0
+        } else {
+            (current.y + dy).clamp(0.0, max)
+        };
+        if y.is_finite() {
+            surface.set_scroll_position(ferrite_gfx::Point::new(current.x, y));
+        }
+        cx.notify();
     }
 
     // --- tabs -----------------------------------------------------------
@@ -639,6 +676,9 @@ impl BrowserWindow {
             let changes = self.apply_to_tab(index, event);
             notify |= changes.chrome || changes.title || (is_active && changes.any());
             address_bar |= is_active && (changes.url || changes.committed);
+            if is_active && changes.scroll_to.is_some() {
+                self.hover_after_scroll();
+            }
         }
         if address_bar {
             self.update_address_bar(cx);
@@ -758,6 +798,7 @@ impl BrowserWindow {
             if scroll != tab.sent_scroll {
                 tab.sent_scroll = scroll;
                 self.send(index, EngineCommand::ScrollTo(scroll));
+                self.hover_after_scroll();
             }
         }
         let title = self
@@ -1002,10 +1043,26 @@ impl BrowserWindow {
         _w: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        self.pointer = Some((event.position, event.modifiers));
         if let Some(position) = self.content_point(event.position) {
             self.send_active(EngineCommand::Input(InputEvent::MouseMove {
                 position,
                 modifiers: page_modifiers(&event.modifiers),
+            }));
+        }
+    }
+
+    /// The page moved under a resting pointer: send the engine a mouse move
+    /// at the pointer's new page position, so hover state, the cursor and
+    /// the status bubble follow the content (as browsers do after scrolling).
+    fn hover_after_scroll(&mut self) {
+        let Some((at, modifiers)) = self.pointer else {
+            return;
+        };
+        if let Some(position) = self.content_point(at) {
+            self.send_active(EngineCommand::Input(InputEvent::MouseMove {
+                position,
+                modifiers: page_modifiers(&modifiers),
             }));
         }
     }
@@ -1338,6 +1395,7 @@ impl BrowserWindow {
             .when_some(progress, |d, progress| {
                 d.child(
                     div()
+                        .debug_selector(|| "load-progress".to_owned())
                         .absolute()
                         .left_0()
                         .bottom(px(-1.))
@@ -1488,6 +1546,7 @@ impl BrowserWindow {
             })
             .on_hover(cx.listener(|this, hovered: &bool, _window, _cx| {
                 if !*hovered {
+                    this.pointer = None;
                     this.send_active(EngineCommand::Input(InputEvent::MouseLeave));
                 }
             }))

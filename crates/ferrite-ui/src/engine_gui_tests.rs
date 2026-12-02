@@ -209,6 +209,10 @@ fn typing_clicking_hovering_history_scrolling_zoom_and_tabs_with_the_real_engine
     assert_eq!(p.url, one);
     assert_eq!(p.security, Some(SecurityState::Local));
     assert_eq!(bar_text(&view, cx), one);
+    let indicator = cx.update(|_, app| view.read(app).address_bar().read(app).security().cloned());
+    assert_eq!(indicator, Some(SecurityState::Local));
+    // Loaded: no progress bar.
+    assert_eq!(cx.debug_bounds("load-progress"), None);
     assert_eq!(cx.window_title().as_deref(), Some("One"));
     let list = p.display_list.expect("a frame");
     assert_eq!(list.canvas_size.height, 3200.0);
@@ -257,6 +261,10 @@ fn typing_clicking_hovering_history_scrolling_zoom_and_tabs_with_the_real_engine
             .get()
             .map_or(0.0, |b| f32::from(b.size.height))
     });
+    cx.simulate_mouse_move(on_link, None, Modifiers::default());
+    wait_for(cx, "the link to be hovered", |cx| {
+        page(&view, cx).hovered_link.as_deref() == Some(two.as_str())
+    });
     cx.simulate_event(ScrollEvent {
         position: on_link,
         delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
@@ -265,6 +273,12 @@ fn typing_clicking_hovering_history_scrolling_zoom_and_tabs_with_the_real_engine
     cx.run_until_parked();
     let max = 3200.0 - viewport_h;
     assert_eq!(scroll_y(&view, cx), max);
+    // The link scrolled away from under the resting pointer: hover follows
+    // the content without a mouse move.
+    wait_for(cx, "the hover to follow the scrolled content", |cx| {
+        let p = page(&view, cx);
+        p.hovered_link.is_none() && p.cursor == CursorKind::Default
+    });
     let far_y = 3100.0 - max + 50.0;
     let on_far = point(origin.x + px(50.), origin.y + px(far_y));
     cx.simulate_mouse_move(on_far, None, Modifiers::default());

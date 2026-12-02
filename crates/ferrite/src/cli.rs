@@ -49,6 +49,10 @@ Options:
   --frames <N>              --capture only: frames to render after the tabs
                             settle, before capturing (default 8); frame-time
                             statistics cover these frames.
+  --scroll-by <PX>          --capture only: scroll the active tab down by PX
+                            CSS px before each of the --frames frames
+                            (wrapping to the top at the end of the page), so
+                            the frame-time statistics cover scrolling.
   --viewports <N>           --compare-backends only: compare at most N
                             viewports from the top of the page (default: the
                             whole demo page; 4 for a URL).
@@ -96,6 +100,8 @@ pub struct Options {
     pub demo: bool,
     /// `--capture`: frames to render after the tabs settle.
     pub frames: u32,
+    /// `--capture`: CSS px to scroll the active tab by before each frame.
+    pub scroll_by: Option<f32>,
 }
 
 impl Default for Options {
@@ -106,6 +112,7 @@ impl Default for Options {
             urls: vec![DEFAULT_URL.to_owned()],
             demo: false,
             frames: DEFAULT_CAPTURE_FRAMES,
+            scroll_by: None,
         }
     }
 }
@@ -219,6 +226,7 @@ struct Flags {
     demo: bool,
     frames: Option<u32>,
     viewports: Option<u32>,
+    scroll_by: Option<f32>,
 }
 
 impl Flags {
@@ -251,6 +259,9 @@ impl Flags {
                 "--compare-backends",
                 self.viewports.is_some(),
             )?;
+        }
+        if self.capture.is_none() {
+            only("--scroll-by", "--capture", self.scroll_by.is_some())?;
         }
         if let Some(out) = self.screenshot {
             only("--demo", "the browser window", self.demo)?;
@@ -307,6 +318,7 @@ impl Flags {
             },
             demo: self.demo,
             frames: self.frames.unwrap_or(DEFAULT_CAPTURE_FRAMES),
+            scroll_by: self.scroll_by,
         }))
     }
 }
@@ -416,6 +428,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, CliErr
                 )?;
                 flags.frames = Some(n);
             }
+            "--scroll-by" => {
+                let v = value("--scroll-by")?;
+                let px = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|px| px.is_finite() && px.abs() <= MAX_SIZE)
+                    .ok_or(CliError::InvalidValue {
+                        flag: "--scroll-by",
+                        value: v,
+                    })?;
+                flags.scroll_by = Some(px);
+            }
             "--viewports" => {
                 let v = value("--viewports")?;
                 let n = v
@@ -470,6 +494,7 @@ mod tests {
             urls: vec!["wikipedia.org".into(), "https://example.com/".into()],
             demo: true,
             frames: 60,
+            scroll_by: Some(40.0),
         };
         assert_eq!(
             run(&[
@@ -480,6 +505,8 @@ mod tests {
                 "--demo",
                 "--frames",
                 "60",
+                "--scroll-by",
+                "40",
                 "--url",
                 "https://example.com/",
             ]),
@@ -625,6 +652,11 @@ mod tests {
             (&["--frames", "5"][..], "--frames"),
             (&["--screenshot", "s.png", "--frames", "5"][..], "--frames"),
             (&["--viewports", "2"][..], "--viewports"),
+            (&["--scroll-by", "2"][..], "--scroll-by"),
+            (
+                &["--screenshot", "s.png", "--scroll-by", "2"][..],
+                "--scroll-by",
+            ),
             (
                 &["--screenshot", "s.png", "--viewports", "2"][..],
                 "--viewports",
