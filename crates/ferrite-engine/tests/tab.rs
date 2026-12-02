@@ -1081,3 +1081,33 @@ fn deep_documents_render_in_a_tab() {
     }
     assert!(!t.is_finished());
 }
+
+/// Regression: CSS images (found only by a restyle) are part of the load,
+/// so `LoadFinished` waits for them instead of firing as soon as the
+/// style sheets arrived.
+#[test]
+fn load_finishes_after_css_images() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/" => Resp::html(
+            "<!DOCTYPE html><link rel=stylesheet href=/s.css>\
+             <div style='width:10px;height:10px;background-image:url(/inline-bg.png)'></div>\
+             <ul><li>item</li></ul>",
+        ),
+        "/s.css" => Resp::new(200, "text/css", "ul { list-style-image: url(/marker.png) }"),
+        "/inline-bg.png" | "/marker.png" => {
+            Resp::new(200, "image/png", png(2, 2)).delay(Duration::from_millis(300))
+        }
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    let start = std::time::Instant::now();
+    navigate(&t, &server.url("/"));
+    sink.wait_finished();
+    assert_eq!(server.count("/inline-bg.png"), 1, "{:?}", server.paths());
+    assert_eq!(server.count("/marker.png"), 1, "{:?}", server.paths());
+    assert!(
+        start.elapsed() >= Duration::from_millis(300),
+        "LoadFinished before the CSS images arrived"
+    );
+}

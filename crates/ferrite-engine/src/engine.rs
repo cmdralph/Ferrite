@@ -403,6 +403,15 @@ impl Engine {
             self.set_progress(p);
             return;
         }
+        if !self.page.is_loading() && !self.load_finished_sent {
+            // Images referenced from style sheets (backgrounds, list
+            // markers, `content`) are only discovered by a restyle: run it
+            // now, so the load does not finish before they have started.
+            let log = self.setup.compat.clone();
+            let url = self.page.url_arc();
+            log.scope(Some(url), || self.page.update_style());
+            self.flush_page_events();
+        }
         if self.page.is_loading() {
             let p = 0.5 + 0.5 * self.page.subresource_progress();
             self.set_progress(p);
