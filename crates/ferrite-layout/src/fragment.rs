@@ -24,6 +24,22 @@
 //!   with the root scroll.
 //! - Paint derives stacking order (CSS 2.1 Appendix E) from each fragment's
 //!   `style` (position, z-index, float, opacity, ...), not from tree order.
+//! - Tables (details in `crate::table`): an optional wrapper (only with
+//!   captions; anonymous `flow-root` style carrying the table's position,
+//!   float, z-index, transform, opacity and margins) holds the captions
+//!   and the table grid box (`display: table`). The grid box's children
+//!   are column groups/columns, then row groups/rows in visual order, then
+//!   cells inside the row they start in; each part's border box is the area
+//!   its background covers (CSS 2.1 §17.5.1) and parts never carry
+//!   borders. With `border-collapse: collapse` each cell's `style.border`
+//!   holds its resolved borders (absolute colors) and its `border` field
+//!   the full widths; its border box extends half a border past the grid
+//!   lines (neighbours overlap), and the table's style has no borders. An
+//!   `empty-cells: hide` cell has no children and no borders in its style.
+//! - List markers: an outside `::marker` is a `BoxFragmentKind::Marker`
+//!   child of the list item (`pseudo: Some(Marker)`); its content is a
+//!   `TextFragment` or line boxes (images, several pieces). Inside markers
+//!   are ordinary inline box pieces with `pseudo: Some(Marker)`.
 
 use std::sync::Arc;
 

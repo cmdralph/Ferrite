@@ -367,6 +367,29 @@ fn big_table_only() {
     }
 }
 
+/// Profiling helper: fresh full layouts of the article, in a loop.
+#[test]
+#[ignore]
+fn loop_full_for_profiler() {
+    let html = article(400);
+    let rules = rules();
+    let doc = parse(&html);
+    let styles = style(&doc, &rules);
+    let images = Default::default();
+    let c = LayoutContext {
+        styles: &styles,
+        text: &AhemFont,
+        images: &images,
+        viewport: GSize::new(1200.0, 800.0),
+    };
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(12) {
+        let mut d = doc.clone();
+        let mut t = LayoutTree::new();
+        t.layout(&mut d, &c);
+    }
+}
+
 /// Profiling helper for tables: text changes in a big table, in a loop.
 #[test]
 #[ignore]

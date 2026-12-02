@@ -40,8 +40,14 @@
 //!   [`TextMeasurer`] with a cross-layout shaping cache, UAX #14 line
 //!   breaking, inline boxes with `InlineEdges`, atomic inlines,
 //!   `vertical-align` with the strut, `text-align`.
-//! - [`table`] (FIRST VERSION): automatic table layout.
-//! - [`generated`] (FIRST VERSION): list markers and generated content text.
+//! - [`table`]: CSS 2.1 §17 / CSS Tables 3 tables: anonymous table objects,
+//!   the HTML table model (`colspan`/`rowspan`/`span`), automatic and
+//!   fixed layout, separated and collapsing borders, captions, row and
+//!   column part fragments for backgrounds (see its docs for the fragment
+//!   shapes paint relies on).
+//! - [`generated`]: counters, quotes, list markers (`::marker`, predefined
+//!   counter styles, `list-style-image`) and `::before`/`::after` content,
+//!   resolved by a tree-order pass before boxes are built.
 //! - `positioned`: absolutely positioned and fixed boxes are hoisted with
 //!   their static position to the containing block, which lays them out
 //!   (CSS 2.1 §10.3.7/§10.6.4).
@@ -70,11 +76,11 @@
 //!   `::first-letter`, hyphenation, `text-overflow`, `vertical-align: top /
 //!   bottom` with nested boxes, tab stops, `word-break: keep-all`, scratch
 //!   buffers to cut per-line allocations.
-//! - TABLES/LISTS (src/table, src/generated): fixed table layout, percentage
-//!   columns, collapsing borders, column/colgroup widths, `visibility:
-//!   collapse`, CSS counters (`counter-reset`/`-increment`/`-set` and the
-//!   `list-item` counter), quotes nesting, `list-style-image`, inside
-//!   marker styling, `content: counter()`.
+//! - TABLES/LISTS (src/table, src/generated): clipping of cells spanning
+//!   `visibility: collapse` tracks, vertical writing modes in tables,
+//!   per-segment collapsed borders along spanning cells' sides, author
+//!   `@counter-style`, `reversed()` counters outside HTML `<ol reversed>`
+//!   and `content` alternative text (both need computed-value support).
 
 pub mod box_tree;
 pub mod float;
@@ -189,7 +195,10 @@ impl LayoutTree {
         // Counters, quotes and markers are resolved in tree order before
         // boxes are built; elements whose generated content changed are
         // rebuilt (crate::generated).
-        let generated_changed = self.boxes.generated.update(doc, ctx.styles, ctx.images);
+        let generated_changed = self
+            .boxes
+            .generated
+            .update(doc, ctx.styles, ctx.images, need_full);
         if !full {
             match incremental::update(
                 &mut self.boxes,

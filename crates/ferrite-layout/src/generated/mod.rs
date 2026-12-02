@@ -90,18 +90,20 @@ pub(crate) struct Generated {
 
 impl Generated {
     /// Re-resolve the generated content if the document changed since the
-    /// last layout. Returns the elements whose markers or pseudo-element
+    /// last layout (always when `force`, e.g. before a full box-tree
+    /// rebuild). Returns the elements whose markers or pseudo-element
     /// contents changed (their boxes must be rebuilt).
     pub(crate) fn update(
         &mut self,
         doc: &Document,
         styles: &StyleMap,
         images: &ImageResources,
+        force: bool,
     ) -> Vec<NodeId> {
-        if self.seen == Some(doc.generation()) {
+        if !force && self.seen == Some(doc.generation()) {
             return Vec::new();
         }
-        if self.seen.is_some() && !element_dirty(doc) {
+        if !force && self.seen.is_some() && !element_dirty(doc) {
             // Only text changed since the last pass: generated content
             // depends on elements, their styles and attributes alone.
             return Vec::new();

@@ -55,6 +55,9 @@ use crate::box_tree::build::MAX_DEPTH;
 
 /// Bound on the text of one generated-content string.
 const MAX_TEXT: usize = 1 << 20;
+/// Bound on all generated text of a document (hostile `counters()` in
+/// deeply nested elements would otherwise amplify memory).
+const TOTAL_TEXT: usize = 16 << 20;
 /// Bound on the elements visited by the look-ahead of reversed counters
 /// over a whole pass (hostile nesting of reversed lists).
 const REVERSED_BUDGET: usize = 4_000_000;
@@ -87,6 +90,8 @@ pub(super) struct Pass<'a> {
     out: Generated,
     reversed_budget: usize,
     element_content_reported: bool,
+    /// Generated text left before content is truncated.
+    text_budget: usize,
 }
 
 fn add_counter(v: i64, d: i64) -> i64 {
@@ -105,22 +110,24 @@ fn renders_children(doc: &Document, n: NodeId) -> bool {
     if el.name.ns != Namespace::Html {
         return true;
     }
-    !matches!(
-        el.local_name().as_str(),
-        "img"
-            | "iframe"
-            | "canvas"
-            | "video"
-            | "embed"
-            | "object"
-            | "input"
-            | "textarea"
-            | "select"
-            | "meter"
-            | "progress"
-            | "br"
-            | "wbr"
-    )
+    // Atom comparisons (interned names), no string compares.
+    const LEAVES: [&ferrite_dom::Atom; 13] = [
+        &atoms::IMG,
+        &atoms::IFRAME,
+        &atoms::CANVAS,
+        &atoms::VIDEO,
+        &atoms::EMBED,
+        &atoms::OBJECT,
+        &atoms::INPUT,
+        &atoms::TEXTAREA,
+        &atoms::SELECT,
+        &atoms::METER,
+        &atoms::PROGRESS,
+        &atoms::BR,
+        &atoms::WBR,
+    ];
+    let local = el.local_name();
+    !LEAVES.contains(&local)
 }
 
 fn is_list_item(st: &ComputedStyle) -> bool {
@@ -146,6 +153,7 @@ impl<'a> Pass<'a> {
             quote_depth: 0,
             out: Generated::default(),
             reversed_budget: REVERSED_BUDGET,
+            text_budget: TOTAL_TEXT,
             element_content_reported: false,
         }
     }
@@ -595,6 +603,25 @@ impl<'a> Pass<'a> {
         if !text.is_empty() {
             pieces.push(Piece::Text(text.into()));
         }
+        let used: usize = pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Text(t) => t.len(),
+                Piece::Image(_) => 0,
+            })
+            .sum();
+        if used > self.text_budget {
+            if self.text_budget > 0 {
+                compat::report(
+                    CompatArea::Layout,
+                    "generated content limit",
+                    "more than 16 MiB of generated text; the rest is dropped",
+                );
+            }
+            self.text_budget = 0;
+            return Arc::from(Vec::new());
+        }
+        self.text_budget -= used;
         Arc::from(pieces)
     }
 }
