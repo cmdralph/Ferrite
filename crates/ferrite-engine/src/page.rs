@@ -1408,7 +1408,11 @@ impl Page {
         let decoded = match result {
             Ok(d) => d,
             Err(e) => {
-                self.load_failed(url, format!("image decoding: {}", e.detail));
+                let reason = match e.unsupported {
+                    Some(feature) => format!("unsupported: {feature} ({})", e.detail),
+                    None => format!("undecodable image: {}", e.detail),
+                };
+                self.load_failed(url, reason);
                 if let Some(feature) = e.unsupported {
                     report(
                         CompatArea::Image,
@@ -1623,8 +1627,13 @@ impl Page {
         self.timings.restyle = start.elapsed();
         self.timings.restyle_total += self.timings.restyle;
         self.timings.elements_styled = stats.elements_styled;
-        if self.full_restyle {
-            // Conservative: a full restyle may change any box.
+        if self.full_restyle || stats.elements_styled > 0 {
+            // Fragments carry the computed styles paint reads, and a
+            // paint-only change (`:hover` colours, say) marks its element
+            // `PAINT_DIRTY` without any ancestor bit, so layout must run
+            // after every restyle that changed something: its incremental
+            // pass finds the elements whose style changed and refreshes
+            // their fragments (re-laying out only what is dirty).
             self.layout_forced = true;
         }
         self.full_restyle = false;

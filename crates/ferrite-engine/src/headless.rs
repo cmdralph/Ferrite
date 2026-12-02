@@ -196,14 +196,14 @@ impl HeadlessPage {
         self.last_list = Some(list.clone());
         let t = self.engine.page.timings;
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        tracing::debug!(
+        tracing::info!(
             restyle_ms = ms(t.restyle_total),
             layout_ms = ms(t.layout_total),
             paint_ms = ms(t.paint_total),
             elements = t.elements_styled,
             boxes = t.boxes_laid_out,
             items = t.display_items,
-            "page rendered"
+            "engine stages"
         );
         list
     }
@@ -754,6 +754,29 @@ mod tests {
         assert_ne!(at_1x.key, at_2x.key, "the 2x candidate is used");
         // 8×8 at 2x: the same 4×4 CSS size.
         assert_eq!((at_2x.width, at_2x.height), (4, 4));
+    }
+
+    /// Regression: a paint-only style change (`:hover` background) marks
+    /// its element `PAINT_DIRTY` with no ancestor bit; layout must still
+    /// run so the fragments paint reads carry the new style.
+    #[test]
+    fn paint_only_style_changes_are_painted() {
+        let lime = ferrite_gfx::Color::from_rgba8(0, 255, 0, 255);
+        let has_lime = |list: &DisplayList| {
+            list.items.iter().any(
+                |i| matches!(i, ferrite_paint::DisplayItem::Rect { color, .. } if *color == lime),
+            )
+        };
+        let mut p = page(
+            "<style>body { margin: 0; font: 20px/20px Ahem } a:hover { background: lime }</style>\
+             <a id=a href=x>link</a>",
+        );
+        assert!(!has_lime(&p.render()));
+        let chain = p.engine.page.element_chain(Some(id(&p, "a")));
+        p.engine.page.move_state(&[], &chain, ElementState::HOVER);
+        assert!(has_lime(&p.render()));
+        p.engine.page.move_state(&chain, &[], ElementState::HOVER);
+        assert!(!has_lime(&p.render()));
     }
 
     #[test]
