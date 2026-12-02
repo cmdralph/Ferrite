@@ -13,6 +13,7 @@ ferrite-gfx.workspace = true
 encoding_rs.workspace = true
 
 [dev-dependencies]
+ferrite-html.workspace = true
 serde_json.workspace = true
 
 [lints]

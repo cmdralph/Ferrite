@@ -1,0 +1,46 @@
+/*
+ * Ferrite's quirks-mode user-agent style sheet: applied after ua.css, at the
+ * user-agent level, for documents in quirks mode only (not limited-quirks
+ * mode).
+ *
+ * The quirks-mode rules of HTML §15 "Rendering"
+ * (https://html.spec.whatwg.org/multipage/rendering.html). The §15.3.9
+ * margin collapsing quirks need "substantial" siblings and "blank" elements,
+ * which selectors cannot express, so they are computed per element with the
+ * presentational hints, as is the quirks-mode `nowrap` rule of §15.3.8.
+ *
+ * The Quirks Mode Standard (https://quirks.spec.whatwg.org/) has no rules
+ * that a style sheet can express: its quirks change value parsing (hashless
+ * colors, unitless lengths), selector matching (:active/:hover), and layout
+ * (line height calculation, blocks ignoring line-height, percentage heights,
+ * html/body filling the viewport, table cell sizing, collapsing tables, text
+ * decorations and color inherited into tables). See html_rules/mod.rs.
+ */
+
+@namespace "http://www.w3.org/1999/xhtml";
+
+/* §15.3.3 Flow content */
+form { margin-block-end: 1em; }
+
+/* §15.3.7 Lists */
+li { list-style-position: inside; }
+li :is(dir, menu, ol, ul) { list-style-position: outside; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul, li) { list-style-position: unset; }
+
+/* §15.3.8 Tables */
+table {
+  font-weight: initial;
+  font-style: initial;
+  font-variant: initial;
+  font-size: initial;
+  line-height: initial;
+  white-space: initial;
+  text-align: initial;
+}
+
+/* §15.3.10 Form controls */
+input:not([type=image i]), textarea { box-sizing: border-box; }
+
+/* §15.4.2 Images */
+img[align=left i] { margin-right: 3px; }
+img[align=right i] { margin-left: 3px; }
