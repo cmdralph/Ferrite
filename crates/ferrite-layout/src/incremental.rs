@@ -9,12 +9,17 @@
 //!    one their box holds (this also catches paint-only style changes,
 //!    which do not set ancestor bits but still change the styles fragments
 //!    carry), elements that gained a box, and images marked `LAYOUT_DIRTY`.
-//!    The walk compares pointers only, so it costs well under a millisecond
-//!    for 50k elements.
+//!    The walk compares pointers; only when a style `Arc` changed are the
+//!    values compared (memoized per style group): a full restyle, such as
+//!    the one after a viewport change, gives every element a new `Arc`
+//!    with mostly unchanged values, and those elements keep their boxes
+//!    and cached fragments (see `pseudo_boxes_unchanged` for the
+//!    pseudo-element conditions).
 //! 2. Each stale node maps to a *rebuild target*: the nearest element whose
 //!    principal box is a block container (or table part) that keeps its
 //!    box type. Its children are rebuilt by the box builder, reusing the
-//!    box subtrees of clean block-level children unchanged.
+//!    box subtrees of clean block-level children that contain no stale
+//!    node.
 //! 3. The caches of rebuilt boxes and of every box-tree ancestor of a stale
 //!    or `LAYOUT_DIRTY` node are cleared, so layout recomputes exactly the
 //!    paths from changed boxes to the root while reusing the cached
