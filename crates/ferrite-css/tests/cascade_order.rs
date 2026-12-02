@@ -96,6 +96,18 @@ fn specificity_then_order_of_appearance() {
     assert_eq!(f.values("x", "--a"), vec!["type", "class", "id"]);
     assert_eq!(f.winner("x", "--b").as_deref(), Some("second"));
     assert_eq!(f.winner("x", "--e").as_deref(), Some("2"));
+
+    // Several selectors of one list match: the rule applies once, with the
+    // most specific matching selector's specificity (Selectors 4 §15).
+    let mut g = Fixture::new("div, #x.c, .c { --m: 1 } #x { --m: 2 }");
+    let e: Vec<CascadeEntry> = g
+        .entries("x")
+        .into_iter()
+        .filter(|e| value_of(&e.declaration, "--m").is_some())
+        .collect();
+    assert_eq!(e.len(), 2);
+    assert_eq!(e[1].specificity, ferrite_css::Specificity::new(1, 1, 0));
+    assert_eq!(g.winner("x", "--m").as_deref(), Some("1"));
 }
 
 #[test]
@@ -369,6 +381,60 @@ fn hostile_sheets_do_not_panic() {
         let mut s = Stylist::new(Device::default());
         s.set_author_sheets(vec![author(&css)]);
         let _ = s.applicable_declarations(&doc, x, None);
+    }
+}
+
+/// Families that could go quadratic in the rule tree, cascade build or
+/// matching: time at n and 4n, expect roughly linear growth.
+#[test]
+fn hostile_sheets_scale_linearly() {
+    use std::time::Instant;
+    let doc = parse_document(HTML, &ParseOptions::default());
+    let x = doc.get_element_by_id(doc.root(), "x").unwrap();
+    type Family = (&'static str, fn(usize) -> String);
+    let families: [Family; 6] = [
+        ("layer names", |n| {
+            let names: Vec<String> = (0..n).map(|i| format!("l{i}")).collect();
+            format!("@layer {}; #x {{ --a: 1 }}", names.join(", "))
+        }),
+        ("nested layers", |n| {
+            let mut s = String::new();
+            for i in 0..n {
+                s.push_str(&format!("@layer a{} {{ #x {{ --a: {i} }} }}", i % 50));
+            }
+            s
+        }),
+        ("selector list", |n| {
+            format!("{} {{ --a: 1 }}", vec!["#x.c"; n].join(", "))
+        }),
+        ("many rules", |n| ".c { --a: 1 }\n".repeat(n)),
+        ("media rules", |n| {
+            "@media screen and (min-width: 1px) { .c { --a: 1 } }\n".repeat(n)
+        }),
+        ("classes", |n| {
+            (0..n).map(|i| format!(".k{i} .c {{ --a: 1 }}\n")).collect()
+        }),
+    ];
+    for (name, make) in families {
+        // Best of three, so a busy machine does not fail the ratio.
+        let time = |css: &str| {
+            (0..3)
+                .map(|_| {
+                    let t = Instant::now();
+                    let mut s = Stylist::new(Device::default());
+                    s.set_author_sheets(vec![author(css)]);
+                    let _ = s.applicable_declarations(&doc, x, None);
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let n = 5_000;
+        let small = time(&make(n)).max(1e-4);
+        let big = time(&make(4 * n));
+        assert!(
+            big / small < 12.0,
+            "{name}: n={n} took {small:.4}s, 4n took {big:.4}s"
+        );
     }
 }
 

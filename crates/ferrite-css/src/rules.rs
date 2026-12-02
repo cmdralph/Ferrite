@@ -251,9 +251,13 @@ impl RuleParser {
         let base = base_url.and_then(|b| url::Url::parse(b).ok());
         Self {
             base,
+            // `..Default::default()` keeps this valid if the property code
+            // adds context fields.
+            #[allow(clippy::needless_update)]
             ctx: ParserContext {
                 base_url: base_url.map(Arc::from),
                 quirks,
+                ..ParserContext::default()
             },
             namespaces: Namespaces::default(),
             viewport_units: false,

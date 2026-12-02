@@ -304,17 +304,23 @@ pub(crate) struct CascadeData {
 struct LayerTree {
     /// `(name, children)`; node 0 is the implicit outer (unlayered) layer.
     nodes: Vec<(Option<Arc<str>>, Vec<usize>)>,
+    /// `(parent, name)` → named child, so declaring many layers is linear.
+    named: HashMap<(usize, Arc<str>), usize>,
 }
 
 impl LayerTree {
     fn new() -> Self {
         Self {
             nodes: vec![(None, Vec::new())],
+            named: HashMap::new(),
         }
     }
 
     fn push_child(&mut self, parent: usize, name: Option<Arc<str>>) -> usize {
         let id = self.nodes.len();
+        if let Some(n) = &name {
+            self.named.insert((parent, n.clone()), id);
+        }
         self.nodes.push((name, Vec::new()));
         if let Some(p) = self.nodes.get_mut(parent) {
             p.1.push(id);
@@ -330,11 +336,7 @@ impl LayerTree {
     fn resolve(&mut self, parent: usize, name: &[Arc<str>]) -> usize {
         let mut cur = parent;
         for part in name {
-            let existing = self.nodes.get(cur).and_then(|(_, kids)| {
-                kids.iter()
-                    .copied()
-                    .find(|&k| self.nodes.get(k).and_then(|n| n.0.as_deref()) == Some(&**part))
-            });
+            let existing = self.named.get(&(cur, part.clone())).copied();
             cur = match existing {
                 Some(k) => k,
                 None => self.push_child(cur, Some(part.clone())),
@@ -579,8 +581,39 @@ impl CascadeData {
 }
 
 /// Sort matched rules into ascending normal cascade order.
-pub(crate) fn sort_matched(matched: &mut [&RuleEntry]) {
+/// Sort matched rules into ascending normal cascade order, keeping one
+/// entry per style rule: when several selectors of a rule's list match,
+/// the most specific one is in effect (Selectors 4 §15).
+pub(crate) fn sort_matched(matched: &mut Vec<&RuleEntry>) {
     matched.sort_unstable_by_key(|e| e.normal_key());
+    if matched.len() < 2 {
+        return;
+    }
+    // Entries of one rule share origin, layer and order, so after the sort
+    // the last one of each rule has the highest specificity.
+    let key = |e: &RuleEntry| Arc::as_ptr(&e.rule) as usize;
+    let duplicates = if matched.len() <= 16 {
+        matched.iter().enumerate().any(|(i, e)| {
+            matched
+                .get(..i)
+                .is_some_and(|p| p.iter().any(|q| key(q) == key(e)))
+        })
+    } else {
+        let mut seen = std::collections::HashSet::with_capacity(matched.len());
+        !matched.iter().all(|e| seen.insert(key(e)))
+    };
+    if !duplicates {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(matched.len());
+    let mut kept: Vec<&RuleEntry> = matched
+        .iter()
+        .rev()
+        .filter(|e| seen.insert(key(e)))
+        .copied()
+        .collect();
+    kept.reverse();
+    *matched = kept;
 }
 
 fn important_rank(o: Origin) -> u8 {
@@ -710,16 +743,20 @@ pub(crate) fn describe<'a>(
 ) -> Vec<CascadeEntry> {
     let mut decls = Vec::new();
     applicable_declarations(matched, hints, style_attr, &mut decls);
+    let by_decl: HashMap<usize, &RuleEntry> = matched
+        .iter()
+        .flat_map(|e| {
+            e.rule
+                .block
+                .declarations
+                .iter()
+                .map(move |d| (std::ptr::from_ref(d) as usize, *e))
+        })
+        .collect();
     decls
         .into_iter()
         .map(|a| {
-            let source_rule = matched.iter().find(|e| {
-                e.rule
-                    .block
-                    .declarations
-                    .iter()
-                    .any(|d| std::ptr::eq(d, a.decl))
-            });
+            let source_rule = by_decl.get(&(std::ptr::from_ref(a.decl) as usize));
             let (source, specificity) = if let Some(e) = source_rule {
                 (
                     DeclarationSource::Rule {
