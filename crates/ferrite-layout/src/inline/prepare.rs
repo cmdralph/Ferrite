@@ -800,6 +800,7 @@ fn finish(
     let mut tabs: Vec<Tab> = Vec::new();
     let mut shaped_count = 0u32;
     let text = std::mem::take(&mut p.text);
+    let any_shy = text.contains('\u{00AD}');
     for ii in 0..p.items.len() {
         let Some(Item::Text(t)) = p.items.get(ii) else {
             continue;
@@ -886,7 +887,7 @@ fn finish(
             a = b;
         }
         let seg_end = len32(segs.len());
-        let has_shy = text.get(rs..re).is_some_and(|s| s.contains('\u{00AD}'));
+        let has_shy = any_shy && text.get(rs..re).is_some_and(|s| s.contains('\u{00AD}'));
         let hyphen = if has_shy {
             let mut cnt = 0;
             let h = l

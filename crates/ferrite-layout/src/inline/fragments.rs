@@ -817,11 +817,12 @@ pub(super) fn emit(
             *slot = frag;
         }
     }
-    let children: Vec<Fragment> = sc
-        .roots
-        .iter()
-        .filter_map(|&r| sc.built.get_mut(r as usize).and_then(Option::take))
-        .collect();
+    let mut children: Vec<Fragment> = Vec::with_capacity(sc.roots.len());
+    children.extend(
+        sc.roots
+            .iter()
+            .filter_map(|&r| sc.built.get_mut(r as usize).and_then(Option::take)),
+    );
     LineFragment {
         rect: Rect::new(geo.line_x, geo.line_y, geo.avail, line_h),
         baseline,

@@ -1487,34 +1487,38 @@ pub(crate) fn overflow_of(
         non_neg(h - border.top - border.bottom),
     );
     let mut r = pad;
-    // Explicit stack over (fragment, offset) so deep inline nesting cannot
-    // recurse. Box fragments contribute their own precomputed overflow.
-    let mut stack: Vec<(&Fragment, f32, f32)> = children.iter().map(|c| (c, 0.0, 0.0)).collect();
-    while let Some((f, dx, dy)) = stack.pop() {
+    // Box fragments contribute their own precomputed overflow, so only line
+    // boxes are looked into (their children are boxes and text runs).
+    let add = |r: Rect, f: &Fragment, dx: f32, dy: f32| match f {
+        Fragment::Box(b) => {
+            let bb = b.border_box.translate(dx, dy);
+            let r = union_nonempty(r, bb);
+            let child_clip = !matches!(
+                (b.style.box_.overflow_x, b.style.box_.overflow_y),
+                (
+                    ferrite_css::values::Overflow::Visible,
+                    ferrite_css::values::Overflow::Visible
+                )
+            ) && b.scroll_id.is_some();
+            if child_clip {
+                r
+            } else {
+                union_nonempty(r, b.scrollable_overflow.translate(bb.min_x(), bb.min_y()))
+            }
+        }
+        Fragment::Text(t) => union_nonempty(r, t.rect.translate(dx, dy)),
+        // Lines never contain lines.
+        Fragment::Line(_) => r,
+    };
+    for f in children {
         match f {
-            Fragment::Box(b) => {
-                let bb = b.border_box.translate(dx, dy);
-                r = union_nonempty(r, bb);
-                let child_clip = !matches!(
-                    (b.style.box_.overflow_x, b.style.box_.overflow_y),
-                    (
-                        ferrite_css::values::Overflow::Visible,
-                        ferrite_css::values::Overflow::Visible
-                    )
-                ) && b.scroll_id.is_some();
-                if !child_clip {
-                    r = union_nonempty(r, b.scrollable_overflow.translate(bb.min_x(), bb.min_y()));
-                }
-            }
             Fragment::Line(l) => {
-                let o = l.rect.translate(dx, dy);
+                let o = l.rect.origin;
                 for c in &l.children {
-                    stack.push((c, o.min_x(), o.min_y()));
+                    r = add(r, c, o.x, o.y);
                 }
             }
-            Fragment::Text(t) => {
-                r = union_nonempty(r, t.rect.translate(dx, dy));
-            }
+            f => r = add(r, f, 0.0, 0.0),
         }
     }
     if clip {

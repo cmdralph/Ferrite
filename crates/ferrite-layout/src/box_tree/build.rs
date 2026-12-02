@@ -180,6 +180,11 @@ impl<'a> Builder<'a> {
             // rather than guess.
             return None;
         }
+        // About one box per node (text runs and elements; anonymous boxes
+        // roughly balance the nodes without boxes): no step-by-step regrowth
+        // of the arena.
+        self.tree.boxes.reserve(self.doc.len());
+        self.tree.by_node.reserve(self.doc.len() + 1);
         // The root is always block-level and establishes a BFC.
         Some(self.build_element(root_el, &style, Outer::Block, 0))
     }
