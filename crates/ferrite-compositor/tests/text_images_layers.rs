@@ -554,3 +554,176 @@ fn software_backend_types_are_send() {
     assert_send::<SoftwareRasterizer>();
     assert_send::<SoftwareCompositor>();
 }
+
+/// Ahem boxes, reporting a dilation level for light colors and recording
+/// the level of every request.
+struct DilatingAhem(std::sync::Mutex<Vec<u8>>);
+
+impl GlyphRasterizer for DilatingAhem {
+    fn rasterize(&self, req: &GlyphRasterRequest) -> Option<GlyphBitmap> {
+        if let Ok(mut seen) = self.0.lock() {
+            seen.push(req.dilation);
+        }
+        AhemFont.rasterize(req)
+    }
+    fn dilation_for_color(&self, color: Color) -> u8 {
+        if color.r > 0.5 { 3 } else { 0 }
+    }
+}
+
+#[test]
+fn glyphs_are_rasterized_with_the_dilation_for_their_color() {
+    let font = Arc::new(DilatingAhem(std::sync::Mutex::new(Vec::new())));
+    let mut dl = list(100.0, 20.0);
+    dl.push(ahem("X", 0.0, 15.0, 10.0, WHITE));
+    dl.push(ahem("X", 20.0, 15.0, 10.0, BLACK));
+    // Same glyph and color again: served from the cache.
+    dl.push(ahem("X", 40.0, 15.0, 10.0, WHITE));
+    render(&dl, &params(100.0, 20.0), font.clone());
+    let mut seen = font.0.lock().unwrap().clone();
+    seen.sort_unstable();
+    assert_eq!(seen, vec![0, 3], "one raster per dilation level");
+}
+
+#[test]
+fn pixelated_images_snap_to_integer_multiples_then_smooth() {
+    // 2×2 texels into 9×9 px: 4.5× rounds to 5×, so every texel is a 5×5
+    // block scaled smoothly by 0.9; block interiors keep their exact color.
+    let r = Rect::new(0.0, 0.0, 9.0, 9.0);
+    let img = draw(&image_list(
+        image_item(r, r, CornerRadii::ZERO, ImageRendering::Pixelated),
+        quad_image(),
+    ));
+    assert_px(&img, 1, 1, RED, 0);
+    assert_px(&img, 7, 1, GREEN, 0);
+    assert_px(&img, 1, 7, BLUE, 0);
+    assert_px(&img, 7, 7, WHITE, 0);
+    // The transition between blocks is at most one pixel wide.
+    let mixed = (0..9).filter(|&x| {
+        let p = px(&img, x, 1);
+        p != RED && p != GREEN
+    });
+    assert!(mixed.count() <= 1);
+    // Minified (or below 1.5×), `pixelated` is the smooth path.
+    let small = Rect::new(0.0, 0.0, 3.0, 3.0);
+    let pixelated = draw(&image_list(
+        image_item(small, small, CornerRadii::ZERO, ImageRendering::Pixelated),
+        quad_image(),
+    ));
+    let smooth = draw(&image_list(
+        image_item(small, small, CornerRadii::ZERO, ImageRendering::Smooth),
+        quad_image(),
+    ));
+    assert!(diff_images(&pixelated, &smooth, 0).is_match());
+}
+
+fn fixed_scene(opacity: f32) -> DisplayList {
+    let mut dl = list(100.0, 1000.0);
+    dl.push(rect(
+        Rect::new(0.0, 0.0, 100.0, 1000.0),
+        [240, 240, 240, 255],
+    ));
+    dl.push(rect(Rect::new(0.0, 0.0, 100.0, 40.0), RED));
+    dl.push(DisplayItem::PushStackingContext(
+        ferrite_paint::StackingContext {
+            bounds: Rect::new(10.0, 10.0, 20.0, 20.0),
+            transform: Transform2D::IDENTITY,
+            opacity,
+            blend_mode: BlendMode::Normal,
+            filters: vec![],
+            id: 5,
+            fixed: true,
+        },
+    ));
+    dl.push(rect(Rect::new(10.0, 10.0, 20.0, 20.0), BLUE));
+    dl.push(ahem("X", 12.0, 28.0, 10.0, WHITE));
+    dl.push(DisplayItem::PopStackingContext);
+    dl
+}
+
+/// CSS Position 3 §2.3: fixed content is placed against the viewport, so
+/// it shows at the same viewport position whatever the root scroll offset.
+#[test]
+fn fixed_contexts_stay_in_the_viewport() {
+    let dl = fixed_scene(1.0);
+    for scale in [1.0, 2.0] {
+        let at = |y: f32| {
+            draw_with(
+                &dl,
+                &FrameParams {
+                    viewport: Rect::new(0.0, y, 100.0, 100.0),
+                    scale,
+                    clear_color: Color::WHITE,
+                },
+            )
+        };
+        let top = at(0.0);
+        let scrolled = at(537.25);
+        let s = scale as u32;
+        assert_px(&top, 5 * s, 5 * s, RED, 0);
+        assert_px(&top, 11 * s, 11 * s, BLUE, 0);
+        assert_px(&scrolled, 5 * s, 5 * s, [240, 240, 240, 255], 0);
+        // The fixed box (and its text) is pixel-identical at both scrolls.
+        for y in 10 * s..30 * s {
+            for x in 10 * s..30 * s {
+                assert_eq!(px(&top, x, y), px(&scrolled, x, y), "({x},{y})");
+            }
+        }
+    }
+}
+
+/// A fixed context drawn through a fallback layer (here: group opacity on
+/// a backend without it) lands where the native path draws it.
+#[test]
+fn fixed_fallback_layers_match_native_rendering() {
+    let dl = fixed_scene(0.5);
+    let p = FrameParams {
+        viewport: Rect::new(0.0, 300.0, 100.0, 100.0),
+        scale: 2.0,
+        clear_color: Color::WHITE,
+    };
+    let native = render(&dl, &p, Arc::new(AhemFont));
+    let mut limited = Limited(SoftwareCompositor::new(Arc::new(AhemFont)));
+    let mut raster = SoftwareRasterizer::new(Arc::new(AhemFont));
+    let stats = Driver::new().composite(&dl, &p, &HashMap::new(), &mut limited, &mut raster);
+    assert_eq!(stats.layers_rasterized, 1, "{stats:?}");
+    let via_layer =
+        ferrite_compositor::software::Rgba8Image::from_pixmap(limited.0.pixmap().expect("frame"));
+    let d = diff_images(&native, &via_layer, 1);
+    assert_eq!(d.differing_pixels, 0, "{d:?}");
+    // Half-transparent blue over the page background, at viewport (10, 10).
+    let p = px(&native, 30, 30);
+    assert!(p[2] > 150 && p[0] < 150, "{p:?}");
+}
+
+/// The indexed walk renders exactly what the plain walk renders.
+#[test]
+fn indexed_composites_match_plain_ones() {
+    let mut dl = list(100.0, 4000.0);
+    for i in 0..400 {
+        let y = i as f32 * 10.0;
+        dl.push(rect(
+            Rect::new(0.0, y, 100.0, 5.0),
+            [(i % 256) as u8, 0, 0, 255],
+        ));
+        dl.push(ahem("ab", 5.0, y + 9.0, 4.0, BLUE));
+    }
+    let dl = Arc::new(dl);
+    let mut indexed = Driver::new();
+    for y in [0.0, 1234.5, 3950.0] {
+        let p = FrameParams {
+            viewport: Rect::new(0.0, y, 100.0, 100.0),
+            scale: 1.5,
+            clear_color: Color::WHITE,
+        };
+        let mut a = SoftwareCompositor::new(Arc::new(AhemFont));
+        let mut b = SoftwareCompositor::new(Arc::new(AhemFont));
+        let mut fa = SoftwareRasterizer::new(Arc::new(AhemFont));
+        let mut fb = SoftwareRasterizer::new(Arc::new(AhemFont));
+        let sa = Driver::new().composite(&dl, &p, &HashMap::new(), &mut a, &mut fa);
+        let sb = indexed.composite_shared(&dl, &p, &HashMap::new(), &mut b, &mut fb);
+        assert_eq!(sa, sb);
+        assert!(sa.items_drawn > 0 && sa.items_drawn < 40, "{sa:?}");
+        assert_eq!(a.pixmap().map(|p| p.data()), b.pixmap().map(|p| p.data()));
+    }
+}

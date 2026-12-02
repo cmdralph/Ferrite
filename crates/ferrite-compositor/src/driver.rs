@@ -370,7 +370,6 @@ struct OpenSpan {
     end: usize,
     entries: u32,
     bounds: Rect,
-    skippable: bool,
 }
 
 /// Precomputed structure of one display list: matching pops, plus "spans"
@@ -468,8 +467,9 @@ impl ListIndex {
         self.spans.len()
     }
 
-    /// Add the entry `start..end` with culling extent `extent` (`None`: never
-    /// skip the span) to a level's open span.
+    /// Add the entry `start..end` with culling extent `extent` to a level's
+    /// open span. An entry without a static extent (`None`) ends the open
+    /// span and belongs to none, so the walk always visits it.
     fn add_entry(
         &mut self,
         level: &mut Option<OpenSpan>,
@@ -477,20 +477,23 @@ impl ListIndex {
         end: usize,
         extent: Option<Rect>,
     ) {
+        let Some(extent) = extent else {
+            if let Some(open) = level.take() {
+                self.close(open);
+            }
+            return;
+        };
         let span = level.get_or_insert(OpenSpan {
             start,
             end,
             entries: 0,
             bounds: Rect::ZERO,
-            skippable: true,
         });
         span.end = end;
         span.entries += 1;
-        match extent {
-            None => span.skippable = false,
-            // Non-finite and empty extents are always culled: they add nothing.
-            Some(r) if r.is_finite() && !r.is_empty() => span.bounds = span.bounds.union(&r),
-            Some(_) => {}
+        // Non-finite and empty extents are always culled: they add nothing.
+        if extent.is_finite() && !extent.is_empty() {
+            span.bounds = span.bounds.union(&extent);
         }
         if span.entries >= SPAN_ENTRIES
             && let Some(full) = level.take()
@@ -500,7 +503,7 @@ impl ListIndex {
     }
 
     fn close(&mut self, span: OpenSpan) {
-        if !span.skippable || span.entries < 2 || !span.bounds.is_finite() {
+        if span.entries < 2 || !span.bounds.is_finite() {
             return;
         }
         let b = span.bounds;
@@ -1059,8 +1062,9 @@ mod tests {
             _r: Rect,
             _c: Rect,
             _ra: &CornerRadii,
-            _re: ImageRendering,
+            re: ImageRendering,
         ) {
+            self.log.push(format!("image {re:?}"));
         }
         fn push_clip(&mut self, _r: Rect, _ra: &CornerRadii) {
             self.log.push("clip".into());
@@ -1073,6 +1077,9 @@ mod tests {
         }
         fn pop_transform(&mut self) {
             self.log.push("/xf".into());
+        }
+        fn push_viewport_transform(&mut self, scroll: Point) {
+            self.log.push(format!("viewport {} {}", scroll.x, scroll.y));
         }
         fn push_group(&mut self, _b: Rect, _o: f32, _bl: BlendMode, _f: &[Filter]) {
             self.log.push("group".into());
@@ -1230,5 +1237,292 @@ mod tests {
         offs.insert(ScrollId(1), Point::new(0.0, 450.0));
         Driver::new().composite(&dl, &params(), &offs, &mut r, &mut CountingRaster(0));
         assert_eq!(r.log, vec!["clip", "xf", "rect 0", "/xf", "/clip"]);
+    }
+
+    fn context(bounds: Rect, fixed: bool, opacity: f32, filters: Vec<Filter>) -> DisplayItem {
+        DisplayItem::PushStackingContext(StackingContext {
+            bounds,
+            transform: Transform2D::IDENTITY,
+            opacity,
+            blend_mode: BlendMode::Normal,
+            filters,
+            id: 3,
+            fixed,
+        })
+    }
+
+    fn scrolled(y: f32) -> FrameParams {
+        FrameParams {
+            viewport: Rect::new(0.0, y, 100.0, 100.0),
+            ..params()
+        }
+    }
+
+    fn log(dl: &DisplayList, p: &FrameParams, caps: Capabilities) -> Vec<String> {
+        let mut r = Recorder {
+            caps: Some(caps),
+            ..Default::default()
+        };
+        Driver::new().composite(dl, p, &HashMap::new(), &mut r, &mut CountingRaster(0));
+        r.log
+    }
+
+    /// CSS Position 3 §2.3: top-level fixed contexts stay in the viewport
+    /// whatever the root scroll; nested ones scroll with their parent.
+    #[test]
+    fn fixed_contexts_ignore_the_root_scroll() {
+        let mut dl = DisplayList::new(Size::new(100.0, 1000.0), Color::WHITE);
+        dl.push(context(Rect::new(10.0, 0.0, 10.0, 10.0), true, 1.0, vec![]));
+        dl.push(rect(10.0));
+        dl.push(DisplayItem::PopStackingContext);
+        dl.push(rect(30.0));
+        let p = scrolled(500.0);
+        assert_eq!(
+            log(&dl, &p, Capabilities::ALL),
+            vec!["viewport 0 500", "rect 10", "/xf"],
+            "the in-flow rect at y=0 is scrolled away, the fixed one is not"
+        );
+        // Inside another context, `fixed` is ignored.
+        let mut nested = DisplayList::new(Size::new(100.0, 1000.0), Color::WHITE);
+        nested.push(context(
+            Rect::new(0.0, 0.0, 100.0, 1000.0),
+            false,
+            1.0,
+            vec![],
+        ));
+        nested.items.extend(dl.items[..3].iter().cloned());
+        nested.push(DisplayItem::PopStackingContext);
+        assert!(log(&nested, &p, Capabilities::ALL).is_empty());
+        // A fixed context that needs a fallback layer is rasterized in
+        // viewport space, at its viewport position.
+        let mut faded = DisplayList::new(Size::new(100.0, 1000.0), Color::WHITE);
+        faded.push(context(Rect::new(10.0, 0.0, 10.0, 10.0), true, 0.5, vec![]));
+        faded.push(rect(10.0));
+        faded.push(DisplayItem::PopStackingContext);
+        assert_eq!(
+            log(&faded, &p, Capabilities::NONE),
+            vec!["viewport 0 500", "layer 10 10", "/xf"]
+        );
+        // Off-screen in viewport space: culled, nothing pushed.
+        let mut away = DisplayList::new(Size::new(100.0, 1000.0), Color::WHITE);
+        away.push(context(
+            Rect::new(10.0, 300.0, 10.0, 10.0),
+            true,
+            1.0,
+            vec![],
+        ));
+        away.push(rect(10.0));
+        away.push(DisplayItem::PopStackingContext);
+        assert!(log(&away, &scrolled(300.0), Capabilities::ALL).is_empty());
+    }
+
+    #[test]
+    fn per_side_solid_borders_are_native_when_declared() {
+        let side = |width: f32, color: Color, style: BorderStyle| BorderSide {
+            width,
+            color,
+            style,
+        };
+        let border = |radius: f32, sides: [BorderSide; 4]| {
+            DisplayItem::Border(Border {
+                rect: Rect::new(0.0, 0.0, 50.0, 50.0),
+                radii: CornerRadii::uniform(radius),
+                top: sides[0],
+                right: sides[1],
+                bottom: sides[2],
+                left: sides[3],
+            })
+        };
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let none = BorderSide::default();
+        let bottom_only = border(0.0, [none, none, side(1.0, red, BorderStyle::Solid), none]);
+        let widths = border(
+            8.0,
+            [
+                side(1.0, red, BorderStyle::Solid),
+                side(3.0, red, BorderStyle::Solid),
+                side(1.0, red, BorderStyle::Solid),
+                side(0.0, red, BorderStyle::Solid),
+            ],
+        );
+        let colors = |radius| {
+            border(
+                radius,
+                [
+                    side(1.0, red, BorderStyle::Solid),
+                    side(1.0, Color::BLACK, BorderStyle::Solid),
+                    side(1.0, red, BorderStyle::Solid),
+                    side(1.0, Color::BLACK, BorderStyle::Solid),
+                ],
+            )
+        };
+        let dashed = border(0.0, [side(2.0, red, BorderStyle::Dashed); 4]);
+        let caps = Capabilities {
+            per_side_solid_borders: true,
+            ..Capabilities::NONE
+        };
+        assert!(is_leaf_native(&bottom_only, &caps));
+        assert!(is_leaf_native(&widths, &caps));
+        assert!(is_leaf_native(&colors(0.0), &caps));
+        // Several colors meeting at rounded corners, or other styles, are not.
+        assert!(!is_leaf_native(&colors(4.0), &caps));
+        assert!(!is_leaf_native(&dashed, &caps));
+        // Without the capability only uniform solid borders are native.
+        assert!(!is_leaf_native(&bottom_only, &Capabilities::NONE));
+        let uniform = border(4.0, [side(2.0, red, BorderStyle::Solid); 4]);
+        assert!(is_leaf_native(&uniform, &Capabilities::NONE));
+        let invisible = border(0.0, [side(2.0, red, BorderStyle::Hidden); 4]);
+        assert!(is_leaf_native(&invisible, &Capabilities::NONE));
+    }
+
+    #[test]
+    fn pixelated_images_fall_back_without_the_capability() {
+        let mut dl = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
+        let key = ImageKey(1);
+        dl.images.insert(
+            key,
+            Arc::new(ImageData::new(1, 1, vec![0, 0, 0, 255]).unwrap()),
+        );
+        for rendering in [ImageRendering::Auto, ImageRendering::Pixelated] {
+            dl.push(DisplayItem::Image {
+                rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                clip: Rect::new(0.0, 0.0, 40.0, 40.0),
+                radii: CornerRadii::ZERO,
+                image: key,
+                rendering,
+            });
+        }
+        assert_eq!(
+            log(&dl, &params(), Capabilities::NONE),
+            vec!["image Auto", "layer 0 40"]
+        );
+        let caps = Capabilities {
+            pixelated_images: true,
+            ..Capabilities::NONE
+        };
+        assert_eq!(
+            log(&dl, &params(), caps),
+            vec!["image Auto", "image Pixelated"]
+        );
+    }
+
+    /// Drop-shadow reach follows the offset: content scrolled out on the
+    /// left whose shadow lands in view is still drawn, and the reach is not
+    /// grown on the side the offset points away from.
+    #[test]
+    fn filter_reach_follows_drop_shadow_offsets() {
+        let shadow = Filter::DropShadow {
+            offset: Point::new(300.0, 0.0),
+            blur: 2.0,
+            color: Color::BLACK,
+        };
+        let bounds = Rect::new(-310.0, 0.0, 20.0, 20.0);
+        let reach = filter_reach(&bounds, &[shadow]);
+        assert_eq!(reach, Rect::new(-310.0, -6.0, 326.0, 32.0));
+        let mut dl = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
+        dl.push(context(bounds, false, 1.0, vec![shadow]));
+        dl.push(DisplayItem::Rect {
+            rect: bounds,
+            radii: CornerRadii::ZERO,
+            color: Color::BLACK,
+        });
+        dl.push(DisplayItem::PopStackingContext);
+        let log = log(&dl, &params(), Capabilities::ALL);
+        assert_eq!(log, vec!["group", "/group"], "content culled, group kept");
+        // Non-finite filters are ignored, as the software backend drops them.
+        assert_eq!(
+            filter_reach(&bounds, &[Filter::Blur(f32::INFINITY)]),
+            bounds
+        );
+    }
+
+    /// Fallback layers are sized to the viewport grown to the layer grid, so
+    /// scrolling within a grid cell reuses the cached raster.
+    #[test]
+    fn fallback_layers_survive_small_scrolls() {
+        let mut dl = DisplayList::new(Size::new(100.0, 2000.0), Color::WHITE);
+        dl.push(context(
+            Rect::new(0.0, 0.0, 100.0, 2000.0),
+            false,
+            0.5,
+            vec![],
+        ));
+        dl.push(DisplayItem::Rect {
+            rect: Rect::new(0.0, 0.0, 100.0, 2000.0),
+            radii: CornerRadii::ZERO,
+            color: Color::BLACK,
+        });
+        dl.push(DisplayItem::PopStackingContext);
+        let mut driver = Driver::new();
+        let mut raster = CountingRaster(0);
+        for y in [0.0, 10.0, 50.0, 120.0] {
+            let mut r = Recorder {
+                caps: Some(Capabilities::NONE),
+                ..Default::default()
+            };
+            driver.composite(&dl, &scrolled(y), &HashMap::new(), &mut r, &mut raster);
+            assert_eq!(r.log, vec!["layer 0 100"]);
+        }
+        assert_eq!(raster.0, 1, "one raster for scrolls within the grid cell");
+        let mut r = Recorder {
+            caps: Some(Capabilities::NONE),
+            ..Default::default()
+        };
+        driver.composite(&dl, &scrolled(300.0), &HashMap::new(), &mut r, &mut raster);
+        assert_eq!(raster.0, 2, "a new cell is a new raster");
+    }
+
+    /// The indexed walk skips whole spans of off-screen items and draws
+    /// exactly what the plain walk draws.
+    #[test]
+    fn indexed_walk_matches_the_plain_walk() {
+        let mut dl = DisplayList::new(Size::new(100.0, 20_000.0), Color::WHITE);
+        for i in 0..2000 {
+            let y = i as f32 * 10.0;
+            if i % 100 == 0 {
+                dl.push(DisplayItem::PushClip {
+                    rect: Rect::new(0.0, y, 100.0, 500.0),
+                    radii: CornerRadii::ZERO,
+                });
+            }
+            dl.push(DisplayItem::Rect {
+                rect: Rect::new(f32::from((i % 7) as u8), y, 10.0, 10.0),
+                radii: CornerRadii::ZERO,
+                color: Color::BLACK,
+            });
+            if i % 100 == 99 {
+                dl.push(DisplayItem::PopClip);
+            }
+        }
+        // A fixed context and a stray pop, which spans must not swallow.
+        dl.push(context(Rect::new(0.0, 0.0, 10.0, 10.0), true, 1.0, vec![]));
+        dl.push(rect(0.0));
+        dl.push(DisplayItem::PopStackingContext);
+        dl.push(DisplayItem::PopClip);
+        let index = ListIndex::new(&dl.items);
+        assert!(index.span_count() >= 2000 / 32, "{}", index.span_count());
+        let shared = Arc::new(dl);
+        let mut indexed = Driver::new();
+        for y in [0.0, 5.0, 4995.0, 12_345.0, 19_900.0, 30_000.0] {
+            let p = scrolled(y);
+            let mut a = Recorder::default();
+            let mut b = Recorder::default();
+            let sa = Driver::new().composite(
+                &shared,
+                &p,
+                &HashMap::new(),
+                &mut a,
+                &mut CountingRaster(0),
+            );
+            let sb = indexed.composite_shared(
+                &shared,
+                &p,
+                &HashMap::new(),
+                &mut b,
+                &mut CountingRaster(0),
+            );
+            assert_eq!(a.log, b.log, "scroll {y}");
+            assert_eq!(sa, sb, "scroll {y}");
+        }
     }
 }
