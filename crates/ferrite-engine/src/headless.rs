@@ -756,6 +756,91 @@ mod tests {
         assert_eq!((at_2x.width, at_2x.height), (4, 4));
     }
 
+    /// Hit testing honours the scroll offsets of nested scroll containers
+    /// (the engine scrolls them on wheel input): after scrolling a
+    /// scroller by 40px, the point that showed its first link shows the
+    /// third, and clicking it follows the third.
+    #[test]
+    fn hit_testing_follows_nested_scrolling() {
+        let mut p = page(
+            "<!DOCTYPE html><style>body { margin: 0; font: 20px/20px Ahem }\
+             #s { overflow: auto; height: 60px; width: 200px } a { display: block }</style>\
+             <div id=s><a id=a0 href='#0'>a</a><a id=a1 href='#1'>b</a><a id=a2 href='#2'>c</a>\
+             <a id=a3 href='#3'>d</a><a id=a4 href='#4'>e</a><a id=a5 href='#5'>f</a></div>",
+        );
+        let _ = p.render();
+        let send = |p: &mut HeadlessPage, event: crate::messages::InputEvent| {
+            p.engine.handle(Msg::Command(EngineCommand::Input(event)));
+        };
+        let at = ferrite_gfx::Point::new(10.0, 10.0);
+        send(
+            &mut p,
+            crate::messages::InputEvent::MouseMove {
+                position: at,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(has_state(&p, id(&p, "a0"), ElementState::HOVER));
+        send(
+            &mut p,
+            crate::messages::InputEvent::Wheel {
+                position: at,
+                delta: ferrite_gfx::Point::new(0.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(
+            p.engine
+                .page
+                .scroll_offsets
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![ferrite_gfx::Point::new(0.0, 40.0)]
+        );
+        let _ = p.render();
+        send(
+            &mut p,
+            crate::messages::InputEvent::MouseMove {
+                position: at,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(has_state(&p, id(&p, "a2"), ElementState::HOVER));
+        assert!(!has_state(&p, id(&p, "a0"), ElementState::HOVER));
+        for event in [
+            crate::messages::InputEvent::MouseDown {
+                position: at,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            },
+            crate::messages::InputEvent::MouseUp {
+                position: at,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            send(&mut p, event);
+        }
+        assert_eq!(p.url(), "https://example.test/dir/page#2");
+        // Below the scroller nothing is hit by the scrolled content.
+        send(
+            &mut p,
+            crate::messages::InputEvent::MouseMove {
+                position: ferrite_gfx::Point::new(10.0, 70.0),
+                modifiers: Modifiers::default(),
+            },
+        );
+        for i in 0..6 {
+            assert!(!has_state(
+                &p,
+                id(&p, &format!("a{i}")),
+                ElementState::HOVER
+            ));
+        }
+    }
+
     /// Regression: a paint-only style change (`:hover` background) marks
     /// its element `PAINT_DIRTY` with no ancestor bit; layout must still
     /// run so the fragments paint reads carry the new style.
