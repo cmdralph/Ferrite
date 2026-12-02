@@ -26,6 +26,7 @@ mod geom;
 mod gradient;
 mod image_cache;
 mod output;
+mod resample;
 mod shadow;
 mod target;
 mod text;

@@ -156,7 +156,14 @@ pub fn screenshot(options: &ScreenshotOptions) -> anyhow::Result<(u32, u32)> {
     };
     let params = frame_params(&list, screenshot_viewport(&list, options), options.scale);
     let glyphs: Arc<dyn GlyphRasterizer> = text;
+    let started = Instant::now();
     let image = software::render(&list, &params, glyphs);
+    tracing::info!(
+        composite_ms = started.elapsed().as_secs_f64() * 1000.0,
+        width = image.width,
+        height = image.height,
+        "software render"
+    );
     let png = image.encode_png().context("encoding the screenshot")?;
     write_file(&options.out, &png)?;
     Ok((image.width, image.height))

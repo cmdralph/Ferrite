@@ -320,6 +320,54 @@ pub(crate) fn rasterize(
             },
         },
     };
+    // Linear gradients along a pixel axis (the common `to bottom` / `to
+    // right` under scale + translate) repeat each row or each column
+    // exactly: t computes to the same value, bit for bit, so one evaluation
+    // per row or column gives the same pixels as one per pixel.
+    if let Eval::Linear { dx, dy, .. } = ev {
+        let along_rows = (dx == 0.0 || a == 0.0) && (dy == 0.0 || b == 0.0);
+        let along_columns = (dx == 0.0 || c == 0.0) && (dy == 0.0 || d == 0.0);
+        if along_rows || along_columns {
+            let t_at = |pxf: f64, py: f64| -> f32 {
+                let Eval::Linear {
+                    sx,
+                    sy,
+                    dx,
+                    dy,
+                    inv_l2,
+                } = ev
+                else {
+                    return 0.0;
+                };
+                let lx = a * pxf + c * py + e;
+                let ly = b * pxf + d * py + f;
+                (((lx - sx) * dx + (ly - sy) * dy) * inv_l2) as f32
+            };
+            let data = pm.data_mut();
+            if along_rows {
+                // Constant along each row: one color per row.
+                for (row_i, row) in data.chunks_exact_mut(w * 4).enumerate() {
+                    let py = f64::from(area.y0) + row_i as f64 + 0.5;
+                    let color = to_u8(ramp.eval(t_at(f64::from(area.x0) + 0.5, py)));
+                    for px in row.as_chunks_mut::<4>().0.iter_mut() {
+                        *px = color;
+                    }
+                }
+            } else {
+                // Constant along each column: build the first row, copy it.
+                let py = f64::from(area.y0) + 0.5;
+                let mut first = vec![0u8; w * 4];
+                for (col_i, px) in first.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let pxf = f64::from(area.x0) + col_i as f64 + 0.5;
+                    *px = to_u8(ramp.eval(t_at(pxf, py)));
+                }
+                for row in data.chunks_exact_mut(w * 4) {
+                    row.copy_from_slice(&first);
+                }
+            }
+            return Some(pm);
+        }
+    }
     let tau = std::f64::consts::TAU;
     for (row_i, row) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
         let py = f64::from(area.y0) + row_i as f64 + 0.5;
@@ -410,5 +458,52 @@ mod tests {
         )
         .unwrap();
         assert!((z.eval(0.1)[0] - 0.5).abs() < 1e-6);
+    }
+    #[test]
+    fn axis_aligned_linear_gradients_match_per_pixel_evaluation() {
+        // The row / column fast paths must produce exactly the pixels of a
+        // per-pixel evaluation.
+        let ramp = Ramp::new(
+            &[
+                stop(0.0, Color::new(1.0, 0.0, 0.0, 1.0)),
+                stop(0.3, Color::new(0.0, 0.5, 1.0, 0.6)),
+                stop(1.0, Color::new(0.2, 0.9, 0.1, 1.0)),
+            ],
+            ExtendMode::Clamp,
+        )
+        .unwrap();
+        let area = IRect::new(3, 2, 40, 27);
+        // Layer pixels → local: scale 1/2, offset.
+        let inv = Transform::from_row(0.5, 0.0, 0.0, 0.5, -1.25, 3.5);
+        for (start, end) in [
+            (Point::new(0.0, 0.0), Point::new(0.0, 12.0)),
+            (Point::new(2.0, 0.0), Point::new(17.5, 0.0)),
+            (Point::new(0.0, 9.0), Point::new(0.0, -3.0)),
+        ] {
+            let geom = Geometry::Linear { start, end };
+            let pm = rasterize(&area, &inv, 2.0, &ramp, &geom).unwrap();
+            let (dx, dy) = (
+                f64::from(end.x) - f64::from(start.x),
+                f64::from(end.y) - f64::from(start.y),
+            );
+            let inv_l2 = 1.0 / (dx * dx + dy * dy);
+            for y in 0..area.height() {
+                for x in 0..area.width() {
+                    let pxf = f64::from(area.x0) + f64::from(x) + 0.5;
+                    let py = f64::from(area.y0) + f64::from(y) + 0.5;
+                    let lx = f64::from(inv.sx) * pxf + f64::from(inv.kx) * py + f64::from(inv.tx);
+                    let ly = f64::from(inv.ky) * pxf + f64::from(inv.sy) * py + f64::from(inv.ty);
+                    let t =
+                        ((lx - f64::from(start.x)) * dx + (ly - f64::from(start.y)) * dy) * inv_l2;
+                    let expected = to_u8(ramp.eval(t as f32));
+                    let i = ((y * area.width() + x) * 4) as usize;
+                    assert_eq!(
+                        pm.data()[i..i + 4],
+                        expected,
+                        "({x}, {y}) {start:?}->{end:?}"
+                    );
+                }
+            }
+        }
     }
 }

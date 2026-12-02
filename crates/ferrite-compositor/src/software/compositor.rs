@@ -1087,6 +1087,37 @@ impl SoftwareCompositor {
             self.images.get(key, image, ratio, true)
         };
         if let Some(pm) = source {
+            // Fast path: scale + translate onto whole device pixels (the
+            // destination and clip were snapped above), no rounded corners.
+            if !rounded && is_axis_aligned(&ts) && ts.sx > 0.0 && ts.sy > 0.0 {
+                let (dx0, dy0) = map_point(&ts, rect.min_x(), rect.min_y());
+                let (dx1, dy1) = map_point(&ts, rect.max_x(), rect.max_y());
+                let (ax0, ay0) = map_point(&ts, region.min_x(), region.min_y());
+                let (ax1, ay1) = map_point(&ts, region.max_x(), region.max_y());
+                let whole = |v: f32| v.is_finite() && (v - v.round()).abs() < 1.0 / 64.0;
+                if [ax0, ay0, ax1, ay1].into_iter().all(whole) {
+                    let area = IRect::round_out(ax0.round(), ay0.round(), ax1.round(), ay1.round())
+                        .unwrap_or(IRect::EMPTY)
+                        .intersect(&self.surface.clip_bounds());
+                    let src = pm.as_ref();
+                    let drawn = area.is_empty()
+                        || self
+                            .surface
+                            .draw(area, |dst, mask| {
+                                super::resample::draw_image(
+                                    dst,
+                                    mask,
+                                    src,
+                                    (dx0, dy0, dx1, dy1),
+                                    area,
+                                )
+                            })
+                            .unwrap_or(true);
+                    if drawn {
+                        return;
+                    }
+                }
+            }
             let (pw, ph) = (pm.width() as f32, pm.height() as f32);
             let t = ts
                 .pre_translate(rect.x(), rect.y())

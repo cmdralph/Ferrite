@@ -200,6 +200,8 @@ mod capture {
     /// Frames drawn after settling, at least: the first frame after the last
     /// event paints it, the rest let image and glyph uploads settle.
     const MIN_FRAMES: u32 = 4;
+    /// Slowest frames listed after the statistics.
+    const SLOWEST_REPORTED: usize = 3;
 
     struct Job {
         path: PathBuf,
@@ -208,6 +210,9 @@ mod capture {
         scroll_by: Option<f32>,
         /// Compositing work summed over the measured frames.
         composite: CompositeStats,
+        /// The slowest measured frames: (build time, scroll offset in
+        /// frames, compositing work of that frame).
+        slowest: Vec<(Duration, u32, CompositeStats)>,
         started: Instant,
         /// Frames left to draw after settling (`None` while settling).
         remaining: Option<u32>,
@@ -236,6 +241,7 @@ mod capture {
             frames: frames.max(MIN_FRAMES),
             scroll_by,
             composite: CompositeStats::default(),
+            slowest: Vec::new(),
             started: Instant::now(),
             remaining: None,
             got_frame,
@@ -286,6 +292,11 @@ mod capture {
                         job.composite.items_culled += stats.items_culled;
                         job.composite.layers_rasterized += stats.layers_rasterized;
                         job.composite.layers_reused += stats.layers_reused;
+                        if let Some(time) = view.read(cx).last_frame_time() {
+                            job.slowest.push((time, job.frames - n, stats));
+                            job.slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+                            job.slowest.truncate(SLOWEST_REPORTED);
+                        }
                     }
                     if let Some(dy) = job.scroll_by {
                         view.update(cx, |view, cx| view.scroll_active_by(dy, cx));
@@ -309,6 +320,16 @@ mod capture {
              {} fallback layers rasterized, {} reused",
             c.items_drawn, c.items_culled, c.layers_rasterized, c.layers_reused
         );
+        for (time, frame, s) in &job.slowest {
+            eprintln!(
+                "ferrite: --capture: slow frame {frame}: {:.2} ms ({} items drawn, {} fallback layers \
+                 rasterized, {} reused)",
+                time.as_secs_f64() * 1000.0,
+                s.items_drawn,
+                s.layers_rasterized,
+                s.layers_reused
+            );
+        }
         match write_capture(window, &job.path) {
             Ok((w, h)) => {
                 tracing::info!(path = %job.path.display(), width = w, height = h, "wrote capture");

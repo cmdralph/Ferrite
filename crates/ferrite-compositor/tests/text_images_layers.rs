@@ -758,3 +758,68 @@ fn indexed_composites_match_plain_ones() {
         assert_eq!(a.pixmap().map(|p| p.data()), b.pixmap().map(|p| p.data()));
     }
 }
+
+/// Timing of large image draws (run with `--ignored --nocapture` in a
+/// release build; prints milliseconds, asserts nothing about time).
+#[test]
+#[ignore = "timing; run manually"]
+fn large_image_draw_timing() {
+    let (sw, sh) = (1200u32, 800u32);
+    let rgba: Vec<u8> = (0..sw * sh)
+        .flat_map(|i| {
+            let v = (i % 251) as u8;
+            [v, 255 - v, v / 2, 255]
+        })
+        .collect();
+    let data = Arc::new(ImageData {
+        width: sw,
+        height: sh,
+        rgba,
+    });
+    let p = FrameParams {
+        viewport: Rect::new(0.0, 0.0, 1280.0, 900.0),
+        scale: 2.0,
+        clear_color: Color::WHITE,
+    };
+    let glyphs: Arc<dyn GlyphRasterizer> = Arc::new(AhemFont);
+    let mut compositor = SoftwareCompositor::new(glyphs.clone());
+    let mut fallback = SoftwareRasterizer::new(glyphs);
+    let mut driver = Driver::new();
+    let mut time = |dl: &DisplayList| {
+        let mut frame = || {
+            driver.composite(dl, &p, &HashMap::new(), &mut compositor, &mut fallback);
+        };
+        frame();
+        let runs = 10;
+        let started = std::time::Instant::now();
+        for _ in 0..runs {
+            frame();
+        }
+        started.elapsed().as_secs_f64() * 1000.0 / f64::from(runs)
+    };
+    let empty = time(&list(1280.0, 900.0));
+    for (label, r) in [
+        (
+            "magnified 1280x853 CSS px at 2x",
+            Rect::new(0.0, 0.0, 1280.0, 853.0),
+        ),
+        (
+            "1:1 600x400 CSS px at 2x",
+            Rect::new(10.0, 10.0, 600.0, 400.0),
+        ),
+        (
+            "minified 300x200 CSS px at 2x",
+            Rect::new(10.0, 10.0, 300.0, 200.0),
+        ),
+    ] {
+        let mut dl = list(1280.0, 900.0);
+        dl.images.insert(ImageKey(7), data.clone());
+        dl.push(image_item(r, r, CornerRadii::ZERO, ImageRendering::Auto));
+        let ms = time(&dl);
+        println!(
+            "{label}: {:.2} ms for the image ({:.2} ms per frame)",
+            ms - empty,
+            ms
+        );
+    }
+}

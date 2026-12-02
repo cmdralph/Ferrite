@@ -52,6 +52,11 @@ impl FrameStats {
         self.total_frames
     }
 
+    /// The most recent frame's build time.
+    pub fn last(&self) -> Option<Duration> {
+        self.samples.back().copied()
+    }
+
     pub fn summary(&self) -> FrameSummary {
         let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
         let mut sorted: Vec<f64> = self.samples.iter().map(ms).collect();
@@ -82,9 +87,11 @@ mod tests {
     fn summary_of_samples() {
         let mut s = FrameStats::default();
         assert_eq!(s.summary().frames, 0);
+        assert_eq!(s.last(), None);
         for ms in 1..=100 {
             s.record(Duration::from_millis(ms));
         }
+        assert_eq!(s.last(), Some(Duration::from_millis(100)));
         let sum = s.summary();
         assert_eq!(sum.frames, 100);
         assert!((sum.mean_ms - 50.5).abs() < 1e-9);

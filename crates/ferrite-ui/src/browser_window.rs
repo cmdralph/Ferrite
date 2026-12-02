@@ -362,6 +362,11 @@ impl BrowserWindow {
         self.frame_stats.borrow().summary()
     }
 
+    /// Build time of the most recent frame.
+    pub fn last_frame_time(&self) -> Option<Duration> {
+        self.frame_stats.borrow().last()
+    }
+
     /// Start frame-time statistics afresh (e.g. once loading settled).
     pub fn reset_frame_stats(&mut self) {
         *self.frame_stats.borrow_mut() = FrameStats::default();
