@@ -35,6 +35,17 @@ pub struct Theme {
     pub insecure: Hsla,
     pub internal: Hsla,
     pub content_bg: Hsla,
+    /// Overlays drawn over the page (crash and error pages).
+    pub overlay_bg: Hsla,
+    pub overlay_text: Hsla,
+    pub overlay_text_muted: Hsla,
+    pub overlay_button_bg: Hsla,
+    pub overlay_button_hover_bg: Hsla,
+    pub overlay_button_text: Hsla,
+    /// The hovered-link status bubble.
+    pub status_bg: Hsla,
+    pub status_border: Hsla,
+    pub status_text: Hsla,
 }
 
 impl Theme {
@@ -60,6 +71,15 @@ impl Theme {
             insecure: c(0xe3ac5e),
             internal: c(0x8ea6c8),
             content_bg: c(0xffffff),
+            overlay_bg: c(0xf6f7f9),
+            overlay_text: c(0x202124),
+            overlay_text_muted: c(0x5f6368),
+            overlay_button_bg: c(0x2f6fdb),
+            overlay_button_hover_bg: c(0x255fc2),
+            overlay_button_text: c(0xffffff),
+            status_bg: c(0x2a2d34),
+            status_border: c(0x15171a),
+            status_text: c(0xdde1e7),
         }
     }
 }
@@ -77,8 +97,20 @@ pub mod metrics {
     pub fn tab_max_width() -> Pixels {
         px(240.)
     }
+    /// Narrowest a tab gets before the strip clips (favicon only).
     pub fn tab_min_width() -> Pixels {
-        px(120.)
+        px(44.)
+    }
+    /// Below this width a tab shows no title.
+    pub fn tab_title_min_width() -> Pixels {
+        px(72.)
+    }
+    /// Below this width only the active tab shows its close button.
+    pub fn tab_close_min_width() -> Pixels {
+        px(96.)
+    }
+    pub fn new_tab_button_width() -> Pixels {
+        px(34.)
     }
     pub fn toolbar_height() -> Pixels {
         px(44.)

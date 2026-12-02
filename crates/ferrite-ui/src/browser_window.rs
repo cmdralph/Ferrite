@@ -1,130 +1,144 @@
-//! The browser window: tab strip, toolbar (navigation buttons, address bar,
-//! security indicator, load progress) and the content area that hosts a
-//! [`DisplayListElement`].
+//! The browser window: tab strip, toolbar (history buttons, reload/stop,
+//! address bar, zoom badge, load progress) and the content area, which hosts
+//! the compositor's [`DisplayListElement`] for the active tab.
 //!
-//! Milestone 1 has no engine yet, so a tab's page is a [`PageSource`]: a
-//! layout function the window calls with the viewport width whenever it
-//! changes (the stand-in for an engine relayout). Actions that need the engine
-//! (history, reload, new tabs) are wired end to end and log that no backend
-//! is attached.
+//! Each tab owns an engine ([`TabEngine`], normally a
+//! `ferrite_engine::TabHandle` from [`EngineFactory::spawn`]) and a
+//! [`SurfaceState`]. Engine events arrive through the window's
+//! [`ChannelSink`] and are applied by a foreground task in batches
+//! ([`crate::engine_bridge`]), so neither side ever blocks the other.
+//! Closing a tab drops its engine handle, which tells the engine thread to
+//! shut down without joining it.
+//!
+//! Coordinates sent to the engine follow `ferrite_engine::messages`: input
+//! events are in CSS px relative to the top-left of the page viewport, i.e.
+//! `(window point − content origin) / zoom` (the root scroll offset is not
+//! added; the engine knows its scroll position from `ScrollTo`). Wheel
+//! scrolling stays UI-side in the `DisplayListElement`; the window reports
+//! the resulting root scroll position with `EngineCommand::ScrollTo`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ferrite_compositor::gpui_backend::{DisplayListElement, GpuiTextSystem, SurfaceState};
+use ferrite_engine::messages::{CursorKind, Modifiers as PageModifiers, MouseButton as PageButton};
+use ferrite_engine::{EngineCommand, EngineEvent, InputEvent, TabId};
+use ferrite_gfx::compat::{CompatArea, report};
+use ferrite_gfx::{Color, CompatLog, ImageData};
 use ferrite_paint::DisplayList;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, BoxShadow, Context, ElementId, FocusHandle, Focusable,
-    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Render, SharedString, Size, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, point, prelude::FluentBuilder, px, relative,
-    size, svg,
+    AnyElement, App, AppContext, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels, Render, RenderImage,
+    SharedString, Size, StatefulInteractiveElement, Styled, Subscription, Task,
+    TimedTransformation, TitlebarOptions, Transformation, Window, WindowBounds, WindowHandle,
+    WindowOptions, canvas, div, img, point, prelude::FluentBuilder, px, relative, size, svg,
 };
 
-use crate::actions::{Back, CloseTab, FocusAddressBar, Forward, KEY_CONTEXT, NewTab, Reload};
+use crate::actions::{
+    Back, CONTENT_CONTEXT, CloseTab, CloseWindow, FocusAddressBar, Forward, HardReload,
+    KEY_CONTEXT, NewTab, NextTab, PreviousTab, Reload, ScrollLineDown, ScrollLineLeft,
+    ScrollLineRight, ScrollLineUp, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop,
+    SelectLastTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
+    SelectTab7, SelectTab8, Stop, ZoomIn, ZoomOut, ZoomReset,
+};
+use crate::address_bar::{AddressBar, AddressBarEvent};
 use crate::assets::icon;
+use crate::engine_bridge::{
+    ChannelSink, EngineFactory, SpawnRequest, TabEngine, event_channel, next_tab_id,
+};
+use crate::favicon::favicon_bgra;
+use crate::frame_stats::{FrameStats, FrameSummary};
+use crate::line_editor::LineEditor;
+use crate::tab_model::{
+    Changes, PageState, ScrollKey, TabList, keyboard_scroll, zoom_in, zoom_out,
+};
 use crate::theme::{Theme, metrics};
-
-/// Security state shown by the address bar's indicator.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SecurityState {
-    /// A built-in `ferrite://` page.
-    Internal,
-    /// A page loaded over a verified TLS connection.
-    Secure,
-    /// A page loaded without TLS (or with a broken certificate).
-    Insecure,
-    /// Nothing is loaded yet.
-    #[default]
-    Unknown,
-}
-
-impl SecurityState {
-    /// The state implied by a URL's scheme alone (before any connection
-    /// details are known).
-    pub fn for_url(url: &str) -> Self {
-        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
-        match scheme.as_deref() {
-            Some("ferrite" | "about" | "data") => Self::Internal,
-            Some("https" | "wss") => Self::Secure,
-            Some("http" | "ws" | "ftp") => Self::Insecure,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-/// Lays out a page for a viewport width (CSS px).
-pub type PageLayout = Rc<dyn Fn(f32) -> DisplayList>;
-
-/// What a tab shows.
-#[derive(Clone)]
-pub struct PageSource {
-    pub url: SharedString,
-    pub title: SharedString,
-    pub security: SecurityState,
-    pub layout: PageLayout,
-}
-
-impl std::fmt::Debug for PageSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PageSource")
-            .field("url", &self.url)
-            .field("title", &self.title)
-            .field("security", &self.security)
-            .finish_non_exhaustive()
-    }
-}
 
 /// Options for [`open_browser_window`].
 pub struct BrowserWindowOptions {
-    /// The GPUI-backed text system (shared with layout).
+    /// The GPUI-backed text system (shared with the engines).
     pub text_system: Arc<GpuiTextSystem>,
-    /// The first tab's page.
-    pub page: PageSource,
-    /// Page load progress in `0..=1`, or `None` when no load is in progress
-    /// (the progress bar is hidden).
-    pub load_progress: Option<f32>,
+    /// Starts each tab's engine.
+    pub engine: Rc<dyn EngineFactory>,
+    /// Address-bar input for each tab to open, in order (the first one is
+    /// activated). Empty opens one blank tab with the address bar focused.
+    pub urls: Vec<String>,
     /// Initial window content size (logical px).
     pub size: Size<Pixels>,
-    /// Initial vertical scroll position of the page (CSS px; clamped to the
-    /// page when painted).
-    pub scroll_y: f32,
+    /// Where the chrome records unsupported page requests (e.g. cursors
+    /// GPUI has no equivalent for).
+    pub compat: Option<CompatLog>,
+}
+
+/// A tab's favicon, converted for GPUI once.
+struct Favicon {
+    source: Arc<ImageData>,
+    image: Arc<RenderImage>,
 }
 
 struct Tab {
-    page: PageSource,
-    list: Arc<DisplayList>,
-    /// Width the current list was laid out for.
-    layout_width: f32,
+    /// The engine's id (a new one after a crashed tab is restarted).
+    id: TabId,
+    page: PageState,
+    engine: Option<Box<dyn TabEngine>>,
     surface: Rc<RefCell<SurfaceState>>,
+    zoom: f32,
+    /// Last viewport (CSS px) reported to the engine.
+    viewport: Option<ferrite_gfx::Size>,
+    /// Last root scroll position sent to (or received from) the engine.
+    sent_scroll: ferrite_gfx::Point,
+    /// Address-bar edit stashed while the tab is in the background.
+    edit: Option<LineEditor>,
+    /// Whether the address bar had focus when the tab was last active.
+    address_focused: bool,
+    favicon: Option<Favicon>,
+    /// Mouse button pressed in the content area (for a release outside it).
+    pressed: Option<PageButton>,
 }
 
 /// The browser window's root view.
 pub struct BrowserWindow {
     theme: Theme,
     focus: FocusHandle,
-    address_focus: FocusHandle,
-    tabs: Vec<Tab>,
-    active: usize,
-    load_progress: Option<f32>,
+    content_focus: FocusHandle,
+    address_bar: Entity<AddressBar>,
+    tabs: TabList<Tab>,
+    engine: Rc<dyn EngineFactory>,
+    sink: Arc<ChannelSink>,
+    text_system: Arc<GpuiTextSystem>,
+    compat: Option<CompatLog>,
+    /// Shown for tabs that have not produced a frame yet.
+    blank: Arc<DisplayList>,
+    /// Window scale factor last sent to the engines.
+    scale_factor: f32,
+    /// Bounds of the content area (the `DisplayListElement`) last frame.
+    content_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    window_title: String,
     /// Set by a mouse down on the tab strip background; the next mouse move
     /// starts a native window drag (macOS, where the strip is the titlebar).
     drag_pending: bool,
+    frame_stats: Rc<RefCell<FrameStats>>,
+    renders: u64,
+    /// Favicon textures to drop from GPUI's atlas once no frame shows them.
+    retired_images: Vec<(u64, Arc<RenderImage>)>,
+    _events: Task<()>,
+    _subscriptions: Vec<Subscription>,
 }
 
-/// Open a browser window showing `options.page`.
+/// Open a browser window (see [`BrowserWindowOptions`]).
 pub fn open_browser_window(
     cx: &mut App,
     options: BrowserWindowOptions,
 ) -> anyhow::Result<WindowHandle<BrowserWindow>> {
     let bounds = Bounds::centered(None, options.size, cx);
-    let title = options.page.title.clone();
     let mac = cfg!(target_os = "macos");
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some(title),
+            title: Some("Ferrite".into()),
             // On macOS the tab strip is the titlebar (traffic lights sit in
             // it). Elsewhere the native titlebar stays.
             appears_transparent: mac,
@@ -137,72 +151,638 @@ pub fn open_browser_window(
     let handle = cx.open_window(window_options, move |window, cx| {
         cx.new(|cx| BrowserWindow::new(options, window, cx))
     })?;
-    handle.update(cx, |view, window, cx| {
-        window.focus(&view.focus, cx);
-        cx.activate(true);
-    })?;
+    handle.update(cx, |_, _, cx| cx.activate(true))?;
     Ok(handle)
+}
+
+/// GPUI cursor for a page cursor. GPUI has no wait, progress, help or move
+/// cursors; those fall back to the closest one and are recorded as compat
+/// entries.
+pub fn cursor_style(cursor: CursorKind) -> (CursorStyle, Option<&'static str>) {
+    match cursor {
+        CursorKind::Default => (CursorStyle::Arrow, None),
+        CursorKind::Pointer => (CursorStyle::PointingHand, None),
+        CursorKind::Text => (CursorStyle::IBeam, None),
+        CursorKind::Crosshair => (CursorStyle::Crosshair, None),
+        CursorKind::NotAllowed => (CursorStyle::OperationNotAllowed, None),
+        CursorKind::ResizeEw => (CursorStyle::ResizeLeftRight, None),
+        CursorKind::ResizeNs => (CursorStyle::ResizeUpDown, None),
+        CursorKind::Grab => (CursorStyle::OpenHand, None),
+        CursorKind::Grabbing => (CursorStyle::ClosedHand, None),
+        CursorKind::Move => (CursorStyle::OpenHand, Some("cursor: move")),
+        CursorKind::Wait => (CursorStyle::Arrow, Some("cursor: wait")),
+        CursorKind::Progress => (CursorStyle::Arrow, Some("cursor: progress")),
+        CursorKind::Help => (CursorStyle::Arrow, Some("cursor: help")),
+    }
+}
+
+/// Page modifiers from GPUI's.
+pub fn page_modifiers(m: &Modifiers) -> PageModifiers {
+    PageModifiers {
+        shift: m.shift,
+        control: m.control,
+        alt: m.alt,
+        platform: m.platform,
+    }
+}
+
+/// Page mouse button from GPUI's.
+pub fn page_button(button: MouseButton) -> PageButton {
+    match button {
+        MouseButton::Left => PageButton::Left,
+        MouseButton::Right => PageButton::Right,
+        MouseButton::Middle => PageButton::Middle,
+        MouseButton::Navigate(NavigationDirection::Back) => PageButton::Back,
+        MouseButton::Navigate(NavigationDirection::Forward) => PageButton::Forward,
+    }
+}
+
+/// A window point in CSS px relative to the page viewport (see the module
+/// docs). `None` for non-finite results.
+pub fn page_point(
+    position: gpui::Point<Pixels>,
+    content_origin: gpui::Point<Pixels>,
+    zoom: f32,
+) -> Option<ferrite_gfx::Point> {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let x = f32::from(position.x - content_origin.x) / zoom;
+    let y = f32::from(position.y - content_origin.y) / zoom;
+    (x.is_finite() && y.is_finite()).then(|| ferrite_gfx::Point::new(x, y))
+}
+
+/// Tab width for `count` tabs in `available` logical px.
+pub fn tab_width(available: f32, count: usize) -> f32 {
+    let min = f32::from(metrics::tab_min_width());
+    let max = f32::from(metrics::tab_max_width());
+    if count == 0 || !available.is_finite() {
+        return max;
+    }
+    (available / count as f32).clamp(min, max)
+}
+
+fn render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
 impl BrowserWindow {
     fn new(options: BrowserWindowOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // Lay the page out once for the initial content width so the first
-        // frame is not empty; the element reports the exact viewport later.
-        let width = f32::from(options.size.width);
-        let list = Arc::new((options.page.layout)(width));
-        let mut surface = SurfaceState::new(options.text_system);
-        if options.scroll_y.is_finite() {
-            surface.set_scroll_position(ferrite_gfx::Point::new(0.0, options.scroll_y));
-        }
-        let tab = Tab {
-            page: options.page,
-            list,
-            layout_width: width,
-            surface: surface.shared(),
-        };
-        window.set_window_title(&tab.page.title);
-        Self {
-            theme: Theme::dark(),
+        let theme = Theme::dark();
+        let address_bar = cx.new(|cx| AddressBar::new(theme, window, cx));
+        let (sink, mut receiver) = event_channel();
+        let events = cx.spawn_in(window, async move |this, cx| {
+            while let Some(batch) = receiver.next_batch().await {
+                let applied = this.update_in(cx, |this, window, cx| {
+                    this.apply_engine_events(batch, window, cx);
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        });
+        let address_events = cx.subscribe_in(
+            &address_bar,
+            window,
+            |this: &mut Self, _bar, event: &AddressBarEvent, window, cx| match event {
+                AddressBarEvent::Submit(input) => this.navigate(input.clone(), window, cx),
+                AddressBarEvent::Dismiss => {
+                    window.focus(&this.content_focus, cx);
+                    cx.notify();
+                }
+            },
+        );
+        let mut this = Self {
+            theme,
             focus: cx.focus_handle(),
-            address_focus: cx.focus_handle(),
-            tabs: vec![tab],
-            active: 0,
-            load_progress: options
-                .load_progress
-                .filter(|p| p.is_finite())
-                .map(|p| p.clamp(0.0, 1.0)),
+            content_focus: cx.focus_handle(),
+            address_bar,
+            tabs: TabList::new(),
+            engine: options.engine,
+            sink,
+            text_system: options.text_system,
+            compat: options.compat,
+            blank: Arc::new(DisplayList::new(
+                ferrite_gfx::Size::new(0.0, 0.0),
+                Color::WHITE,
+            )),
+            scale_factor: window.scale_factor(),
+            content_bounds: Rc::new(Cell::new(None)),
+            window_title: String::new(),
             drag_pending: false,
+            frame_stats: Rc::new(RefCell::new(FrameStats::default())),
+            renders: 0,
+            retired_images: Vec::new(),
+            _events: events,
+            _subscriptions: vec![address_events],
+        };
+        if options.urls.is_empty() {
+            this.open_tab(None, true, window, cx);
+        } else {
+            for (i, url) in options.urls.into_iter().enumerate() {
+                this.open_tab(Some(url), i == 0, window, cx);
+            }
         }
+        this
     }
 
-    fn active_tab(&self) -> Option<&Tab> {
-        self.tabs.get(self.active)
+    // --- queries (also used by `ferrite --capture`) -------------------------
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
     }
 
-    /// Re-lay out tab `index` for a new viewport width.
-    fn relayout(&mut self, index: usize, width: f32, cx: &mut Context<Self>) {
+    pub fn active_tab_index(&self) -> Option<usize> {
+        self.tabs.active_index()
+    }
+
+    /// The active tab's page state.
+    pub fn active_page(&self) -> Option<&PageState> {
+        self.tabs.active().map(|t| &t.page)
+    }
+
+    /// Whether every tab has painted a frame and none is loading.
+    pub fn is_settled(&self) -> bool {
+        self.tabs
+            .iter()
+            .all(|t| t.page.crashed.is_some() || (t.page.display_list.is_some() && !t.page.loading))
+    }
+
+    pub fn frame_summary(&self) -> FrameSummary {
+        self.frame_stats.borrow().summary()
+    }
+
+    /// Start frame-time statistics afresh (e.g. once loading settled).
+    pub fn reset_frame_stats(&mut self) {
+        *self.frame_stats.borrow_mut() = FrameStats::default();
+    }
+
+    pub fn address_bar(&self) -> &Entity<AddressBar> {
+        &self.address_bar
+    }
+
+    // --- tabs -----------------------------------------------------------
+
+    /// The viewport (CSS px) a new tab starts with: the content area if it
+    /// was laid out, else an estimate from the window size.
+    fn current_viewport(&self, window: &Window) -> ferrite_gfx::Size {
+        if let Some(b) = self.content_bounds.get() {
+            return ferrite_gfx::Size::new(f32::from(b.size.width), f32::from(b.size.height));
+        }
+        let v = window.viewport_size();
+        let chrome = metrics::tab_strip_height() + metrics::toolbar_height();
+        ferrite_gfx::Size::new(
+            f32::from(v.width).max(1.0),
+            f32::from(v.height - chrome).max(1.0),
+        )
+    }
+
+    fn spawn_engine(
+        &self,
+        id: TabId,
+        initial: Option<String>,
+        window: &Window,
+    ) -> Result<Box<dyn TabEngine>, String> {
+        let request = SpawnRequest {
+            id,
+            initial,
+            viewport: self.current_viewport(window),
+            device_pixel_ratio: window.scale_factor(),
+        };
+        let sink: Arc<dyn ferrite_engine::EventSink> = self.sink.clone();
+        self.engine.spawn(request, sink).map_err(|err| {
+            tracing::error!("cannot start a tab: {err}");
+            format!("The tab could not be started: {err}")
+        })
+    }
+
+    /// Open a tab at the end of the strip (loading `initial`, or blank),
+    /// making it active if `activate` (the first tab always is). Returns its
+    /// index.
+    fn open_tab(
+        &mut self,
+        initial: Option<String>,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let id = next_tab_id();
+        let mut page = PageState::new(initial.as_deref().unwrap_or(""));
+        let engine = match self.spawn_engine(id, initial.clone(), window) {
+            Ok(engine) => Some(engine),
+            Err(reason) => {
+                page.crashed = Some(reason);
+                None
+            }
+        };
+        let tab = Tab {
+            id,
+            page,
+            engine,
+            surface: SurfaceState::new(self.text_system.clone()).shared(),
+            zoom: 1.0,
+            viewport: None,
+            sent_scroll: ferrite_gfx::Point::ZERO,
+            edit: None,
+            address_focused: initial.is_none(),
+            favicon: None,
+            pressed: None,
+        };
+        let index = self.tabs.push(tab);
+        if activate {
+            if self.tabs.len() == 1 {
+                self.show_active(index, window, cx);
+            } else {
+                self.activate(index, window, cx);
+            }
+        } else if self.tabs.active_index() != Some(index) {
+            // Background tabs throttle timers and rendering.
+            self.send(index, EngineCommand::SetVisible(false));
+        }
+        cx.notify();
+        index
+    }
+
+    /// Restart a crashed (or never started) tab's engine on its URL.
+    fn restart_tab(
+        &mut self,
+        index: usize,
+        input: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let input = input.or_else(|| (!tab.page.url.is_empty()).then(|| tab.page.url.clone()));
+        let old_id = tab.id;
+        let id = next_tab_id();
+        let engine = self.spawn_engine(id, input.clone(), window);
+        self.sink.forget(old_id);
+        let active = self.tabs.active_index() == Some(index);
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        if !width.is_finite() || (tab.layout_width - width).abs() < 0.5 {
-            return;
+        tab.id = id;
+        tab.page = PageState::new(input.as_deref().unwrap_or(""));
+        tab.sent_scroll = ferrite_gfx::Point::ZERO;
+        tab.viewport = None;
+        tab.pressed = None;
+        if let Ok(mut surface) = tab.surface.try_borrow_mut() {
+            surface.set_scroll_position(ferrite_gfx::Point::ZERO);
         }
-        tab.list = Arc::new((tab.page.layout)(width));
-        tab.layout_width = width;
+        match engine {
+            Ok(engine) => {
+                if (tab.zoom - 1.0).abs() > f32::EPSILON {
+                    engine.send(EngineCommand::SetZoom(tab.zoom));
+                }
+                tab.engine = Some(engine);
+            }
+            Err(reason) => {
+                tab.engine = None;
+                tab.page.crashed = Some(reason);
+            }
+        }
+        if let Some(old) = tab.favicon.take() {
+            self.retired_images.push((self.renders, old.image));
+        }
+        if active {
+            self.update_address_bar(cx);
+        }
         cx.notify();
     }
 
-    fn back(&mut self, _: &Back, _window: &mut Window, _cx: &mut Context<Self>) {
-        tracing::info!("back: no session history yet (history arrives with ferrite-engine)");
+    /// Make tab `index` active: stash the old tab's address-bar state, hide
+    /// it, show the new one.
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.tabs.active_index();
+        if previous == Some(index) || self.tabs.get(index).is_none() {
+            return;
+        }
+        if let Some(prev) = previous {
+            let edit = self.address_bar.update(cx, |bar, _| bar.take_edit());
+            let focused = self.address_bar.read(cx).is_focused(window);
+            if let Some(tab) = self.tabs.get_mut(prev) {
+                tab.edit = edit;
+                tab.address_focused = focused;
+                tab.pressed = None;
+            }
+            self.send(prev, EngineCommand::SetVisible(false));
+        }
+        self.tabs.activate(index);
+        self.show_active(index, window, cx);
     }
 
-    fn forward(&mut self, _: &Forward, _window: &mut Window, _cx: &mut Context<Self>) {
-        tracing::info!("forward: no session history yet (history arrives with ferrite-engine)");
+    /// Bring the (already active) tab `index` on screen.
+    fn show_active(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(index, EngineCommand::SetVisible(true));
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let edit = tab.edit.take();
+        let focus_bar = tab.address_focused || edit.is_some();
+        let (url, security) = (tab.page.url.clone(), tab.page.security.clone());
+        self.address_bar
+            .update(cx, |bar, cx| bar.show_tab(&url, security, edit, cx));
+        if focus_bar {
+            self.address_bar
+                .update(cx, |bar, cx| bar.focus_and_select_all(window, cx));
+        } else {
+            window.focus(&self.content_focus, cx);
+        }
+        cx.notify();
     }
 
-    fn reload(&mut self, _: &Reload, _window: &mut Window, _cx: &mut Context<Self>) {
-        let url = self.active_tab().map(|t| t.page.url.clone());
-        tracing::info!(?url, "reload: no engine attached yet");
+    fn close_tab_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = self.tabs.active_index() == Some(index);
+        let Some(tab) = self.tabs.remove(index) else {
+            return;
+        };
+        if let Ok(mut surface) = tab.surface.try_borrow_mut() {
+            surface.release(window);
+        }
+        self.sink.forget(tab.id);
+        if let Some(favicon) = tab.favicon {
+            self.retired_images.push((self.renders, favicon.image));
+        }
+        // Dropping the engine handle shuts the tab down without joining its
+        // thread (a hung tab must not freeze the browser).
+        drop(tab.engine);
+        if self.tabs.is_empty() {
+            window.remove_window();
+            return;
+        }
+        if was_active && let Some(active) = self.tabs.active_index() {
+            self.show_active(active, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn index_of(&self, id: TabId) -> Option<usize> {
+        self.tabs.position(|t| t.id == id)
+    }
+
+    /// Send a command to tab `index`'s engine. An engine that is gone is
+    /// reported as a crash.
+    fn send(&mut self, index: usize, command: EngineCommand) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(engine) = &tab.engine else {
+            return;
+        };
+        if !engine.send(command) {
+            tab.engine = None;
+            tab.page.apply(EngineEvent::Crashed {
+                reason: "The tab's engine stopped unexpectedly.".to_owned(),
+            });
+        }
+    }
+
+    fn send_active(&mut self, command: EngineCommand) {
+        if let Some(index) = self.tabs.active_index() {
+            self.send(index, command);
+        }
+    }
+
+    fn update_address_bar(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let (url, security) = (tab.page.url.clone(), tab.page.security.clone());
+        self.address_bar
+            .update(cx, |bar, cx| bar.set_url(&url, security, cx));
+    }
+
+    // --- engine events --------------------------------------------------
+
+    fn apply_engine_events(
+        &mut self,
+        batch: Vec<(TabId, EngineEvent)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.tabs.active().map(|t| t.id);
+        let mut notify = false;
+        let mut address_bar = false;
+        for (id, event) in batch {
+            let Some(index) = self.index_of(id) else {
+                continue;
+            };
+            let is_active = Some(id) == active;
+            let changes = self.apply_to_tab(index, event);
+            notify |= changes.chrome || changes.title || (is_active && changes.any());
+            address_bar |= is_active && (changes.url || changes.committed);
+        }
+        if address_bar {
+            self.update_address_bar(cx);
+        }
+        if notify {
+            cx.notify();
+        }
+    }
+
+    fn apply_to_tab(&mut self, index: usize, event: EngineEvent) -> Changes {
+        let renders = self.renders;
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return Changes::default();
+        };
+        let changes = tab.page.apply(event);
+        if changes.committed {
+            // A new document starts at the top unless the engine scrolls it
+            // (history restoration, fragments) with `ScrolledTo`.
+            tab.sent_scroll = ferrite_gfx::Point::ZERO;
+            if let Ok(mut surface) = tab.surface.try_borrow_mut() {
+                surface.set_scroll_position(ferrite_gfx::Point::ZERO);
+            }
+        }
+        if let Some(scroll) = changes.scroll_to {
+            tab.sent_scroll = scroll;
+            if let Ok(mut surface) = tab.surface.try_borrow_mut() {
+                surface.set_scroll_position(scroll);
+            }
+        }
+        if changes.crashed {
+            tab.engine = None;
+            tab.pressed = None;
+        }
+        if changes.favicon {
+            let current = tab.page.favicon.clone();
+            let unchanged = match (&tab.favicon, &current) {
+                (Some(old), Some(new)) => Arc::ptr_eq(&old.source, new),
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged {
+                if let Some(old) = tab.favicon.take() {
+                    self.retired_images.push((renders, old.image));
+                }
+                tab.favicon = current.and_then(|source| {
+                    let (w, h, bgra) = favicon_bgra(&source)?;
+                    Some(Favicon {
+                        image: render_image(w, h, bgra)?,
+                        source,
+                    })
+                });
+            }
+        }
+        if changes.chrome {
+            let (_, unsupported) = cursor_style(tab.page.cursor);
+            if let (Some(feature), Some(log)) = (unsupported, &self.compat) {
+                let url: Arc<str> = Arc::from(tab.page.url.as_str());
+                log.scope(Some(url), || {
+                    report(
+                        CompatArea::Other,
+                        feature,
+                        "GPUI has no matching platform cursor; a fallback cursor is shown",
+                    );
+                });
+            }
+        }
+        changes
+    }
+
+    /// The content area's viewport changed (CSS px); tell the engine.
+    fn viewport_resized(&mut self, id: TabId, viewport: ferrite_gfx::Size, scale: f32) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        tab.viewport = Some(viewport);
+        let device_pixel_ratio = scale * tab.zoom;
+        self.send(
+            index,
+            EngineCommand::Resize {
+                viewport,
+                device_pixel_ratio,
+            },
+        );
+    }
+
+    /// Per-frame bookkeeping: propagate scale factor changes, report
+    /// UI-side scrolling, keep the window title in sync.
+    fn sync(&mut self, window: &mut Window) {
+        let scale = window.scale_factor();
+        if scale.is_finite() && scale != self.scale_factor {
+            self.scale_factor = scale;
+            for index in 0..self.tabs.len() {
+                let Some(tab) = self.tabs.get(index) else {
+                    continue;
+                };
+                if let Some(viewport) = tab.viewport {
+                    let device_pixel_ratio = scale * tab.zoom;
+                    self.send(
+                        index,
+                        EngineCommand::Resize {
+                            viewport,
+                            device_pixel_ratio,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(index) = self.tabs.active_index()
+            && let Some(tab) = self.tabs.get_mut(index)
+        {
+            let scroll = tab
+                .surface
+                .try_borrow()
+                .map(|s| s.scroll_position())
+                .unwrap_or(tab.sent_scroll);
+            if scroll != tab.sent_scroll {
+                tab.sent_scroll = scroll;
+                self.send(index, EngineCommand::ScrollTo(scroll));
+            }
+        }
+        let title = self
+            .tabs
+            .active()
+            .map(|t| t.page.display_title().to_owned())
+            .unwrap_or_else(|| "Ferrite".to_owned());
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+        // Favicon textures retired two renders ago are no longer on screen.
+        let renders = self.renders;
+        let mut keep = Vec::new();
+        for (when, image) in std::mem::take(&mut self.retired_images) {
+            if when + 2 <= renders {
+                let _ = window.drop_image(image);
+            } else {
+                keep.push((when, image));
+            }
+        }
+        self.retired_images = keep;
+    }
+
+    // --- navigation actions ---------------------------------------------
+
+    fn navigate(&mut self, input: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.active_index() else {
+            return;
+        };
+        let has_engine = self.tabs.get(index).is_some_and(|t| t.engine.is_some());
+        if has_engine {
+            self.send(index, EngineCommand::Navigate { input });
+        } else {
+            self.restart_tab(index, Some(input), window, cx);
+        }
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.address_focused = false;
+        }
+        window.focus(&self.content_focus, cx);
+        cx.notify();
+    }
+
+    fn back(&mut self, _: &Back, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.active().is_some_and(|t| t.page.can_go_back) {
+            self.send_active(EngineCommand::GoBack);
+            cx.notify();
+        }
+    }
+
+    fn forward(&mut self, _: &Forward, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.active().is_some_and(|t| t.page.can_go_forward) {
+            self.send_active(EngineCommand::GoForward);
+            cx.notify();
+        }
+    }
+
+    fn reload_active(&mut self, bypass_cache: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.active_index() else {
+            return;
+        };
+        let needs_restart = self
+            .tabs
+            .get(index)
+            .is_some_and(|t| t.engine.is_none() || t.page.crashed.is_some());
+        if needs_restart {
+            self.restart_tab(index, None, window, cx);
+        } else {
+            self.send(index, EngineCommand::Reload { bypass_cache });
+        }
+        cx.notify();
+    }
+
+    fn reload(&mut self, _: &Reload, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_active(false, window, cx);
+    }
+
+    fn hard_reload(&mut self, _: &HardReload, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_active(true, window, cx);
+    }
+
+    fn stop(&mut self, _: &Stop, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.active().is_some_and(|t| t.page.loading) {
+            self.send_active(EngineCommand::Stop);
+            cx.notify();
+        }
     }
 
     fn focus_address_bar(
@@ -211,31 +791,222 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.address_focus, cx);
-        tracing::info!("address bar focused (URL editing arrives in milestone 2)");
+        self.address_bar
+            .update(cx, |bar, cx| bar.focus_and_select_all(window, cx));
         cx.notify();
     }
 
-    fn new_tab(&mut self, _: &NewTab, _window: &mut Window, _cx: &mut Context<Self>) {
-        tracing::info!("new tab: no engine attached yet (tabs arrive with ferrite-engine)");
+    fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab(None, true, window, cx);
     }
 
-    fn close_tab(&mut self, _: &CloseTab, _window: &mut Window, _cx: &mut Context<Self>) {
-        let url = self.active_tab().map(|t| t.page.url.clone());
-        tracing::info!(
-            ?url,
-            "close tab: no engine attached yet (tabs arrive with ferrite-engine)"
-        );
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.active_index() {
+            self.close_tab_at(index, window, cx);
+        }
     }
+
+    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _cx: &mut Context<Self>) {
+        window.remove_window();
+    }
+
+    fn switch_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(index, window, cx);
+    }
+
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.tabs.active_index()
+            && self.tabs.len() > 1
+        {
+            self.switch_to((active + 1) % self.tabs.len(), window, cx);
+        }
+    }
+
+    fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.tabs.active_index()
+            && self.tabs.len() > 1
+        {
+            let n = self.tabs.len();
+            self.switch_to((active + n - 1) % n, window, cx);
+        }
+    }
+
+    fn select_number(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if (1..=self.tabs.len()).contains(&n) {
+            self.switch_to(n - 1, window, cx);
+        }
+    }
+
+    fn select_last(&mut self, _: &SelectLastTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(last) = self.tabs.len().checked_sub(1) {
+            self.switch_to(last, window, cx);
+        }
+    }
+
+    fn set_zoom(&mut self, zoom: impl FnOnce(f32) -> f32, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.active_index() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let new = zoom(tab.zoom);
+        if (new - tab.zoom).abs() < f32::EPSILON {
+            return;
+        }
+        tab.zoom = new;
+        if let Ok(mut surface) = tab.surface.try_borrow_mut() {
+            surface.set_zoom(new);
+        }
+        // The content element reports the new CSS viewport (and with it the
+        // new device pixel ratio) through the resize callback next frame.
+        self.send(index, EngineCommand::SetZoom(new));
+        cx.notify();
+    }
+
+    fn zoom_in(&mut self, _: &ZoomIn, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_zoom(zoom_in, cx);
+    }
+
+    fn zoom_out(&mut self, _: &ZoomOut, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_zoom(zoom_out, cx);
+    }
+
+    fn zoom_reset(&mut self, _: &ZoomReset, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_zoom(|_| 1.0, cx);
+    }
+
+    // --- content input --------------------------------------------------
+
+    fn scroll_by_key(&mut self, key: ScrollKey, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.active_index() else {
+            return;
+        };
+        let content = self.content_bounds.get();
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let zoom = tab.zoom;
+        let viewport = tab.viewport.or_else(|| {
+            content.map(|b| {
+                ferrite_gfx::Size::new(
+                    f32::from(b.size.width) / zoom,
+                    f32::from(b.size.height) / zoom,
+                )
+            })
+        });
+        let (Some(viewport), Some(list)) = (viewport, tab.page.display_list.clone()) else {
+            return;
+        };
+        let Ok(mut surface) = tab.surface.try_borrow_mut() else {
+            return;
+        };
+        let target = keyboard_scroll(surface.scroll_position(), key, viewport, list.canvas_size);
+        surface.set_scroll_position(target);
+        drop(surface);
+        if target != tab.sent_scroll {
+            tab.sent_scroll = target;
+            self.send(index, EngineCommand::ScrollTo(target));
+        }
+        cx.notify();
+    }
+
+    fn content_point(&self, position: gpui::Point<Pixels>) -> Option<ferrite_gfx::Point> {
+        let bounds = self.content_bounds.get()?;
+        let zoom = self.tabs.active().map_or(1.0, |t| t.zoom);
+        page_point(position, bounds.origin, zoom)
+    }
+
+    fn content_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if let Some(position) = self.content_point(event.position) {
+            self.send_active(EngineCommand::Input(InputEvent::MouseMove {
+                position,
+                modifiers: page_modifiers(&event.modifiers),
+            }));
+        }
+    }
+
+    fn content_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.content_focus.is_focused(window) {
+            window.focus(&self.content_focus, cx);
+        }
+        let Some(position) = self.content_point(event.position) else {
+            return;
+        };
+        let button = page_button(event.button);
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.pressed = Some(button);
+        }
+        self.send_active(EngineCommand::Input(InputEvent::MouseDown {
+            position,
+            button,
+            modifiers: page_modifiers(&event.modifiers),
+            click_count: u32::try_from(event.click_count).unwrap_or(u32::MAX),
+        }));
+    }
+
+    fn content_mouse_up(&mut self, event: &MouseUpEvent, _w: &mut Window, _cx: &mut Context<Self>) {
+        let Some(position) = self.content_point(event.position) else {
+            return;
+        };
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.pressed = None;
+        }
+        self.send_active(EngineCommand::Input(InputEvent::MouseUp {
+            position,
+            button: page_button(event.button),
+            modifiers: page_modifiers(&event.modifiers),
+        }));
+    }
+
+    /// A button pressed in the content area was released outside it.
+    fn content_mouse_up_out(
+        &mut self,
+        event: &MouseUpEvent,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let pressed = self.tabs.active_mut().and_then(|t| t.pressed.take());
+        if pressed != Some(page_button(event.button)) {
+            return;
+        }
+        if let Some(position) = self.content_point(event.position) {
+            self.send_active(EngineCommand::Input(InputEvent::MouseUp {
+                position,
+                button: page_button(event.button),
+                modifiers: page_modifiers(&event.modifiers),
+            }));
+        }
+    }
+
+    // --- rendering ------------------------------------------------------
 
     fn render_tab_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let mac = cfg!(target_os = "macos");
+        let left_pad = if mac && !window.is_fullscreen() {
+            metrics::traffic_light_padding()
+        } else {
+            px(8.)
+        };
+        let available =
+            window.viewport_size().width - left_pad - px(8.) - metrics::new_tab_button_width();
+        let width = tab_width(f32::from(available), self.tabs.len());
         let tabs: Vec<AnyElement> = self
             .tabs
             .iter()
             .enumerate()
-            .map(|(ix, tab)| self.render_tab(ix, tab, window, cx))
+            .map(|(ix, tab)| self.render_tab(ix, tab, px(width), cx))
             .collect();
         div()
             .id("tab-strip")
@@ -245,14 +1016,9 @@ impl BrowserWindow {
             .flex_none()
             .w_full()
             .h(metrics::tab_strip_height())
+            .overflow_hidden()
             .bg(theme.tab_strip_bg)
-            .map(|d| {
-                if mac && !window.is_fullscreen() {
-                    d.pl(metrics::traffic_light_padding())
-                } else {
-                    d.pl(px(8.))
-                }
-            })
+            .pl(left_pad)
             .when(mac, |d| {
                 d.on_mouse_down(
                     MouseButton::Left,
@@ -281,6 +1047,7 @@ impl BrowserWindow {
                 div()
                     .h(metrics::tab_height())
                     .flex()
+                    .flex_none()
                     .items_center()
                     .pl(px(4.))
                     .child(
@@ -294,25 +1061,60 @@ impl BrowserWindow {
         &self,
         ix: usize,
         tab: &Tab,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        width: Pixels,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
-        let active = ix == self.active;
+        let active = self.tabs.active_index() == Some(ix);
+        let id = tab.id;
+        let show_title = width >= metrics::tab_title_min_width();
+        let show_close = active || width >= metrics::tab_close_min_width();
+        let title: SharedString = tab.page.display_title().to_owned().into();
+        let icon_el: AnyElement = if tab.page.loading {
+            svg()
+                .path(icon::SPINNER)
+                .flex_none()
+                .size(px(14.))
+                .text_color(theme.accent)
+                .with_timed_transformation(TimedTransformation::rotation(
+                    Duration::from_millis(900),
+                    Transformation::default(),
+                ))
+                .into_any_element()
+        } else if tab.page.crashed.is_some() {
+            svg()
+                .path(icon::BROKEN)
+                .flex_none()
+                .size(px(14.))
+                .text_color(theme.insecure)
+                .into_any_element()
+        } else if let Some(favicon) = &tab.favicon {
+            img(favicon.image.clone())
+                .flex_none()
+                .size(px(16.))
+                .into_any_element()
+        } else {
+            svg()
+                .path(icon::PAGE)
+                .flex_none()
+                .size(px(14.))
+                .text_color(theme.internal)
+                .into_any_element()
+        };
         div()
-            .id(ElementId::NamedInteger("tab".into(), ix as u64))
-            .group("tab")
+            .id(ElementId::NamedInteger("tab".into(), id.0))
             .relative()
             .flex()
             .flex_row()
+            .flex_none()
             .items_center()
+            .when(show_title, |d| d.justify_start())
+            .when(!show_title, |d| d.justify_center())
             .gap(px(8.))
             .h(metrics::tab_height())
-            .w(metrics::tab_max_width())
-            .min_w(metrics::tab_min_width())
-            .flex_shrink(1.0)
-            .pl(px(12.))
-            .pr(px(6.))
+            .w(width)
+            .when(show_title, |d| d.pl(px(12.)).pr(px(6.)))
+            .when(!show_title, |d| d.px(px(4.)))
             .rounded_t(px(8.))
             .map(|d| {
                 if active {
@@ -321,121 +1123,68 @@ impl BrowserWindow {
                     d.hover(|s| s.bg(theme.tab_hover_bg))
                 }
             })
-            .child(
-                svg()
-                    .path(icon::PAGE)
-                    .flex_none()
-                    .size(px(14.))
-                    .text_color(theme.internal),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(index) = this.index_of(id) {
+                        this.activate(index, window, cx);
+                    }
+                }),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(12.5))
-                    .text_color(if active { theme.text } else { theme.text_muted })
-                    .child(tab.page.title.clone()),
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(move |this, _: &MouseUpEvent, window, cx| {
+                    if let Some(index) = this.index_of(id) {
+                        this.close_tab_at(index, window, cx);
+                    }
+                }),
             )
-            .child(
-                icon_button(
-                    ElementId::NamedInteger("close-tab".into(), ix as u64),
-                    icon::CLOSE,
-                    px(20.),
-                    px(12.),
-                    true,
-                    &theme,
+            .child(icon_el)
+            .when(show_title, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.5))
+                        .text_color(if active { theme.text } else { theme.text_muted })
+                        .child(title),
                 )
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(CloseTab), cx)),
-            )
+            })
+            .when(show_close, |d| {
+                d.child(
+                    icon_button(
+                        ElementId::NamedInteger("close-tab".into(), id.0),
+                        icon::CLOSE,
+                        px(20.),
+                        px(12.),
+                        true,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(index) = this.index_of(id) {
+                            this.close_tab_at(index, window, cx);
+                        }
+                    })),
+                )
+            })
             .into_any_element()
     }
 
-    fn render_toolbar(&self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let button = metrics::nav_button_size();
-        let focused = self.address_focus.is_focused(window);
-        let (url, security) = self
-            .active_tab()
-            .map(|t| (t.page.url.clone(), t.page.security))
-            .unwrap_or_default();
-        let (scheme, host, rest) = split_url(&url);
-
-        let indicator: AnyElement = match security {
-            SecurityState::Internal => security_icon(icon::INFO, theme.internal),
-            SecurityState::Secure => security_icon(icon::LOCK, theme.secure),
-            SecurityState::Unknown => security_icon(icon::INFO, theme.text_disabled),
-            SecurityState::Insecure => div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(4.))
-                .pr(px(8.))
-                .mr(px(2.))
-                .border_r_1()
-                .border_color(theme.border_subtle)
-                .child(
-                    svg()
-                        .path(icon::WARNING)
-                        .size(px(14.))
-                        .text_color(theme.insecure),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme.insecure)
-                        .child("Not secure"),
-                )
-                .into_any_element(),
-        };
-
-        let address_bar = div()
-            .id("address-bar")
-            .track_focus(&self.address_focus)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .flex_1()
-            .min_w(px(0.))
-            .h(metrics::address_bar_height())
-            .px(px(10.))
-            .rounded(px(8.))
-            .bg(theme.field_bg)
-            .border_1()
-            .map(|d| {
-                if focused {
-                    d.border_color(theme.focus_ring).shadow(vec![BoxShadow {
-                        color: with_alpha(theme.focus_ring, 0.35),
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(2.),
-                        inset: false,
-                    }])
-                } else {
-                    d.border_color(theme.border_subtle)
-                        .hover(|s| s.bg(theme.field_hover_bg))
-                }
-            })
-            .cursor_text()
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(FocusAddressBar), cx))
-            .child(indicator)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(13.))
-                    .child(div().text_color(theme.text_muted).child(scheme))
-                    .child(div().text_color(theme.text).child(host))
-                    .child(div().text_color(theme.text_muted).child(rest)),
-            );
-
+        let page = self.tabs.active().map(|t| &t.page);
+        let can_back = page.is_some_and(|p| p.can_go_back);
+        let can_forward = page.is_some_and(|p| p.can_go_forward);
+        let loading = page.is_some_and(|p| p.loading);
+        let progress = page
+            .filter(|p| p.loading)
+            .map(|p| p.progress.clamp(0.0, 1.0));
+        let zoom = self.tabs.active().map_or(1.0, |t| t.zoom);
         div()
             .relative()
             .flex()
@@ -449,32 +1198,65 @@ impl BrowserWindow {
             .bg(theme.toolbar_bg)
             .border_b_1()
             .border_color(theme.border)
-            // No session history yet: back/forward are disabled. The actions
-            // stay reachable from the keyboard and log that.
-            .child(icon_button(
-                "back",
-                icon::ARROW_LEFT,
-                button,
-                px(16.),
-                false,
-                &theme,
-            ))
-            .child(icon_button(
-                "forward",
-                icon::ARROW_RIGHT,
-                button,
-                px(16.),
-                false,
-                &theme,
-            ))
             .child(
-                icon_button("reload", icon::RELOAD, button, px(16.), true, &theme)
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(Reload), cx)),
+                icon_button("back", icon::ARROW_LEFT, button, px(16.), can_back, &theme)
+                    .when(can_back, |b| {
+                        b.on_click(|_, window, cx| window.dispatch_action(Box::new(Back), cx))
+                    }),
             )
+            .child(
+                icon_button(
+                    "forward",
+                    icon::ARROW_RIGHT,
+                    button,
+                    px(16.),
+                    can_forward,
+                    &theme,
+                )
+                .when(can_forward, |b| {
+                    b.on_click(|_, window, cx| window.dispatch_action(Box::new(Forward), cx))
+                }),
+            )
+            .child(if loading {
+                icon_button("stop", icon::CLOSE, button, px(16.), true, &theme)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(Stop), cx))
+            } else {
+                icon_button("reload", icon::RELOAD, button, px(16.), true, &theme).on_click(
+                    |event, window, cx| {
+                        let action: Box<dyn gpui::Action> = if event.modifiers().shift {
+                            Box::new(HardReload)
+                        } else {
+                            Box::new(Reload)
+                        };
+                        window.dispatch_action(action, cx);
+                    },
+                )
+            })
             .child(div().w(px(6.)))
-            .child(address_bar)
+            .child(self.address_bar.clone())
+            .when((zoom - 1.0).abs() > 0.001, |d| {
+                d.child(
+                    div()
+                        .id("zoom-badge")
+                        .flex_none()
+                        .ml(px(6.))
+                        .px(px(8.))
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .text_size(px(12.))
+                        .text_color(theme.text_muted)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.button_hover_bg))
+                        .on_click(cx.listener(|this, _, _w, cx| this.set_zoom(|_| 1.0, cx)))
+                        .child(format!("{:.0}%", zoom * 100.0)),
+                )
+            })
             .child(div().w(px(6.)))
-            .when_some(self.load_progress, |d, progress| {
+            .when_some(progress, |d, progress| {
                 d.child(
                     div()
                         .absolute()
@@ -487,6 +1269,185 @@ impl BrowserWindow {
                 )
             })
     }
+
+    fn render_overlay(&self, tab: &Tab, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = self.theme;
+        let (heading, detail, button) = if let Some(reason) = &tab.page.crashed {
+            ("This tab crashed", reason.clone(), "Reload")
+        } else if let Some(error) = &tab.page.load_error {
+            (
+                "This page could not be opened",
+                format!("{}\n{}", error.url, error.error),
+                "Try again",
+            )
+        } else {
+            return None;
+        };
+        let detail: SharedString = crate::tab_model::truncate_bytes(&detail, 1024)
+            .to_owned()
+            .into();
+        Some(
+            div()
+                .id("page-overlay")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .px(px(24.))
+                .bg(theme.overlay_bg)
+                .cursor(CursorStyle::Arrow)
+                .child(
+                    svg()
+                        .path(icon::BROKEN)
+                        .size(px(48.))
+                        .text_color(theme.overlay_text_muted),
+                )
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .text_color(theme.overlay_text)
+                        .child(heading),
+                )
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .text_size(px(13.))
+                        .text_color(theme.overlay_text_muted)
+                        .child(detail),
+                )
+                .child(
+                    div()
+                        .id("overlay-reload")
+                        .mt(px(8.))
+                        .px(px(16.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(theme.overlay_button_bg)
+                        .hover(|s| s.bg(theme.overlay_button_hover_bg))
+                        .text_size(px(13.))
+                        .text_color(theme.overlay_button_text)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reload_active(false, window, cx);
+                        }))
+                        .child(button),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let Some(tab) = self.tabs.active() else {
+            return div()
+                .flex_1()
+                .w_full()
+                .bg(theme.content_bg)
+                .into_any_element();
+        };
+        let list = tab
+            .page
+            .display_list
+            .clone()
+            .unwrap_or_else(|| self.blank.clone());
+        let id = tab.id;
+        let entity = cx.entity().downgrade();
+        let element = DisplayListElement::new(list, tab.surface.clone()).on_viewport_resize(
+            move |viewport, window, cx| {
+                let scale = window.scale_factor();
+                let _ = entity.update(cx, |this, cx| {
+                    this.viewport_resized(id, viewport, scale);
+                    cx.notify();
+                });
+            },
+        );
+        let bounds_cell = self.content_bounds.clone();
+        let (cursor, _) = cursor_style(tab.page.cursor);
+        let status = tab.page.hovered_link.clone();
+        let overlay = self.render_overlay(tab, cx);
+        div()
+            .on_children_prepainted(move |bounds, _window, _cx| {
+                bounds_cell.set(bounds.first().copied());
+            })
+            .id("content")
+            .key_context(CONTENT_CONTEXT)
+            .track_focus(&self.content_focus)
+            .on_action(cx.listener(|this, _: &ScrollLineUp, _, cx| {
+                this.scroll_by_key(ScrollKey::LineUp, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ScrollLineDown, _, cx| {
+                this.scroll_by_key(ScrollKey::LineDown, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ScrollLineLeft, _, cx| {
+                this.scroll_by_key(ScrollKey::LineLeft, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ScrollLineRight, _, cx| {
+                this.scroll_by_key(ScrollKey::LineRight, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ScrollPageUp, _, cx| {
+                this.scroll_by_key(ScrollKey::PageUp, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ScrollPageDown, _, cx| {
+                this.scroll_by_key(ScrollKey::PageDown, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ScrollToTop, _, cx| this.scroll_by_key(ScrollKey::Top, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ScrollToBottom, _, cx| {
+                this.scroll_by_key(ScrollKey::Bottom, cx)
+            }))
+            .on_mouse_move(cx.listener(Self::content_mouse_move))
+            .on_any_mouse_down(cx.listener(Self::content_mouse_down))
+            .map(|d| {
+                MouseButton::all().into_iter().fold(d, |d, button| {
+                    d.on_mouse_up(button, cx.listener(Self::content_mouse_up))
+                        .on_mouse_up_out(button, cx.listener(Self::content_mouse_up_out))
+                })
+            })
+            .on_hover(cx.listener(|this, hovered: &bool, _window, _cx| {
+                if !*hovered {
+                    this.send_active(EngineCommand::Input(InputEvent::MouseLeave));
+                }
+            }))
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_hidden()
+            .bg(theme.content_bg)
+            .cursor(cursor)
+            .child(element)
+            .when_some(status.filter(|_| overlay.is_none()), |d, link| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .max_w(relative(0.6))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .bg(theme.status_bg)
+                        .border_t_1()
+                        .border_r_1()
+                        .border_color(theme.status_border)
+                        .rounded_tr(px(6.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .text_color(theme.status_text)
+                        .child(SharedString::from(link)),
+                )
+            })
+            .children(overlay)
+            .into_any_element()
+    }
 }
 
 impl Focusable for BrowserWindow {
@@ -497,25 +1458,47 @@ impl Focusable for BrowserWindow {
 
 impl Render for BrowserWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let started = Instant::now();
+        self.renders += 1;
+        self.sync(window);
         let theme = self.theme;
-        let content = self.active_tab().map(|tab| {
-            let entity = cx.entity().downgrade();
-            let index = self.active;
-            DisplayListElement::new(tab.list.clone(), tab.surface.clone()).on_viewport_resize(
-                move |viewport, _window, cx| {
-                    let _ = entity.update(cx, |this, cx| this.relayout(index, viewport.width, cx));
-                },
-            )
-        });
+        let stats = self.frame_stats.clone();
         div()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(Self::forward))
             .on_action(cx.listener(Self::reload))
+            .on_action(cx.listener(Self::hard_reload))
+            .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(Self::focus_address_bar))
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::previous_tab))
+            .on_action(cx.listener(|this, _: &SelectTab1, w, cx| this.select_number(1, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab2, w, cx| this.select_number(2, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab3, w, cx| this.select_number(3, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab4, w, cx| this.select_number(4, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab5, w, cx| this.select_number(5, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab6, w, cx| this.select_number(6, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab7, w, cx| this.select_number(7, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab8, w, cx| this.select_number(8, w, cx)))
+            .on_action(cx.listener(Self::select_last))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
+            // Mouse back/forward buttons navigate on release, anywhere in
+            // the window.
+            .on_mouse_up(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, w, cx| this.back(&Back, w, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, w, cx| this.forward(&Forward, w, cx)),
+            )
             .size_full()
             .flex()
             .flex_col()
@@ -523,22 +1506,25 @@ impl Render for BrowserWindow {
             .font_family(".SystemUIFont")
             .text_color(theme.text)
             .child(self.render_tab_strip(window, cx))
-            .child(self.render_toolbar(window, cx))
+            .child(self.render_toolbar(cx))
+            .child(self.render_content(cx))
+            // Last in paint order: records the frame's build time.
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .overflow_hidden()
-                    .bg(theme.content_bg)
-                    .children(content),
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, _, _| {
+                        let mut stats = stats.borrow_mut();
+                        stats.record(started.elapsed());
+                        let total = stats.total_frames();
+                        if total.is_multiple_of(240) {
+                            tracing::debug!("{}", stats.summary());
+                        }
+                    },
+                )
+                .absolute()
+                .size_0(),
             )
     }
-}
-
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    Hsla { a: alpha, ..color }
 }
 
 /// A square icon button. Disabled buttons are dimmed and have no hover state.
@@ -573,77 +1559,89 @@ fn icon_button(
         })
 }
 
-fn security_icon(path: &'static str, color: Hsla) -> AnyElement {
-    svg()
-        .path(path)
-        .flex_none()
-        .size(px(14.))
-        .text_color(color)
-        .into_any_element()
-}
-
-/// Split a URL for display into (scheme + "://", host, rest). Text that is
-/// not an absolute URL with an authority is returned as the host part.
-pub fn split_url(url: &str) -> (SharedString, SharedString, SharedString) {
-    let Some((scheme, after)) = url.split_once("://") else {
-        return (
-            SharedString::default(),
-            url.to_owned().into(),
-            SharedString::default(),
-        );
-    };
-    let host_end = after.find(['/', '?', '#']).unwrap_or(after.len());
-    let (host, rest) = after.split_at(host_end);
-    (
-        format!("{scheme}://").into(),
-        host.to_owned().into(),
-        rest.to_owned().into(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn security_from_scheme() {
+    fn input_coordinates_are_css_px_in_the_viewport() {
+        let origin = point(px(0.), px(84.));
         assert_eq!(
-            SecurityState::for_url("ferrite://demo"),
-            SecurityState::Internal
+            page_point(point(px(100.), px(184.)), origin, 1.0),
+            Some(ferrite_gfx::Point::new(100.0, 100.0))
         );
         assert_eq!(
-            SecurityState::for_url("HTTPS://example.com"),
-            SecurityState::Secure
+            page_point(point(px(100.), px(184.)), origin, 2.0),
+            Some(ferrite_gfx::Point::new(50.0, 50.0))
+        );
+        // Bad zoom values fall back to 1.
+        assert_eq!(
+            page_point(point(px(10.), px(94.)), origin, f32::NAN),
+            Some(ferrite_gfx::Point::new(10.0, 10.0))
         );
         assert_eq!(
-            SecurityState::for_url("http://example.com"),
-            SecurityState::Insecure
+            page_point(point(px(10.), px(94.)), origin, 0.0),
+            Some(ferrite_gfx::Point::new(10.0, 10.0))
         );
+        // Above the content area: negative, still delivered.
         assert_eq!(
-            SecurityState::for_url("example.com"),
-            SecurityState::Unknown
+            page_point(point(px(10.), px(80.)), origin, 1.0),
+            Some(ferrite_gfx::Point::new(10.0, -4.0))
         );
     }
 
     #[test]
-    fn url_display_split() {
-        let parts = |u: &str| {
-            let (a, b, c) = split_url(u);
-            (a.to_string(), b.to_string(), c.to_string())
+    fn button_and_modifier_mapping() {
+        assert_eq!(page_button(MouseButton::Left), PageButton::Left);
+        assert_eq!(page_button(MouseButton::Middle), PageButton::Middle);
+        assert_eq!(page_button(MouseButton::Right), PageButton::Right);
+        assert_eq!(
+            page_button(MouseButton::Navigate(NavigationDirection::Back)),
+            PageButton::Back
+        );
+        assert_eq!(
+            page_button(MouseButton::Navigate(NavigationDirection::Forward)),
+            PageButton::Forward
+        );
+        let m = Modifiers {
+            control: true,
+            alt: false,
+            shift: true,
+            platform: false,
+            function: true,
         };
         assert_eq!(
-            parts("https://example.com/a?b#c"),
-            ("https://".into(), "example.com".into(), "/a?b#c".into())
+            page_modifiers(&m),
+            PageModifiers {
+                shift: true,
+                control: true,
+                alt: false,
+                platform: false
+            }
         );
+    }
+
+    #[test]
+    fn cursors_map_or_fall_back() {
         assert_eq!(
-            parts("ferrite://demo"),
-            ("ferrite://".into(), "demo".into(), String::new())
+            cursor_style(CursorKind::Pointer),
+            (CursorStyle::PointingHand, None)
         );
+        assert_eq!(cursor_style(CursorKind::Text).0, CursorStyle::IBeam);
         assert_eq!(
-            parts("not a url"),
-            (String::new(), "not a url".into(), String::new())
+            cursor_style(CursorKind::Wait),
+            (CursorStyle::Arrow, Some("cursor: wait"))
         );
-        // Multi-byte text never splits inside a character.
-        assert_eq!(parts("https://ü.example/ä").1, "ü.example");
+        assert!(cursor_style(CursorKind::Help).1.is_some());
+    }
+
+    #[test]
+    fn tab_widths() {
+        assert_eq!(tab_width(1000.0, 2), 240.0);
+        assert_eq!(tab_width(1000.0, 10), 100.0);
+        assert_eq!(tab_width(1000.0, 100), 44.0);
+        assert_eq!(tab_width(1000.0, 0), 240.0);
+        assert_eq!(tab_width(f32::NAN, 3), 240.0);
+        assert_eq!(tab_width(-50.0, 3), 44.0);
     }
 }

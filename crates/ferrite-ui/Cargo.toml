@@ -9,11 +9,15 @@ publish.workspace = true
 
 [dependencies]
 ferrite-compositor = { workspace = true, features = ["gpui"] }
+ferrite-engine.workspace = true
 ferrite-gfx.workspace = true
 ferrite-paint.workspace = true
 gpui.workspace = true
 anyhow.workspace = true
+futures.workspace = true
+image.workspace = true
 tracing.workspace = true
+unicode-segmentation.workspace = true
 
 [lints]
 workspace = true
