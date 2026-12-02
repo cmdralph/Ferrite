@@ -78,6 +78,12 @@ fn fifty_thousand_elements() {
     let rules = rules();
     let mut doc = parse(&html);
     let styles = style(&doc, &rules);
+    // As after a restyle: the stylist clears the style bits.
+    let root = doc.root();
+    doc.clear_dirty(
+        root,
+        ferrite_dom::NodeFlags::STYLE_DIRTY | ferrite_dom::NodeFlags::DESCENDANT_STYLE_DIRTY,
+    );
     let elements = doc
         .descendants(doc.root())
         .filter(|&n| doc.is_element(n))
@@ -137,8 +143,17 @@ fn fifty_thousand_elements() {
         tree.layout(&mut doc, &ctx(w));
         t0.elapsed()
     });
+    // A paint-only change: the document generation moves, so generated
+    // content (counters, markers) is re-resolved, but nothing is relaid out.
+    let root = doc.document_element().unwrap();
+    let paint_only = best_of(5, || {
+        doc.mark_dirty(root, ferrite_dom::NodeFlags::PAINT_DIRTY);
+        let t0 = Instant::now();
+        tree.layout(&mut doc, &ctx(w));
+        t0.elapsed()
+    });
     println!(
-        "elements={elements} html={}KB full={full:?} incremental={incr:?} resize={resize:?} noop={noop:?}\nfirst={first:?}\nincremental={incr_stats:?}",
+        "elements={elements} html={}KB full={full:?} incremental={incr:?} resize={resize:?} noop={noop:?} paint_only={paint_only:?}\nfirst={first:?}\nincremental={incr_stats:?}",
         html.len() / 1024
     );
     assert!(elements >= 50_000, "{elements}");
@@ -151,6 +166,271 @@ fn fifty_thousand_elements() {
         if std::env::var_os("FERRITE_PERF_STRICT").is_some() {
             assert!(full < Duration::from_millis(50), "full layout {full:?}");
             assert!(incr < Duration::from_millis(5), "incremental {incr:?}");
+        }
+    }
+}
+
+/// Wikipedia-like table-heavy page: a 2000-row collapsed-border data table,
+/// nested navbox tables, and references lists with markers.
+fn table_page(rows: usize) -> String {
+    let mut s = String::from("<body><div id=content><table class=wikitable><tbody>");
+    s.push_str("<tr><th>Rank</th><th>Name</th><th>Country</th><th>Value</th><th>Notes</th></tr>");
+    for i in 0..rows {
+        s.push_str(&format!(
+            "<tr><td>{i}</td><td><a href=#a{i}>Entry number {i}</a></td><td><span>Country {c}</span></td>\
+             <td>{v}</td><td>Some notes about entry {i} that wrap</td></tr>",
+            c = i % 50,
+            v = i * 37 % 1000
+        ));
+    }
+    s.push_str("</tbody></table>");
+    for n in 0..20 {
+        s.push_str("<table class=navbox><tr><th colspan=2>Navbox title</th></tr>");
+        for g in 0..8 {
+            s.push_str(&format!(
+                "<tr><th class=group>Group {n}.{g}</th><td><table class=inner><tr><td>"
+            ));
+            for k in 0..12 {
+                s.push_str(&format!("<a href=#n{k}>Link {k}</a> · "));
+            }
+            s.push_str("</td></tr></table></td></tr>");
+        }
+        s.push_str("</table>");
+    }
+    s.push_str("<ol class=references>");
+    for i in 0..2000 {
+        s.push_str(&format!(
+            "<li id=cite{i}><span>^</span> Reference {i} text, a journal, page {i}.</li>"
+        ));
+    }
+    s.push_str("</ol></div></body>");
+    s
+}
+
+#[test]
+fn table_heavy_page() {
+    let html = table_page(2000);
+    let rules = vec![
+        rule("#content", |s| {
+            sp(s).padding = [px(10.0), px(20.0), px(10.0), px(20.0)]
+        }),
+        rule(".wikitable", |s| {
+            inh(s).border_collapse = BorderCollapse::Collapse;
+            border(s, 1.0);
+        }),
+        rule("td", |s| {
+            border(s, 1.0);
+            padding(s, 2.0);
+        }),
+        rule("th", |s| {
+            border(s, 1.0);
+            padding(s, 2.0);
+        }),
+        rule(".navbox", |s| {
+            width(s, 900.0);
+            inh(s).border_spacing = (2.0, 2.0);
+        }),
+        rule("ol", |s| {
+            inh(s).list_style_type = ListStyleType::Decimal;
+            sp(s).padding = [px(0.0), px(0.0), px(0.0), px(40.0)];
+        }),
+    ];
+    let mut doc = parse(&html);
+    let styles = style(&doc, &rules);
+    let root = doc.root();
+    doc.clear_dirty(
+        root,
+        ferrite_dom::NodeFlags::STYLE_DIRTY | ferrite_dom::NodeFlags::DESCENDANT_STYLE_DIRTY,
+    );
+    let elements = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.is_element(n))
+        .count();
+    let images = Default::default();
+    let ctx = |w: f32| LayoutContext {
+        styles: &styles,
+        text: &AhemFont,
+        images: &images,
+        viewport: GSize::new(w, 800.0),
+    };
+    let full = best_of(3, || {
+        let mut d = doc.clone();
+        let mut t = LayoutTree::new();
+        let c = ctx(1200.0);
+        let t0 = Instant::now();
+        t.layout(&mut d, &c);
+        t0.elapsed()
+    });
+    let mut tree = LayoutTree::new();
+    tree.layout(&mut doc, &ctx(1200.0));
+    // A text change inside one cell of the big table.
+    let target = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.text(n).is_some_and(|t| t.starts_with("Some notes")))
+        .nth(1500)
+        .unwrap();
+    let mut n = 0;
+    let incr = best_of(5, || {
+        n += 1;
+        doc.set_character_data(
+            target,
+            format!("Changed notes {n} that are longer than before"),
+        );
+        let t0 = Instant::now();
+        tree.layout(&mut doc, &ctx(1200.0));
+        t0.elapsed()
+    });
+    let mut w = 1200.0;
+    let resize = best_of(3, || {
+        w -= 37.0;
+        let t0 = Instant::now();
+        tree.layout(&mut doc, &ctx(w));
+        t0.elapsed()
+    });
+    println!(
+        "tables: elements={elements} html={}KB full={full:?} incremental={incr:?} resize={resize:?}",
+        html.len() / 1024
+    );
+    if !cfg!(debug_assertions) {
+        assert!(full < Duration::from_millis(1000), "full layout {full:?}");
+        assert!(resize < Duration::from_millis(1000), "resize {resize:?}");
+        if std::env::var_os("FERRITE_PERF_STRICT").is_some() {
+            assert!(full < Duration::from_millis(60), "full layout {full:?}");
+        }
+    }
+}
+
+/// One big collapsed-border table on its own: full layout and a one-cell
+/// text change (`--ignored`, prints timings).
+#[test]
+#[ignore]
+fn big_table_only() {
+    for collapse in [false, true] {
+        let mut html = String::from("<body><table><tbody>");
+        for i in 0..2000 {
+            html.push_str(&format!(
+                "<tr><td>{i}</td><td>Entry number {i}</td><td>Country {c}</td><td>{v}</td><td>Some notes {i}</td></tr>",
+                c = i % 50,
+                v = i * 37 % 1000
+            ));
+        }
+        html.push_str("</tbody></table></body>");
+        let rules = vec![
+            rule("table", move |s| {
+                if collapse {
+                    inh(s).border_collapse = BorderCollapse::Collapse;
+                }
+                border(s, 1.0);
+            }),
+            rule("td", |s| {
+                border(s, 1.0);
+                padding(s, 2.0);
+            }),
+        ];
+        let mut doc = parse(&html);
+        let styles = style(&doc, &rules);
+        let root = doc.root();
+        doc.clear_dirty(
+            root,
+            ferrite_dom::NodeFlags::STYLE_DIRTY | ferrite_dom::NodeFlags::DESCENDANT_STYLE_DIRTY,
+        );
+        let images = Default::default();
+        let c = LayoutContext {
+            styles: &styles,
+            text: &AhemFont,
+            images: &images,
+            viewport: GSize::new(1200.0, 800.0),
+        };
+        let full = best_of(5, || {
+            let mut d = doc.clone();
+            let mut t = LayoutTree::new();
+            let t0 = Instant::now();
+            t.layout(&mut d, &c);
+            t0.elapsed()
+        });
+        let mut t = LayoutTree::new();
+        t.layout(&mut doc, &c);
+        let target = doc
+            .descendants(doc.root())
+            .filter(|&n| doc.text(n).is_some_and(|t| t.starts_with("Some notes")))
+            .nth(1500)
+            .unwrap();
+        let mut n = 0;
+        let incr = best_of(9, || {
+            n += 1;
+            doc.set_character_data(target, format!("Changed {n}"));
+            let t0 = Instant::now();
+            t.layout(&mut doc, &c);
+            t0.elapsed()
+        });
+        println!("big table collapse={collapse}: full={full:?} incremental={incr:?}");
+    }
+}
+
+/// Profiling helper: fresh full layouts of the article, in a loop.
+#[test]
+#[ignore]
+fn loop_full_for_profiler() {
+    let html = article(400);
+    let rules = rules();
+    let doc = parse(&html);
+    let styles = style(&doc, &rules);
+    let images = Default::default();
+    let c = LayoutContext {
+        styles: &styles,
+        text: &AhemFont,
+        images: &images,
+        viewport: GSize::new(1200.0, 800.0),
+    };
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(12) {
+        let mut d = doc.clone();
+        let mut t = LayoutTree::new();
+        t.layout(&mut d, &c);
+    }
+}
+
+/// Profiling helper for tables: text changes in a big table, in a loop.
+#[test]
+#[ignore]
+fn loop_tables_for_profiler() {
+    let html = table_page(2000);
+    let rules = vec![
+        rule(".wikitable", |s| {
+            inh(s).border_collapse = BorderCollapse::Collapse;
+            border(s, 1.0);
+        }),
+        rule("td", |s| {
+            border(s, 1.0);
+            padding(s, 2.0);
+        }),
+    ];
+    let mut doc = parse(&html);
+    let styles = style(&doc, &rules);
+    let images = Default::default();
+    let c = LayoutContext {
+        styles: &styles,
+        text: &AhemFont,
+        images: &images,
+        viewport: GSize::new(1200.0, 800.0),
+    };
+    let mut t = LayoutTree::new();
+    t.layout(&mut doc, &c);
+    let target = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.text(n).is_some_and(|t| t.starts_with("Some notes")))
+        .nth(1500)
+        .unwrap();
+    let t0 = Instant::now();
+    let mut n = 0;
+    while t0.elapsed() < Duration::from_secs(12) {
+        n += 1;
+        doc.set_character_data(target, format!("Changed {n}"));
+        t.layout(&mut doc, &c);
+        if n % 8 == 0 {
+            let mut d = doc.clone();
+            let mut t2 = LayoutTree::new();
+            t2.layout(&mut d, &c);
         }
     }
 }

@@ -78,6 +78,9 @@ pub(crate) fn update(
     doc: &Document,
     styles: &StyleMap,
     images: &ImageResources,
+    // Elements whose generated content (markers, ::before/::after,
+    // counters, quotes) changed: their boxes are stale too.
+    generated_changed: &[NodeId],
 ) -> UpdateResult {
     let Some(root_el) = doc.document_element() else {
         return UpdateResult::NeedFull;
@@ -170,6 +173,12 @@ pub(crate) fn update(
             targets.push(n);
         }
     }
+    targets.extend(
+        generated_changed
+            .iter()
+            .copied()
+            .filter(|&n| doc.get(n).is_some() && doc.is_connected(n)),
+    );
     if targets.is_empty() {
         for b in invalidate {
             clear_cache_upwards(tree, caches, b);

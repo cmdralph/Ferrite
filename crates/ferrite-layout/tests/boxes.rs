@@ -227,10 +227,11 @@ fn simple_table_columns_and_spacing() {
         "<body><table id=t><tr><td id=a>aaaa</td><td id=b>bb</td></tr><tr><td id=c colspan=2>cccccccc</td></tr></table></body>",
         &[rule("table", |s| inh(s).border_spacing = (2.0, 3.0))],
     );
-    // Columns: max(40, ...) and 20, then the colspan cell (80) needs 80
-    // over 40+2+20 = 62 => +9 each: 49 and 29.
-    assert_eq!(l.rect("a"), r(2.0, 3.0, 49.0, 10.0));
-    assert_eq!(l.rect("b"), r(53.0, 3.0, 29.0, 10.0));
+    // Columns: 40 and 20, then the colspan cell (80) needs 80 over
+    // 40+2+20 = 62: the 18px excess goes in proportion to the columns'
+    // max-content widths (CSS Tables 3 §3.8.3): 52 and 26.
+    assert_eq!(l.rect("a"), r(2.0, 3.0, 52.0, 10.0));
+    assert_eq!(l.rect("b"), r(56.0, 3.0, 26.0, 10.0));
     assert_eq!(l.rect("c"), r(2.0, 16.0, 80.0, 10.0));
     assert_eq!(l.rect("t"), r(0.0, 0.0, 84.0, 29.0));
 }

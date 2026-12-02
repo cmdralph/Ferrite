@@ -240,6 +240,9 @@ pub(crate) struct BoxCache {
     /// Border-box intrinsic widths of the box (without margins).
     pub intrinsic: Option<IntrinsicSizes>,
     pub ifc: Option<Arc<PreparedIfc>>,
+    /// A table cell's placed fragment (crate::table), reused while its
+    /// layout and placement are unchanged.
+    pub table_cell: Option<Box<crate::table::PlacedCell>>,
 }
 
 /// Used horizontal and specified vertical sizes of a box.
@@ -664,7 +667,14 @@ impl<'a> Layouter<'a> {
         mode: WidthMode,
         forced_height: Option<f32>,
     ) -> BoxOutput {
-        let g = self.geometry(id, cb, mode);
+        let mut g = self.geometry(id, cb, mode);
+        // CSS 2.1 §17.5.3: a table cell's `height` only influences its row;
+        // the cell box is as tall as its content until the table stretches
+        // it (with `forced_height`, crate::table).
+        if is_table_cell(&self.b(id).style) {
+            g.height = None;
+            g.max_height = None;
+        }
         let content_top = g.border.top + g.padding.top;
         let content_left = g.border.left + g.padding.left;
         let mut seq = Seq::new(content_top);
@@ -1108,10 +1118,16 @@ impl<'a> Layouter<'a> {
             hoisted.push(hh.shifted(-origin.x, -origin.y));
         }
         children.extend(floats);
-        // Outside list marker (CSS Lists 3 §3.1).
+        // Outside list marker (CSS Lists 3 §3.1, crate::generated).
         if let Some(m) = b.marker
-            && let Some(f) =
-                crate::inline::layout_marker(self, m, first_baseline, content_left, content_top)
+            && let Some(f) = crate::generated::layout_outside_marker(
+                self,
+                m,
+                first_baseline,
+                content_left,
+                content_top,
+                g.content_width,
+            )
         {
             children.push(f);
         }
@@ -1208,8 +1224,13 @@ impl<'a> Layouter<'a> {
         // Percentages of an indefinite basis behave as 0 here.
         let pd = padding(st, 0.0);
         let pbh = pb_h(&pd, &bd);
+        // Table cells report their content's sizes: the table applies their
+        // `width`/`min-width`/`max-width` (CSS Tables 3 §3.8.2).
+        let cell = is_table_cell(st);
         let fixed = match &st.box_.width {
-            Size::Length(l) if !l.has_percentage() => Some(to_content(st, l.resolve(0.0), pbh)),
+            Size::Length(l) if !l.has_percentage() && !cell => {
+                Some(to_content(st, l.resolve(0.0), pbh))
+            }
             _ => None,
         };
         let content = match &b.kind {
@@ -1251,11 +1272,11 @@ impl<'a> Layouter<'a> {
             None => (content.min, content.max),
         };
         let min_w = match &st.box_.min_width {
-            Size::Length(l) if !l.has_percentage() => to_content(st, l.resolve(0.0), pbh),
+            Size::Length(l) if !l.has_percentage() && !cell => to_content(st, l.resolve(0.0), pbh),
             _ => 0.0,
         };
         let max_w = match &st.box_.max_width {
-            ferrite_css::values::MaxSize::Length(l) if !l.has_percentage() => {
+            ferrite_css::values::MaxSize::Length(l) if !l.has_percentage() && !cell => {
                 Some(to_content(st, l.resolve(0.0), pbh))
             }
             _ => None,
@@ -1327,6 +1348,11 @@ pub(crate) fn resolve_auto_margins(
             }
         }
     }
+}
+
+/// `display: table-cell` (sized by the table, crate::table).
+pub(crate) fn is_table_cell(style: &ComputedStyle) -> bool {
+    style.display() == Display::Internal(ferrite_css::values::DisplayInternal::TableCell)
 }
 
 /// Relative positioning offset (CSS 2.1 §9.4.3, CSS Position 3 §3.4).

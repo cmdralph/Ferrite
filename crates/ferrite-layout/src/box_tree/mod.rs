@@ -153,6 +153,9 @@ pub(crate) struct BoxTree {
     pub by_node: Vec<Option<BoxId>>,
     /// Boxes made unreachable by incremental rebuilds.
     pub dead: usize,
+    /// Resolved markers and `::before`/`::after` contents (counters,
+    /// quotes), read by the builder; kept across full rebuilds.
+    pub generated: crate::generated::Generated,
 }
 
 impl BoxTree {
