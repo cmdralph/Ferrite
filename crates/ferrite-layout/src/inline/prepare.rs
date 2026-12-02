@@ -278,6 +278,13 @@ pub(crate) fn prepared(l: &mut Layouter<'_>, id: BoxId) -> Arc<PreparedIfc> {
     }
     let mut p = prepare(l, id, &Variant::Normal);
     if let Some((_, fl)) = originating_pseudo(l, id, PseudoElement::FirstLine) {
+        if fl.background_color().a > 0.0 || fl.background.layers.iter().any(|b| b.image.is_some()) {
+            compat::report(
+                CompatArea::Layout,
+                "::first-line background",
+                "first-line text is styled, but no box paints its background",
+            );
+        }
         let v = prepare(l, id, &Variant::FirstLine(fl));
         // The variants must agree on the item structure; otherwise (hostile
         // or unexpected content) first-line styles are not applied.

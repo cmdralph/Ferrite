@@ -137,6 +137,31 @@ impl<'a> Meas<'a> {
         self.ex_cum.get(i).copied().unwrap_or(0.0)
     }
 
+    /// Extras (inline box edges) in `(a, b]`: the edges after trimmed or
+    /// hanging trailing white space still take room on the line.
+    #[inline]
+    pub(super) fn extras_between(&self, a: usize, b: usize) -> f32 {
+        if b <= a {
+            return 0.0;
+        }
+        self.extras_upto(b) - self.extras_upto(a)
+    }
+
+    /// Fit width of a line `[s, pos)` whose content (after Phase II
+    /// trimming) is `[s2, fe)`: `cur` measures from `s2`; edges among the
+    /// trimmed white space at either end still count.
+    #[inline]
+    pub(super) fn fit_width(
+        &self,
+        cur: &mut Cursor<'_, 'a>,
+        s: usize,
+        s2: usize,
+        fe: usize,
+        pos: usize,
+    ) -> f32 {
+        self.extras_between(s, s2) + cur.width(fe) + self.extras_between(fe, pos)
+    }
+
     /// Width of `[a, b)` ignoring tab stops.
     #[inline]
     pub(super) fn plain(&self, a: usize, b: usize) -> f32 {
@@ -279,7 +304,7 @@ pub(super) fn find_break(m: &Meas<'_>, s: usize, avail: f32, indent: f32, x0: f3
     for &b in p.breaks.get(bi..).unwrap_or(&[]) {
         let pos = b.pos as usize;
         let fe = trim_end(p, s2, pos, true).max(s2);
-        let mut w = cur.width(fe) + indent;
+        let mut w = m.fit_width(&mut cur, s, s2, fe, pos) + indent;
         if b.hyphen() {
             w += hyphen_width(p, pos);
         }
@@ -747,10 +772,9 @@ pub(super) fn build_line(
             .iter_mut()
             .rev()
             .find(|lf| matches!(lf.kind, LeafKind::Text { .. }))
-        && let LeafKind::Text { range, hyphen, .. } = &mut lf.kind
+        && let LeafKind::Text { hyphen, .. } = &mut lf.kind
     {
         *hyphen = true;
-        let _ = range;
         let w = hyphen_width(p, e);
         lf.width += w;
         pen += w;
@@ -872,7 +896,14 @@ pub(crate) fn layout(
     let cstyle = l.b(id).style.clone();
     let rtl = cstyle.inherited.direction == Direction::Rtl;
     let indent = lp(&cstyle.inherited.text_indent, width);
-    let (align, align_last) = resolve_align(l, id, &cstyle);
+    // `start`/`end` follow the container's direction, or each paragraph's
+    // with `unicode-bidi: plaintext` (CSS Text 3 §6.1, Writing Modes 3
+    // §2.4.1).
+    let plaintext = cstyle.text_reset.unicode_bidi == ferrite_css::values::UnicodeBidi::Plaintext;
+    let aligns = [
+        resolve_align(l, id, &cstyle, false),
+        resolve_align(l, id, &cstyle, true),
+    ];
     let ellipsis = ellipsis_info(l, id, &cstyle);
     let n = p0.text.len();
     let mut s = 0usize;
@@ -961,7 +992,8 @@ pub(crate) fn layout(
             if attempt == 1 {
                 let fit_w = {
                     let s2 = skip_leading(p, sc, e);
-                    Cursor::new(m, s2, x0 + ind).width(trim_end(p, s2, e, true)) + ind
+                    let fe = trim_end(p, s2, e, true);
+                    m.fit_width(&mut Cursor::new(m, s2, x0 + ind), sc, s2, fe, e) + ind
                 };
                 let mut used = fit_w;
                 let mut scan = item_idx;
@@ -1057,6 +1089,8 @@ pub(crate) fn layout(
             // The last line of the block and lines ending in a forced break
             // use `text-align-last`.
             let last_line = is_last || found.forced;
+            let rtl_base = p.para_level(skip_leading(p, sc, e)) % 2 == 1;
+            let (align, align_last) = aligns[usize::from(if plaintext { rtl_base } else { rtl })];
             let geo = LineGeo {
                 cb_w: width,
                 avail,
@@ -1064,7 +1098,7 @@ pub(crate) fn layout(
                 line_x,
                 line_y: y,
                 align: if last_line { align_last } else { align },
-                rtl_base: p.para_level(skip_leading(p, sc, e)) % 2 == 1,
+                rtl_base,
                 content_x,
                 base_y,
                 ellipsis: ellipsis.as_ref(),
@@ -1130,8 +1164,7 @@ pub(super) enum Align {
 /// `text-align` and direction. Computed `text-align-last` has no `auto`
 /// value in this engine's style system; its initial value (`start`) is
 /// treated as `auto`.
-fn resolve_align(l: &Layouter<'_>, id: BoxId, style: &ComputedStyle) -> (Align, Align) {
-    let rtl = style.inherited.direction == Direction::Rtl;
+fn resolve_align(l: &Layouter<'_>, id: BoxId, style: &ComputedStyle, rtl: bool) -> (Align, Align) {
     let phys = |a: TextAlign, rtl: bool| match a {
         TextAlign::Left => Align::Left,
         TextAlign::Right => Align::Right,

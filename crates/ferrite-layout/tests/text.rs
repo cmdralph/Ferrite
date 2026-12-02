@@ -700,6 +700,22 @@ fn empty_inline_boxes() {
 }
 
 #[test]
+fn end_edge_after_trimmed_space_counts_for_fitting() {
+    let l = layout(
+        "<body><div id=d>aaa <b id=b>bbb </b>ccc</div></body>",
+        &[
+            rule("#d", |s| width(s, 75.0)),
+            rule("#b", |s| {
+                sp(s).padding = [px(0.0), px(10.0), px(0.0), px(0.0)];
+            }),
+        ],
+    );
+    // "aaa bbb" (70) plus the 10px end edge after the trimmed space does
+    // not fit in 75px; neither does "bbb" + edge + " ccc" (80).
+    assert_eq!(l.line_texts("d"), vec!["aaa", "bbb", "ccc"]);
+}
+
+#[test]
 fn css21_inline_box_split_across_lines() {
     // CSS 2.1 §9.4.2 example: an inline box split over lines with padding,
     // border and margin only on its first and last pieces.
@@ -967,4 +983,162 @@ fn hit_testing_maps_x_to_source_offsets() {
     assert_eq!(hit.text_offset, Some((text_node("h"), 6)));
     let hit = l.tree.hit_test(Point::new(28.0, 15.0)).unwrap();
     assert_eq!(hit.text_offset, Some((text_node("h"), 0)));
+}
+
+#[test]
+fn hit_testing_skips_soft_hyphens() {
+    let l = layout(
+        "<body><div id=d>ab\u{AD}cd</div></body>",
+        &[rule("#d", |s| width(s, 100.0))],
+    );
+    let tn = l.doc.first_child(l.id("d")).unwrap();
+    // "ab", an invisible soft hyphen (2 bytes), "cd": the glyph of "c" is
+    // the third glyph, at source byte 4.
+    let hit = l.tree.hit_test(Point::new(21.0, 5.0)).unwrap();
+    assert_eq!(hit.text_offset, Some((tn, 4)));
+    let hit = l.tree.hit_test(Point::new(39.0, 5.0)).unwrap();
+    assert_eq!(hit.text_offset, Some((tn, 6)));
+}
+
+// ---------------------------------------------------------------------
+// More paragraph-level behaviour
+// ---------------------------------------------------------------------
+
+#[test]
+fn unicode_bidi_plaintext_detects_paragraph_direction() {
+    let l = layout(
+        "<body><div id=d>אב cd<br>ab גד</div></body>",
+        &[rule("#d", |s| {
+            width(s, 100.0);
+            Arc::make_mut(&mut s.text_reset).unicode_bidi = UnicodeBidi::Plaintext;
+        })],
+    );
+    let lines = line_frags(&l, "d");
+    // First paragraph starts with Hebrew: right-to-left, right-aligned.
+    assert_eq!(visual(&lines[0]), "cd בא");
+    let ts = texts(&lines[0]);
+    let last = ts.last().unwrap();
+    assert_eq!(last.0 + last.1.rect.width(), 100.0);
+    // Second paragraph starts with Latin: left-to-right, left-aligned.
+    assert_eq!(visual(&lines[1]), "ab דג");
+    assert_eq!(texts(&lines[1])[0].0, 0.0);
+}
+
+#[test]
+fn text_align_last_end_and_first_line_after_br() {
+    let l = layout(
+        "<body><div id=a>aaa bbb ccc</div><div id=b><br>xx yy</div></body>",
+        &[
+            rule("#a", |s| {
+                width(s, 80.0);
+                inh(s).text_align_last = TextAlign::End;
+            }),
+            rule("#b", |s| width(s, 100.0)),
+            pseudo_rule("#b", PseudoElement::FirstLine, |s| font(s).size = 20.0),
+        ],
+    );
+    // Only the last line is end-aligned.
+    let lines = line_frags(&l, "a");
+    assert_eq!(texts(&lines[0])[0].0, 0.0);
+    assert_eq!(texts(&lines[1])[0].0, 50.0);
+    // The first formatted line is the one ended by the <br>: it gets the
+    // first-line style (20px strut); the text after it does not.
+    let lines = l.lines("b");
+    assert_eq!(lines[0].height(), 20.0);
+    assert_eq!(lines[1].height(), 10.0);
+}
+
+#[test]
+fn abspos_static_position_in_inline_content() {
+    let l = layout(
+        "<body><div id=c>aaa <span id=a></span>bbb<span id=blk></span></div></body>",
+        &[
+            rule("#c", |s| {
+                width(s, 200.0);
+                b(s).position = Position::Relative;
+            }),
+            rule("#a", |s| {
+                b(s).position = Position::Absolute;
+                width(s, 5.0);
+                height(s, 5.0);
+            }),
+            rule("#blk", |s| {
+                b(s).position = Position::Absolute;
+                b(s).original_display = Display::BLOCK;
+                width(s, 5.0);
+                height(s, 5.0);
+            }),
+        ],
+    );
+    // Inline-level: at the pen position on the line.
+    assert_eq!(l.rect("a"), r(40.0, 0.0, 5.0, 5.0));
+    // Block-level after content on the line: below the line.
+    assert_eq!(l.rect("blk"), r(0.0, 10.0, 5.0, 5.0));
+}
+
+#[test]
+fn tabs_inside_inline_boxes_measure_from_the_content_edge() {
+    let l = layout(
+        "<body><pre id=p>a<span id=s>\tb</span></pre></body>",
+        &[
+            rule("pre", |s| {
+                ws(s, WhiteSpaceCollapse::Preserve, TextWrapMode::NoWrap);
+                inh(s).tab_size = 4.0;
+            }),
+            rule("#s", |s| {
+                sp(s).padding = [px(0.0), px(0.0), px(0.0), px(15.0)]
+            }),
+        ],
+    );
+    // "a" (10) + padding (15) = 25: the next stop is 40.
+    let lines = line_frags(&l, "p");
+    let (x, _) = texts(&lines[0])
+        .into_iter()
+        .find(|(_, t)| &*t.text == "b")
+        .unwrap();
+    assert_eq!(x, 40.0);
+}
+
+fn intrinsic_case(cw: f32) -> f32 {
+    let l = layout(
+        "<body><div id=c><div id=f>aa <span id=s>bbb</span> <span id=ib></span></div></div></body>",
+        &[
+            rule("#c", move |s| width(s, cw)),
+            rule("#f", |s| b(s).float = Float::Left),
+            rule("#s", |s| {
+                sp(s).padding = [px(0.0), px(7.0), px(0.0), px(3.0)];
+            }),
+            rule("#ib", |s| {
+                b(s).display = Display::INLINE_BLOCK;
+                width(s, 45.0);
+                height(s, 5.0);
+            }),
+        ],
+    );
+    l.rect("f").width()
+}
+
+#[test]
+fn intrinsic_sizes_include_inline_edges_and_atomics() {
+    // min-content: max("aa" 20, "bbb" + 10 of padding = 40, inline-block 45).
+    assert_eq!(intrinsic_case(20.0), 45.0);
+    // max-content: "aa " 30 + 3 + "bbb" 30 + 7 + " " 10 + 45 = 125.
+    assert_eq!(intrinsic_case(500.0), 125.0);
+}
+
+#[test]
+fn shaping_cache_survives_relayout_and_text_changes_reshape_only_their_run() {
+    let mut l = layout(
+        "<body><div id=d>alpha beta</div><div id=e>gamma delta</div></body>",
+        &[],
+    );
+    assert!(l.stats.text_runs_shaped >= 2);
+    let t = l.doc.first_child(l.id("d")).unwrap();
+    l.doc.set_character_data(t, "alpha beta!".to_owned());
+    let st = l.relayout();
+    assert_eq!(st.text_runs_shaped, 1);
+    assert_eq!(l.line_texts("d"), vec!["alpha beta!"]);
+    l.viewport = GSize::new(300.0, 600.0);
+    let st = l.relayout();
+    assert_eq!(st.text_runs_shaped, 0);
 }

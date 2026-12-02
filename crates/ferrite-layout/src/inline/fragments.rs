@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use ferrite_css::values::{Direction, VerticalAlign};
+use ferrite_gfx::compat::{self, CompatArea};
 use ferrite_gfx::{Point, Rect, ShapedGlyph};
 use smallvec::SmallVec;
 
@@ -677,6 +678,15 @@ pub(super) fn emit(
                 }
             }
             content_w += free;
+        } else if total == 0 && free > 0.0 && !line.leaves.is_empty() {
+            // No word separators: inter-character justification (CJK,
+            // `text-justify: auto`) is not implemented; the line stays
+            // start-aligned.
+            compat::report(
+                CompatArea::Layout,
+                "text-align: justify without word separators",
+                "inter-character justification is not implemented",
+            );
         }
         align = if rtl { Align::Right } else { Align::Left };
     }

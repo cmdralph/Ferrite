@@ -93,7 +93,8 @@ fn measure(p: &PreparedIfc, amin: &[f32], amax: &[f32], indent: f32) -> (f32, f3
             let w = mmin.plain(a, fe) + if first { ind } else { 0.0 };
             min = min.max(w);
         } else {
-            let mut w = Cursor::new(&mmin, s2, ind).width(fe) + ind;
+            let mut w =
+                mmin.fit_width(&mut Cursor::new(&mmin, s2, ind), seg_start, s2, fe, pos) + ind;
             if b.hyphen() {
                 w += hyphen_width(p, pos);
             }
@@ -105,7 +106,7 @@ fn measure(p: &PreparedIfc, amin: &[f32], amax: &[f32], indent: f32) -> (f32, f3
             let s2 = skip_leading(p, line_start, pos);
             let fe = trim_end(p, s2, pos, true).max(s2);
             let ind = if first_line { indent } else { 0.0 };
-            let w = Cursor::new(&mmax, s2, ind).width(fe) + ind;
+            let w = mmax.fit_width(&mut Cursor::new(&mmax, s2, ind), line_start, s2, fe, pos) + ind;
             max = max.max(w);
             line_start = pos;
             first_line = false;
