@@ -1,9 +1,11 @@
 //! Stacking-context effects: transforms (CSS Transforms 1 §6–7), opacity
-//! (CSS Color 4 §11.2), filters (Filter Effects 1 §5) and blend modes
-//! (Compositing and Blending 1 §4).
+//! (CSS Color 4 §11.2), filters (Filter Effects 1 §5), blend modes
+//! (Compositing and Blending 1 §4) and the masks Ferrite cannot render yet
+//! (CSS Masking 1 §7).
 
-use ferrite_css::values::{BlendModeValue, FilterFunction, TransformFunction};
+use ferrite_css::values::{BlendModeValue, FilterFunction, ImageValue, TransformFunction};
 use ferrite_gfx::{Point, Transform2D};
+use ferrite_layout::ImageResources;
 use ferrite_layout::fragment::BoxFragment;
 
 use crate::display_list::{BlendMode, Filter};
@@ -173,4 +175,40 @@ pub(crate) fn context_params(
         filters: filters(b, rep),
         isolate: bx.isolation_isolate,
     })
+}
+
+/// Does `mask-image` mask the whole box out?
+///
+/// Masks are not rendered yet. CSS Masking 1 §7.1: a mask layer whose image
+/// fails to load or cannot be displayed (for example an unsupported format)
+/// is a transparent black layer. Mask images are not fetched by the engine
+/// (and SVG, the usual mask format, is unsupported), so a `url()` layer
+/// whose image is not among the loaded CSS images is transparent black; when
+/// every layer is (`mask-composite: add`, the initial value, unites the
+/// layers), nothing of the element or its descendants is rendered. This is
+/// how icon masks (`background-color: currentcolor` through an SVG mask)
+/// disappear instead of painting solid squares. Any other mask (gradients,
+/// loaded images) is reported and not applied: the element paints unmasked.
+pub(crate) fn masked_out(b: &BoxFragment, resources: &ImageResources, rep: &mut Reporter) -> bool {
+    let layers = &b.style.box_.mask_image;
+    if layers.is_empty() {
+        return false;
+    }
+    let unavailable = |l: &ImageValue| match l {
+        ImageValue::Url(u) => !resources.by_url.contains_key(u),
+        ImageValue::Gradient(_) => false,
+    };
+    if layers.iter().all(unavailable) {
+        rep.report(
+            "mask-image with images that are not loaded",
+            "transparent black mask layers (CSS Masking 1 §7.1): the element is not rendered",
+        );
+        true
+    } else {
+        rep.report(
+            "mask-image",
+            "masks are not applied: the element is painted unmasked",
+        );
+        false
+    }
 }
