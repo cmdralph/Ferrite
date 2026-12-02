@@ -163,9 +163,35 @@ fn style_sharing_between_siblings_respects_structural_rules() {
     // equal attributes; the fourth shares with the first.
     assert!(!eq(ps[0], ps[2]));
     assert!(eq(ps[0], ps[3]));
-    // Different attributes never share.
+    // Different classes never share.
     assert!(!eq(ps[0], ps[1]));
-    assert!(!eq(ps[3], ps[4]));
+    // An attribute no selector looks at does not prevent sharing...
+    assert!(eq(ps[3], ps[4]));
+
+    // ...but one an attribute selector (or :link, :checked, ...) depends on does.
+    let p = Page::new(
+        "<div><a href=/a>a</a><a href=/b title=t>b</a><a href=/c>c</a><a>d</a>\
+         <span lang=de>x</span><span>y</span><input><input type=checkbox></div>",
+        "[title] { --t: 1 } :link { --l: 1 } span { --s: 1 }",
+    );
+    let tag = |t: &str| -> Vec<NodeId> {
+        p.elements()
+            .into_iter()
+            .filter(|&n| p.doc.element(n).unwrap().name.local.as_str() == t)
+            .collect()
+    };
+    let eq = |a: NodeId, b: NodeId| Arc::ptr_eq(p.styles.get(a).unwrap(), p.styles.get(b).unwrap());
+    let a = tag("a");
+    assert!(eq(a[0], a[2]), "different hrefs, same matching");
+    assert!(!eq(a[0], a[1]), "[title]");
+    assert!(!eq(a[0], a[3]), ":link");
+    let span = tag("span");
+    assert!(!eq(span[0], span[1]), "lang is inherited state");
+    let input = tag("input");
+    assert!(
+        !eq(input[0], input[1]),
+        "form controls compare all attributes"
+    );
 }
 
 #[test]

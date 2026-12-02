@@ -530,10 +530,10 @@ pub struct SelectorFlags(pub u16);
 impl SelectorFlags {
     /// Contains `:has()` somewhere.
     pub const HAS: SelectorFlags = SelectorFlags(1 << 0);
-    /// Matching can differ between two siblings with identical attributes
-    /// and state (structural pseudo-classes, sibling combinators, `:has()`,
-    /// content- or position-dependent pseudo-classes): the style sharing
-    /// cache must re-check it.
+    /// Matching can differ between two elements with the same name, id,
+    /// classes, state and parent style (structural and attribute-dependent
+    /// pseudo-classes, attribute selectors, sibling combinators, `:has()`):
+    /// the style sharing cache must re-check it.
     pub const REVALIDATE: SelectorFlags = SelectorFlags(1 << 1);
     /// Contains `:scope` / top-level `&`.
     pub const SCOPE: SelectorFlags = SelectorFlags(1 << 2);
@@ -735,11 +735,14 @@ fn simple_flags(s: &Simple, flags: &mut SelectorFlags, nested_depth: &mut usize)
         Simple::PseudoClass(pc) => {
             use PseudoClass::*;
             match pc {
-                // Content-, position- or group-dependent: siblings with
-                // identical attributes can differ.
+                // Content-, position-, group- or attribute-dependent:
+                // elements with equal names, ids and classes can differ.
                 Empty | FirstChild | LastChild | OnlyChild | FirstOfType | LastOfType
                 | OnlyOfType | Checked | Default | Indeterminate | PlaceholderShown | Valid
-                | Invalid | InRange | OutOfRange => flags.insert(SelectorFlags::REVALIDATE),
+                | Invalid | InRange | OutOfRange | AnyLink | Link | Enabled | Disabled
+                | ReadOnly | ReadWrite | Required | Optional | Open | Muted => {
+                    flags.insert(SelectorFlags::REVALIDATE);
+                }
                 Scope | Root => flags.insert(SelectorFlags::SCOPE),
                 _ => {}
             }
@@ -750,7 +753,7 @@ fn simple_flags(s: &Simple, flags: &mut SelectorFlags, nested_depth: &mut usize)
                 nested(of, flags);
             }
         }
-        Simple::Dir(_) => flags.insert(SelectorFlags::REVALIDATE),
+        Simple::Dir(_) | Simple::Attr(_) => flags.insert(SelectorFlags::REVALIDATE),
         Simple::Is(_, list) | Simple::Not(list) => nested(list, flags),
         Simple::Has(list) => {
             flags.insert(SelectorFlags::HAS);

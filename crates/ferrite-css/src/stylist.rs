@@ -718,7 +718,7 @@ struct Candidate {
     flex_parent: bool,
     style: Arc<ComputedStyle>,
     hints: Vec<PropertyDeclaration>,
-    revalidation: Option<Vec<bool>>,
+    revalidation: Option<Vec<(u32, u32)>>,
     pseudos: Vec<(PseudoElement, Arc<ComputedStyle>)>,
 }
 
@@ -743,6 +743,34 @@ struct RestylePass<'a> {
     root_font_size: f32,
     /// Scratch buffer for matched rules.
     matched: Vec<&'a RuleEntry>,
+}
+
+/// Attributes that affect style outside selectors and hints: the `style`
+/// attribute, and the inherited `lang`/`xml:lang`/`dir` (`:lang()`,
+/// `:dir()` and their descendants). Attribute selectors and
+/// attribute-dependent pseudo-classes are re-checked by revalidation.
+fn same_style_affecting_attributes(a: &ElementData, b: &ElementData) -> bool {
+    a.get_attr(&atoms::STYLE) == b.get_attr(&atoms::STYLE)
+        && a.get_attr(&atoms::LANG) == b.get_attr(&atoms::LANG)
+        && a.get_attr(&atoms::DIR) == b.get_attr(&atoms::DIR)
+        && a.get_attr_ns(&Namespace::Xml, &atoms::LANG)
+            == b.get_attr_ns(&Namespace::Xml, &atoms::LANG)
+}
+
+fn is_form_control(d: &ElementData) -> bool {
+    d.name.ns == Namespace::Html
+        && [
+            atoms::INPUT,
+            atoms::SELECT,
+            atoms::TEXTAREA,
+            atoms::BUTTON,
+            atoms::OPTION,
+            atoms::OPTGROUP,
+            atoms::FIELDSET,
+            atoms::PROGRESS,
+            atoms::METER,
+        ]
+        .contains(&d.name.local)
 }
 
 fn is_flex_or_grid(d: Display) -> bool {
@@ -1242,14 +1270,16 @@ impl<'a> RestylePass<'a> {
         out
     }
 
-    /// Results of the revalidation selectors for `e` (in bucket order).
+    /// The revalidation selectors matching `e`, as sorted `(order,
+    /// selector index)` pairs: comparable between elements whose
+    /// attributes differ (different attribute buckets are visited).
     ///
     /// The Bloom filter holds the ancestors of the element being styled; it
     /// is also valid for sharing candidates, whose parent style is the same
     /// `Arc`: siblings have the same ancestors, and cousins' parents only
-    /// share a style after the cache verified identical names, ids and
+    /// share a style after the cache verified equal names, ids and
     /// classes up the chain.
-    fn revalidation(&mut self, e: NodeId, data: &ElementData) -> Vec<bool> {
+    fn revalidation(&mut self, e: NodeId, data: &ElementData) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
         if self.cascade.revalidation.is_empty() {
             return out;
@@ -1259,14 +1289,29 @@ impl<'a> RestylePass<'a> {
         self.cascade
             .revalidation
             .for_each_candidate(data, self.quirks, |entry| {
-                out.push(
-                    bloom.might_match(&entry.ancestor_hashes)
-                        && entry
-                            .selector()
-                            .is_some_and(|s| matches_complex(s, e, &mut cx)),
-                );
+                if bloom.might_match(&entry.ancestor_hashes)
+                    && entry
+                        .selector()
+                        .is_some_and(|s| matches_complex(s, e, &mut cx))
+                {
+                    out.push((entry.order, entry.index));
+                }
             });
+        out.sort_unstable();
         out
+    }
+
+    /// Equal ids, or ids no selector mentions (reference lists, headings
+    /// and anchors carry unique ids that no rule uses).
+    fn ids_equivalent(&self, a: &ElementData, b: &ElementData) -> bool {
+        if a.id == b.id {
+            return true;
+        }
+        let referenced = |d: &ElementData| {
+            d.id.as_ref()
+                .is_some_and(|id| self.cascade.invalidation.references_id(id, self.quirks))
+        };
+        !referenced(a) && !referenced(b)
     }
 
     fn find_shared(
@@ -1279,7 +1324,7 @@ impl<'a> RestylePass<'a> {
         hints: &[PropertyDeclaration],
     ) -> Option<(Arc<ComputedStyle>, PseudoStyles)> {
         let doc = self.doc;
-        let mut own_revalidation: Option<Vec<bool>> = None;
+        let mut own_revalidation: Option<Vec<(u32, u32)>> = None;
         for i in 0..self.sharing.len() {
             let candidate_element = {
                 let Some(c) = self.sharing.get(i) else { break };
@@ -1301,9 +1346,19 @@ impl<'a> RestylePass<'a> {
                 if cd.name.ns != data.name.ns
                     || cd.name.local != data.name.local
                     || cd.state != data.state
-                    || cd.attrs != data.attrs
+                    || !self.ids_equivalent(cd, data)
+                    || cd.classes != data.classes
                     || c.hints.as_slice() != hints
+                    || !same_style_affecting_attributes(cd, data)
                 {
+                    continue;
+                }
+                // `attr()` (generated content) and form-control rendering
+                // read attributes directly: those need identical attributes.
+                let attr_sensitive = !c.pseudos.is_empty()
+                    || c.style.content.content != Content::Normal
+                    || is_form_control(data);
+                if attr_sensitive && cd.attrs != data.attrs {
                     continue;
                 }
                 c.element

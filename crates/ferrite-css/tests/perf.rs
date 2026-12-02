@@ -315,10 +315,177 @@ fn run(w: &mut Workload, rounds: usize) -> (f64, f64, f64) {
     (first, best_full, best_incr)
 }
 
+/// Prefix every declaration's property name with `--` (benchmark helper;
+/// a statement is a declaration when `;` or `}` ends it before any `{`).
+fn customize(css: &str) -> String {
+    let b = css.as_bytes();
+    let mut out = String::with_capacity(css.len() + css.len() / 8);
+    let mut depth = 0usize;
+    let mut i = 0;
+    let mut at_statement_start = false;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'{' => {
+                depth += 1;
+                at_statement_start = true;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                at_statement_start = depth > 0;
+            }
+            b';' => at_statement_start = depth > 0,
+            b'"' | b'\'' => {
+                // Copy strings verbatim.
+                let end = b
+                    .get(i + 1..)
+                    .and_then(|r| r.iter().position(|&x| x == c))
+                    .map_or(b.len(), |p| i + 1 + p + 1);
+                out.push_str(css.get(i..end).unwrap_or_default());
+                i = end;
+                continue;
+            }
+            c if at_statement_start && (c.is_ascii_alphabetic() || c == b'-') => {
+                at_statement_start = false;
+                let rest = b.get(i..).unwrap_or_default();
+                let stop = rest
+                    .iter()
+                    .position(|&x| matches!(x, b';' | b'{' | b'}'))
+                    .unwrap_or(rest.len());
+                let is_decl = rest.get(stop) != Some(&b'{') && !rest.starts_with(b"--");
+                if is_decl {
+                    out.push_str("--");
+                }
+            }
+            c if !c.is_ascii_whitespace() => at_statement_start = false,
+            _ => {}
+        }
+        out.push(char::from(c));
+        i += 1;
+    }
+    // Non-ASCII was copied byte-wise above; rebuild from bytes.
+    String::from_utf8_lossy(&out.chars().map(|c| c as u8).collect::<Vec<u8>>()).into_owned()
+}
+
+/// A real page: `FERRITE_STYLE_BENCH_HTML=<page.html>` plus
+/// `FERRITE_STYLE_BENCH_CSS=<a.css>:<b.css>` (its `<link>` sheets, saved
+/// locally; inline `<style>` elements are taken from the page). Prints
+/// timings and the CSS compat entries (unsupported selectors, at-rules).
+#[test]
+#[ignore = "timing probe on a saved page; run in release with --nocapture"]
+fn real_page() {
+    use ferrite_gfx::compat::{CompatArea, CompatLog};
+    let Some(html_path) = std::env::var_os("FERRITE_STYLE_BENCH_HTML") else {
+        eprintln!("FERRITE_STYLE_BENCH_HTML not set; skipping");
+        return;
+    };
+    let html = std::fs::read_to_string(html_path).unwrap();
+    let mut sources: Vec<String> = html
+        .split("<style")
+        .skip(1)
+        .filter_map(|s| s.split_once('>').map(|(_, rest)| rest))
+        .filter_map(|s| s.split("</style>").next())
+        .map(str::to_owned)
+        .collect();
+    if let Some(css) = std::env::var_os("FERRITE_STYLE_BENCH_CSS") {
+        for p in std::env::split_paths(&css) {
+            sources.push(std::fs::read_to_string(p).unwrap());
+        }
+    }
+    if std::env::var_os("FERRITE_STYLE_BENCH_CUSTOMIZE").is_some() {
+        // Until the property code lands every real declaration is dropped
+        // and rules with no declarations never enter the cascade; rename
+        // properties to custom properties so matching cost is realistic.
+        sources = sources.iter().map(|s| customize(s)).collect();
+    }
+    let t = Instant::now();
+    let mut doc = parse_document(&html, &ParseOptions::default());
+    let html_ms = t.elapsed().as_secs_f64() * 1e3;
+    let log = CompatLog::new();
+    let (sheets, css_ms) = log.scope(None, || {
+        let t = Instant::now();
+        let sheets: Vec<Arc<Stylesheet>> = sources
+            .iter()
+            .map(|s| Arc::new(Stylesheet::parse(s, None, Origin::Author, false)))
+            .collect();
+        (sheets, t.elapsed().as_secs_f64() * 1e3)
+    });
+    let elements = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.is_element(n))
+        .count();
+    let mut stylist = Stylist::new(Device::default());
+    stylist.set_author_sheets(sheets);
+    let mut first = 0.0;
+    let mut best = f64::MAX;
+    for i in 0..6 {
+        let mut styles = StyleMap::new();
+        let t = Instant::now();
+        let stats = stylist.restyle(&mut doc, &mut styles, &AhemFont);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        if i == 0 {
+            first = ms;
+            eprintln!("stats: {stats:?}");
+        } else {
+            best = best.min(ms);
+        }
+    }
+    eprintln!(
+        "{elements} elements, {} KB CSS in {} sheets\nHTML parse {html_ms:.1} ms, CSS parse {css_ms:.1} ms, \
+         first restyle {first:.1} ms, full restyle {best:.1} ms",
+        sources.iter().map(String::len).sum::<usize>() / 1024,
+        sources.len()
+    );
+    for e in log.entries() {
+        if e.area == CompatArea::Css && !e.feature.starts_with("property ") {
+            eprintln!("  compat: {} ×{} ({})", e.feature, e.count, e.detail);
+        }
+    }
+    if std::env::var_os("FERRITE_STYLE_BENCH_VERIFY").is_some() {
+        let mut styles = StyleMap::new();
+        stylist.restyle(&mut doc, &mut styles, &AhemFont);
+        let checked = verify_sharing(&mut stylist, &doc, &styles);
+        eprintln!("sharing verified: {checked} elements share a style with an identical cascade");
+    }
+}
+
+/// Style sharing oracle: elements whose styles are the same `Arc` must
+/// have identical cascades (same declarations, origins, layers, sources).
+/// Returns the number of elements checked against another.
+fn verify_sharing(stylist: &mut Stylist, doc: &Document, styles: &StyleMap) -> usize {
+    use std::collections::HashMap;
+    let mut groups: HashMap<usize, Vec<NodeId>> = HashMap::new();
+    for n in doc.descendants(doc.root()) {
+        if let Some(s) = styles.get(n) {
+            groups.entry(Arc::as_ptr(s) as usize).or_default().push(n);
+        }
+    }
+    let mut checked = 0;
+    for members in groups.values().filter(|m| m.len() > 1) {
+        let first = stylist.applicable_declarations(doc, members[0], None);
+        for &m in &members[1..] {
+            let other = stylist.applicable_declarations(doc, m, None);
+            assert_eq!(
+                first,
+                other,
+                "{:?} and {:?} share a style but cascade differently",
+                doc.element(members[0]).map(|e| e.name.local.clone()),
+                doc.element(m).map(|e| e.name.local.clone())
+            );
+            checked += 1;
+        }
+    }
+    checked
+}
+
 #[test]
 fn wiki_workload_small() {
     let (mut w, _) = workload(5_000, 600);
     let _ = run(&mut w, 1);
+    // Every shared style is justified by an identical cascade.
+    let mut styles = StyleMap::new();
+    w.stylist.restyle(&mut w.doc, &mut styles, &AhemFont);
+    let checked = verify_sharing(&mut w.stylist, &w.doc, &styles);
+    assert!(checked > 1000, "{checked}");
 }
 
 #[test]

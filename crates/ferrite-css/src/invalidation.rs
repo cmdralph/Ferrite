@@ -225,6 +225,17 @@ impl InvalidationMap {
         self.has_any
     }
 
+    /// Whether some selector mentions the id `id` (ASCII-lowercased in
+    /// quirks mode), anywhere, including inside `:is()`/`:has()`.
+    pub fn references_id(&self, id: &Atom, quirks: bool) -> bool {
+        let key = if quirks {
+            crate::cascade::lower_atom(id)
+        } else {
+            id.clone()
+        };
+        self.direct.ids.contains_key(&key) || self.has.ids.contains_key(&key)
+    }
+
     fn walk(&mut self, sel: &ComplexSelector, outer: Scope, has: Option<Scope>, quirks: bool) {
         let mut pos = Scope::SELF;
         for (k, compound) in sel.compounds.iter().enumerate() {
