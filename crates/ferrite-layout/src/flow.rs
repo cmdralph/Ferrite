@@ -459,6 +459,11 @@ pub(crate) struct Children {
     /// it (keeps positioned boxes in tree order, which paint relies on for
     /// `z-index: auto`, CSS 2.1 Appendix E step 8).
     pub hoisted_at: Vec<usize>,
+    /// Entries of `hoisted` (direct abspos children) whose static position
+    /// was taken while this box's top was unresolved: it is this box's
+    /// content top (CSS 2.1 §8.3.1, the hypothetical box collapses through
+    /// with the parent's top margin).
+    pub hoisted_pinned: Vec<usize>,
     /// First / last baseline, BFC block coordinate.
     pub first_baseline: Option<f32>,
     pub last_baseline: Option<f32>,
@@ -680,6 +685,39 @@ impl<'a> Layouter<'a> {
         p
     }
 
+    /// The height a percentage height of `id` resolves against under the
+    /// quirks-mode percentage height calculation quirk (Quirks Mode §3.5):
+    /// the nearest block-container ancestor with a non-`auto` height
+    /// (its content height when that is a length), stopping at absolutely
+    /// positioned boxes, non-block containers and table cells; the
+    /// viewport's height at the top.
+    pub(crate) fn quirk_percentage_basis(&self, id: BoxId) -> Option<f32> {
+        let mut p = self.b(id).parent;
+        for _ in 0..MAX_LAYOUT_DEPTH {
+            let Some(pid) = p else {
+                return Some(non_neg(self.ctx.viewport.height));
+            };
+            let pb = self.b(pid);
+            let st = &pb.style;
+            if is_table_cell(st) {
+                return None;
+            }
+            if let Size::Length(l) = &st.box_.height {
+                // A fixed length; a percentage would need its own basis.
+                return (!l.has_percentage()).then(|| {
+                    let pbv = pb_v(&padding(st, 0.0), &border(st));
+                    to_content(st, l.resolve(0.0), pbv)
+                });
+            }
+            if st.position().is_absolutely_positioned() || !matches!(pb.kind, BoxKind::Block { .. })
+            {
+                return None;
+            }
+            p = pb.parent;
+        }
+        None
+    }
+
     /// The containing block's `direction`, which decides over-constrained
     /// horizontal margins (CSS 2.1 §10.3.3): the parent box's.
     fn cb_direction(&self, id: BoxId) -> Direction {
@@ -763,7 +801,21 @@ impl<'a> Layouter<'a> {
                 w
             }
         };
-        let height = self.height_value(st, &st.box_.height, cb.height, pbv);
+        // Quirks mode: a percentage `height` against an `auto`-height
+        // containing block uses the nearest ancestor with a height (the
+        // percentage height calculation quirk, Quirks Mode §3.5).
+        let height_basis = match (&st.box_.height, cb.height) {
+            (Size::Length(l), None)
+                if l.has_percentage()
+                    && self.doc.quirks_mode() == ferrite_dom::QuirksMode::Quirks
+                    && !st.position().is_absolutely_positioned()
+                    && !matches!(st.display(), Display::Internal(_)) =>
+            {
+                self.quirk_percentage_basis(id)
+            }
+            _ => cb.height,
+        };
+        let height = self.height_value(st, &st.box_.height, height_basis, pbv);
         let min_height = self
             .height_value(st, &st.box_.min_height, cb.height, pbv)
             .unwrap_or(0.0);
@@ -1059,6 +1111,9 @@ impl<'a> Layouter<'a> {
                         content_x
                     };
                     kids.hoisted_at.push(kids.placed.len());
+                    if seq.unresolved() {
+                        kids.hoisted_pinned.push(kids.hoisted.len());
+                    }
                     kids.hoisted.push(Hoisted {
                         id: c,
                         static_pos: Point::new(x, seq.position()),
@@ -1354,22 +1409,41 @@ impl<'a> Layouter<'a> {
         let mut y = y0;
         let mut probe_h = 0.0f32;
         let mut guard = 2 * seq.floats.count() + 4;
-        // The band a box may occupy beside the floats over `[y, y + h)`:
-        // its margins apply against the containing block's edges, but its
-        // border box must not overlap a float's margin box (floats of zero
-        // width exclude nothing, as in Blink). `None` when no float is
-        // there.
-        let band = |y: f32, h: f32| -> Option<(f32, f32)> {
+        const EPS: f32 = 0.01;
+        // The layout opportunity over `[y, y + h)` (as in Blink): the
+        // containing block narrowed by the floats there (floats of zero
+        // width exclude nothing), and on which sides floats bound it.
+        let opportunity = |y: f32, h: f32| -> (f32, f32, bool, bool) {
             let (lf, rf) = seq.floats.edges(y, h, true);
-            if lf.is_none() && rf.is_none() {
-                return None;
-            }
-            let left = lf.map_or(cb_left + ml, |l| (cb_left + ml).max(l));
-            let right = rf.map_or(cb_right - mr, |r| (cb_right - mr).min(r));
-            Some((left, right))
+            let ol = lf.map_or(cb_left, |l| l.max(cb_left));
+            let or = rf.map_or(cb_right, |r| r.min(cb_right));
+            (
+                ol,
+                or,
+                lf.is_some_and(|l| l >= cb_left - EPS),
+                rf.is_some_and(|r| r <= cb_right + EPS),
+            )
+        };
+        // Where the border box may go: margins apply against the
+        // containing block's edges; on a side bounded by floats the border
+        // box never crosses them (a negative margin there does not pull
+        // it over the float), on a free side a negative margin reaches
+        // past the containing block (WPT floats-wrap-bfc-with-margin-*).
+        let band = |(ol, or, hl, hr): (f32, f32, bool, bool)| -> (f32, f32) {
+            let left = if hl {
+                ol.max(cb_left + ml.max(0.0))
+            } else {
+                cb_left + ml
+            };
+            let right = if hr {
+                or.min(cb_right - mr.max(0.0))
+            } else {
+                cb_right - mr
+            };
+            (left, right)
         };
         loop {
-            let (left, right) = band(y, probe_h).unwrap_or((cb_left + ml, cb_right - mr));
+            let (left, right) = band(opportunity(y, probe_h));
             let avail = non_neg(right - left);
             let out = self.layout_independent(id, cb, WidthMode::Stretch(avail), None);
             let w = out.frag.border_box.width();
@@ -1385,20 +1459,31 @@ impl<'a> Layouter<'a> {
                 dir,
                 parent_align,
             );
-            let x = left + dx.max(0.0);
-            let full = band(y, h);
-            let fits = match full {
-                None => true,
-                Some((l2, r2)) => l2 <= x + 0.01 && r2 + 0.01 >= x + w,
+            let x = if dir == Direction::Rtl && m[3].is_some() && m[1].is_some() {
+                right - w
+            } else {
+                left + dx.max(0.0)
             };
+            // Over the box's whole height: it must not cross a float, and
+            // must fit between the floats (a free side may take negative
+            // margins, not positive ones).
+            let full = opportunity(y, h);
+            let (ol, or, hl, hr) = full;
+            let fit_left = if hl { ol } else { cb_left + ml.min(0.0) };
+            let fit_right = if hr { or } else { cb_right - mr.min(0.0) };
+            let fits = !(hl || hr)
+                || ((!hl || x >= ol - EPS)
+                    && (!hr || x + w <= or + EPS)
+                    && w <= fit_right - fit_left + EPS);
             guard = guard.saturating_sub(1);
             if fits || guard == 0 {
                 return (out, x, y, fits && y == y0);
             }
             // A narrower opportunity at the same position, over the box's
             // full height.
-            let narrower = full.map_or(avail, |(l2, r2)| non_neg(r2 - l2));
-            if h > probe_h && narrower + 0.01 < avail {
+            let (l2, r2) = band(full);
+            let narrower = non_neg(r2 - l2);
+            if h > probe_h && narrower + EPS < avail {
                 probe_h = h;
                 continue;
             }
@@ -1580,10 +1665,11 @@ impl<'a> Layouter<'a> {
                 }
                 seq.clearance_through = false;
                 // The last child's bottom margin collapses with this box's
-                // when its computed height is `auto` (CSS 2.1 §8.3.1), even
-                // if `max-height` cut it shorter (WPT margin-collapse-038);
-                // a taller `min-height` separates them.
-                if collapse_bottom && used <= auto_h + 0.001 {
+                // when its computed height is `auto` (CSS 2.1 §8.3.1) and
+                // `min-height`/`max-height` did not change it (as in Blink;
+                // WPT max-height-separates-margin, margin-collapse-min-
+                // height-001; margin-collapse-038 expects otherwise).
+                if collapse_bottom && (used - auto_h).abs() < 0.001 {
                     seq.pending = seq.pending.adjoin(CollapsedMargin::new(mb));
                 } else {
                     seq.pending = CollapsedMargin::new(mb);
@@ -1700,8 +1786,13 @@ impl<'a> Layouter<'a> {
         let content_top = g.border.top + g.padding.top;
         // Direct children's (and floats') entries go before the placed
         // child that followed them.
-        let mut direct = kids
-            .hoisted
+        let mut direct_hoisted = kids.hoisted;
+        for &i in &kids.hoisted_pinned {
+            if let Some(hh) = direct_hoisted.get_mut(i) {
+                hh.static_pos.y = origin.y + content_top_of(g);
+            }
+        }
+        let mut direct = direct_hoisted
             .into_iter()
             .zip(
                 kids.hoisted_at
@@ -1823,7 +1914,9 @@ impl<'a> Layouter<'a> {
             None => BoxFragmentKind::Block,
         };
         // An inline-block's baseline is its last line box's, unless it has
-        // none or clips its overflow (CSS 2.1 §10.8.1).
+        // none or clips its overflow (CSS 2.1 §10.8.1, as every browser
+        // does; the CSS 2.2 change to "the higher of the two" is not
+        // implemented anywhere).
         let last = if clip { None } else { last_baseline };
         let frag = BoxFragment {
             node: b.node,
@@ -2196,6 +2289,11 @@ pub(crate) fn relative_offset_in(style: &ComputedStyle, cb: Cb, cb_dir: Directio
         (None, None) => 0.0,
     };
     Point::new(clamp_len(dx), clamp_len(dy))
+}
+
+/// Content-box top relative to the border-box top.
+fn content_top_of(g: &Geometry) -> f32 {
+    g.border.top + g.padding.top
 }
 
 /// `children` with each fragment of `extra` inserted before the child at

@@ -155,13 +155,16 @@ pub(crate) fn intrinsic_width(
 ) -> IntrinsicSizes {
     let st = layouter.b(id).style.clone();
     let pbh = pb_h(&padding(&st, 0.0), &border(&st));
+    // A percentage height still resolves against a definite containing
+    // block height, which the intrinsic size then follows through the
+    // ratio (WPT normal-flow/intrinsic-size-with-anonymous-block).
     let (w, _) = used_size(
         layouter,
         id,
         r,
         Cb {
             width: 0.0,
-            height: None,
+            height: definite_cb_height(layouter, id),
         },
     );
     let pct = matches!(&st.box_.width, Size::Length(l) if l.has_percentage())
@@ -176,6 +179,29 @@ pub(crate) fn intrinsic_width(
         min: if pct { pbh } else { w + pbh },
         max: w + pbh,
     }
+}
+
+/// The height of the containing block of `id` when it is definite from
+/// styles alone: the nearest non-anonymous ancestor's fixed `height`
+/// (anonymous block boxes are skipped for percentages, CSS 2.1 §9.2.1.1).
+fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
+    let mut p = layouter.b(id).parent;
+    for _ in 0..64 {
+        let pb = layouter.b(p?);
+        if pb.node.is_none() && pb.pseudo.is_none() {
+            p = pb.parent;
+            continue;
+        }
+        let st = &pb.style;
+        return match &st.box_.height {
+            Size::Length(l) if !l.has_percentage() => {
+                let pbv = pb_v(&padding(st, 0.0), &border(st));
+                Some(to_content(st, l.resolve(0.0), pbv))
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 /// Lay out a replaced element as an independent box.

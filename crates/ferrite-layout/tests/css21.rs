@@ -296,6 +296,22 @@ fn abspos_static_position_moves_with_relpos_inline() {
 }
 
 #[test]
+fn abspos_static_position_before_parent_resolves_is_its_top() {
+    // WPT margin-padding-clear/margin-bottom-103: the margins around the
+    // empty box resolve to 0 later, so the abspos box's static position is
+    // the parent's top, not the tentative position after the pending
+    // 16px margin.
+    let p = page(
+        "<style>body{margin:0} div{position:relative;width:192px} p{margin:0 0 16px;height:10px}
+         #a{position:absolute;height:3px} #b{margin-bottom:50%} #c{margin-top:-96px;height:3px}</style>
+         <p></p><div id=w><div id=a></div><div id=b></div><div id=c></div></div>",
+    );
+    assert_eq!(p.rect("w").y(), 10.0);
+    assert_eq!(p.rect("a").y(), 10.0);
+    assert_eq!(p.rect("c").y(), 10.0);
+}
+
+#[test]
 fn positioned_boxes_stay_in_tree_order() {
     // An abspos box that is a direct child comes before one nested in a
     // later sibling (paint order of `z-index: auto` follows tree order).
@@ -578,6 +594,23 @@ fn new_formatting_context_margins_apply_against_the_containing_block() {
          <div style='margin-left:50px'><div id=b style='overflow:hidden;width:100px;height:50px;margin-left:-50px'></div></div></div>",
     );
     assert_eq!(p.rect("b"), r(0.0, 50.0, 100.0, 50.0));
+    // WPT floats/new-fc-beside-float-with-margin: a positive margin on the
+    // free side does not stop a fixed-width box fitting beside the float.
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='width:100px;height:100px'><div style='float:left;width:50px;height:100px'></div>
+         <div id=b style='overflow:hidden;margin-right:1px;width:50px;height:100px'></div></div>",
+    );
+    assert_eq!(p.rect("b"), r(50.0, 0.0, 50.0, 100.0));
+    // WPT floats/floats-wrap-bfc-with-margin-005: in rtl, a box whose
+    // margin leaves no room beside the float goes below it.
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='display:flow-root;width:100px;direction:rtl'>
+         <div style='float:left;width:50px;height:40px'></div>
+         <div id=b style='display:flow-root;height:60px;margin-right:51px'></div></div>",
+    );
+    assert_eq!(p.rect("b"), r(0.0, 40.0, 49.0, 60.0));
 }
 
 #[test]
@@ -681,3 +714,22 @@ fn floats_keep_tree_order_across_their_blocks() {
         assert!(ia < ig, "{order:?}");
     }
 }
+
+#[test]
+fn quirks_percentage_height_uses_nearest_ancestor_with_height() {
+    // WPT normal-flow/float-percentage-resolution-quirks-mode (no doctype).
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='width:100px;height:100px'><div><div></div>
+         <div id=f style='float:left;width:100%;height:100%'></div></div></div>",
+    );
+    assert_eq!(p.rect("f"), r(0.0, 0.0, 100.0, 100.0));
+    // Standards mode: the percentage behaves as auto.
+    let p = page(
+        "<!DOCTYPE html><style>body{margin:0}</style>
+         <div style='width:100px;height:100px'><div><div></div>
+         <div id=f style='float:left;width:100%;height:100%'></div></div></div>",
+    );
+    assert_eq!(p.rect("f").height(), 0.0);
+}
+
