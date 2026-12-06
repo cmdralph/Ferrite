@@ -8,25 +8,46 @@
 //!   scrolling never waits for the engine),
 //! - pinning fixed-position stacking contexts (`StackingContext::fixed`) to
 //!   the viewport, so they do not move with the root scroll offset,
+//! - offsetting sticky frames (`PushStickyFrame`, CSS Position 3 §3.4) for the
+//!   current root and nested scroll offsets ([`sticky_offset`]), so sticky
+//!   boxes stick without a new display list,
+//! - clip paths (`PushClipPath`, CSS Masking 1 §5): rectangles and rounded
+//!   rectangles become ordinary clips ([`clip_path_as_rounded_rect`]), other
+//!   paths are clipped natively with `path_clips` or rasterized into a
+//!   fallback layer,
+//! - isolation (`StackingContext::isolate`, CSS Compositing 1 §3.4): an
+//!   isolated context with a blend mode inside becomes a compositing group
+//!   (or a fallback layer, on backends without blend modes),
 //! - deciding, per item / per structural range, whether the backend can draw it
 //!   natively or whether it must be rasterized by the software backend into a
 //!   cached [`RasterLayer`] (the "GPUI-native vs software-fallback split"),
 //! - caching those layers across frames, keyed by content hash, so unchanged
 //!   fallback content is never re-rasterized (layer bounds are snapped to a
-//!   coarse grid so that scrolling does not change them every frame).
+//!   coarse grid so that scrolling does not change them every frame). A
+//!   fallback range is rasterized with its sticky frames and scroll frames
+//!   resolved for the current scroll position (`resolve_range`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use ferrite_gfx::{CornerRadii, Point, Rect, Transform2D};
+use ferrite_paint::display_list::ClipPath;
 use ferrite_paint::{
-    BorderSide, BorderStyle, DisplayItem, DisplayList, ExtendMode, Filter, ImageData, ImageKey,
-    ImageRendering, ScrollId, StackingContext,
+    BlendMode, BorderSide, BorderStyle, DisplayItem, DisplayList, ExtendMode, Filter, ImageData,
+    ImageKey, ImageRendering, ScrollId, StackingContext,
 };
 
 use crate::backend::{Capabilities, Compositor, FallbackRasterizer, FrameParams, RasterLayer};
+
+mod clip_path;
+mod sticky;
+
+pub use clip_path::clip_path_as_rounded_rect;
+pub use sticky::sticky_offset;
+use sticky::{OpenScroll, Shift, StickyEnv};
 
 /// Largest fallback layer edge in device pixels; bigger layers are rasterized
 /// at a reduced scale (blurrier but bounded memory).
@@ -156,9 +177,11 @@ struct Opened {
     group: bool,
     /// Entries pushed onto the driver's own space stack.
     spaces: u8,
-    /// A stacking context or scroll frame (fixed contexts are only honoured
-    /// outside of these).
+    /// A stacking context, scroll frame or sticky frame (fixed contexts are
+    /// only honoured outside of these).
     context: bool,
+    /// A scroll frame: an entry of the walk's open-scroll stack.
+    scroll: bool,
 }
 
 /// A coordinate space while walking: the transform to root (page) space and
@@ -167,6 +190,10 @@ struct Opened {
 struct Space {
     to_root: Transform2D,
     viewport: Rect,
+    /// The root scroll offset that sticky frames of the root viewport
+    /// measure against: the scroll position, or zero inside fixed content
+    /// (the viewport's own space, which does not scroll).
+    sticky_scroll: Point,
 }
 
 impl Space {
@@ -177,7 +204,112 @@ impl Space {
             .inverse()
             .map(|inv| inv.outer_rect(root_viewport))
             .unwrap_or(*root_viewport);
-        Space { to_root, viewport }
+        Space {
+            to_root,
+            viewport,
+            sticky_scroll: self.sticky_scroll,
+        }
+    }
+}
+
+/// What a structural range holds that changes how it is composited.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RangeInfo {
+    /// Sticky frames inside may move its content within this box of
+    /// offsets (in the range's inner space); `None` when there are none, or
+    /// their geometry is not finite.
+    shift: Option<Shift>,
+    /// A sticky frame is inside.
+    sticky: bool,
+    /// A stacking context with a blend mode is inside (at any depth).
+    blends: bool,
+}
+
+impl RangeInfo {
+    fn merge(&mut self, o: RangeInfo) {
+        self.shift = match (self.shift, o.shift) {
+            (Some(a), Some(b)) => Some(a.either(b)),
+            (a, b) => a.or(b),
+        };
+        self.sticky |= o.sticky;
+        self.blends |= o.blends;
+    }
+}
+
+/// The pairing of a list's pushes and pops, plus the [`RangeInfo`] of the
+/// (few) ranges that hold sticky frames or blend modes.
+struct Structure {
+    /// For every push item, the index of its matching pop (`items.len()` if
+    /// unclosed); `usize::MAX` elsewhere.
+    pops: Vec<usize>,
+    info: HashMap<usize, RangeInfo>,
+}
+
+impl Structure {
+    fn new(items: &[DisplayItem]) -> Self {
+        let mut pops = vec![usize::MAX; items.len()];
+        let mut info: HashMap<usize, RangeInfo> = HashMap::new();
+        // Open pushes, with what their content holds so far.
+        let mut stack: Vec<(usize, RangeInfo)> = Vec::new();
+        let close = |open: usize,
+                     inner: RangeInfo,
+                     parent: Option<&mut (usize, RangeInfo)>,
+                     info: &mut HashMap<usize, RangeInfo>| {
+            if inner != RangeInfo::default() {
+                info.insert(open, inner);
+            }
+            // What the whole range adds to its parent's content.
+            let mut out = inner;
+            match items.get(open) {
+                Some(DisplayItem::PushStackingContext(sc)) => {
+                    out.blends |= sc.blend_mode != BlendMode::Normal;
+                    out.shift = inner
+                        .shift
+                        .map(|s| s.through(&sc.transform))
+                        .filter(Shift::is_finite);
+                }
+                Some(DisplayItem::PushStickyFrame(sf)) => {
+                    out.sticky = true;
+                    out.shift = match Shift::of_sticky(sf) {
+                        Some(own) => Some(own.plus(inner.shift.unwrap_or(Shift::ZERO))),
+                        None => inner.shift,
+                    }
+                    .filter(Shift::is_finite);
+                }
+                _ => {}
+            }
+            if let Some((_, p)) = parent {
+                p.merge(out);
+            }
+        };
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                DisplayItem::PushClip { .. }
+                | DisplayItem::PushClipPath(_)
+                | DisplayItem::PushStackingContext(_)
+                | DisplayItem::PushScrollFrame { .. }
+                | DisplayItem::PushStickyFrame(_) => stack.push((i, RangeInfo::default())),
+                DisplayItem::PopClip
+                | DisplayItem::PopStackingContext
+                | DisplayItem::PopScrollFrame
+                | DisplayItem::PopStickyFrame => {
+                    if let Some((open, inner)) = stack.pop() {
+                        pops[open] = i;
+                        close(open, inner, stack.last_mut(), &mut info);
+                    }
+                }
+                _ => {}
+            }
+        }
+        while let Some((open, inner)) = stack.pop() {
+            pops[open] = items.len();
+            close(open, inner, stack.last_mut(), &mut info);
+        }
+        Structure { pops, info }
+    }
+
+    fn info(&self, i: usize) -> RangeInfo {
+        self.info.get(&i).copied().unwrap_or_default()
     }
 }
 
@@ -259,15 +391,30 @@ fn leaf_supported(item: &DisplayItem, caps: &Capabilities) -> bool {
 }
 
 /// Whether a stacking context can be expressed with backend primitives.
-fn stacking_supported(sc: &StackingContext, caps: &Capabilities) -> bool {
+/// `blends`: a blend mode is used inside it, so `isolate` needs a group.
+fn stacking_supported(sc: &StackingContext, caps: &Capabilities, blends: bool) -> bool {
     let t = &sc.transform;
     let transform_ok = t.is_translation()
         || (t.is_axis_aligned() && caps.scale_transforms)
         || caps.non_axis_aligned_transforms;
     let opacity_ok = sc.opacity >= 1.0 || caps.group_opacity;
-    let blend_ok = sc.blend_mode == ferrite_paint::BlendMode::Normal || caps.blend_modes;
+    let blend_ok = sc.blend_mode == BlendMode::Normal || caps.blend_modes;
     let filters_ok = sc.filters.is_empty() || caps.filters;
-    transform_ok && opacity_ok && blend_ok && filters_ok
+    // An isolated group only matters to blend modes inside it; a backend
+    // that cannot blend has the whole context rasterized (the software
+    // backend isolates its fallback layer's content).
+    let isolation_ok = !(sc.isolate && blends) || caps.blend_modes;
+    transform_ok && opacity_ok && blend_ok && filters_ok && isolation_ok
+}
+
+/// Whether a stacking context opens a compositing group: an effect that
+/// needs one, or isolation with a blend mode inside (CSS Compositing 1
+/// §3.4: without one, an isolated group looks exactly like its content).
+fn needs_group(sc: &StackingContext, blends: bool) -> bool {
+    sc.opacity < 1.0
+        || (sc.isolate && blends)
+        || sc.blend_mode != BlendMode::Normal
+        || !sc.filters.is_empty()
 }
 
 /// Whether the driver draws the leaf `item` with the backend's own primitives
@@ -281,8 +428,10 @@ pub fn is_leaf_native(item: &DisplayItem, caps: &Capabilities) -> bool {
 
 /// Whether a stacking context is expressed with backend primitives on a
 /// backend with `caps` (`false`: its whole range becomes one fallback layer).
+/// Isolation is not considered (it depends on the content); see
+/// [`ListIndex::is_stacking_context_native`].
 pub fn is_stacking_context_native(sc: &StackingContext, caps: &Capabilities) -> bool {
-    stacking_supported(sc, caps)
+    stacking_supported(sc, caps, false)
 }
 
 /// Whether a clip with `radii` is applied by the backend (`false`: the clipped
@@ -291,13 +440,40 @@ pub fn is_clip_native(radii: &CornerRadii, caps: &Capabilities) -> bool {
     !needs_rounded(radii) || caps.rounded_clips
 }
 
+/// Whether a backend with `caps` clips to `path` itself (with its own
+/// path clips, or as an ordinary clip when the path is a rectangle or a
+/// rounded rectangle, see [`clip_path_as_rounded_rect`]); `false`: the
+/// clipped range becomes one fallback layer, unless it holds a single
+/// image or fill ([`fold_rounded_clip`]).
+pub fn is_clip_path_native(path: &ClipPath, caps: &Capabilities) -> bool {
+    match clip_path_as_rounded_rect(path) {
+        Some((_, radii)) => is_clip_native(&radii, caps),
+        None => caps.path_clips,
+    }
+}
+
 /// What a stacking context may paint, in its parent's space: its bounds grown
 /// by the reach of its filters ([`filter_reach`]), mapped through its
 /// transform. This is the extent the driver culls with and rasterizes
-/// fallback layers for.
+/// fallback layers for (grown further when sticky frames inside can move
+/// content, see [`ListIndex::stacking_context_extent`]).
 pub fn stacking_context_extent(sc: &StackingContext) -> Rect {
+    context_extent(sc, None)
+}
+
+/// A stacking context's bounds once sticky frames inside moved its content
+/// by up to `shift`.
+fn context_bounds(sc: &StackingContext, shift: Option<Shift>) -> Rect {
+    match shift {
+        Some(s) if !sc.bounds.is_empty() => s.grow(&sc.bounds),
+        _ => sc.bounds,
+    }
+}
+
+/// [`stacking_context_extent`] with the content moved by up to `shift`.
+fn context_extent(sc: &StackingContext, shift: Option<Shift>) -> Rect {
     sc.transform
-        .outer_rect(&filter_reach(&sc.bounds, &sc.filters))
+        .outer_rect(&filter_reach(&context_bounds(sc, shift), &sc.filters))
 }
 
 /// Where a filter chain can paint, in local units, given content inside
@@ -330,15 +506,24 @@ pub fn filter_reach(bounds: &Rect, filters: &[Filter]) -> Rect {
 
 /// A rounded clip whose whole content is one image or solid fill, as that
 /// single item with the clip's corner radii, when that is exactly
-/// equivalent: `range` is `[PushClip, leaf, pop]`, the leaf has square
-/// corners and covers the clip rectangle (a fill may extend beyond it; an
-/// image must fill it exactly, since its radii round its own destination).
-/// Backends without rounded clips then draw it natively instead of
-/// rasterizing a fallback layer (avatars, thumbnails, rounded cards).
+/// equivalent: `range` is `[PushClip, leaf, pop]` (or a `PushClipPath`
+/// whose path is a rounded rectangle, such as `clip-path: circle()`), the
+/// leaf has square corners and covers the clip rectangle (a fill may extend
+/// beyond it; an image must fill it exactly, since its radii round its own
+/// destination). Backends without rounded clips then draw it natively
+/// instead of rasterizing a fallback layer (avatars, thumbnails, rounded
+/// cards).
 pub fn fold_rounded_clip(range: &[DisplayItem]) -> Option<DisplayItem> {
-    let [DisplayItem::PushClip { rect: r, radii }, leaf, pop] = range else {
+    let [push, leaf, pop] = range else {
         return None;
     };
+    let (r, radii) = match push {
+        DisplayItem::PushClip { rect, radii } => (*rect, *radii),
+        // A clip path that is a rounded rectangle is that clip.
+        DisplayItem::PushClipPath(path) => clip_path_as_rounded_rect(path)?,
+        _ => return None,
+    };
+    let (r, radii) = (&r, &radii);
     if !matches!(
         pop,
         DisplayItem::PopClip | DisplayItem::PopStackingContext | DisplayItem::PopScrollFrame
@@ -388,34 +573,6 @@ pub fn fold_rounded_clip(range: &[DisplayItem]) -> Option<DisplayItem> {
     }
 }
 
-/// For every push item, the index of its matching pop (or `items.len()` if unclosed).
-fn match_pops(items: &[DisplayItem]) -> Vec<usize> {
-    let mut out = vec![usize::MAX; items.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        match item {
-            DisplayItem::PushClip { .. }
-            | DisplayItem::PushClipPath(_)
-            | DisplayItem::PushStackingContext(_)
-            | DisplayItem::PushScrollFrame { .. }
-            | DisplayItem::PushStickyFrame(_) => stack.push(i),
-            DisplayItem::PopClip
-            | DisplayItem::PopStackingContext
-            | DisplayItem::PopScrollFrame
-            | DisplayItem::PopStickyFrame => {
-                if let Some(open) = stack.pop() {
-                    out[open] = i;
-                }
-            }
-            _ => {}
-        }
-    }
-    for open in stack {
-        out[open] = items.len();
-    }
-    out
-}
-
 /// A run of consecutive sibling entries and the union of what they can paint.
 #[derive(Clone, Copy, Debug)]
 struct Span {
@@ -446,10 +603,13 @@ struct OpenSpan {
 /// [`Driver::composite_shared`], which caches it per list.
 ///
 /// Entries the driver cannot cull by a static extent (top-level fixed
-/// contexts, whose extent moves with the scroll offset, and stray pops) end
-/// the open span and belong to none, so the walk always visits them.
+/// contexts, whose extent moves with the scroll offset, sticky frames,
+/// whose content moves with it, and stray pops) end the open span and
+/// belong to none, so the walk always visits them. Stacking contexts with
+/// sticky frames inside are culled by their bounds grown by how far those
+/// can move.
 pub struct ListIndex {
-    pops: Vec<usize>,
+    structure: Structure,
     /// `span id + 1` for items that start a span, 0 elsewhere.
     span_at: Vec<u32>,
     spans: Vec<Span>,
@@ -457,11 +617,15 @@ pub struct ListIndex {
 
 impl ListIndex {
     pub fn new(items: &[DisplayItem]) -> Self {
-        let pops = match_pops(items);
+        let structure = Structure::new(items);
+        let pops = &structure.pops;
         let mut index = ListIndex {
             span_at: vec![0; items.len()],
             spans: Vec::new(),
-            pops: Vec::new(),
+            structure: Structure {
+                pops: Vec::new(),
+                info: HashMap::new(),
+            },
         };
         // One open span per nesting level, and whether each nested level is a
         // stacking context or scroll frame.
@@ -483,16 +647,15 @@ impl ListIndex {
                         DisplayItem::PushClip { rect, .. } => (Some(*rect), false),
                         DisplayItem::PushStackingContext(sc) => (
                             (!(sc.fixed && contexts_open == 0))
-                                .then(|| stacking_context_extent(sc)),
+                                .then(|| context_extent(sc, structure.info(i).shift)),
                             true,
                         ),
                         DisplayItem::PushScrollFrame { clip, .. } => (Some(*clip), true),
                         DisplayItem::PushClipPath(path) => (Some(path.bounds), false),
-                        // Sticky content moves with scrolling, but never
-                        // leaves its containing block (CSS Position 3 §3.4).
-                        DisplayItem::PushStickyFrame(sf) => {
-                            (Some(sf.containing_rect.union(&sf.sticky_rect)), true)
-                        }
+                        // Sticky content moves with every scroll (CSS
+                        // Position 3 §3.4) and its extent is not known
+                        // statically; what it holds is culled inside.
+                        DisplayItem::PushStickyFrame(_) => (None, true),
                         _ => (None, false),
                     };
                     if let Some(level) = levels.last_mut() {
@@ -530,13 +693,40 @@ impl ListIndex {
         for open in levels.into_iter().flatten() {
             index.close(open);
         }
-        index.pops = pops;
+        index.structure = structure;
         index
     }
 
     /// Number of spans (for tests and statistics).
     pub fn span_count(&self) -> usize {
         self.spans.len()
+    }
+
+    /// For every push item, the index of its matching pop (`items.len()`
+    /// when unclosed); `usize::MAX` for other items.
+    pub fn pops(&self) -> &[usize] {
+        &self.structure.pops
+    }
+
+    /// The extent the driver culls the stacking context at `index` (the
+    /// `PushStackingContext` item `sc`) by and sizes its fallback layer to:
+    /// [`stacking_context_extent`], grown by how far sticky frames inside
+    /// can move its content.
+    pub fn stacking_context_extent(&self, index: usize, sc: &StackingContext) -> Rect {
+        context_extent(sc, self.structure.info(index).shift)
+    }
+
+    /// Whether the stacking context at `index` (the `PushStackingContext`
+    /// item `sc`) is expressed with backend primitives on a backend with
+    /// `caps`: [`is_stacking_context_native`], except that an isolated
+    /// context with a blend mode inside needs `blend_modes`.
+    pub fn is_stacking_context_native(
+        &self,
+        index: usize,
+        sc: &StackingContext,
+        caps: &Capabilities,
+    ) -> bool {
+        stacking_supported(sc, caps, self.structure.info(index).blends)
     }
 
     /// Add the entry `start..end` with culling extent `extent` to a level's
@@ -611,6 +801,91 @@ impl ListIndex {
         let id = *self.span_at.get(i)?;
         self.spans.get(id.checked_sub(1)? as usize)
     }
+}
+
+/// Bounds of the stacking contexts that stand in for resolved sticky
+/// frames: they must never cull the content they hold.
+const UNBOUNDED: Rect = Rect::new(-1.0e9, -1.0e9, 2.0e9, 2.0e9);
+
+/// `range` as the fallback rasterizer must see it this frame: each sticky
+/// frame becomes a pass-through stacking context translated by its current
+/// offset (CSS Position 3 §3.4), and each scroll frame the UI overrides gets
+/// the override as its offset. The layer driver knows neither the page's
+/// scroll position nor the overrides, and the layer cache then keys on the
+/// resolved content. Borrowed unchanged when there is nothing to resolve
+/// (`sticky`: the range holds a sticky frame).
+fn resolve_range<'r>(
+    range: &'r [DisplayItem],
+    env: &StickyEnv<'_>,
+    sticky: bool,
+) -> Cow<'r, [DisplayItem]> {
+    let overridden = |item: &DisplayItem| {
+        matches!(item, DisplayItem::PushScrollFrame { id, offset, .. }
+            if env.overrides.get(id).is_some_and(|o| o != offset))
+    };
+    if !sticky && (env.overrides.is_empty() || !range.iter().any(overridden)) {
+        return Cow::Borrowed(range);
+    }
+    let mut out = Vec::with_capacity(range.len());
+    // Scroll frames open inside the range, and whether each open push is
+    // one (pops close whatever is innermost, as in the walk).
+    let mut inner: Vec<OpenScroll> = Vec::new();
+    let mut kinds: Vec<bool> = Vec::new();
+    for item in range {
+        match item {
+            DisplayItem::PushScrollFrame {
+                id,
+                clip,
+                content_size,
+                offset,
+            } => {
+                let off = env.overrides.get(id).copied().unwrap_or(*offset);
+                inner.push(OpenScroll {
+                    id: *id,
+                    offset: off,
+                    clip: *clip,
+                });
+                kinds.push(true);
+                out.push(DisplayItem::PushScrollFrame {
+                    id: *id,
+                    clip: *clip,
+                    content_size: *content_size,
+                    offset: off,
+                });
+            }
+            DisplayItem::PushStickyFrame(sf) => {
+                let shift = env.offset(sf, &inner);
+                kinds.push(false);
+                out.push(DisplayItem::PushStackingContext(StackingContext {
+                    bounds: UNBOUNDED,
+                    transform: Transform2D::translation(shift.x, shift.y),
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    filters: Vec::new(),
+                    id: sf.id,
+                    isolate: false,
+                    fixed: false,
+                }));
+            }
+            DisplayItem::PushClip { .. }
+            | DisplayItem::PushClipPath(_)
+            | DisplayItem::PushStackingContext(_) => {
+                kinds.push(false);
+                out.push(item.clone());
+            }
+            DisplayItem::PopClip
+            | DisplayItem::PopStackingContext
+            | DisplayItem::PopScrollFrame
+            | DisplayItem::PopStickyFrame => {
+                if kinds.pop() == Some(true) {
+                    inner.pop();
+                }
+                out.push(item.clone());
+            }
+            leaf => out.push(leaf.clone()),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// The layer rectangle for fallback content with `extent` in a space whose
@@ -701,7 +976,7 @@ impl Driver {
             scroll_offsets,
             backend,
             fallback,
-            &index.pops,
+            &index.structure,
             Some(&index),
         );
         self.index = Some((shared, index));
@@ -720,7 +995,7 @@ impl Driver {
         backend: &mut C,
         fallback: &mut F,
     ) -> CompositeStats {
-        let pops = match_pops(items);
+        let structure = Structure::new(items);
         self.walk(
             items,
             images,
@@ -728,7 +1003,7 @@ impl Driver {
             scroll_offsets,
             backend,
             fallback,
-            &pops,
+            &structure,
             None,
         )
     }
@@ -742,11 +1017,12 @@ impl Driver {
         scroll_offsets: &HashMap<ScrollId, Point>,
         backend: &mut C,
         fallback: &mut F,
-        pops: &[usize],
+        structure: &Structure,
         index: Option<&ListIndex>,
     ) -> CompositeStats {
         let caps = backend.capabilities();
         let mut stats = CompositeStats::default();
+        let pops = &structure.pops;
 
         backend.begin_frame(params);
 
@@ -763,9 +1039,18 @@ impl Driver {
             backend.end_frame();
             return stats;
         }
+        // Drivers of fallback layers do not know the page's scroll position:
+        // their parent resolves sticky frames before rasterizing a range
+        // (`resolve_range`), so any left here stay where they were laid out.
+        let page_scroll = if self.honor_fixed {
+            root_viewport.origin
+        } else {
+            Point::ZERO
+        };
         let root = Space {
             to_root: Transform2D::IDENTITY,
             viewport: root_viewport,
+            sticky_scroll: page_scroll,
         };
         // The space of top-level fixed contexts: the viewport at (0,0),
         // placed at the scroll position in page space.
@@ -775,14 +1060,19 @@ impl Driver {
                 origin: Point::ZERO,
                 size: root_viewport.size,
             },
+            sticky_scroll: Point::ZERO,
         };
 
         // The stack of coordinate spaces, and of what each open push did on
         // the backend.
         let mut spaces: Vec<Space> = vec![root];
         let mut opened: Vec<Opened> = Vec::new();
-        // Open stacking contexts and scroll frames.
+        // Open stacking contexts, scroll frames and sticky frames.
         let mut contexts_open = 0usize;
+        // Open scroll frames, and every scroll frame met so far (sticky
+        // frames measure against them).
+        let mut scrolls: Vec<OpenScroll> = Vec::new();
+        let mut seen: HashMap<ScrollId, OpenScroll> = HashMap::new();
 
         let mut i = 0usize;
         while i < items.len() {
@@ -795,14 +1085,70 @@ impl Driver {
                 continue;
             }
             let end = pops.get(i).copied().unwrap_or(items.len());
+            let env = StickyEnv {
+                root_scroll: space.sticky_scroll,
+                viewport_size: root_viewport.size,
+                open: &scrolls,
+                seen: &seen,
+                overrides: scroll_offsets,
+            };
             match &items[i] {
-                DisplayItem::PushClip { rect, radii } => {
+                item @ (DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_)) => {
+                    // A clip path is culled by its bounds (its static extent
+                    // in the index), then handled as the rectangle or
+                    // rounded rectangle it may be.
+                    let clip = match item {
+                        DisplayItem::PushClip { rect, radii } => Some((*rect, *radii)),
+                        DisplayItem::PushClipPath(path) => {
+                            if path.bounds.intersection(&space.viewport).is_none() {
+                                stats.items_culled += 1;
+                                i = end.saturating_add(1);
+                                continue;
+                            }
+                            clip_path_as_rounded_rect(path)
+                        }
+                        _ => None,
+                    };
+                    let Some((rect, radii)) = clip else {
+                        // Any other path: clipped by the backend, or the
+                        // whole range rasterized with the path clip.
+                        let DisplayItem::PushClipPath(path) = item else {
+                            i += 1;
+                            continue;
+                        };
+                        if caps.path_clips {
+                            backend.push_clip_path(path);
+                            opened.push(Opened {
+                                clip: true,
+                                ..Opened::default()
+                            });
+                        } else {
+                            self.draw_fallback(
+                                items,
+                                i,
+                                end,
+                                path.bounds,
+                                &space,
+                                scale,
+                                images,
+                                backend,
+                                fallback,
+                                &env,
+                                structure.info(i),
+                                &mut stats,
+                            );
+                            i = end.saturating_add(1);
+                            continue;
+                        }
+                        i += 1;
+                        continue;
+                    };
                     if rect.intersection(&space.viewport).is_none() {
                         stats.items_culled += 1;
                         i = end.saturating_add(1);
                         continue;
                     }
-                    if needs_rounded(radii) && !caps.rounded_clips {
+                    if needs_rounded(&radii) && !caps.rounded_clips {
                         // A rounded clip around one image or fill is that
                         // item with rounded corners: drawn natively when the
                         // backend supports the radii.
@@ -817,24 +1163,35 @@ impl Driver {
                             continue;
                         }
                         self.draw_fallback(
-                            items, i, end, *rect, &space, scale, images, backend, fallback,
+                            items,
+                            i,
+                            end,
+                            rect,
+                            &space,
+                            scale,
+                            images,
+                            backend,
+                            fallback,
+                            &env,
+                            structure.info(i),
                             &mut stats,
                         );
                         i = end.saturating_add(1);
                         continue;
                     }
-                    backend.push_clip(*rect, radii);
+                    backend.push_clip(rect, &radii);
                     opened.push(Opened {
                         clip: true,
                         ..Opened::default()
                     });
                 }
                 DisplayItem::PushStackingContext(sc) => {
+                    let info = structure.info(i);
                     // CSS Position 3 §2.3: fixed boxes are positioned against
                     // the viewport, so they do not move with the root scroll.
                     let fixed = self.honor_fixed && sc.fixed && contexts_open == 0;
                     let outer = if fixed { fixed_space } else { space };
-                    let extent = stacking_context_extent(sc);
+                    let extent = context_extent(sc, info.shift);
                     if sc.opacity <= 0.0 || extent.intersection(&outer.viewport).is_none() {
                         stats.items_culled += 1;
                         i = end.saturating_add(1);
@@ -843,10 +1200,14 @@ impl Driver {
                     if fixed {
                         backend.push_viewport_transform(root_viewport.origin);
                     }
-                    if !stacking_supported(sc, &caps) {
+                    if !stacking_supported(sc, &caps, info.blends) {
+                        let env = StickyEnv {
+                            root_scroll: outer.sticky_scroll,
+                            ..env
+                        };
                         self.draw_fallback(
-                            items, i, end, extent, &outer, scale, images, backend, fallback,
-                            &mut stats,
+                            items, i, end, extent, &outer, scale, images, backend, fallback, &env,
+                            info, &mut stats,
                         );
                         if fixed {
                             backend.pop_transform();
@@ -869,12 +1230,15 @@ impl Driver {
                         o.transforms += 1;
                         o.spaces += 1;
                     }
-                    if sc.opacity < 1.0
-                        || sc.isolate
-                        || sc.blend_mode != ferrite_paint::BlendMode::Normal
-                        || !sc.filters.is_empty()
-                    {
-                        backend.push_group(sc.bounds, sc.opacity, sc.blend_mode, &sc.filters);
+                    if needs_group(sc, info.blends) {
+                        // Bounds of the content wherever its sticky frames
+                        // move it, so the group's layer holds all of it.
+                        backend.push_group(
+                            context_bounds(sc, info.shift),
+                            sc.opacity,
+                            sc.blend_mode,
+                            &sc.filters,
+                        );
                         o.group = true;
                     }
                     opened.push(o);
@@ -893,41 +1257,48 @@ impl Driver {
                     backend.push_clip(*clip, &CornerRadii::ZERO);
                     backend.push_transform(&t);
                     spaces.push(space.child(&t, &root_viewport));
+                    let frame = OpenScroll {
+                        id: *id,
+                        offset: off,
+                        clip: *clip,
+                    };
+                    scrolls.push(frame);
+                    seen.insert(*id, frame);
                     opened.push(Opened {
                         clip: true,
                         transforms: 1,
                         spaces: 1,
                         context: true,
+                        scroll: true,
                         ..Opened::default()
                     });
                     contexts_open += 1;
                 }
-                DisplayItem::PushClipPath(path) => {
-                    // PLACEHOLDER (Milestone 3 contract): clip to the path's
-                    // bounds until the backends clip to the path itself.
-                    if path.bounds.intersection(&space.viewport).is_none() {
-                        stats.items_culled += 1;
-                        i = end.saturating_add(1);
-                        continue;
-                    }
-                    backend.push_clip(path.bounds, &CornerRadii::ZERO);
-                    opened.push(Opened {
-                        clip: true,
+                DisplayItem::PushStickyFrame(sf) => {
+                    // CSS Position 3 §3.4: the content moves with the
+                    // scroll position, within its containing block. Never
+                    // culled here (its extent moves); its content is.
+                    let shift = env.offset(sf, &[]);
+                    let mut o = Opened {
+                        context: true,
                         ..Opened::default()
-                    });
-                }
-                DisplayItem::PushStickyFrame(_) => {
-                    // PLACEHOLDER (Milestone 3 contract): the content stays
-                    // at its laid-out position until the driver applies the
-                    // sticky offset for the current scroll position.
-                    opened.push(Opened::default());
+                    };
+                    if shift != Point::ZERO {
+                        let t = Transform2D::translation(shift.x, shift.y);
+                        backend.push_transform(&t);
+                        spaces.push(space.child(&t, &root_viewport));
+                        o.transforms = 1;
+                        o.spaces = 1;
+                    }
+                    opened.push(o);
+                    contexts_open += 1;
                 }
                 DisplayItem::PopClip
                 | DisplayItem::PopStackingContext
                 | DisplayItem::PopScrollFrame
                 | DisplayItem::PopStickyFrame => {
                     if let Some(o) = opened.pop() {
-                        Self::close(o, backend, &mut spaces, &mut contexts_open);
+                        Self::close(o, backend, &mut spaces, &mut contexts_open, &mut scrolls);
                     }
                 }
                 leaf => {
@@ -945,7 +1316,17 @@ impl Driver {
                         stats.items_drawn += 1;
                     } else {
                         self.draw_fallback(
-                            items, i, i, bounds, &space, scale, images, backend, fallback,
+                            items,
+                            i,
+                            i,
+                            bounds,
+                            &space,
+                            scale,
+                            images,
+                            backend,
+                            fallback,
+                            &env,
+                            RangeInfo::default(),
                             &mut stats,
                         );
                     }
@@ -956,7 +1337,7 @@ impl Driver {
 
         // Close anything left open by an unbalanced list.
         while let Some(o) = opened.pop() {
-            Self::close(o, backend, &mut spaces, &mut contexts_open);
+            Self::close(o, backend, &mut spaces, &mut contexts_open, &mut scrolls);
         }
 
         backend.end_frame();
@@ -970,6 +1351,7 @@ impl Driver {
         backend: &mut C,
         spaces: &mut Vec<Space>,
         contexts_open: &mut usize,
+        scrolls: &mut Vec<OpenScroll>,
     ) {
         if o.group {
             backend.pop_group();
@@ -985,6 +1367,9 @@ impl Driver {
         spaces.truncate(keep);
         if o.context {
             *contexts_open = contexts_open.saturating_sub(1);
+        }
+        if o.scroll {
+            scrolls.pop();
         }
     }
 
@@ -1025,6 +1410,8 @@ impl Driver {
 
     /// Rasterize `items[start..=end]` (in `space`) into a cached layer
     /// covering `extent ∩ viewport` (grown to [`LAYER_GRID`]) and draw it.
+    /// `env` and `info` (the range's [`RangeInfo`]) resolve the sticky
+    /// frames and scroll frames inside for the current scroll position.
     #[allow(clippy::too_many_arguments)]
     fn draw_fallback<C: Compositor + ?Sized, F: FallbackRasterizer + ?Sized>(
         &mut self,
@@ -1037,12 +1424,18 @@ impl Driver {
         images: &BTreeMap<ImageKey, Arc<ImageData>>,
         backend: &mut C,
         fallback: &mut F,
+        env: &StickyEnv<'_>,
+        info: RangeInfo,
         stats: &mut CompositeStats,
     ) {
         let end_incl = end.min(items.len().saturating_sub(1));
         let Some(range) = items.get(start..=end_incl) else {
             return;
         };
+        // Sticky frames and scroll offsets as they are this frame (the
+        // fallback rasterizer knows nothing of the page's scroll position).
+        let range = resolve_range(range, env, info.sticky);
+        let range = range.as_ref();
         // Device scale of the current space: CSS scale × any axis-aligned
         // scale already pushed on the backend.
         let current = space.to_root;
@@ -1132,6 +1525,7 @@ mod tests {
 
     use super::*;
     use ferrite_gfx::{Color, Size};
+    use ferrite_paint::display_list::{PathVerb, StickyFrame};
     use ferrite_paint::{
         BlendMode, Border, BoxShadow, ConicGradient, GlyphRun, ImageData, ImageKey, ImageRendering,
         LinearGradient, RadialGradient,
@@ -1141,6 +1535,8 @@ mod tests {
     struct Recorder {
         caps: Option<Capabilities>,
         log: Vec<String>,
+        /// Every transform pushed, in order.
+        transforms: Vec<Transform2D>,
     }
 
     impl Compositor for Recorder {
@@ -1173,13 +1569,18 @@ mod tests {
         ) {
             self.log.push(format!("image {re:?}"));
         }
-        fn push_clip(&mut self, _r: Rect, _ra: &CornerRadii) {
-            self.log.push("clip".into());
+        fn push_clip(&mut self, _r: Rect, ra: &CornerRadii) {
+            self.log
+                .push(if ra.is_zero() { "clip" } else { "rclip" }.into());
+        }
+        fn push_clip_path(&mut self, _p: &ClipPath) {
+            self.log.push("clippath".into());
         }
         fn pop_clip(&mut self) {
             self.log.push("/clip".into());
         }
-        fn push_transform(&mut self, _t: &Transform2D) {
+        fn push_transform(&mut self, t: &Transform2D) {
+            self.transforms.push(*t);
             self.log.push("xf".into());
         }
         fn pop_transform(&mut self) {
@@ -1687,5 +2088,472 @@ mod tests {
             assert_eq!(a.log, b.log, "scroll {y}");
             assert_eq!(sa, sb, "scroll {y}");
         }
+    }
+    fn sticky(scroll: Option<ScrollId>, sticky_rect: Rect, containing: Rect) -> DisplayItem {
+        DisplayItem::PushStickyFrame(StickyFrame {
+            id: 5,
+            scroll,
+            scrollport: None,
+            sticky_rect,
+            containing_rect: containing,
+            insets: [Some(0.0), None, None, None],
+        })
+    }
+
+    /// The translations a composite pushed, as (x, y).
+    fn shifts(
+        dl: &DisplayList,
+        p: &FrameParams,
+        offsets: &HashMap<ScrollId, Point>,
+    ) -> Vec<(f32, f32)> {
+        let mut r = Recorder::default();
+        Driver::new().composite(dl, p, offsets, &mut r, &mut CountingRaster(0));
+        r.transforms.iter().map(|t| (t.e, t.f)).collect()
+    }
+
+    /// A `top: 0` header (y 100..120) in a 1000px containing block sticks
+    /// to the top of the viewport while the page scrolls past it, then
+    /// leaves with the end of its containing block (CSS Position 3 §3.4).
+    #[test]
+    fn root_sticky_frames_follow_the_scroll_position() {
+        let mut dl = DisplayList::new(Size::new(100.0, 3000.0), Color::WHITE);
+        dl.push(sticky(
+            None,
+            Rect::new(0.0, 100.0, 100.0, 20.0),
+            Rect::new(0.0, 0.0, 100.0, 1000.0),
+        ));
+        dl.push(DisplayItem::Rect {
+            rect: Rect::new(0.0, 100.0, 100.0, 20.0),
+            radii: CornerRadii::ZERO,
+            color: Color::BLACK,
+        });
+        dl.push(DisplayItem::PopStickyFrame);
+        let none = HashMap::new();
+        for (y, expected) in [
+            (0.0, vec![]),
+            (100.0, vec![]),
+            (150.0, vec![(0.0, 50.0)]),
+            (500.0, vec![(0.0, 400.0)]),
+            (980.0, vec![(0.0, 880.0)]),
+        ] {
+            assert_eq!(shifts(&dl, &scrolled(y), &none), expected, "scroll {y}");
+        }
+        // Past its containing block it scrolls away with it and is culled.
+        let mut r = Recorder::default();
+        Driver::new().composite(
+            &dl,
+            &scrolled(1500.0),
+            &none,
+            &mut r,
+            &mut CountingRaster(0),
+        );
+        assert_eq!(r.log, vec!["xf", "/xf"], "moved by 880, out of view");
+        // Stuck: the rect is drawn although it was laid out off-screen.
+        let mut r = Recorder::default();
+        Driver::new().composite(&dl, &scrolled(500.0), &none, &mut r, &mut CountingRaster(0));
+        assert_eq!(r.log, vec!["xf", "rect 0", "/xf"]);
+    }
+
+    /// A sticky frame of a nested scroller measures against that
+    /// scroller's offset (UI override or the list's own) and scrollport.
+    #[test]
+    fn nested_sticky_frames_follow_their_scroller() {
+        let mut dl = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
+        dl.push(DisplayItem::PushScrollFrame {
+            id: ScrollId(7),
+            clip: Rect::new(0.0, 10.0, 100.0, 50.0),
+            content_size: Size::new(100.0, 500.0),
+            offset: Point::new(0.0, 30.0),
+        });
+        // Laid out at y 40 (content space) in a 400px containing block.
+        dl.push(sticky(
+            Some(ScrollId(7)),
+            Rect::new(0.0, 40.0, 100.0, 10.0),
+            Rect::new(0.0, 10.0, 100.0, 400.0),
+        ));
+        dl.push(rect(0.0));
+        dl.push(DisplayItem::PopStickyFrame);
+        dl.push(DisplayItem::PopScrollFrame);
+        let p = params();
+        // The list's offset (30): the scrollport top is at 40, no shift.
+        assert_eq!(shifts(&dl, &p, &HashMap::new()), vec![(0.0, -30.0)]);
+        // Scrolled to 100 by the UI: stuck at the scrollport's top (110).
+        let mut offsets = HashMap::new();
+        offsets.insert(ScrollId(7), Point::new(0.0, 100.0));
+        assert_eq!(shifts(&dl, &p, &offsets), vec![(0.0, -100.0), (0.0, 70.0)]);
+        // Scrolled to 395: bounded by the containing block (ends at 410).
+        offsets.insert(ScrollId(7), Point::new(0.0, 395.0));
+        assert_eq!(shifts(&dl, &p, &offsets), vec![(0.0, -395.0), (0.0, 360.0)]);
+        // An explicit scrollport wins over the frame's clip.
+        let mut explicit = dl.clone();
+        if let DisplayItem::PushStickyFrame(sf) = &mut explicit.items[1] {
+            sf.scrollport = Some(Rect::new(0.0, 0.0, 100.0, 50.0));
+        }
+        offsets.insert(ScrollId(7), Point::new(0.0, 100.0));
+        assert_eq!(
+            shifts(&explicit, &p, &offsets),
+            vec![(0.0, -100.0), (0.0, 60.0)]
+        );
+        // An unknown scroller leaves the frame where it was laid out.
+        let mut orphan = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
+        orphan.items = dl.items[1..4].to_vec();
+        assert_eq!(shifts(&orphan, &p, &HashMap::new()), vec![]);
+    }
+
+    /// Fixed content does not scroll, so its sticky frames do not move.
+    #[test]
+    fn sticky_frames_in_fixed_content_ignore_the_root_scroll() {
+        let mut dl = DisplayList::new(Size::new(100.0, 3000.0), Color::WHITE);
+        dl.push(context(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            true,
+            1.0,
+            vec![],
+        ));
+        dl.push(sticky(
+            None,
+            Rect::new(0.0, 10.0, 100.0, 20.0),
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+        ));
+        dl.push(rect(0.0));
+        dl.push(DisplayItem::PopStickyFrame);
+        dl.push(DisplayItem::PopStackingContext);
+        assert_eq!(shifts(&dl, &scrolled(800.0), &HashMap::new()), vec![]);
+    }
+
+    /// A stacking context around a sticky frame is culled by where the
+    /// sticky content can go, not by where it was laid out; the indexed
+    /// walk agrees with the plain one at every scroll position.
+    #[test]
+    fn contexts_around_sticky_frames_are_not_culled_too_early() {
+        let mut dl = DisplayList::new(Size::new(100.0, 3000.0), Color::WHITE);
+        for k in 0..40 {
+            dl.push(DisplayItem::Rect {
+                rect: Rect::new(0.0, k as f32 * 70.0, 50.0, 10.0),
+                radii: CornerRadii::ZERO,
+                color: Color::BLACK,
+            });
+        }
+        dl.push(context(
+            Rect::new(0.0, 100.0, 100.0, 20.0),
+            false,
+            1.0,
+            vec![Filter::Opacity(1.0)],
+        ));
+        dl.push(sticky(
+            None,
+            Rect::new(0.0, 100.0, 100.0, 20.0),
+            Rect::new(0.0, 0.0, 100.0, 2000.0),
+        ));
+        dl.push(DisplayItem::Rect {
+            rect: Rect::new(60.0, 100.0, 40.0, 20.0),
+            radii: CornerRadii::ZERO,
+            color: Color::BLACK,
+        });
+        dl.push(DisplayItem::PopStickyFrame);
+        dl.push(DisplayItem::PopStackingContext);
+        let index = ListIndex::new(&dl.items);
+        if let DisplayItem::PushStackingContext(sc) = &dl.items[40] {
+            assert_eq!(
+                index.stacking_context_extent(40, sc),
+                Rect::new(0.0, 100.0, 100.0, 1900.0)
+            );
+        }
+        let shared = Arc::new(dl);
+        let mut indexed = Driver::new();
+        // Shifted to 100 + clamp(y - 100, 0, 1880): drawn while that
+        // meets the viewport.
+        for (y, drawn) in [
+            (0.0, false),
+            (90.0, true),
+            (400.0, true),
+            (1500.0, true),
+            (1990.0, true),
+            (2500.0, false),
+        ] {
+            let p = scrolled(y);
+            let mut a = Recorder::default();
+            let mut b = Recorder::default();
+            let sa = Driver::new().composite(
+                &shared,
+                &p,
+                &HashMap::new(),
+                &mut a,
+                &mut CountingRaster(0),
+            );
+            let sb = indexed.composite_shared(
+                &shared,
+                &p,
+                &HashMap::new(),
+                &mut b,
+                &mut CountingRaster(0),
+            );
+            assert_eq!(a.log, b.log, "scroll {y}");
+            assert_eq!(sa, sb, "scroll {y}");
+            assert_eq!(
+                a.log.iter().any(|l| l == "rect 60"),
+                drawn,
+                "scroll {y}: {:?}",
+                a.log
+            );
+        }
+    }
+
+    /// A sticky frame inside a fallback range is rasterized at its current
+    /// offset: the layer's content (and cache key) changes with the scroll.
+    #[test]
+    fn fallback_ranges_resolve_sticky_frames() {
+        let mut dl = DisplayList::new(Size::new(100.0, 3000.0), Color::WHITE);
+        dl.push(context(
+            Rect::new(0.0, 0.0, 100.0, 3000.0),
+            false,
+            0.5,
+            vec![],
+        ));
+        dl.push(sticky(
+            None,
+            Rect::new(0.0, 0.0, 100.0, 20.0),
+            Rect::new(0.0, 0.0, 100.0, 3000.0),
+        ));
+        dl.push(rect(0.0));
+        dl.push(DisplayItem::PopStickyFrame);
+        dl.push(DisplayItem::PopStackingContext);
+        struct Capture(Vec<Vec<DisplayItem>>);
+        impl FallbackRasterizer for Capture {
+            fn rasterize(
+                &mut self,
+                items: &[DisplayItem],
+                _images: &BTreeMap<ImageKey, Arc<ImageData>>,
+                _t: &Transform2D,
+                _bounds: Rect,
+                _scale: f32,
+            ) -> Option<RasterLayer> {
+                self.0.push(items.to_vec());
+                Some(RasterLayer {
+                    width: 1,
+                    height: 1,
+                    pixels: Arc::new(vec![0; 4]),
+                    scale: 1.0,
+                    content_hash: 0,
+                })
+            }
+        }
+        let mut raster = Capture(Vec::new());
+        let mut driver = Driver::new();
+        for y in [10.0, 20.0, 20.0] {
+            let mut r = Recorder {
+                caps: Some(Capabilities::NONE),
+                ..Default::default()
+            };
+            driver.composite(&dl, &scrolled(y), &HashMap::new(), &mut r, &mut raster);
+        }
+        assert_eq!(raster.0.len(), 2, "a new raster per offset, then reused");
+        for (items, y) in raster.0.iter().zip([10.0, 20.0]) {
+            assert!(
+                matches!(&items[1], DisplayItem::PushStackingContext(sc)
+                    if sc.transform == Transform2D::translation(0.0, y)),
+                "{:?}",
+                items[1]
+            );
+            assert!(
+                !items
+                    .iter()
+                    .any(|i| matches!(i, DisplayItem::PushStickyFrame(_)))
+            );
+        }
+    }
+
+    fn clip_path(verbs: Vec<PathVerb>, bounds: Rect) -> DisplayItem {
+        DisplayItem::PushClipPath(ClipPath {
+            verbs,
+            fill_rule: ferrite_paint::display_list::FillRule::EvenOdd,
+            bounds,
+        })
+    }
+
+    fn triangle() -> DisplayItem {
+        clip_path(
+            vec![
+                PathVerb::MoveTo(Point::new(0.0, 0.0)),
+                PathVerb::LineTo(Point::new(40.0, 0.0)),
+                PathVerb::LineTo(Point::new(0.0, 40.0)),
+                PathVerb::Close,
+            ],
+            Rect::new(0.0, 0.0, 40.0, 40.0),
+        )
+    }
+
+    /// Clip paths: native with `path_clips`, a fallback layer without; a
+    /// rectangle path is an ordinary clip on every backend, and a circle
+    /// around one image is a rounded image.
+    #[test]
+    fn clip_paths_route_by_shape_and_capability() {
+        let mut dl = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
+        dl.push(triangle());
+        dl.push(rect(0.0));
+        dl.push(DisplayItem::PopClip);
+        assert_eq!(
+            log(&dl, &params(), Capabilities::ALL),
+            vec!["clippath", "rect 0", "/clip"]
+        );
+        assert_eq!(log(&dl, &params(), Capabilities::NONE), vec!["layer 0 40"]);
+        // Off-screen by its bounds: culled.
+        let mut away = dl.clone();
+        if let DisplayItem::PushClipPath(p) = &mut away.items[0] {
+            p.bounds = Rect::new(200.0, 0.0, 40.0, 40.0);
+        }
+        assert!(log(&away, &params(), Capabilities::NONE).is_empty());
+        let square = clip_path(
+            vec![
+                PathVerb::MoveTo(Point::new(5.0, 5.0)),
+                PathVerb::LineTo(Point::new(25.0, 5.0)),
+                PathVerb::LineTo(Point::new(25.0, 25.0)),
+                PathVerb::LineTo(Point::new(5.0, 25.0)),
+                PathVerb::Close,
+            ],
+            Rect::new(5.0, 5.0, 20.0, 20.0),
+        );
+        dl.items[0] = square;
+        for caps in [Capabilities::ALL, Capabilities::NONE] {
+            assert_eq!(log(&dl, &params(), caps), vec!["clip", "rect 0", "/clip"]);
+        }
+        // `circle(20px at 30px 30px)` around an image filling its box.
+        let k = 20.0 * 0.552_284_8;
+        let (cx, cy, r) = (30.0, 30.0, 20.0);
+        let p = Point::new;
+        let circle = clip_path(
+            vec![
+                PathVerb::MoveTo(p(cx + r, cy)),
+                PathVerb::CubicTo(p(cx + r, cy + k), p(cx + k, cy + r), p(cx, cy + r)),
+                PathVerb::CubicTo(p(cx - k, cy + r), p(cx - r, cy + k), p(cx - r, cy)),
+                PathVerb::CubicTo(p(cx - r, cy - k), p(cx - k, cy - r), p(cx, cy - r)),
+                PathVerb::CubicTo(p(cx + k, cy - r), p(cx + r, cy - k), p(cx + r, cy)),
+                PathVerb::Close,
+            ],
+            Rect::new(10.0, 10.0, 40.0, 40.0),
+        );
+        let mut avatar = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
+        avatar.images.insert(
+            ImageKey(1),
+            Arc::new(ImageData::new(1, 1, vec![0, 0, 0, 255]).unwrap()),
+        );
+        avatar.push(circle);
+        avatar.push(DisplayItem::Image {
+            rect: Rect::new(10.0, 10.0, 40.0, 40.0),
+            clip: Rect::new(10.0, 10.0, 40.0, 40.0),
+            radii: CornerRadii::ZERO,
+            image: ImageKey(1),
+            rendering: ImageRendering::Auto,
+        });
+        avatar.push(DisplayItem::PopClip);
+        assert_eq!(
+            log(&avatar, &params(), Capabilities::NONE),
+            vec!["image Auto"]
+        );
+        assert_eq!(
+            log(&avatar, &params(), Capabilities::ALL),
+            vec!["rclip", "image Auto", "/clip"]
+        );
+    }
+
+    /// `isolation: isolate` opens a group only when something inside
+    /// blends, and backends without blend modes rasterize such a context.
+    #[test]
+    fn isolated_contexts_group_their_blend_modes() {
+        let isolated = |blend_inside: BlendMode| {
+            let mut dl = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
+            dl.push(DisplayItem::PushStackingContext(StackingContext {
+                isolate: true,
+                ..match context(Rect::new(0.0, 0.0, 50.0, 50.0), false, 1.0, vec![]) {
+                    DisplayItem::PushStackingContext(sc) => sc,
+                    _ => unreachable!(),
+                }
+            }));
+            dl.push(rect(0.0));
+            dl.push(DisplayItem::PushStackingContext(StackingContext {
+                bounds: Rect::new(20.0, 0.0, 10.0, 10.0),
+                transform: Transform2D::IDENTITY,
+                opacity: 1.0,
+                blend_mode: blend_inside,
+                filters: vec![],
+                id: 4,
+                fixed: false,
+                isolate: false,
+            }));
+            dl.push(rect(20.0));
+            dl.push(DisplayItem::PopStackingContext);
+            dl.push(DisplayItem::PopStackingContext);
+            dl
+        };
+        // Nothing blends: no group (it would look the same).
+        assert_eq!(
+            log(&isolated(BlendMode::Normal), &params(), Capabilities::ALL),
+            vec!["rect 0", "rect 20"]
+        );
+        assert_eq!(
+            log(&isolated(BlendMode::Multiply), &params(), Capabilities::ALL),
+            vec!["group", "rect 0", "group", "rect 20", "/group", "/group"]
+        );
+        // Without blend modes the whole isolated context is one layer.
+        let caps = Capabilities {
+            group_opacity: true,
+            ..Capabilities::NONE
+        };
+        assert_eq!(
+            log(&isolated(BlendMode::Multiply), &params(), caps),
+            vec!["layer 0 50"]
+        );
+        let index = ListIndex::new(&isolated(BlendMode::Screen).items);
+        if let DisplayItem::PushStackingContext(sc) = &isolated(BlendMode::Screen).items[0] {
+            assert!(!index.is_stacking_context_native(0, sc, &caps));
+            assert!(index.is_stacking_context_native(0, sc, &Capabilities::ALL));
+        }
+    }
+
+    /// The structure pass pairs pushes and pops like the walk and records
+    /// sticky and blend content only where it occurs.
+    #[test]
+    fn structure_records_sticky_and_blend_ranges() {
+        let items = vec![
+            DisplayItem::PushClip {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radii: CornerRadii::ZERO,
+            },
+            context(Rect::new(0.0, 0.0, 10.0, 10.0), false, 1.0, vec![]),
+            sticky(
+                None,
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Rect::new(0.0, 0.0, 10.0, 50.0),
+            ),
+            rect(0.0),
+            DisplayItem::PopStickyFrame,
+            DisplayItem::PopStackingContext,
+            DisplayItem::PopClip,
+            rect(0.0),
+            DisplayItem::PopClip,
+            sticky(
+                None,
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Rect::new(0.0, 0.0, 10.0, 50.0),
+            ),
+        ];
+        let s = Structure::new(&items);
+        assert_eq!(s.pops[0], 6);
+        assert_eq!(s.pops[1], 5);
+        assert_eq!(s.pops[2], 4);
+        assert_eq!(s.pops[9], items.len(), "unclosed");
+        assert_eq!(s.pops[3], usize::MAX);
+        let ctx = s.info(1);
+        assert!(ctx.sticky && !ctx.blends);
+        assert_eq!(
+            ctx.shift,
+            Some(Shift {
+                min: Point::ZERO,
+                max: Point::new(0.0, 40.0)
+            })
+        );
+        assert!(s.info(0).sticky);
+        assert_eq!(s.info(3), RangeInfo::default());
+        assert_eq!(s.info.len(), 2, "{:?}", s.info);
     }
 }

@@ -390,6 +390,61 @@ pub(crate) fn rrect_path(rect: &Rect, radii: &CornerRadii) -> Option<Path> {
     pb.finish()
 }
 
+/// Most verbs a clip path may have; longer (hostile) paths clip to their
+/// bounds instead (reported to `ferrite://compat`).
+pub(crate) const MAX_CLIP_PATH_VERBS: usize = 1 << 16;
+
+/// A display-list clip path as a tiny-skia path in the same (local) space.
+/// `None` when it has a non-finite point or encloses nothing. A path that
+/// does not start with `MoveTo` starts at its first point; after `Close`,
+/// drawing continues from the closed subpath's start (SVG 2 §9.3.4).
+pub(crate) fn clip_path_to_ts(path: &ferrite_paint::display_list::ClipPath) -> Option<Path> {
+    use ferrite_paint::display_list::PathVerb;
+    let finite = |p: &Point| p.x.is_finite() && p.y.is_finite();
+    let mut pb = PathBuilder::new();
+    let mut started = false;
+    let start = |pb: &mut PathBuilder, started: &mut bool, p: &Point| {
+        if !*started {
+            pb.move_to(p.x, p.y);
+            *started = true;
+        }
+    };
+    for verb in &path.verbs {
+        match verb {
+            PathVerb::MoveTo(p) => {
+                if !finite(p) {
+                    return None;
+                }
+                pb.move_to(p.x, p.y);
+                started = true;
+            }
+            PathVerb::LineTo(p) => {
+                if !finite(p) {
+                    return None;
+                }
+                start(&mut pb, &mut started, p);
+                pb.line_to(p.x, p.y);
+            }
+            PathVerb::QuadTo(c, p) => {
+                if !(finite(c) && finite(p)) {
+                    return None;
+                }
+                start(&mut pb, &mut started, c);
+                pb.quad_to(c.x, c.y, p.x, p.y);
+            }
+            PathVerb::CubicTo(c1, c2, p) => {
+                if !(finite(c1) && finite(c2) && finite(p)) {
+                    return None;
+                }
+                start(&mut pb, &mut started, c1);
+                pb.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+            }
+            PathVerb::Close => pb.close(),
+        }
+    }
+    pb.finish()
+}
+
 /// Sample the ellipse arc `θ ∈ [a0, a1]` (`x = cx + rx·cosθ`, `y = cy + ry·sinθ`,
 /// y down) into `out` as a polyline, excluding the start point. `segments`
 /// must be ≥ 1.

@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use ferrite_gfx::{Color, CornerRadii, GlyphRasterizer, Rect};
+use ferrite_paint::display_list::ClipPath;
 use ferrite_paint::{
     BlendMode, Border, BoxShadow, ConicGradient, Filter, GlyphRun, ImageData, ImageKey,
     ImageRendering, LinearGradient, RadialGradient,
@@ -27,8 +28,9 @@ use super::border::{
 };
 use super::filter::{apply_filters, group_extent};
 use super::geom::{
-    IRect, Snap, device_bounds, is_axis_aligned, is_usable, map_point, rrect_path,
-    safe_device_path, snap_rect, snap_stroke, to_ts, uniform_scale, used_radii,
+    IRect, MAX_CLIP_PATH_VERBS, Snap, clip_path_to_ts, device_bounds, is_axis_aligned, is_usable,
+    map_point, rrect_path, safe_device_path, snap_rect, snap_stroke, to_ts, uniform_scale,
+    used_radii,
 };
 use super::gradient::{self, Geometry, Ramp, premul, to_u8};
 use super::image_cache::ImageCache;
@@ -863,10 +865,43 @@ impl SoftwareCompositor {
                         .and_then(|p| p.transform(ts))
                         .and_then(|p| safe_device_path(p, &extent))
                     {
-                        Some(p) => ClipShape::Path(p),
+                        Some(p) => ClipShape::Path(p, FillRule::Winding),
                         None => ClipShape::Nothing,
                     }
                 }
+            }
+        };
+        if let Some(top) = self.surface.top_mut() {
+            top.push_clip(shape);
+        }
+    }
+
+    /// `clip-path` (CSS Masking 1 §5): the region the path encloses under
+    /// its fill rule, anti-aliased, intersected with the clips already open.
+    fn push_clip_path_impl(&mut self, path: &ClipPath) {
+        let ts = self.layer_ts();
+        let rule = match path.fill_rule {
+            ferrite_paint::display_list::FillRule::NonZero => FillRule::Winding,
+            ferrite_paint::display_list::FillRule::EvenOdd => FillRule::EvenOdd,
+        };
+        let shape = if path.verbs.len() > MAX_CLIP_PATH_VERBS {
+            ferrite_gfx::compat::report(
+                ferrite_gfx::CompatArea::Paint,
+                "clip-path (clipped to its bounds)",
+                &format!("path with {} segments", path.verbs.len()),
+            );
+            self.push_clip_impl(path.bounds, &CornerRadii::ZERO);
+            return;
+        } else if !is_usable(&ts) {
+            ClipShape::Nothing
+        } else {
+            let extent = self.surface.top().map_or(IRect::EMPTY, Layer::extent);
+            match clip_path_to_ts(path)
+                .and_then(|p| p.transform(ts))
+                .and_then(|p| safe_device_path(p, &extent))
+            {
+                Some(p) => ClipShape::Path(p, rule),
+                None => ClipShape::Nothing,
             }
         };
         if let Some(top) = self.surface.top_mut() {
@@ -901,11 +936,12 @@ impl SoftwareCompositor {
             self.groups.push(GroupEntry::Discard);
             return;
         }
+        // A group without opacity, blend mode or filters still gets its own
+        // layer: it is an isolated group (CSS Compositing 1 §3.4,
+        // `isolation: isolate`), so blend modes inside it mix with its own
+        // content only, never with what lies behind it. The driver opens
+        // such groups only when something inside blends.
         let filters: Vec<Filter> = filters.iter().copied().filter(filter_is_finite).collect();
-        if opacity >= 1.0 && blend == BlendMode::Normal && filters.is_empty() {
-            self.groups.push(GroupEntry::Passthrough);
-            return;
-        }
         if self.surface.stack.len() >= MAX_GROUP_DEPTH {
             tracing::warn!(
                 "compositing groups nested deeper than {MAX_GROUP_DEPTH}; effect dropped"
@@ -1292,6 +1328,10 @@ impl Compositor for SoftwareCompositor {
 
     fn push_clip(&mut self, rect: Rect, radii: &CornerRadii) {
         self.push_clip_impl(rect, radii);
+    }
+
+    fn push_clip_path(&mut self, path: &ClipPath) {
+        self.push_clip_path_impl(path);
     }
 
     fn pop_clip(&mut self) {

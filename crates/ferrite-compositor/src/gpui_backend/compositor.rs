@@ -67,6 +67,9 @@ pub const GPUI_CAPABILITIES: Capabilities = Capabilities {
     // upscaled by their integer factors with nearest neighbour, which is
     // CSS Images 3 §5.2's algorithm (see `crate::pixelated`).
     pixelated_images: true,
+    // Content masks are rectangles. Rectangle and rounded-rectangle paths
+    // become ordinary clips (the driver maps them); others fall back.
+    path_clips: false,
 };
 
 /// Paints display items into a GPUI window. Created for one composite (one
@@ -328,6 +331,8 @@ impl Compositor for GpuiCompositor<'_> {
         self.clips.clear();
         self.clips.push(Some(self.element));
         self.opacities.clear();
+        // Images converted off the UI thread since the last frame.
+        self.resources.begin_frame();
         if !params.clear_color.is_transparent() {
             let element = self.element;
             self.paint_background(
@@ -630,6 +635,9 @@ impl Compositor for GpuiCompositor<'_> {
         // scrolling). Glyphs of one run in one color may overlap in any
         // order, and the layer is ordered above everything painted before it
         // that it overlaps, and below everything painted after.
+        // GPUI rasterizes a glyph into its atlas the first time it is
+        // painted; slow runs are that work (frame-time diagnostics).
+        let started = std::time::Instant::now();
         self.paint_clipped(extent, |window| {
             window.paint_layer(|window| {
                 for g in glyphs {
@@ -650,6 +658,15 @@ impl Compositor for GpuiCompositor<'_> {
                 }
             });
         });
+        let elapsed = started.elapsed();
+        if elapsed.as_micros() >= 500 {
+            tracing::debug!(
+                glyphs = glyphs.len(),
+                size = f32::from(font_size),
+                micros = elapsed.as_micros() as u64,
+                "slow glyph run (glyph rasterization)"
+            );
+        }
     }
 
     fn draw_image(
@@ -724,6 +741,9 @@ impl Compositor for GpuiCompositor<'_> {
             return;
         };
         let image = uploaded.image;
+        // GPUI copies an image into its sprite atlas the first time it is
+        // painted; slow paints are that copy (frame-time diagnostics).
+        let started = std::time::Instant::now();
         self.window.with_content_mask(
             Some(ContentMask {
                 bounds: bounds(painted),
@@ -736,6 +756,14 @@ impl Compositor for GpuiCompositor<'_> {
                 }
             },
         );
+        let elapsed = started.elapsed();
+        if elapsed.as_micros() >= 500 {
+            tracing::debug!(
+                texels = u64::from(uploaded.width) * u64::from(uploaded.height),
+                micros = elapsed.as_micros() as u64,
+                "slow image paint (atlas upload)"
+            );
+        }
     }
 
     fn push_clip(&mut self, rect: Rect, radii: &CornerRadii) {
@@ -882,6 +910,7 @@ mod tests {
         assert!(!caps.multi_stop_linear_gradients && !caps.radial_gradients);
         assert!(!caps.conic_gradients && !caps.complex_borders && !caps.elliptical_radii);
         assert!(caps.per_side_solid_borders && caps.pixelated_images);
+        assert!(!caps.path_clips);
     }
 
     #[test]

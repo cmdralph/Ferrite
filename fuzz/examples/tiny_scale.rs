@@ -67,6 +67,7 @@ fn main() {
         elliptical_radii: false,
         per_side_solid_borders: false,
         pixelated_images: false,
+        path_clips: false,
     };
     for (frame_scale, outer) in [
         (1.0, 1.0),

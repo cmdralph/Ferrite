@@ -125,6 +125,9 @@ impl Compositor for FixedFrame<'_> {
     fn push_clip(&mut self, rect: Rect, radii: &CornerRadii) {
         self.inner.push_clip(rect, radii);
     }
+    fn push_clip_path(&mut self, path: &ferrite_paint::display_list::ClipPath) {
+        self.inner.push_clip_path(path);
+    }
     fn pop_clip(&mut self) {
         self.inner.pop_clip();
     }

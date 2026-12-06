@@ -3,7 +3,10 @@
 //! [`GpuiCompositor`]. The per-surface state that must outlive a frame (the
 //! driver's fallback-layer cache, uploaded images, scroll position, the
 //! fallback rasterizer) lives in a [`SurfaceState`] shared through
-//! `Rc<RefCell<_>>`, since GPUI rebuilds elements every frame.
+//! `Rc<RefCell<_>>`, since GPUI rebuilds elements every frame. After each
+//! composite the element hands the surface's pending image conversions
+//! ([`crate::gpui_backend::UploadJob`]) to GPUI's background executor and
+//! refreshes the window as each one finishes.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -103,7 +106,10 @@ impl SurfaceState {
     pub fn with_fallback(text: Arc<GpuiTextSystem>, fallback: Box<dyn FallbackRasterizer>) -> Self {
         Self {
             driver: Driver::new(),
-            resources: ImageResources::default(),
+            // Large new images are converted on GPUI's background executor
+            // (see `DisplayListElement::paint`), so frames never wait for
+            // them.
+            resources: ImageResources::with_async_uploads(),
             text,
             fallback,
             scroll: Point::ZERO,
@@ -180,6 +186,13 @@ impl SurfaceState {
         self.last_stats
     }
 
+    /// Images being converted off the UI thread: the surface does not show
+    /// them yet (it repaints when each is ready). Captures that must show
+    /// every image wait until this is zero.
+    pub fn pending_uploads(&self) -> usize {
+        self.resources.pending_uploads()
+    }
+
     /// Drop every GPU upload this surface owns (call before discarding a
     /// surface whose window stays open).
     pub fn release(&mut self, window: &mut Window) {
@@ -221,6 +234,7 @@ impl SurfaceState {
             last_stats,
             ..
         } = self;
+        let started = std::time::Instant::now();
         let mut backend = GpuiCompositor::new(window, text, resources, element, *zoom);
         // The shared variant keeps the list's index across frames, so a
         // scroll frame only visits the items near the viewport.
@@ -231,6 +245,19 @@ impl SurfaceState {
             &mut backend,
             fallback.as_mut(),
         );
+        let elapsed = started.elapsed();
+        if elapsed.as_micros() >= 2000 {
+            tracing::debug!(
+                micros = elapsed.as_micros() as u64,
+                items_drawn = last_stats.items_drawn,
+                items_culled = last_stats.items_culled,
+                layers_rasterized = last_stats.layers_rasterized,
+                layers_reused = last_stats.layers_reused,
+                texels_converted = resources.last_frame_sync_texels(),
+                uploads_pending = resources.pending_uploads(),
+                "slow composite"
+            );
+        }
     }
 }
 
@@ -351,7 +378,7 @@ impl Element for DisplayListElement {
         _request_layout: &mut Self::RequestLayoutState,
         hitbox: &mut Self::PrepaintState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) {
         let element = element_rect(bounds);
         let Ok(mut surface) = self.surface.try_borrow_mut() else {
@@ -362,7 +389,21 @@ impl Element for DisplayListElement {
             return;
         };
         surface.composite(&self.list, element, window);
+        let jobs = surface.resources.take_upload_jobs();
         drop(surface);
+        // Convert large new images on the background executor; the window
+        // paints again when each one is ready (its result is installed at
+        // the start of the next composite).
+        for job in jobs {
+            let task = cx.background_executor().spawn(async move { job.run() });
+            window
+                .spawn(cx, async move |cx| {
+                    task.await;
+                    // The window may be gone by now: nothing to repaint.
+                    let _ = cx.update(|window, _| window.refresh());
+                })
+                .detach();
+        }
 
         // Wheel / trackpad scrolling of the root scroller (UI-side, so it
         // never waits for the engine; ARCHITECTURE.md §6.6).

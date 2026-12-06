@@ -3,7 +3,9 @@
 //! A byte-driven generator builds a [`DisplayList`] containing every
 //! [`DisplayItem`] kind with arbitrary `f32`s (NaN, ±inf, huge, tiny and raw
 //! bit patterns included), arbitrary push/pop nesting (balanced or not),
-//! image-table entries (valid, missing and inconsistent) and filters. The
+//! image-table entries (valid, missing and inconsistent), filters, clip
+//! paths (arbitrary, rectangles and ellipses), sticky frames (root and
+//! nested scrollers) and isolated stacking contexts. The
 //! list is validated, diffed, rendered by the software backend at a small
 //! viewport, and composited again through the shared [`Driver`] onto a
 //! backend with fuzzer-chosen [`Capabilities`] so that fallback layers (the
@@ -21,6 +23,7 @@ use ferrite_gfx::test_font::AhemFont;
 use ferrite_gfx::{
     Color, CornerRadii, FontId, GlyphId, GlyphRasterizer, Point, Rect, Size, Transform2D,
 };
+use ferrite_paint::display_list::{ClipPath, FillRule, PathVerb, StickyFrame};
 use ferrite_paint::{
     BlendMode, Border, BorderSide, BorderStyle, BoxShadow, ConicGradient, DisplayItem, DisplayList,
     ExtendMode, Filter, Glyph, GlyphRun, GradientStop, ImageData, ImageKey, ImageRendering,
@@ -247,15 +250,169 @@ impl Gen<'_, '_> {
             filters,
             id,
             // Ids 0xf0.. are fixed contexts (honoured at the top level,
-            // ignored when nested). Derived from the id byte so that existing
-            // corpora decode to the same lists.
+            // ignored when nested), ids x9 isolated ones. Derived from the id
+            // byte so that existing corpora decode to the same lists.
             fixed: id >= 0xf0,
-            isolate: false,
+            isolate: id & 0x0f == 0x09,
+        }
+    }
+
+    /// A small coordinate (what paint produces) or, rarely, a hostile one.
+    fn coord(&mut self) -> f32 {
+        if self.r.u8() < 240 {
+            f32::from(self.r.u8() % 160) - 16.0
+        } else {
+            self.r.f32()
+        }
+    }
+
+    fn small_point(&mut self) -> Point {
+        Point::new(self.coord(), self.coord())
+    }
+
+    fn small_rect(&mut self) -> Rect {
+        Rect::new(
+            self.coord(),
+            self.coord(),
+            f32::from(self.r.u8() % 128),
+            f32::from(self.r.u8() % 128),
+        )
+    }
+
+    /// A clip path: an arbitrary one, or a rectangle or an ellipse (which
+    /// the driver turns into ordinary clips). Its bounds are usually the
+    /// true ones, sometimes arbitrary (nothing guarantees them to a
+    /// compositor).
+    fn clip_path(&mut self) -> ClipPath {
+        let verbs = match self.r.u8() % 4 {
+            0 => {
+                let r = self.small_rect();
+                vec![
+                    PathVerb::MoveTo(Point::new(r.min_x(), r.min_y())),
+                    PathVerb::LineTo(Point::new(r.max_x(), r.min_y())),
+                    PathVerb::LineTo(Point::new(r.max_x(), r.max_y())),
+                    PathVerb::LineTo(Point::new(r.min_x(), r.max_y())),
+                    PathVerb::Close,
+                ]
+            }
+            1 => {
+                let c = self.small_point();
+                let (rx, ry) = (
+                    f32::from(self.r.u8() % 64) + 1.0,
+                    f32::from(self.r.u8() % 64) + 1.0,
+                );
+                let (kx, ky) = (rx * 0.552_284_8, ry * 0.552_284_8);
+                let p = |x: f32, y: f32| Point::new(c.x + x, c.y + y);
+                vec![
+                    PathVerb::MoveTo(p(rx, 0.0)),
+                    PathVerb::CubicTo(p(rx, ky), p(kx, ry), p(0.0, ry)),
+                    PathVerb::CubicTo(p(-kx, ry), p(-rx, ky), p(-rx, 0.0)),
+                    PathVerb::CubicTo(p(-rx, -ky), p(-kx, -ry), p(0.0, -ry)),
+                    PathVerb::CubicTo(p(kx, -ry), p(rx, -ky), p(rx, 0.0)),
+                    PathVerb::Close,
+                ]
+            }
+            _ => (0..self.r.below(12))
+                .map(|_| match self.r.u8() % 6 {
+                    0 => PathVerb::MoveTo(self.small_point()),
+                    1 | 2 => PathVerb::LineTo(self.small_point()),
+                    3 => PathVerb::QuadTo(self.small_point(), self.small_point()),
+                    4 => PathVerb::CubicTo(
+                        self.small_point(),
+                        self.small_point(),
+                        self.small_point(),
+                    ),
+                    _ => PathVerb::Close,
+                })
+                .collect(),
+        };
+        let bounds = if self.r.u8() < 220 {
+            let mut min = Point::new(f32::INFINITY, f32::INFINITY);
+            let mut max = Point::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+            let mut add = |q: &Point| {
+                min = Point::new(min.x.min(q.x), min.y.min(q.y));
+                max = Point::new(max.x.max(q.x), max.y.max(q.y));
+            };
+            for v in &verbs {
+                match v {
+                    PathVerb::MoveTo(a) | PathVerb::LineTo(a) => add(a),
+                    PathVerb::QuadTo(a, b) => {
+                        add(a);
+                        add(b);
+                    }
+                    PathVerb::CubicTo(a, b, c) => {
+                        add(a);
+                        add(b);
+                        add(c);
+                    }
+                    PathVerb::Close => {}
+                }
+            }
+            Rect::from_points(min, max)
+        } else {
+            self.rect()
+        };
+        ClipPath {
+            verbs,
+            fill_rule: if self.r.bool() {
+                FillRule::NonZero
+            } else {
+                FillRule::EvenOdd
+            },
+            bounds,
+        }
+    }
+
+    fn inset(&mut self) -> Option<f32> {
+        match self.r.u8() % 4 {
+            0 | 1 => None,
+            2 => Some(f32::from(self.r.u8() % 32)),
+            _ => Some(self.r.f32()),
+        }
+    }
+
+    /// A sticky frame of the root viewport or of one of the scroll ids the
+    /// generator uses.
+    fn sticky_frame(&mut self) -> StickyFrame {
+        let scroll = match self.r.u8() % 3 {
+            0 => None,
+            _ => Some(ScrollId(u64::from(self.r.u8() % 4))),
+        };
+        let scrollport = if self.r.u8() < 64 {
+            Some(self.small_rect())
+        } else {
+            None
+        };
+        let sticky_rect = self.small_rect();
+        let containing_rect = if self.r.u8() < 230 {
+            sticky_rect.union(&self.small_rect())
+        } else {
+            self.rect()
+        };
+        StickyFrame {
+            id: u64::from(self.r.u8()),
+            scroll,
+            scrollport,
+            sticky_rect,
+            containing_rect,
+            insets: [self.inset(), self.inset(), self.inset(), self.inset()],
+        }
+    }
+
+    /// The items added in Milestone 3, drawn for selector bytes that used to
+    /// pick extra rects (see `item`).
+    fn m3_item(&mut self, sub: u8) -> DisplayItem {
+        match sub & 7 {
+            0..=2 => DisplayItem::PushClipPath(self.clip_path()),
+            3 | 4 => DisplayItem::PushStickyFrame(self.sticky_frame()),
+            5 => DisplayItem::PopStickyFrame,
+            _ => DisplayItem::PopClip,
         }
     }
 
     fn item(&mut self) -> DisplayItem {
-        match self.r.u8() % 16 {
+        let selector = self.r.u8();
+        match selector % 16 {
             0 => DisplayItem::Rect {
                 rect: self.rect(),
                 radii: self.radii(),
@@ -336,6 +493,10 @@ impl Gen<'_, '_> {
                 offset: self.point(),
             },
             13 => DisplayItem::PopScrollFrame,
+            // Clip paths and sticky frames take the upper half of the bytes
+            // that pick extra rects (one item in sixteen), so most existing
+            // corpus entries decode as before.
+            _ if selector >= 0x80 => self.m3_item(selector >> 4),
             // Extra weight on plain rects so lists actually paint pixels.
             _ => DisplayItem::Rect {
                 rect: Rect::new(
@@ -394,6 +555,7 @@ fn capabilities(bits: u16) -> Capabilities {
         elliptical_radii: bit(10),
         per_side_solid_borders: bit(11),
         pixelated_images: bit(12),
+        path_clips: bit(13),
     }
 }
 
@@ -477,6 +639,13 @@ impl Compositor for Limited {
             "driver pushed a rounded clip on a backend without rounded_clips"
         );
         self.inner.push_clip(rect, radii);
+    }
+    fn push_clip_path(&mut self, path: &ClipPath) {
+        assert!(
+            self.caps.path_clips,
+            "driver pushed a clip path on a backend without path_clips"
+        );
+        self.inner.push_clip_path(path);
     }
     fn pop_clip(&mut self) {
         self.inner.pop_clip();
@@ -587,12 +756,16 @@ pub fn generate(data: &[u8]) -> Scene {
         let mut open = Vec::new();
         for item in &list.items {
             match item {
-                DisplayItem::PushClip { .. } => open.push(DisplayItem::PopClip),
+                DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_) => {
+                    open.push(DisplayItem::PopClip)
+                }
                 DisplayItem::PushStackingContext(_) => open.push(DisplayItem::PopStackingContext),
                 DisplayItem::PushScrollFrame { .. } => open.push(DisplayItem::PopScrollFrame),
+                DisplayItem::PushStickyFrame(_) => open.push(DisplayItem::PopStickyFrame),
                 DisplayItem::PopClip
                 | DisplayItem::PopStackingContext
-                | DisplayItem::PopScrollFrame => {
+                | DisplayItem::PopScrollFrame
+                | DisplayItem::PopStickyFrame => {
                     open.pop();
                 }
                 _ => {}

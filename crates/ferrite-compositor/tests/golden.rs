@@ -338,3 +338,172 @@ fn golden_composite_scene_at_2x() {
         &render(&dl, &scene_params(300.0, 200.0, 2.0), Arc::new(AhemFont)),
     );
 }
+
+/// Clip paths (a triangle, an even-odd star, a circle around a gradient, a
+/// rectangle), an isolated context with a `multiply` child, and a sticky
+/// header, scrolled so the header sticks.
+fn clip_path_scene() -> DisplayList {
+    use ferrite_paint::display_list::{ClipPath, FillRule, PathVerb, StickyFrame};
+    let mut dl = list(300.0, 400.0);
+    let path = |verbs: Vec<PathVerb>, rule: FillRule, bounds: Rect| {
+        DisplayItem::PushClipPath(ClipPath {
+            verbs,
+            fill_rule: rule,
+            bounds,
+        })
+    };
+    let p = Point::new;
+    let polygon = |pts: &[(f32, f32)]| {
+        let mut v: Vec<PathVerb> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| {
+                if i == 0 {
+                    PathVerb::MoveTo(p(x, y))
+                } else {
+                    PathVerb::LineTo(p(x, y))
+                }
+            })
+            .collect();
+        v.push(PathVerb::Close);
+        v
+    };
+    // Scrolled by 100: the scene starts at y = 100.
+    let top = 100.0;
+    dl.push(rect(
+        Rect::new(0.0, 0.0, 300.0, 400.0),
+        [236, 240, 244, 255],
+    ));
+    // Triangle over two stripes.
+    dl.push(path(
+        polygon(&[
+            (60.0, top + 30.0),
+            (110.0, top + 120.0),
+            (10.0, top + 120.0),
+        ]),
+        FillRule::NonZero,
+        Rect::new(10.0, top + 30.0, 100.0, 90.0),
+    ));
+    dl.push(rect(Rect::new(0.0, top, 120.0, 80.0), [142, 78, 198, 255]));
+    dl.push(rect(
+        Rect::new(0.0, top + 80.0, 120.0, 60.0),
+        [255, 197, 61, 255],
+    ));
+    dl.push(DisplayItem::PopClip);
+    // A five-pointed star (pentagram order) with even-odd: a hollow center.
+    let star = [
+        (190.0, top + 30.0),
+        (215.5, top + 115.0),
+        (145.0, top + 62.0),
+        (235.0, top + 62.0),
+        (164.5, top + 115.0),
+    ];
+    for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+        // The non-zero copy below the even-odd one: filled center.
+        let dy = if rule == FillRule::EvenOdd {
+            0.0
+        } else {
+            100.0
+        };
+        let pts: Vec<(f32, f32)> = star.iter().map(|&(x, y)| (x, y + dy)).collect();
+        dl.push(path(
+            polygon(&pts),
+            rule,
+            Rect::new(145.0, top + 30.0 + dy, 90.0, 85.0),
+        ));
+        dl.push(rect(
+            Rect::new(140.0, top + 25.0 + dy, 100.0, 95.0),
+            [0, 144, 255, 255],
+        ));
+        dl.push(DisplayItem::PopClip);
+    }
+    // A circle around a linear gradient.
+    let (cx, cy, r) = (60.0, top + 190.0, 40.0);
+    let k = r * 0.552_284_8;
+    dl.push(path(
+        vec![
+            PathVerb::MoveTo(p(cx + r, cy)),
+            PathVerb::CubicTo(p(cx + r, cy + k), p(cx + k, cy + r), p(cx, cy + r)),
+            PathVerb::CubicTo(p(cx - k, cy + r), p(cx - r, cy + k), p(cx - r, cy)),
+            PathVerb::CubicTo(p(cx - r, cy - k), p(cx - k, cy - r), p(cx, cy - r)),
+            PathVerb::CubicTo(p(cx + k, cy - r), p(cx + r, cy - k), p(cx + r, cy)),
+            PathVerb::Close,
+        ],
+        FillRule::NonZero,
+        Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r),
+    ));
+    dl.push(DisplayItem::LinearGradient(LinearGradient {
+        rect: Rect::new(0.0, top + 140.0, 120.0, 100.0),
+        radii: CornerRadii::ZERO,
+        start: p(20.0, top + 150.0),
+        end: p(100.0, top + 230.0),
+        stops: stops(&[(0.0, [229, 72, 77, 255]), (1.0, [70, 167, 88, 255])]),
+        extend: ExtendMode::Clamp,
+    }));
+    dl.push(DisplayItem::PopClip);
+    // Isolation: the multiply child blends with the white square inside
+    // the isolated context only; the blue backdrop shows through unmixed.
+    dl.push(rect(
+        Rect::new(150.0, top + 230.0, 140.0, 60.0),
+        [0, 144, 255, 255],
+    ));
+    dl.push(DisplayItem::PushStackingContext(
+        ferrite_paint::StackingContext {
+            bounds: Rect::new(160.0, top + 240.0, 120.0, 40.0),
+            transform: Transform2D::IDENTITY,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            filters: Vec::new(),
+            id: 31,
+            fixed: false,
+            isolate: true,
+        },
+    ));
+    dl.push(rect(
+        Rect::new(160.0, top + 240.0, 60.0, 40.0),
+        [255, 255, 255, 255],
+    ));
+    dl.push(group(
+        Rect::new(170.0, top + 245.0, 100.0, 30.0),
+        1.0,
+        BlendMode::Multiply,
+        vec![],
+    ));
+    dl.push(rect(
+        Rect::new(170.0, top + 245.0, 100.0, 30.0),
+        [229, 72, 77, 255],
+    ));
+    dl.push(DisplayItem::PopStackingContext);
+    dl.push(DisplayItem::PopStackingContext);
+    // A sticky header laid out at y 40 (`top: 6px`), stuck at the top of
+    // the viewport (y = 106) once scrolled by 100.
+    let header = Rect::new(10.0, 40.0, 280.0, 24.0);
+    dl.push(DisplayItem::PushStickyFrame(StickyFrame {
+        id: 32,
+        scroll: None,
+        scrollport: None,
+        sticky_rect: header,
+        containing_rect: Rect::new(0.0, 0.0, 300.0, 400.0),
+        insets: [Some(6.0), None, None, None],
+    }));
+    dl.push(rect(header, [29, 43, 68, 255]));
+    dl.push(ahem("STICKY", 20.0, 58.0, 12.0, [255, 255, 255, 255]));
+    dl.push(DisplayItem::PopStickyFrame);
+    dl
+}
+
+#[test]
+fn golden_clip_paths_sticky_and_isolation() {
+    let dl = clip_path_scene();
+    let params = FrameParams {
+        viewport: Rect::new(0.0, 100.0, 300.0, 300.0),
+        ..scene_params(300.0, 300.0, 1.0)
+    };
+    let img = render(&dl, &params, Arc::new(AhemFont));
+    // The header stuck 6px below the viewport's top; the isolated
+    // multiply did not darken the blue backdrop.
+    let at = |x: u32, y: u32| img.pixel(x, y);
+    assert_eq!(at(150, 10), Some([29, 43, 68, 255]));
+    assert_eq!(at(250, 260), Some([229, 72, 77, 255]));
+    check_golden("clip_paths_sticky_isolation", &img);
+}

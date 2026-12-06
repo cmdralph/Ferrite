@@ -17,8 +17,9 @@ use super::geom::IRect;
 pub(crate) enum ClipShape {
     /// Pixel-aligned rectangle: coverage is exactly 0 or 255.
     Rect(IRect),
-    /// Anything else (rounded, rotated, fractional): anti-aliased path.
-    Path(Path),
+    /// Anything else (rounded, rotated, fractional, `clip-path` shapes):
+    /// anti-aliased path filled with its fill rule.
+    Path(Path, FillRule),
     /// Clips everything (degenerate / non-finite clip geometry).
     Nothing,
 }
@@ -77,7 +78,7 @@ impl Layer {
         let prev_exact = self.clips.last().is_none_or(|c| c.exact);
         let (bounds, exact) = match &shape {
             ClipShape::Rect(r) => (prev_bounds.intersect(r), prev_exact),
-            ClipShape::Path(p) => {
+            ClipShape::Path(p, _) => {
                 let b = IRect::from_ts_rect(&p.bounds()).unwrap_or(IRect::EMPTY);
                 (prev_bounds.intersect(&b), false)
             }
@@ -194,8 +195,8 @@ fn apply_shape(mask: &mut Mask, shape: &ClipShape) {
                 }
             }
         }
-        ClipShape::Path(p) => {
-            mask.intersect_path(p, FillRule::Winding, true, tiny_skia::Transform::identity());
+        ClipShape::Path(p, rule) => {
+            mask.intersect_path(p, *rule, true, tiny_skia::Transform::identity());
         }
     }
 }
