@@ -330,8 +330,10 @@ pub(crate) enum FixedWidth {
     Auto,
     /// Outer width in px.
     Length(f32),
-    /// Percentage of the assignable width, 0–100.
-    Percent(f32),
+    /// Percentage of the assignable width (0–100) plus the cell's
+    /// horizontal padding and border (a cell's percentage `width` sizes
+    /// its content box, CSS 2.1 §17.5.2.1).
+    Percent(f32, f32),
 }
 
 /// Fixed table layout (CSS 2.1 §17.5.2.1, CSS Tables 3 §3.9.3.1):
@@ -346,12 +348,12 @@ pub(crate) fn fixed_widths(cols: &[FixedWidth], assignable: f32) -> Vec<f32> {
         .iter()
         .map(|c| match c {
             FixedWidth::Length(v) => non_neg(*v),
-            FixedWidth::Percent(p) => non_neg(p / 100.0 * assignable),
+            FixedWidth::Percent(p, extra) => non_neg(p / 100.0 * assignable + extra),
             FixedWidth::Auto => 0.0,
         })
         .collect();
     let pct_total: f32 = (0..n)
-        .filter(|&i| matches!(cols[i], FixedWidth::Percent(_)))
+        .filter(|&i| matches!(cols[i], FixedWidth::Percent(..)))
         .map(|i| w[i])
         .sum();
     let len_total: f32 = (0..n)
@@ -362,7 +364,7 @@ pub(crate) fn fixed_widths(cols: &[FixedWidth], assignable: f32) -> Vec<f32> {
         let room = non_neg(assignable - len_total);
         let k = room / pct_total;
         for i in 0..n {
-            if matches!(cols[i], FixedWidth::Percent(_)) {
+            if matches!(cols[i], FixedWidth::Percent(..)) {
                 w[i] *= k;
             }
         }
@@ -384,7 +386,7 @@ pub(crate) fn fixed_widths(cols: &[FixedWidth], assignable: f32) -> Vec<f32> {
         let set: Vec<usize> = (0..n)
             .filter(|&i| match cols[i] {
                 FixedWidth::Length(v) => kind == 0 && v > 0.0,
-                FixedWidth::Percent(p) => kind == 1 && p > 0.0,
+                FixedWidth::Percent(p, _) => kind == 1 && p > 0.0,
                 FixedWidth::Auto => false,
             })
             .collect();
@@ -485,7 +487,7 @@ mod tests {
             &[
                 FixedWidth::Length(100.0),
                 FixedWidth::Auto,
-                FixedWidth::Percent(25.0),
+                FixedWidth::Percent(25.0, 0.0),
             ],
             400.0,
         );
@@ -497,7 +499,10 @@ mod tests {
         assert_eq!(w, vec![200.0, 200.0]);
         // Overflowing percentages are scaled down.
         let w = fixed_widths(
-            &[FixedWidth::Percent(80.0), FixedWidth::Percent(80.0)],
+            &[
+                FixedWidth::Percent(80.0, 0.0),
+                FixedWidth::Percent(80.0, 0.0),
+            ],
             100.0,
         );
         assert_eq!(w, vec![50.0, 50.0]);

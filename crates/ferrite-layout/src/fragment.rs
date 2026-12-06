@@ -30,12 +30,15 @@
 //!   and the table grid box (`display: table`). The grid box's children
 //!   are column groups/columns, then row groups/rows in visual order, then
 //!   cells inside the row they start in; each part's border box is the area
-//!   its background covers (CSS 2.1 §17.5.1) and parts never carry
-//!   borders. With `border-collapse: collapse` each cell's `style.border`
-//!   holds its resolved borders (absolute colors) and its `border` field
-//!   the full widths; its border box extends half a border past the grid
-//!   lines (neighbours overlap), and the table's style has no borders. An
-//!   `empty-cells: hide` cell has no children and no borders in its style.
+//!   its tracks cover (CSS 2.1 §17.5.1; paint draws part backgrounds
+//!   inside the cells only, CSS Tables 3 §5.3.2) and parts never carry
+//!   borders. With `border-collapse: collapse` neither the table nor its
+//!   cells carry borders in their styles: cells are laid out with half of
+//!   their resolved borders (`border` field) and end at their grid lines,
+//!   and the grid box's first child, of kind
+//!   [`BoxFragmentKind::CollapsedBorders`], holds the resolved borders as
+//!   pieces to paint ([`CollapsedBorders`]). An `empty-cells: hide` cell
+//!   has no children and no borders in its style.
 //! - List markers: an outside `::marker` is a `BoxFragmentKind::Marker`
 //!   child of the list item (`pseudo: Some(Marker)`); its content is a
 //!   `TextFragment` or line boxes (images, several pieces). Inside markers
@@ -119,6 +122,45 @@ pub enum BoxFragmentKind {
     Replaced(ReplacedContent),
     /// List item marker (`::marker`, outside position).
     Marker,
+    /// The collapsed borders of a table (CSS 2.1 §17.6.2), see
+    /// [`CollapsedBorders`]: the first child of a collapsing table's grid
+    /// box, anonymous, childless, covering the grid box's border box.
+    CollapsedBorders(Arc<CollapsedBorders>),
+}
+
+/// The collapsed borders of one table (CSS 2.1 §17.6.2, CSS Tables 3
+/// §3.7 and §5.3.3.1), resolved and placed by layout (`crate::table`):
+/// the straight pieces to paint, each painted once, in order, after all
+/// the table's backgrounds (CSS 2.1 Appendix E.2 step 2).
+///
+/// Every grid edge segment (one row or column long) holds the winner of
+/// the conflict resolution of §17.6.2.1, centred on its grid line. Where
+/// grid lines cross, the joint (as wide as the widest vertical border
+/// there and as tall as the widest horizontal one) belongs to the winner
+/// of the borders meeting there (wider, then by style, then by origin;
+/// ties: the one before the joint in the row direction, then above it,
+/// then after it, then below it); the others stop at the joint's edge.
+/// Consecutive segments of one line with the same border and nothing
+/// between them are merged into one piece (so dashes run continuously).
+/// The cells' fragments carry no borders in this model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CollapsedBorders {
+    pub segments: Vec<CollapsedBorderSegment>,
+}
+
+/// One painted piece of a collapsed border.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CollapsedBorderSegment {
+    /// The area covered, relative to the carrying fragment's border box.
+    pub rect: Rect,
+    /// Along a horizontal grid line: painted like the top border of
+    /// `rect` (`rect.height()` wide); otherwise like its left border.
+    pub horizontal: bool,
+    /// The style to draw: never `none` or `hidden`; `inset` and `outset`
+    /// are already mapped to `ridge` and `groove` (CSS 2.1 §17.6.3).
+    pub style: ferrite_css::values::LineStyle,
+    /// Absolute color.
+    pub color: ferrite_gfx::Color,
 }
 
 /// A CSS box (or one line-piece of an inline box).

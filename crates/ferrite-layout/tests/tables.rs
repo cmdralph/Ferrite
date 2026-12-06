@@ -481,26 +481,67 @@ fn collapsed_border_resolution_and_geometry() {
             .all(|s| s.style == LineStyle::None)
     );
     let (a, ao) = l.frag("a");
-    // a: left 4 (table wins), right 6 (b's dotted 6 wins over 2), top 4.
-    assert_eq!(a.border.left, 4.0);
-    assert_eq!(a.border.right, 6.0);
-    assert_eq!(a.border.top, 4.0);
-    assert_eq!(a.border.bottom, 2.0);
-    assert_eq!(a.style.border.sides[3].color, ColorValue::Rgba(red));
-    assert_eq!(a.style.border.sides[1].style, LineStyle::Dotted);
-    // The cell's border box starts half a border before its grid line, so
-    // its outer edge meets the table's border-box edge.
-    assert_eq!(ao.x, to.x);
-    // Its top border (4) is narrower than b's (6), which sets the table's
-    // top border (3): the cell starts 1px lower.
-    assert_eq!(ao.y, to.y + 1.0);
+    // a's sides: left 4 (table wins), right 6 (b's dotted 6 wins over 2),
+    // top 4, bottom 2; the cell is laid out with half of each and its box
+    // ends at its grid lines (CSS 2.1 §17.6.2).
+    assert_eq!(a.border.left, 2.0);
+    assert_eq!(a.border.right, 3.0);
+    assert_eq!(a.border.top, 2.0);
+    assert_eq!(a.border.bottom, 1.0);
+    // Cells paint no borders: the table does, through its first child.
+    assert!(
+        a.style
+            .border
+            .sides
+            .iter()
+            .all(|s| s.style == LineStyle::None)
+    );
+    assert_eq!(ao.x, to.x + 2.0, "the first vertical grid line");
+    assert_eq!(ao.y, to.y + 3.0, "the first horizontal grid line");
     // Content box: grid line (2) + half border (2).
     let content_x = ao.x + a.border.left;
     assert_eq!(content_x, 4.0);
-    // Adjacent cells overlap by the shared border.
+    // Adjacent cells meet at their shared grid line.
     let (bf, bo) = l.frag("b");
-    assert_eq!(bo.x, ao.x + a.border_box.width() - 6.0);
-    assert_eq!(bf.border.left, 6.0);
+    assert_eq!(bo.x, ao.x + a.border_box.width());
+    assert_eq!(bf.border.left, 3.0);
+    // Columns: 2 + 10 + 3 = 15 and 3 + 10 + 3 = 16; rows 16 and 15.
+    assert_eq!(t.border_box.size, ferrite_gfx::Size::new(36.0, 36.0));
+    let Some(Fragment::Box(carrier)) = t.children.first() else {
+        panic!("no collapsed-borders fragment");
+    };
+    let BoxFragmentKind::CollapsedBorders(cb) = &carrier.kind else {
+        panic!("{:?}", carrier.kind);
+    };
+    assert_eq!(carrier.border_box, r(0.0, 0.0, 36.0, 36.0));
+    // b's dotted left border on the grid line x = 17, row 0 (y 3..19): it
+    // loses the top joint to b's equally wide top border (the candidate
+    // before it) and wins the bottom one, so it runs from 3 + 6/2 to
+    // 19 + 6/2.
+    let dotted: Vec<_> = cb
+        .segments
+        .iter()
+        .filter(|s| !s.horizontal && s.style == LineStyle::Dotted)
+        .collect();
+    assert_eq!(dotted.len(), 2, "{dotted:?}");
+    assert_eq!(dotted[0].rect, r(14.0, 6.0, 6.0, 16.0));
+    assert_eq!(dotted[0].color, blue);
+    // The red table border on the left runs the full height in one piece.
+    let left: Vec<_> = cb
+        .segments
+        .iter()
+        .filter(|s| !s.horizontal && s.rect.x() == 0.0)
+        .collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].color, red);
+    assert_eq!(left[0].style, LineStyle::Solid);
+    // Every piece is drawn once: no two pieces overlap.
+    for (i, p) in cb.segments.iter().enumerate() {
+        for q in &cb.segments[i + 1..] {
+            let ov = p.rect.intersection(&q.rect);
+            assert!(ov.is_none_or(|o| o.is_empty()), "{p:?} overlaps {q:?}");
+        }
+    }
 }
 
 #[test]
@@ -524,7 +565,7 @@ fn collapsed_hidden_and_none() {
     assert_eq!(a.border.right, 0.0);
     let (bf, _) = l.frag("b");
     assert_eq!(bf.border.left, 0.0);
-    assert_eq!(bf.border.right, 8.0, "b beats the table");
+    assert_eq!(bf.border.right, 4.0, "b beats the table (half of 8)");
 }
 
 // ---------------------------------------------------------------------------
@@ -854,12 +895,12 @@ fn wikipedia_like_infobox_and_wikitable() {
     }
     let (wtf, _) = l.frag("wt");
     assert_eq!(wtf.border.left, 0.5, "half of the 1px collapsed border");
-    // Every cell paints the full resolved 1px border; neighbours overlap.
+    // Cells are laid out with half the resolved 1px borders and meet at
+    // their grid lines; the table paints the borders.
     let (n0, n0o) = l.frag("n0");
-    let (v0, v0o) = l.frag("v0");
-    assert_eq!(n0.border.right, 1.0);
-    assert_eq!(v0o.x, n0o.x + n0.border_box.width() - 1.0);
-    let _ = v0;
+    let (_, v0o) = l.frag("v0");
+    assert_eq!(n0.border.right, 0.5);
+    assert_eq!(v0o.x, n0o.x + n0.border_box.width());
 }
 
 // ---------------------------------------------------------------------------
@@ -952,6 +993,50 @@ fn clearfix_table_pseudo_element_and_pseudo_in_rows() {
     assert_eq!(l.rect("after").y(), 50.0);
     // tr::before generates an anonymous cell before the real one.
     assert_eq!(l.rect("a").x(), 20.0);
+}
+
+/// WPT css/CSS2/generated-content/before-after-table-parts-001,
+/// after-content-display-012: `::before`/`::after` with a table-internal
+/// display are table parts (CSS 2.1 §17.2.1): a cell pseudo in a row is a
+/// sibling cell, a row pseudo in a table a row (its content in an
+/// anonymous cell), and a column group pseudo of a block wraps in an
+/// anonymous table whose content renders nothing.
+#[test]
+fn table_internal_pseudo_elements_are_table_parts() {
+    let text = |s: &mut ComputedStyle, t: &str| {
+        Arc::make_mut(&mut s.content).content =
+            Content::Items(vec![ContentItem::String(Arc::from(t))]);
+    };
+    let l = layout(
+        "<body><table id=t><tr id=r><td id=a>a</td></tr></table><div id=d>x</div></body>",
+        &[
+            pseudo_rule("#r", PseudoElement::After, move |s| {
+                text(s, "bbb");
+                cell_display(s);
+            }),
+            pseudo_rule("#t", PseudoElement::Before, move |s| {
+                text(s, "cc");
+                b(s).display = Display::Internal(DisplayInternal::TableRow);
+            }),
+            pseudo_rule("#d", PseudoElement::After, move |s| {
+                text(s, "FAIL");
+                b(s).display = Display::Internal(DisplayInternal::TableColumnGroup);
+            }),
+        ],
+    );
+    // Row 0 is the ::before row ("cc" in column 0), row 1 holds #a and
+    // the ::after cell ("bbb" in column 1).
+    let a = l.rect("a");
+    assert_eq!(a.x(), 0.0);
+    assert_eq!(a.y(), 10.0);
+    assert_eq!(a.width(), 20.0, "column 0 fits \"cc\"");
+    assert_eq!(l.rect("t").width(), 50.0);
+    // #d: one line ("x"); the column group's text generates nothing.
+    let (d, _) = l.frag("d");
+    let mut s = String::new();
+    collect_text(&d.children, &mut s);
+    assert_eq!(s, "x");
+    assert_eq!(l.rect("d").height(), 10.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,6 +1158,297 @@ fn legacy_center_aligns_tables_with_fixed_margins() {
     );
     close(l.rect("t").x(), 10.0);
     close(l.rect("t2").x(), 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 3 regressions
+// ---------------------------------------------------------------------------
+
+fn inline_table_display() -> Display {
+    Display::Normal {
+        outside: DisplayOutside::Inline,
+        inside: DisplayInside::Table,
+        list_item: false,
+    }
+}
+
+fn cell_display(s: &mut ComputedStyle) {
+    b(s).display = Display::Internal(DisplayInternal::TableCell);
+}
+
+/// WPT css/CSS2/tables/table-vertical-align-baseline-008: a row whose
+/// baseline-aligned cells have no line box has its baseline at the bottom
+/// of their content edge at the final row height (CSS 2.1 §17.5.3), so an
+/// inline-table of one empty cell sits on the baseline like an empty
+/// inline-block.
+#[test]
+fn empty_cells_baseline_is_the_final_content_edge() {
+    let l = layout(
+        "<body><div id=w><div id=ib></div><table id=t><tr><td></td></tr></table></div></body>",
+        &[
+            rule("#w", |s| font(s).size = 0.0),
+            rule("#ib", |s| {
+                b(s).display = Display::INLINE_BLOCK;
+                width(s, 50.0);
+                height(s, 100.0);
+            }),
+            rule("table", |s| {
+                b(s).display = inline_table_display();
+                width(s, 50.0);
+                height(s, 100.0);
+            }),
+        ],
+    );
+    assert_eq!(l.rect("t").y(), l.rect("ib").y());
+    assert_eq!(l.rect("t").x(), 50.0);
+}
+
+/// WPT css/CSS2/tables/caption-side-applies-to-007: an inline-table with
+/// a bottom caption is aligned by its first row (an empty cell with a
+/// height: its content edge), so its top is the line's top.
+#[test]
+fn inline_table_with_bottom_caption_aligns_on_its_first_row() {
+    let l = layout(
+        "<body><div id=t><div id=cap>Filler</div><div class=row><div id=cell></div></div></div></body>",
+        &[
+            rule("#t", |s| {
+                b(s).display = inline_table_display();
+                inh(s).caption_side = CaptionSide::Bottom;
+            }),
+            rule("#cap", |s| {
+                b(s).display = Display::Internal(DisplayInternal::TableCaption)
+            }),
+            rule(".row", |s| {
+                b(s).display = Display::Internal(DisplayInternal::TableRow)
+            }),
+            rule("#cell", |s| {
+                cell_display(s);
+                width(s, 192.0);
+                height(s, 96.0);
+            }),
+        ],
+    );
+    assert_eq!(l.rect("t").y(), 0.0);
+    assert_eq!(l.rect("cell").y(), 0.0);
+    assert_eq!(l.rect("cap").y(), 96.0);
+}
+
+/// WPT css/CSS2/tables/border-collapse-offset-002: `vertical-align:
+/// middle` centres the content in a cell made taller by its own `height`.
+#[test]
+fn cell_height_does_not_count_as_content_for_alignment() {
+    let l = layout(
+        "<body><table><tr><td id=c>x</td></tr></table></body>",
+        &[rule("td", |s| {
+            height(s, 30.0);
+            padding(s, 1.0);
+            b(s).vertical_align = VerticalAlign::Middle;
+        })],
+    );
+    let c = l.rect("c");
+    assert_eq!(c.height(), 32.0);
+    // Content box 1..31, the 10px line centred in it.
+    assert_eq!(l.lines("c")[0].y(), c.y() + 1.0 + 10.0);
+}
+
+/// The content of a cell with a `height` includes the bottom margin that
+/// collapses through its last child (WPT margin-collapse-116 has the same
+/// structure without a cell height; neither may move the content).
+#[test]
+fn cell_alignment_counts_margins_collapsing_through_the_last_child() {
+    let rules = |cell_height: Option<f32>| {
+        vec![
+            rule("td", move |s| {
+                if let Some(h) = cell_height {
+                    height(s, h);
+                }
+                b(s).vertical_align = VerticalAlign::Bottom;
+            }),
+            rule("#i", |s| {
+                height(s, 20.0);
+                margin(s, 0.0, 0.0, 30.0, 0.0);
+            }),
+        ]
+    };
+    let html = "<body><table><tr><td id=c><div id=o><div id=i></div></div></td>\
+                <td id=d><div style=x></div></td></tr></table></body>";
+    let l = layout(html, &rules(Some(100.0)));
+    // Content 20 + 30: bottom-aligned in 100, it moves down 50.
+    assert_eq!(l.rect("i").y(), l.rect("c").y() + 50.0);
+    let l = layout(html, &rules(None));
+    assert_eq!(l.rect("c").height(), 50.0);
+    assert_eq!(l.rect("i").y(), l.rect("c").y());
+}
+
+/// WPT css/CSS2/tables/table-anonymous-objects-167: white space after
+/// the last of a run of misparented cells stays inline (only white space
+/// between two of them belongs to their anonymous table).
+#[test]
+fn white_space_after_misparented_cells_stays() {
+    let l = layout(
+        "<body><span>a <span class=cell>b</span> <span class=cell>c</span> <span id=d>d</span></span></body>",
+        &[rule(".cell", cell_display)],
+    );
+    // a, space, [b c], space, d.
+    assert_eq!(l.rect("d").x(), 50.0);
+}
+
+/// WPT css/CSS2/tables/table-anonymous-objects-211: white-space-only
+/// text between table parts generates nothing even with `white-space:
+/// pre` (CSS 2.1 §17.2.1 rules 1.3, 1.4); white space next to other
+/// content goes into its anonymous cell. Replaced elements with a
+/// table-internal display are inline (CSS Display 3 §2.4).
+#[test]
+fn preserved_white_space_between_cells_and_replaced_cells() {
+    let l = layout(
+        "<body><div id=t>\n  <div class=row>\n  <div id=a class=c>x</div>\t <div id=b class=c>y</div>\n  </div>\n  \
+         <div class=row> <img id=i class=c width=10 height=10>\t <div id=e class=c>z</div></div></div></body>",
+        &[
+            rule("#t", |s| {
+                b(s).display = table_display();
+                inh(s).white_space_collapse = WhiteSpaceCollapse::Preserve;
+            }),
+            rule(".row", |s| {
+                b(s).display = Display::Internal(DisplayInternal::TableRow)
+            }),
+            rule(".c", cell_display),
+        ],
+    );
+    // Row 1: two cells, nothing between or before them.
+    assert_eq!(l.rect("a").x(), 0.0);
+    assert_eq!(l.rect("b").x(), l.rect("a").max_x());
+    // Row 2: " <img>\t " is one anonymous cell (the image is inline), then
+    // #e: column 0 and column 1.
+    let (img, _) = l.frag("i");
+    assert_eq!(img.style.display(), Display::INLINE);
+    assert_eq!(l.rect("e").x(), l.rect("b").x());
+}
+
+/// WPT css/CSS2/tables/fixed-table-layout-025: in fixed layout a cell's
+/// percentage width sizes its content box, so its padding is added; the
+/// auto columns get what is left (nothing).
+#[test]
+fn fixed_layout_percentage_cells_add_padding() {
+    let l = layout(
+        "<body><table><tr><td id=l></td><td id=m></td><td id=r></td></tr></table></body>",
+        &[
+            rule("table", |s| {
+                Arc::make_mut(&mut s.content).table_layout = TableLayout::Fixed;
+                width(s, 100.0);
+            }),
+            rule("td", |s| {
+                sp(s).padding = [px(50.0), px(25.0), px(50.0), px(25.0)]
+            }),
+            rule("#m", |s| wpct(s, 50.0)),
+        ],
+    );
+    assert_eq!(l.rect("m").width(), 100.0);
+    assert_eq!(l.rect("m").x(), 0.0);
+    assert_eq!(l.rect("l").width(), 0.0);
+}
+
+/// WPT css/CSS2/normal-flow/max-width-applies-to-005: `max-width` clamps
+/// a column group's `width`.
+#[test]
+fn column_max_width_clamps_its_width() {
+    let l = layout(
+        "<body><table><colgroup id=g></colgroup><tr><td id=c></td></tr></table></body>",
+        &[
+            rule("colgroup", |s| {
+                b(s).display = Display::Internal(DisplayInternal::TableColumnGroup);
+                width(s, 300.0);
+                b(s).max_width = MaxSize::Length(px(100.0));
+            }),
+            rule("td", |s| height(s, 96.0)),
+        ],
+    );
+    assert_eq!(l.rect("c").width(), 100.0);
+}
+
+/// WPT css/CSS2/ui/overflow-applies-to-001, outline-applies-to-005:
+/// `overflow` does not apply to rows and row groups, `outline` not to
+/// columns and column groups.
+#[test]
+fn part_fragments_drop_overflow_and_column_outlines() {
+    let l = layout(
+        "<body><table><colgroup id=g></colgroup><tbody id=tb><tr id=r><td>x</td></tr></tbody></table></body>",
+        &[
+            rule("colgroup", |s| {
+                b(s).display = Display::Internal(DisplayInternal::TableColumnGroup);
+                let bd = Arc::make_mut(&mut s.border);
+                bd.outline_style = OutlineStyle::Line(LineStyle::Solid);
+                bd.outline_width = 10.0;
+            }),
+            rule("tbody", |s| {
+                b(s).overflow_x = Overflow::Hidden;
+                b(s).overflow_y = Overflow::Hidden;
+            }),
+            rule("tr", |s| {
+                let bd = Arc::make_mut(&mut s.border);
+                bd.outline_style = OutlineStyle::Line(LineStyle::Solid);
+                bd.outline_width = 2.0;
+            }),
+        ],
+    );
+    let (g, _) = l.frag("g");
+    assert_eq!(g.style.border.outline_style, OutlineStyle::None);
+    let (tb, _) = l.frag("tb");
+    assert_eq!(tb.style.box_.overflow_x, Overflow::Visible);
+    assert_eq!(tb.style.box_.overflow_y, Overflow::Visible);
+    // Rows keep their outlines.
+    let (r, _) = l.frag("r");
+    assert_eq!(
+        r.style.border.outline_style,
+        OutlineStyle::Line(LineStyle::Solid)
+    );
+}
+
+/// CSS 2.1 §17.5.5: a collapsed row is removed before border conflict
+/// resolution, so the borders on either side of it meet.
+#[test]
+fn collapsed_row_borders_resolve_across_it() {
+    let red = Color::new(1.0, 0.0, 0.0, 1.0);
+    let blue = Color::new(0.0, 0.0, 1.0, 1.0);
+    let l = layout(
+        "<body><table id=t><tr><td id=a>a</td></tr><tr id=gone><td id=g>g</td></tr>\
+         <tr><td id=c>c</td></tr></table></body>",
+        &[
+            rule("table", collapse),
+            rule("#a", move |s| {
+                Arc::make_mut(&mut s.border).sides[2] = BorderSide {
+                    width: 4.0,
+                    style: LineStyle::Solid,
+                    color: ColorValue::Rgba(red),
+                };
+            }),
+            rule("#g", |s| border_c(s, 8.0, LineStyle::Solid, Color::BLACK)),
+            rule("#c", move |s| {
+                Arc::make_mut(&mut s.border).sides[0] = BorderSide {
+                    width: 2.0,
+                    style: LineStyle::Solid,
+                    color: ColorValue::Rgba(blue),
+                };
+            }),
+            rule("#gone", |s| inh(s).visibility = Visibility::Collapse),
+        ],
+    );
+    let (a, ao) = l.frag("a");
+    let (c, co) = l.frag("c");
+    assert_eq!(a.border.bottom, 2.0, "a's 4px border wins over c's 2px");
+    assert_eq!(c.border.top, 2.0);
+    assert_eq!(co.y, ao.y + a.border_box.height());
+    let (t, _) = l.frag("t");
+    let Some(Fragment::Box(carrier)) = t.children.first() else {
+        panic!()
+    };
+    let BoxFragmentKind::CollapsedBorders(cb) = &carrier.kind else {
+        panic!()
+    };
+    // One red piece, nothing of the collapsed row's black borders.
+    assert_eq!(cb.segments.len(), 1, "{:?}", cb.segments);
+    assert_eq!(cb.segments[0].color, red);
+    assert!(cb.segments[0].horizontal);
+    assert_eq!(cb.segments[0].rect.height(), 4.0);
 }
 
 /// Legacy alignment also applies to captioned tables (the wrapper box is

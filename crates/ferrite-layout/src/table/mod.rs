@@ -55,32 +55,35 @@
 //! ```
 //!
 //! - Every row, row group, column and column group gets a fragment whose
-//!   border box is the area its background covers (CSS 2.1 §17.5.1): a
-//!   column spans from the top of the first row to the bottom of the last,
-//!   a row from the start of the first column to the end of the last, a
-//!   group the union of its tracks. Their styles never carry borders
-//!   (separated model: they have none; collapsing model: cells draw the
-//!   resolved borders). Paint layers the backgrounds table → column groups
-//!   → columns → row groups → rows → cells. CSS Tables 3 paints a part's
-//!   background only inside its cells; painting the whole part rectangle
-//!   differs only in the border-spacing gaps and empty slots.
+//!   border box is the area of its tracks (CSS 2.1 §17.5.1): a column
+//!   spans from the top of the first row to the bottom of the last, a row
+//!   from the start of the first column to the end of the last, a group
+//!   the union of its tracks. Their styles never carry borders (separated
+//!   model: they have none; collapsing model: the table draws the resolved
+//!   borders), nor overflow clipping (`overflow` does not apply to them),
+//!   and columns carry no outline. Paint uses these boxes to position the
+//!   parts' backgrounds and paints them inside the cells only (CSS Tables
+//!   3 §5.3.2; `ferrite-paint`'s `table` module).
 //! - Cells spanning several rows are children of the row they start in and
 //!   extend below it.
 //! - Columns and column groups are not hit-test targets (`crate::hit`).
 //! - `empty-cells: hide` (separated model): an empty cell's fragment has
 //!   no children and a style without borders; paint additionally checks
 //!   `empty-cells` and skips its background.
-//! - Collapsed borders (CSS 2.1 §17.6.2): the table grid box's style has
-//!   no borders (CSS Tables 3: a collapsing table does not paint its own
-//!   borders), its `border` field is half of the outer resolved borders
-//!   and its padding is zero. Each cell's fragment style is a clone whose
-//!   four `border.sides` are the resolved winners (width, style and an
-//!   absolute color); its `border` field holds the full resolved widths
-//!   and its border box extends half a border beyond the grid lines on
-//!   every side. Adjacent cells therefore overlap by the shared border
-//!   and each paints the same resolved border there, so paint draws cell
-//!   borders exactly as for separated borders. A cell side spanning
-//!   several segments uses the widest segment's border (approximation).
+//! - Collapsed borders (CSS 2.1 §17.6.2, [`collapse`]): the table grid
+//!   box's style has no borders (CSS Tables 3: a collapsing table does not
+//!   paint its own borders), its `border` field is half of the widest
+//!   outer resolved borders and its padding is zero. Each cell is laid out
+//!   with half of its resolved borders (`border` field) and its border box
+//!   ends at its grid lines; its style carries no borders. The grid box's
+//!   first child is an anonymous fragment of kind
+//!   `BoxFragmentKind::CollapsedBorders` covering the grid box: the pieces
+//!   of every resolved border segment, centred on the grid lines, joints
+//!   owned by the winning border, runs merged
+//!   ([`crate::fragment::CollapsedBorders`]); paint draws each once after
+//!   all backgrounds. Tables over `collapse::MAX_SLOTS` slots fall back to
+//!   cells painting their own borders (full widths, extending half a
+//!   border past their grid lines; reported).
 //! - With captions, the outer fragment is the wrapper; `border_boxes`
 //!   reports only the outer box of an element whose inner box has the
 //!   same node (the grid inside the wrapper).
@@ -89,9 +92,11 @@
 //! follow HTML's clamps, collapsed-border resolution is bounded
 //! (`collapse::MAX_SLOTS`), and no step is worse than O(cells × span).
 //!
-//! Not supported (reported): `visibility: collapse` only removes tracks
-//! (spanning cells are not clipped); tables are laid out horizontally only
-//! (`writing-mode` is ignored).
+//! `visibility: collapse` (CSS 2.1 §17.5.5) removes rows and columns:
+//! they take no space and border conflicts are resolved as if they were
+//! not there. Not supported (reported): cells spanning a collapsed track
+//! are not clipped; tables are laid out horizontally only (`writing-mode`
+//! is ignored).
 
 pub(crate) mod build;
 mod collapse;

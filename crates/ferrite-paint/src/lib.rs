@@ -18,6 +18,7 @@ mod gradient;
 mod paint;
 mod replaced;
 mod stacking;
+mod table;
 mod text;
 mod util;
 

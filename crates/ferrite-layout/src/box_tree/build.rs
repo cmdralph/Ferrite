@@ -624,7 +624,12 @@ impl<'a> Builder<'a> {
                 if s.is_empty() {
                     return;
                 }
-                if cont.anon_table.is_some() && is_collapsible_ws(s, parent_style) {
+                // White space between two misparented table parts belongs
+                // to their anonymous table and is dropped (crate::table::build).
+                if cont.anon_table.is_some()
+                    && crate::table::build::is_ws_only(s)
+                    && self.table_part_follows(node, false)
+                {
                     return;
                 }
                 let b = self.new_box(
@@ -643,6 +648,9 @@ impl<'a> Builder<'a> {
                 let Some(style) = self.styles.get(node).cloned() else {
                     return;
                 };
+                // Replaced elements never get table-internal boxes
+                // (crate::table::build).
+                let style = self.replaced_internal_as_inline(node, style);
                 let display = style.display();
                 if display.is_none() {
                     return;
@@ -799,6 +807,11 @@ impl<'a> Builder<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Is `node` a replaced element (for `crate::table::build`)?
+    pub(crate) fn is_replaced(&self, node: NodeId, style: &ComputedStyle) -> bool {
+        self.replaced(node, style).is_some()
     }
 
     /// Replaced-element handling for HTML elements (HTML §15.4, §15.5).
