@@ -195,6 +195,10 @@ pub struct ImageResources {
     uploads: Option<AsyncUploads>,
     /// Texels still to convert on the UI thread this frame.
     sync_budget: u64,
+    /// Texels converted on the UI thread this frame, and in the last
+    /// finished frame (frame-time diagnostics).
+    sync_texels: u64,
+    last_sync_texels: u64,
 }
 
 fn render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
@@ -282,6 +286,12 @@ impl ImageResources {
         self.uploads.as_ref().map_or(0, |u| u.pending.len())
     }
 
+    /// Texels of page images converted on the UI thread during the last
+    /// composite.
+    pub fn last_frame_sync_texels(&self) -> u64 {
+        self.last_sync_texels
+    }
+
     /// The conversions queued since the last call, to run off the UI thread
     /// (each [`UploadJob::run`] posts its result back to these caches).
     pub fn take_upload_jobs(&mut self) -> Vec<UploadJob> {
@@ -366,6 +376,7 @@ impl ImageResources {
         if sync {
             if !fails_fast {
                 self.sync_budget = self.sync_budget.saturating_sub(texels);
+                self.sync_texels = self.sync_texels.saturating_add(texels);
             }
             let (uploaded, bytes) = match id.convert(data) {
                 Some((u, b)) => (Some(u), b),
@@ -480,6 +491,7 @@ impl ImageResources {
         self.retired = keep;
         self.retire_idle_and_excess();
         self.frame += 1;
+        self.last_sync_texels = std::mem::take(&mut self.sync_texels);
         if self.uploads.is_some() {
             self.sync_budget = SYNC_TEXELS_PER_FRAME;
         }

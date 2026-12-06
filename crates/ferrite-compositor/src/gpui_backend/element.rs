@@ -234,6 +234,7 @@ impl SurfaceState {
             last_stats,
             ..
         } = self;
+        let started = std::time::Instant::now();
         let mut backend = GpuiCompositor::new(window, text, resources, element, *zoom);
         // The shared variant keeps the list's index across frames, so a
         // scroll frame only visits the items near the viewport.
@@ -244,6 +245,19 @@ impl SurfaceState {
             &mut backend,
             fallback.as_mut(),
         );
+        let elapsed = started.elapsed();
+        if elapsed.as_micros() >= 2000 {
+            tracing::debug!(
+                micros = elapsed.as_micros() as u64,
+                items_drawn = last_stats.items_drawn,
+                items_culled = last_stats.items_culled,
+                layers_rasterized = last_stats.layers_rasterized,
+                layers_reused = last_stats.layers_reused,
+                texels_converted = resources.last_frame_sync_texels(),
+                uploads_pending = resources.pending_uploads(),
+                "slow composite"
+            );
+        }
     }
 }
 

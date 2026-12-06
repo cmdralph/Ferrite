@@ -635,6 +635,9 @@ impl Compositor for GpuiCompositor<'_> {
         // scrolling). Glyphs of one run in one color may overlap in any
         // order, and the layer is ordered above everything painted before it
         // that it overlaps, and below everything painted after.
+        // GPUI rasterizes a glyph into its atlas the first time it is
+        // painted; slow runs are that work (frame-time diagnostics).
+        let started = std::time::Instant::now();
         self.paint_clipped(extent, |window| {
             window.paint_layer(|window| {
                 for g in glyphs {
@@ -655,6 +658,15 @@ impl Compositor for GpuiCompositor<'_> {
                 }
             });
         });
+        let elapsed = started.elapsed();
+        if elapsed.as_micros() >= 500 {
+            tracing::debug!(
+                glyphs = glyphs.len(),
+                size = f32::from(font_size),
+                micros = elapsed.as_micros() as u64,
+                "slow glyph run (glyph rasterization)"
+            );
+        }
     }
 
     fn draw_image(
@@ -729,6 +741,9 @@ impl Compositor for GpuiCompositor<'_> {
             return;
         };
         let image = uploaded.image;
+        // GPUI copies an image into its sprite atlas the first time it is
+        // painted; slow paints are that copy (frame-time diagnostics).
+        let started = std::time::Instant::now();
         self.window.with_content_mask(
             Some(ContentMask {
                 bounds: bounds(painted),
@@ -741,6 +756,14 @@ impl Compositor for GpuiCompositor<'_> {
                 }
             },
         );
+        let elapsed = started.elapsed();
+        if elapsed.as_micros() >= 500 {
+            tracing::debug!(
+                texels = u64::from(uploaded.width) * u64::from(uploaded.height),
+                micros = elapsed.as_micros() as u64,
+                "slow image paint (atlas upload)"
+            );
+        }
     }
 
     fn push_clip(&mut self, rect: Rect, radii: &CornerRadii) {
