@@ -455,3 +455,152 @@ fn indefinite_column_item_keeps_percentages_indefinite() {
     ));
     assert_eq!(l.rect("p").height(), 0.0);
 }
+
+#[test]
+fn flexed_main_size_with_indefinite_basis_is_not_definite() {
+    // WPT percentage-heights-016/018 (§9.8): with a content basis in an
+    // indefinite column container, the item's flexed size is not definite
+    // (its own `height` notwithstanding): its 100% child has an auto
+    // height.
+    for basis in ["content", "0%"] {
+        let l = css(&doc(
+            &format!(
+                "<div class=c><div id=i style='flex:1 1 {basis};height:100px;min-height:0'>\
+                 <div style='height:100px;width:100px'></div>\
+                 <div id=p style='height:100%;width:100px'></div></div></div>"
+            ),
+            "",
+        ));
+        assert_eq!(l.rect("p").height(), 0.0, "{basis}");
+    }
+    // With a definite basis the flexed size is definite.
+    let l = css(&doc(
+        "<div class=c><div id=i style='flex:0 0 50px'>\
+         <div id=p style='height:100%'></div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("p").height(), 50.0);
+}
+
+#[test]
+fn stretched_item_height_is_definite_for_intrinsic_sizes() {
+    // WPT aspect-ratio-intrinsic-size-001 (§9.8): the stretched item's
+    // height is definite, so its `height: 100%` canvas is 100px tall and,
+    // through its 1:1 ratio, 100px wide, which sizes the item.
+    let l = css(&doc(
+        "<div style='display:inline-flex;height:100px'><div id=i>\
+         <canvas id=k width=10 height=10 style='height:100%;display:block'></canvas>\
+         </div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("k"), r(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(l.rect("i"), r(0.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn stretched_text_inputs_fit_a_column_container() {
+    // WPT stretch-input-in-column: text inputs and textareas have an
+    // intrinsic width (HTML §15.5.6), not a specified one, so they stretch
+    // to the container rather than overflowing it.
+    let l = css(&doc(
+        "<div class=c style='width:100px'><input id=i></div>\
+         <div class=c style='width:100px'><textarea id=t></textarea></div>\
+         <div class=f><input id=n></div>",
+        "input, textarea { border: 0; padding: 0; font: 10px/1 Ahem }",
+    ));
+    assert_eq!(l.rect("i").width(), 100.0);
+    assert_eq!(l.rect("t").width(), 100.0);
+    // Unstretched: 20 characters of the font's average width (`0`).
+    assert_eq!(l.rect("n").width(), 200.0);
+}
+
+#[test]
+fn table_items_flex_and_stretch_with_their_captions() {
+    // WPT table-as-item-flex-cross-size / -stretch-cross-size: the flexed
+    // or stretched size is the wrapper's, captions included; the table
+    // grid gets what they leave.
+    let body = "<table id=t style='border-spacing:0;flex-grow:1'>\
+                <caption style='height:10px'></caption>\
+                <caption style='height:20px;caption-side:bottom'></caption>\
+                <tr><td id=d></td></tr></table>";
+    for class in ["f", "c"] {
+        let l = css(&doc(
+            &format!("<div class={class} style='width:100px;height:100px'>{body}</div>"),
+            "",
+        ));
+        assert_eq!(l.rect("t").height(), 100.0, "{class}");
+        assert_eq!(l.rect("d"), r(0.0, 10.0, 100.0, 70.0), "{class}");
+    }
+}
+
+#[test]
+fn table_item_heights_and_bases_size_the_grid_box() {
+    // WPT table-as-item-stretch-cross-size-3: `height` sizes the table grid
+    // box; the caption comes on top of it.
+    let l = css(&doc(
+        "<div class=c style='width:100px'><table id=t style='border-spacing:0;height:90px'>\
+         <caption style='height:10px'></caption><tr><td id=d></td></tr></table></div>",
+        "",
+    ));
+    assert_eq!(l.rect("t").height(), 100.0);
+    assert_eq!(l.rect("d"), r(0.0, 10.0, 100.0, 90.0));
+    // WPT table-as-item-inflexible-in-column-2: so does a definite flex
+    // basis (content-box: 50px plus the 20px of borders), with the 30px
+    // caption outside.
+    let l = css(&doc(
+        "<div class=c><div id=t style='display:table;box-sizing:content-box;\
+         border:10px solid;width:80px;flex:0 0 50px'>\
+         <div style='display:table-caption;height:10px;border:10px solid'></div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn table_item_flex_basis_overrides_its_specified_width() {
+    // WPT table-as-item-specified-width: a table's `width` is not another
+    // minimum width in flex layout.
+    let l = css(&doc(
+        "<div class=f><div id=t style='display:table;width:500px;height:10px;\
+         flex:0 0 100px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("t").width(), 100.0);
+}
+
+#[test]
+fn fixed_percentage_width_tables_fill_their_flex_items() {
+    // WPT fixed-table-layout-with-percentage-width-in-flex-item: such a
+    // table has an "infinite" max-content width, so equal items share the
+    // container equally.
+    let l = css(&doc(
+        "<div class=f style='width:300px'><div id=a><div class=t></div></div>\
+         <div id=b><div class=t></div></div><div id=c><div class=t></div></div></div>",
+        ".t { display: table; table-layout: fixed; width: 100%; height: 10px }",
+    ));
+    assert_eq!(l.rect("a").width(), 100.0);
+    assert_eq!(l.rect("b"), r(100.0, 0.0, 100.0, 10.0));
+    assert_eq!(l.rect("c").x(), 200.0);
+}
+
+#[test]
+fn table_items_with_percentage_cells_take_their_max_content_width() {
+    // WPT table-as-item-percent-width-cell-001: 100% cells do not make a
+    // table item's max-content width fill the container.
+    let l = css(&doc(
+        "<div class=f style='width:200px'><table id=t style='border-spacing:0'>\
+         <tr><td style='width:100%;padding:0'>X</td><td style='width:100%;padding:0'>Y</td>\
+         </tr></table></div>",
+        "",
+    ));
+    assert_eq!(l.rect("t").width(), 20.0);
+    // The reference: `width: min-content` sizes a table in a block to its
+    // min-content width (CSS Sizing 3 §3.2), not the available width.
+    let l = css(&doc(
+        "<div style='width:200px'><table id=t style='border-spacing:0;width:min-content'>\
+         <tr><td style='width:100%;padding:0'>X</td><td style='width:100%;padding:0'>Y</td>\
+         </tr></table></div>",
+        "",
+    ));
+    assert_eq!(l.rect("t").width(), 20.0);
+}

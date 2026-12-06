@@ -372,6 +372,8 @@ pub(crate) struct IndepKey {
     cb_h: u64,
     mode: (u8, u32),
     forced_h: u64,
+    /// See [`Layouter::layout_independent_indefinite`].
+    indefinite: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -939,11 +941,29 @@ impl<'a> Layouter<'a> {
         mode: WidthMode,
         forced_height: Option<f32>,
     ) -> BoxOutput {
+        self.layout_independent_indefinite(id, cb, mode, forced_height, false)
+    }
+
+    /// [`Self::layout_independent`] where, with `indefinite`, the forced
+    /// height is the box's used height but not a definite one: percentage
+    /// heights of a block container's children stay unresolved, as in a
+    /// flex item whose post-flexing main size is not definite (CSS
+    /// Flexbox 1 §9.8). Other kinds of boxes treat it as definite.
+    pub(crate) fn layout_independent_indefinite(
+        &mut self,
+        id: BoxId,
+        cb: Cb,
+        mode: WidthMode,
+        forced_height: Option<f32>,
+        indefinite: bool,
+    ) -> BoxOutput {
+        let indefinite = indefinite && forced_height.is_some();
         let k = IndepKey {
             cb_w: key(cb.width),
             cb_h: key_opt(cb.height),
             mode: mode.key(),
             forced_h: key_opt(forced_height),
+            indefinite,
         };
         if let Some(entry) = &self.cache(id).indep
             && let (ck, out) = &**entry
@@ -971,7 +991,7 @@ impl<'a> Layouter<'a> {
                 Some(DisplayInside::Grid) => {
                     crate::grid::layout_grid_container(self, id, cb, mode, forced_height)
                 }
-                _ => self.layout_block_root(id, cb, mode, forced_height),
+                _ => self.block_root(id, cb, mode, forced_height, indefinite),
             },
         };
         self.depth -= 1;
@@ -1011,6 +1031,20 @@ impl<'a> Layouter<'a> {
         mode: WidthMode,
         forced_height: Option<f32>,
     ) -> BoxOutput {
+        self.block_root(id, cb, mode, forced_height, false)
+    }
+
+    /// [`Self::layout_block_root`]; with `indefinite_forced`, the forced
+    /// height is not a definite containing-block height for the children
+    /// (see [`Self::layout_independent_indefinite`]).
+    fn block_root(
+        &mut self,
+        id: BoxId,
+        cb: Cb,
+        mode: WidthMode,
+        forced_height: Option<f32>,
+        indefinite_forced: bool,
+    ) -> BoxOutput {
         let mut g = self.geometry(id, cb, mode);
         // CSS 2.1 §17.5.3: a table cell's `height` only influences its row;
         // the cell box is as tall as its content until the table stretches
@@ -1023,6 +1057,7 @@ impl<'a> Layouter<'a> {
         let content_left = g.border.left + g.padding.left;
         let mut seq = Seq::new(content_top);
         let child_h = match forced_height {
+            Some(_) if indefinite_forced => None,
             Some(f) => Some(non_neg(f - pb_v(&g.padding, &g.border))),
             None => g
                 .height
@@ -1151,18 +1186,7 @@ impl<'a> Layouter<'a> {
                     {
                         kids.first_baseline = Some(p.origin.y + bl);
                     }
-                    // (The block-end margin edge baseline of a clipping
-                    // child, CSS Align 3 §9.1, is for block containers;
-                    // flex and grid containers, laid out as blocks until
-                    // those layouts land, take item baselines by their
-                    // own rules.)
-                    if let Some(bl) = p.last_baseline
-                        && !(crate::positioned::is_flex_or_grid(&b.style)
-                            && style::clips(
-                                p.frag.style.box_.overflow_x,
-                                p.frag.style.box_.overflow_y,
-                            ))
-                    {
+                    if let Some(bl) = p.last_baseline {
                         kids.last_baseline = Some(p.origin.y + bl);
                     }
                     kids.placed.push(p);
