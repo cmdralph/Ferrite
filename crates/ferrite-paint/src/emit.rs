@@ -4,7 +4,9 @@
 
 use ferrite_gfx::{CornerRadii, Point, Rect, Size, Transform2D};
 
-use crate::display_list::{ClipPath, DisplayItem, Filter, ScrollId, StackingContext, StickyFrame};
+use crate::display_list::{
+    ClipPath, DisplayItem, Filter, GlyphRun, ScrollId, StackingContext, StickyFrame,
+};
 use crate::stacking::{ClipId, ClipKind, NO_CLIP, PaintTree};
 
 #[derive(Clone, Copy, Debug)]
@@ -176,6 +178,14 @@ impl Emitter {
         let visible = self.visible();
         let bounds = path.bounds;
         self.items.push(DisplayItem::PushClipPath(path));
+        self.push_frame(FrameKind::Clip(bounds), visible);
+    }
+
+    /// Clip to the glyph shapes of `runs` (`background-clip: text`) until
+    /// the matching [`Emitter::pop_clip`]; `bounds` is their union.
+    pub(crate) fn push_text_clip(&mut self, runs: Vec<GlyphRun>, bounds: Rect) {
+        let visible = self.visible();
+        self.items.push(DisplayItem::PushTextClip { runs, bounds });
         self.push_frame(FrameKind::Clip(bounds), visible);
     }
 

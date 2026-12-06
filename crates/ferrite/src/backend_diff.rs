@@ -181,6 +181,7 @@ fn describe(item: &DisplayItem, list: &DisplayList) -> (&'static str, String) {
         }
         DisplayItem::PushClip { .. }
         | DisplayItem::PushClipPath(_)
+        | DisplayItem::PushTextClip { .. }
         | DisplayItem::PopClip
         | DisplayItem::PushStackingContext(_)
         | DisplayItem::PopStackingContext
@@ -325,6 +326,26 @@ impl Walk<'_> {
                         self.range(i + 1..end, stuck, Some(*vp), out);
                     }
                     i = end;
+                }
+                DisplayItem::PushTextClip { runs, bounds } => {
+                    if caps.text_clips {
+                        // Regions are attributed by the clip's bounds.
+                        let clip = to_page(bounds).unwrap_or(Rect::ZERO);
+                        open(
+                            &mut stack,
+                            &mut contexts,
+                            &mut scrolls,
+                            Space { clip, ..space },
+                            false,
+                            None,
+                        );
+                    } else {
+                        i = fallback_range(
+                            "TextClip",
+                            format!("background-clip: text, {} glyph runs", runs.len()),
+                            bounds,
+                        );
+                    }
                 }
                 item @ (DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_)) => {
                     let clip = match item {
@@ -1480,6 +1501,62 @@ mod tests {
                     Rect::new(0.0, 20.0, 10.0, 10.0)
                 ),
                 (9, "Rect", PaintPath::Native, Rect::new(0.0, 60.0, 5.0, 5.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_clips_are_fallback_ranges_without_text_clips() {
+        // `background-clip: text` (CSS Backgrounds 4 §2.1): the GPUI backend
+        // has no glyph-coverage clips, so the whole range is one fallback
+        // layer; a backend with them clips natively and attributes the
+        // fill inside to itself.
+        let mut list = DisplayList::new(Size::new(100.0, 100.0), Color::WHITE);
+        list.push(DisplayItem::PushTextClip {
+            runs: Vec::new(),
+            bounds: Rect::new(10.0, 10.0, 40.0, 20.0),
+        });
+        list.push(rect(0.0, 0.0, 100.0, 100.0));
+        list.push(DisplayItem::PopClip);
+        list.push(rect(0.0, 80.0, 10.0, 10.0));
+        let summary = |caps: &Capabilities| -> Vec<(usize, &'static str, PaintPath, Rect)> {
+            regions(&list, caps)
+                .iter()
+                .map(|r| (r.item, r.kind, r.path, r.bounds))
+                .collect()
+        };
+        assert_eq!(
+            summary(&GPUI_CAPABILITIES),
+            vec![
+                (
+                    0,
+                    "TextClip",
+                    PaintPath::Fallback,
+                    Rect::new(10.0, 10.0, 40.0, 20.0)
+                ),
+                (
+                    3,
+                    "Rect",
+                    PaintPath::Native,
+                    Rect::new(0.0, 80.0, 10.0, 10.0)
+                ),
+            ]
+        );
+        assert_eq!(
+            summary(&Capabilities::ALL),
+            vec![
+                (
+                    1,
+                    "Rect",
+                    PaintPath::Native,
+                    Rect::new(10.0, 10.0, 40.0, 20.0)
+                ),
+                (
+                    3,
+                    "Rect",
+                    PaintPath::Native,
+                    Rect::new(0.0, 80.0, 10.0, 10.0)
+                ),
             ]
         );
     }

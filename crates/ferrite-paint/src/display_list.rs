@@ -338,6 +338,16 @@ pub enum DisplayItem {
     },
     /// Intersect the clip with a path until the matching `PopClip`.
     PushClipPath(ClipPath),
+    /// Intersect the clip with the glyph coverage of `runs` (their
+    /// anti-aliased glyph shapes, as [`DisplayItem::Text`] would draw them,
+    /// ignoring their colors) until the matching `PopClip`:
+    /// `background-clip: text` (CSS Backgrounds 4 §2.1). `bounds` is the
+    /// union of the runs' bounds (culling and layer sizing); nothing outside
+    /// it is visible.
+    PushTextClip {
+        runs: Vec<GlyphRun>,
+        bounds: Rect,
+    },
     PopClip,
     PushStackingContext(StackingContext),
     PopStackingContext,
@@ -378,6 +388,7 @@ impl DisplayItem {
             DisplayItem::Image { rect, clip, .. } => rect.intersection(clip).unwrap_or(Rect::ZERO),
             DisplayItem::PushClip { .. }
             | DisplayItem::PushClipPath(_)
+            | DisplayItem::PushTextClip { .. }
             | DisplayItem::PopClip
             | DisplayItem::PushStackingContext(_)
             | DisplayItem::PopStackingContext
@@ -447,9 +458,9 @@ impl DisplayList {
                 return Err(ValidationError::NonFinite(i));
             }
             match item {
-                DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_) => {
-                    stack.push(Open::Clip)
-                }
+                DisplayItem::PushClip { .. }
+                | DisplayItem::PushClipPath(_)
+                | DisplayItem::PushTextClip { .. } => stack.push(Open::Clip),
                 DisplayItem::PushStickyFrame(_) => stack.push(Open::Sticky),
                 DisplayItem::PopStickyFrame => {
                     if stack.pop() != Some(Open::Sticky) {

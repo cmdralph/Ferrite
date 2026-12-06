@@ -48,9 +48,10 @@
 //! - Border images (`border_image`), sliced inline backgrounds
 //!   (`box-decoration-break: slice`), underline offset and position, and
 //!   `text-decoration-skip-ink` (reported: glyph outlines are not available
-//!   to paint, so underlines are not interrupted). `background-clip: text`
-//!   is rejected at parse time (reported) until the display list can clip
-//!   to glyph shapes.
+//!   to paint, so underlines are not interrupted).
+//! - `background-clip: text` (CSS Backgrounds 4 §2.1): the clipped layers
+//!   are emitted inside a `PushTextClip` holding the glyph runs of the
+//!   box's in-flow text (`text_clip`).
 //!
 //! # Coordinate spaces
 //!
@@ -232,6 +233,7 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
         scratch: Vec::new(),
         effect_ids: 0,
         composed: HashMap::new(),
+        text_clip: None,
     };
     painter.emit_node(0);
     let images = std::mem::take(&mut painter.images);

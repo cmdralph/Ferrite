@@ -923,3 +923,72 @@ fn z_index_on_flex_and_grid_items() {
         assert_eq!(rect_colors(&build(&t)), vec![RED, GREEN]);
     }
 }
+
+/// `background-clip: text` (CSS Backgrounds 4 §2.1): the background color
+/// (clipped like the bottom-most layer, §2.10) is painted inside a text
+/// clip holding the glyphs of the box's in-flow text at their absolute
+/// positions, within the border box. The text of an absolutely positioned
+/// descendant is not part of it, and a box without text paints no
+/// background at all.
+#[test]
+fn background_clip_text_wraps_the_background_in_a_text_clip() {
+    let clip_text = St::block().bg(RED).layers(vec![BackgroundLayer {
+        clip: BoxArea::Text,
+        ..Default::default()
+    }]);
+    let abs = St::block().position(Position::Absolute);
+    let t = page(vec![
+        block(
+            2,
+            r(10.0, 20.0, 200.0, 50.0),
+            &clip_text,
+            vec![
+                line(
+                    r(0.0, 0.0, 200.0, 20.0),
+                    16.0,
+                    vec![text(3, 5.0, 0.0, "ab", 20.0, &St::inline())],
+                ),
+                block(
+                    4,
+                    r(0.0, 20.0, 100.0, 20.0),
+                    &abs,
+                    vec![line(
+                        r(0.0, 0.0, 100.0, 20.0),
+                        16.0,
+                        vec![text(5, 0.0, 0.0, "zzz", 20.0, &St::inline())],
+                    )],
+                ),
+            ],
+        ),
+        block(6, r(10.0, 100.0, 200.0, 50.0), &clip_text, vec![]),
+    ]);
+    let list = build(&t);
+    let clips: Vec<usize> = (0..list.items.len())
+        .filter(|&i| matches!(list.items[i], DisplayItem::PushTextClip { .. }))
+        .collect();
+    assert_eq!(clips.len(), 1, "{:#?}", outline(&list));
+    let i = clips[0];
+    let DisplayItem::PushTextClip { runs, bounds } = &list.items[i] else {
+        unreachable!()
+    };
+    let glyphs: Vec<(f32, f32)> = runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter().map(|g| (g.origin.x, g.origin.y)))
+        .collect();
+    assert_eq!(glyphs, vec![(15.0, 36.0), (35.0, 36.0)]);
+    let border_box = r(10.0, 20.0, 200.0, 50.0);
+    let ink = r(15.0, 20.0, 40.0, 20.0);
+    assert!(
+        border_box.intersection(bounds) == Some(*bounds) && bounds.intersection(&ink) == Some(ink),
+        "{bounds:?}"
+    );
+    assert!(is_color(&list.items[i + 1], RED), "{:#?}", outline(&list));
+    assert!(matches!(list.items[i + 2], DisplayItem::PopClip));
+    // The text-less box paints no background.
+    assert_eq!(
+        list.items.iter().filter(|it| is_color(it, RED)).count(),
+        1,
+        "{:#?}",
+        outline(&list)
+    );
+}

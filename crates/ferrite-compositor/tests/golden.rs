@@ -507,3 +507,105 @@ fn golden_clip_paths_sticky_and_isolation() {
     assert_eq!(at(250, 260), Some([229, 72, 77, 255]));
     check_golden("clip_paths_sticky_isolation", &img);
 }
+
+/// `background-clip: text` (CSS Backgrounds 4 §2.1): a gradient clipped to
+/// a line of text (and a run at a fractional position), a scaled context
+/// (glyph coverage at the device scale) and a text clip nested in a
+/// rounded clip around an image, at 2x.
+fn text_clip_scene() -> DisplayList {
+    let mut dl = list(300.0, 160.0);
+    let runs = |items: Vec<DisplayItem>| -> Vec<ferrite_paint::GlyphRun> {
+        items
+            .into_iter()
+            .filter_map(|i| match i {
+                DisplayItem::Text(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    };
+    dl.push(DisplayItem::PushTextClip {
+        runs: runs(vec![
+            ahem("Ferrite É p", 10.0, 36.0, 24.0, [0, 0, 0, 0]),
+            ahem("XX", 10.5, 60.25, 10.0, [0, 0, 0, 255]),
+        ]),
+        bounds: Rect::new(10.0, 10.0, 270.0, 52.0),
+    });
+    dl.push(DisplayItem::LinearGradient(LinearGradient {
+        rect: Rect::new(10.0, 10.0, 270.0, 52.0),
+        radii: CornerRadii::ZERO,
+        start: Point::new(10.0, 10.0),
+        end: Point::new(280.0, 62.0),
+        stops: stops(&[
+            (0.0, [229, 72, 77, 255]),
+            (0.5, [255, 197, 61, 255]),
+            (1.0, [0, 144, 255, 255]),
+        ]),
+        extend: ExtendMode::Clamp,
+    }));
+    dl.push(DisplayItem::PopClip);
+    dl.push(context(
+        Rect::new(0.0, 0.0, 100.0, 40.0),
+        Transform2D::scaling(1.5, 1.5).then(&Transform2D::translation(10.0, 80.0)),
+        1.0,
+        BlendMode::Normal,
+        Vec::new(),
+    ));
+    dl.push(DisplayItem::PushTextClip {
+        runs: runs(vec![ahem("XpX", 0.0, 16.0, 20.0, [0, 0, 0, 255])]),
+        bounds: Rect::new(0.0, 0.0, 60.0, 30.0),
+    });
+    dl.push(rect(Rect::new(0.0, 0.0, 60.0, 30.0), [70, 167, 88, 255]));
+    dl.push(rect(Rect::new(0.0, 8.0, 60.0, 4.0), [255, 255, 255, 255]));
+    dl.push(DisplayItem::PopClip);
+    dl.push(DisplayItem::PopStackingContext);
+    let mut rgba = Vec::new();
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            rgba.extend_from_slice(if (x + y) % 2 == 0 {
+                &[30, 60, 200, 255]
+            } else {
+                &[250, 200, 40, 255]
+            });
+        }
+    }
+    dl.images.insert(
+        ImageKey(1),
+        Arc::new(ImageData {
+            width: 4,
+            height: 4,
+            rgba,
+        }),
+    );
+    dl.push(DisplayItem::PushClip {
+        rect: Rect::new(150.0, 80.0, 120.0, 70.0),
+        radii: CornerRadii::uniform(16.0),
+    });
+    dl.push(DisplayItem::PushTextClip {
+        runs: runs(vec![
+            ahem("XXXX", 150.0, 112.0, 30.0, [0, 0, 0, 255]),
+            ahem("ÉÉÉ", 155.0, 150.0, 30.0, [0, 0, 0, 255]),
+        ]),
+        bounds: Rect::new(150.0, 80.0, 120.0, 70.0),
+    });
+    dl.push(DisplayItem::Image {
+        rect: Rect::new(150.0, 80.0, 120.0, 70.0),
+        clip: Rect::new(150.0, 80.0, 120.0, 70.0),
+        radii: CornerRadii::ZERO,
+        image: ImageKey(1),
+        rendering: ImageRendering::Pixelated,
+    });
+    dl.push(DisplayItem::PopClip);
+    dl.push(DisplayItem::PopClip);
+    dl
+}
+
+#[test]
+fn golden_text_clips_at_2x() {
+    let dl = text_clip_scene();
+    let img = render(&dl, &scene_params(300.0, 160.0, 2.0), Arc::new(AhemFont));
+    // Inside the first glyph (`F`, 10..34 × 16.8..40.8 CSS px): the
+    // gradient; in the space after "Ferrite" (178..202): the clear color.
+    assert_ne!(img.pixel(40, 60), Some([250, 250, 250, 255]));
+    assert_eq!(img.pixel(380, 50), Some([250, 250, 250, 255]));
+    check_golden("text_clips", &img);
+}

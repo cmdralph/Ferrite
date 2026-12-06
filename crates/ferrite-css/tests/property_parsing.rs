@@ -697,8 +697,13 @@ const CASES: &[(&str, &[&str], &[&str])] = &[
     ("background-origin", &["content-box"], &["text"]),
     (
         "background-clip",
-        &["padding-box", "border-box, content-box"],
-        &["text", "margin-box"],
+        &[
+            "padding-box",
+            "border-box, content-box",
+            "text",
+            "text, padding-box",
+        ],
+        &["border-area", "margin-box", "text text"],
     ),
     ("background-blend-mode", &["multiply, screen"], &["xor"]),
     (

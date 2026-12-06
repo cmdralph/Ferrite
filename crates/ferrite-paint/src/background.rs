@@ -32,6 +32,9 @@ impl BoxGeom {
             BoxArea::BorderBox => (self.border_box, self.radii),
             BoxArea::PaddingBox => (self.padding_box, self.inner),
             BoxArea::ContentBox => (self.content_box, self.content_radii),
+            // `background-clip: text` (Backgrounds 4 §2.1): the border box,
+            // further clipped to the text (`crate::text_clip`).
+            BoxArea::Text => (self.border_box, self.radii),
         }
     }
 }
@@ -225,7 +228,7 @@ impl Painter<'_, '_> {
             // §2.10: the color is clipped like the bottom-most layer.
             let clip = bg.layers.last().map_or(BoxArea::BorderBox, |l| l.clip);
             let (area, radii) = g.area(clip);
-            self.em.leaf(fill(area, radii, color));
+            self.clipped_to(b, g, clip, |p| p.em.leaf(fill(area, radii, color)));
         }
         for layer in bg.layers.iter().rev() {
             if layer.image.is_none() {
@@ -265,7 +268,9 @@ impl Painter<'_, '_> {
                     }
                 }
             };
-            self.paint_layer(layer, style, area, radii, positioning);
+            self.clipped_to(b, g, layer.clip, |p| {
+                p.paint_layer(layer, style, area, radii, positioning);
+            });
         }
     }
 

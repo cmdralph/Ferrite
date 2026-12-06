@@ -20,6 +20,10 @@ pub(crate) enum ClipShape {
     /// Anything else (rounded, rotated, fractional, `clip-path` shapes):
     /// anti-aliased path filled with its fill rule.
     Path(Path, FillRule),
+    /// A coverage bitmap over `rect` (row-major, `rect.width()` bytes per
+    /// row); everything outside `rect` is clipped (glyph shapes,
+    /// `background-clip: text`).
+    Coverage { rect: IRect, coverage: Vec<u8> },
     /// Clips everything (degenerate / non-finite clip geometry).
     Nothing,
 }
@@ -72,6 +76,17 @@ impl Layer {
             .sum()
     }
 
+    /// Bytes held by text-clip coverage bitmaps of this layer.
+    pub fn coverage_bytes(&self) -> usize {
+        self.clips
+            .iter()
+            .map(|c| match &c.shape {
+                ClipShape::Coverage { coverage, .. } => coverage.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Push a clip shape (layer pixel space).
     pub fn push_clip(&mut self, shape: ClipShape) {
         let prev_bounds = self.clip_bounds();
@@ -82,6 +97,7 @@ impl Layer {
                 let b = IRect::from_ts_rect(&p.bounds()).unwrap_or(IRect::EMPTY);
                 (prev_bounds.intersect(&b), false)
             }
+            ClipShape::Coverage { rect, .. } => (prev_bounds.intersect(rect), false),
             ClipShape::Nothing => (IRect::EMPTY, true),
         };
         self.clips.push(ClipEntry {
@@ -197,6 +213,30 @@ fn apply_shape(mask: &mut Mask, shape: &ClipShape) {
         }
         ClipShape::Path(p, rule) => {
             mask.intersect_path(p, *rule, true, tiny_skia::Transform::identity());
+        }
+        ClipShape::Coverage { rect, coverage } => {
+            let cw = rect.width() as usize;
+            let data = mask.data_mut();
+            for (y, row) in data.chunks_exact_mut(w).enumerate() {
+                let cy = y as i64 - i64::from(rect.y0);
+                let line = usize::try_from(cy)
+                    .ok()
+                    .filter(|&cy| cy < rect.height() as usize)
+                    .and_then(|cy| coverage.get(cy * cw..(cy + 1) * cw));
+                let Some(line) = line else {
+                    row.fill(0);
+                    continue;
+                };
+                for (x, m) in row.iter_mut().enumerate() {
+                    let cx = x as i64 - i64::from(rect.x0);
+                    let c = usize::try_from(cx)
+                        .ok()
+                        .and_then(|cx| line.get(cx))
+                        .copied()
+                        .unwrap_or(0);
+                    *m = mul255(u32::from(*m), u32::from(c)) as u8;
+                }
+            }
         }
     }
 }

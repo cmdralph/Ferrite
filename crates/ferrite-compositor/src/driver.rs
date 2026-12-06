@@ -15,6 +15,10 @@
 //!   rectangles become ordinary clips ([`clip_path_as_rounded_rect`]), other
 //!   paths are clipped natively with `path_clips` or rasterized into a
 //!   fallback layer,
+//! - text clips (`PushTextClip`, `background-clip: text`, CSS Backgrounds 4
+//!   §2.1): clipped natively with `text_clips`, otherwise the whole range is
+//!   rasterized into a fallback layer by the software backend (which clips
+//!   to glyph coverage),
 //! - isolation (`StackingContext::isolate`, CSS Compositing 1 §3.4): an
 //!   isolated context with a blend mode inside becomes a compositing group
 //!   (or a fallback layer, on backends without blend modes),
@@ -286,6 +290,7 @@ impl Structure {
             match item {
                 DisplayItem::PushClip { .. }
                 | DisplayItem::PushClipPath(_)
+                | DisplayItem::PushTextClip { .. }
                 | DisplayItem::PushStackingContext(_)
                 | DisplayItem::PushScrollFrame { .. }
                 | DisplayItem::PushStickyFrame(_) => stack.push((i, RangeInfo::default())),
@@ -636,6 +641,7 @@ impl ListIndex {
             match item {
                 DisplayItem::PushClip { .. }
                 | DisplayItem::PushClipPath(_)
+                | DisplayItem::PushTextClip { .. }
                 | DisplayItem::PushStackingContext(_)
                 | DisplayItem::PushScrollFrame { .. }
                 | DisplayItem::PushStickyFrame(_) => {
@@ -652,6 +658,7 @@ impl ListIndex {
                         ),
                         DisplayItem::PushScrollFrame { clip, .. } => (Some(*clip), true),
                         DisplayItem::PushClipPath(path) => (Some(path.bounds), false),
+                        DisplayItem::PushTextClip { bounds, .. } => (Some(*bounds), false),
                         // Sticky content moves with every scroll (CSS
                         // Position 3 §3.4) and its extent is not known
                         // statically; what it holds is culled inside.
@@ -869,6 +876,7 @@ fn resolve_range<'r>(
             }
             DisplayItem::PushClip { .. }
             | DisplayItem::PushClipPath(_)
+            | DisplayItem::PushTextClip { .. }
             | DisplayItem::PushStackingContext(_) => {
                 kinds.push(false);
                 out.push(item.clone());
@@ -1184,6 +1192,40 @@ impl Driver {
                         clip: true,
                         ..Opened::default()
                     });
+                }
+                DisplayItem::PushTextClip { runs, bounds } => {
+                    // `background-clip: text`: nothing outside the glyphs'
+                    // bounds shows. Clipped by the backend, or the whole
+                    // range rasterized with the glyph-coverage clip.
+                    if !bounds.is_finite() || bounds.intersection(&space.viewport).is_none() {
+                        stats.items_culled += 1;
+                        i = end.saturating_add(1);
+                        continue;
+                    }
+                    if caps.text_clips {
+                        backend.push_text_clip(runs, *bounds);
+                        opened.push(Opened {
+                            clip: true,
+                            ..Opened::default()
+                        });
+                    } else {
+                        self.draw_fallback(
+                            items,
+                            i,
+                            end,
+                            *bounds,
+                            &space,
+                            scale,
+                            images,
+                            backend,
+                            fallback,
+                            &env,
+                            structure.info(i),
+                            &mut stats,
+                        );
+                        i = end.saturating_add(1);
+                        continue;
+                    }
                 }
                 DisplayItem::PushStackingContext(sc) => {
                     let info = structure.info(i);

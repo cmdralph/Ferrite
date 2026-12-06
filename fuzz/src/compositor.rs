@@ -4,8 +4,8 @@
 //! [`DisplayItem`] kind with arbitrary `f32`s (NaN, ±inf, huge, tiny and raw
 //! bit patterns included), arbitrary push/pop nesting (balanced or not),
 //! image-table entries (valid, missing and inconsistent), filters, clip
-//! paths (arbitrary, rectangles and ellipses), sticky frames (root and
-//! nested scrollers) and isolated stacking contexts. The
+//! paths (arbitrary, rectangles and ellipses), text clips, sticky frames
+//! (root and nested scrollers) and isolated stacking contexts. The
 //! list is validated, diffed, rendered by the software backend at a small
 //! viewport, and composited again through the shared [`Driver`] onto a
 //! backend with fuzzer-chosen [`Capabilities`] so that fallback layers (the
@@ -406,7 +406,11 @@ impl Gen<'_, '_> {
             0..=2 => DisplayItem::PushClipPath(self.clip_path()),
             3 | 4 => DisplayItem::PushStickyFrame(self.sticky_frame()),
             5 => DisplayItem::PopStickyFrame,
-            _ => DisplayItem::PopClip,
+            6 => DisplayItem::PopClip,
+            _ => DisplayItem::PushTextClip {
+                runs: (0..self.r.below(3)).map(|_| self.glyph_run()).collect(),
+                bounds: self.rect(),
+            },
         }
     }
 
@@ -493,7 +497,7 @@ impl Gen<'_, '_> {
                 offset: self.point(),
             },
             13 => DisplayItem::PopScrollFrame,
-            // Clip paths and sticky frames take the upper half of the bytes
+            // Clip paths, text clips and sticky frames take the upper half of the bytes
             // that pick extra rects (one item in sixteen), so most existing
             // corpus entries decode as before.
             _ if selector >= 0x80 => self.m3_item(selector >> 4),
@@ -556,6 +560,7 @@ fn capabilities(bits: u16) -> Capabilities {
         per_side_solid_borders: bit(11),
         pixelated_images: bit(12),
         path_clips: bit(13),
+        text_clips: bit(14),
     }
 }
 
@@ -646,6 +651,13 @@ impl Compositor for Limited {
             "driver pushed a clip path on a backend without path_clips"
         );
         self.inner.push_clip_path(path);
+    }
+    fn push_text_clip(&mut self, runs: &[GlyphRun], bounds: Rect) {
+        assert!(
+            self.caps.text_clips,
+            "driver pushed a text clip on a backend without text_clips"
+        );
+        self.inner.push_text_clip(runs, bounds);
     }
     fn pop_clip(&mut self) {
         self.inner.pop_clip();
@@ -756,9 +768,9 @@ pub fn generate(data: &[u8]) -> Scene {
         let mut open = Vec::new();
         for item in &list.items {
             match item {
-                DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_) => {
-                    open.push(DisplayItem::PopClip)
-                }
+                DisplayItem::PushClip { .. }
+                | DisplayItem::PushClipPath(_)
+                | DisplayItem::PushTextClip { .. } => open.push(DisplayItem::PopClip),
                 DisplayItem::PushStackingContext(_) => open.push(DisplayItem::PopStackingContext),
                 DisplayItem::PushScrollFrame { .. } => open.push(DisplayItem::PopScrollFrame),
                 DisplayItem::PushStickyFrame(_) => open.push(DisplayItem::PopStickyFrame),

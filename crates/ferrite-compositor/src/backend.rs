@@ -55,6 +55,10 @@ pub struct Capabilities {
     /// rounded-rectangle paths to [`Compositor::push_clip`] and rasterizes
     /// every other clipped range into a fallback layer.
     pub path_clips: bool,
+    /// Clips to glyph coverage ([`Compositor::push_text_clip`]:
+    /// `background-clip: text`, CSS Backgrounds 4 §2.1). Without it the
+    /// driver rasterizes every text-clipped range into a fallback layer.
+    pub text_clips: bool,
 }
 
 impl Capabilities {
@@ -73,6 +77,7 @@ impl Capabilities {
         per_side_solid_borders: true,
         pixelated_images: true,
         path_clips: true,
+        text_clips: true,
     };
 
     /// Nothing beyond the always-native primitives (solid rects with
@@ -94,6 +99,7 @@ impl Capabilities {
         per_side_solid_borders: false,
         pixelated_images: false,
         path_clips: false,
+        text_clips: false,
     };
 }
 
@@ -157,6 +163,16 @@ pub trait Compositor {
     /// the path's bounds.
     fn push_clip_path(&mut self, path: &ClipPath) {
         self.push_clip(path.bounds, &CornerRadii::ZERO);
+    }
+    /// Intersect the clip with the glyph coverage of `runs` (anti-aliased
+    /// glyph shapes as [`draw_glyphs`](Self::draw_glyphs) would draw them,
+    /// colors ignored: `background-clip: text`, CSS Backgrounds 4 §2.1);
+    /// `bounds` bounds them. Closed by [`pop_clip`](Self::pop_clip). Only
+    /// called when `text_clips` is supported. The default (a backend outside
+    /// its capabilities) clips to `bounds`.
+    fn push_text_clip(&mut self, runs: &[GlyphRun], bounds: Rect) {
+        let _ = runs;
+        self.push_clip(bounds, &CornerRadii::ZERO);
     }
     fn pop_clip(&mut self);
 

@@ -70,6 +70,9 @@ pub const GPUI_CAPABILITIES: Capabilities = Capabilities {
     // Content masks are rectangles. Rectangle and rounded-rectangle paths
     // become ordinary clips (the driver maps them); others fall back.
     path_clips: false,
+    // Content masks cannot follow glyph shapes: text-clipped ranges
+    // (`background-clip: text`) are rasterized by the software backend.
+    text_clips: false,
 };
 
 /// Paints display items into a GPUI window. Created for one composite (one
@@ -910,7 +913,7 @@ mod tests {
         assert!(!caps.multi_stop_linear_gradients && !caps.radial_gradients);
         assert!(!caps.conic_gradients && !caps.complex_borders && !caps.elliptical_radii);
         assert!(caps.per_side_solid_borders && caps.pixelated_images);
-        assert!(!caps.path_clips);
+        assert!(!caps.path_clips && !caps.text_clips);
     }
 
     #[test]
