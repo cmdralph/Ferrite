@@ -1453,6 +1453,41 @@ fn rtl_table_in_ltr_block_is_placed_by_the_containing_block() {
     assert_eq!(l.rect("b").x(), 0.0);
 }
 
+/// WPT css/CSS2/box-display/root-box-002: a root table with `margin: 0
+/// auto` is centred in the initial containing block, and its caption is
+/// painted (and hit) above the grid: the grid is the wrapper's first child.
+#[test]
+fn root_table_centres_and_captions_follow_the_grid() {
+    let l = layout(
+        "<html id=h><body><div id=c>x</div></body></html>",
+        &[
+            rule("html", |s| {
+                b(s).display = table_display();
+                sp(s).margin = [
+                    mpx(0.0),
+                    LengthPercentageOrAuto::Auto,
+                    mpx(0.0),
+                    LengthPercentageOrAuto::Auto,
+                ];
+                width(s, 200.0);
+            }),
+            pseudo_rule("html", PseudoElement::Before, |s| {
+                Arc::make_mut(&mut s.content).content =
+                    Content::Items(vec![ContentItem::String(Arc::from("cap"))]);
+                b(s).display = Display::Internal(DisplayInternal::TableCaption);
+            }),
+        ],
+    );
+    let h = l.rect("h");
+    assert_eq!((h.x(), h.width()), (300.0, 200.0));
+    let (wrapper, _) = l.frag("h");
+    let Some(Fragment::Box(first)) = wrapper.children.first() else {
+        panic!()
+    };
+    assert_eq!(first.style.display(), table_display(), "grid box first");
+    assert_eq!(first.border_box.y(), 10.0, "below the caption line");
+}
+
 /// WPT css/CSS2/ui/overflow-applies-to-001, outline-applies-to-005:
 /// `overflow` does not apply to rows and row groups, `outline` not to
 /// columns and column groups.

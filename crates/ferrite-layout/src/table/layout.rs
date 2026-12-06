@@ -878,6 +878,13 @@ pub(crate) fn layout_table(
     if vis_cols == 0 && nc > 0 {
         tw = non_neg(tw - hs);
     }
+    // Filling a containing block (the root): auto margins share the free
+    // space (CSS 2.1 §10.3.3). Block formatting contexts place tables
+    // themselves (crate::flow) and ignore these.
+    let margin = match mode {
+        WidthMode::Fill(a) => fill_margins(l, id, &st, cb.width, a, tw, margin),
+        _ => margin,
+    };
 
     // ---- column positions (logical, from the inline-start border edge) ----
     let start_bp = if s.rtl {
@@ -1532,8 +1539,7 @@ pub(crate) fn layout_table(
     }
     // Caption margins do not collapse with the table box.
     let table_y = caps.y;
-    caps.children
-        .push(Fragment::Box(positioned(&grid, Point::new(0.0, table_y))));
+    let grid_frag = Fragment::Box(positioned(&grid, Point::new(0.0, table_y)));
     caps.y += th;
     caps.prev_mb = None;
     for c in bottom_caps {
@@ -1545,6 +1551,10 @@ pub(crate) fn layout_table(
         hoisted: caption_hoisted,
         ..
     } = caps;
+    // The grid box is the wrapper's first child: captions paint (and are
+    // hit) above the table's background and borders, as in browsers (a
+    // caption pulled over the table by a negative margin covers it).
+    children.insert(0, grid_frag);
     let wh = non_neg(y);
     let mut all_hoisted: Vec<Hoisted> = hoisted
         .into_iter()
@@ -1586,6 +1596,29 @@ pub(crate) fn layout_table(
         rel,
         last_baseline: baseline,
     }
+}
+
+/// Horizontal margins of a table filling width `avail` with auto margins
+/// resolved (CSS 2.1 §10.3.3, by the containing block's direction).
+fn fill_margins(
+    l: &Layouter<'_>,
+    id: BoxId,
+    st: &ComputedStyle,
+    cb_width: f32,
+    avail: f32,
+    tw: f32,
+    zero_auto: SideOffsets,
+) -> SideOffsets {
+    let m = style::margins(st, cb_width);
+    if m[1].is_some() && m[3].is_some() {
+        return zero_auto;
+    }
+    let b = l.b(id);
+    let dir = b
+        .parent
+        .map_or(st.inherited.direction, |p| l.b(p).style.inherited.direction);
+    let (ml, mr) = crate::flow::resolve_auto_margins(m[3], m[1], avail, tw, dir, None);
+    SideOffsets::new(zero_auto.top, mr, zero_auto.bottom, ml)
 }
 
 /// Captions stacked above and below the table grid box.
