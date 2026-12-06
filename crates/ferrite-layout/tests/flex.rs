@@ -434,6 +434,17 @@ fn incremental_relayout_updates_flexed_siblings() {
 }
 
 #[test]
+fn min_width_max_content_counts_in_min_content_contributions() {
+    // WPT flex-item-content-is-min-width-max-content (CSS Sizing 3 §3.1).
+    let l = css(&doc(
+        "<div class=f style='width:0'><div id=i>\
+         <div style='min-width:max-content'>X X X</div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i").width(), 50.0);
+}
+
+#[test]
 fn indefinite_column_item_keeps_percentages_indefinite() {
     // WPT percentage-heights-008 (§9.8): the inner column container's
     // height is not definite, so its 50% item has an auto height.

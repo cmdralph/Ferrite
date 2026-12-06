@@ -1377,6 +1377,10 @@ impl<'a> Layouter<'a> {
         };
         let min_w = match &st.box_.min_width {
             Size::Length(l) if !l.has_percentage() && !cell => to_content(st, l.resolve(0.0), pbh),
+            // CSS Sizing 3 §3.1: intrinsic keywords as minimums (the
+            // content sizes are known when the width is not fixed).
+            Size::MinContent if fixed.is_none() && !cell => content.min,
+            Size::MaxContent if fixed.is_none() && !cell => content.max,
             _ => 0.0,
         };
         let max_w = match &st.box_.max_width {
