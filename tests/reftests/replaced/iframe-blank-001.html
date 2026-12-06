@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>An iframe showing about:blank paints nothing</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes">
+<!-- Without srcdoc, a missing or empty src, or one matching about:blank,
+     leaves the initial about:blank document, whose canvas is transparent:
+     the green behind the frames shows through. -->
+<style>
+  body { margin: 0 }
+  div { width: 400px; height: 100px; background: green }
+  iframe { float: left; border: 0; width: 100px; height: 100px }
+</style>
+<div><iframe></iframe><iframe src=""></iframe><iframe src="about:blank#x"></iframe><iframe src=" ABOUT:blank?q"></iframe></div>

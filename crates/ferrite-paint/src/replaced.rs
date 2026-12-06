@@ -28,6 +28,27 @@ const CONTROL_BORDER: u32 = 0x76_7676;
 const CONTROL_FACE: u32 = 0xef_efef;
 const CONTROL_ACCENT: u32 = 0x00_75ff;
 
+/// Does the URL string `src` parse to a URL that matches about:blank (URL
+/// §4.1 / HTML "matches about:blank": scheme `about`, path `blank`, any
+/// query or fragment)? The URL parser strips leading and trailing C0
+/// controls and spaces and removes tabs and newlines; the scheme is
+/// case-insensitive, the path is not.
+pub(crate) fn matches_about_blank(src: &str) -> bool {
+    let s: String = src
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let Some(rest) = s
+        .get(..6)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("about:"))
+        .and_then(|_| s.get(6..))
+    else {
+        return false;
+    };
+    rest.split(['?', '#']).next() == Some("blank")
+}
+
 fn ring(rect: Rect, radii: CornerRadii, width: f32, color: Color) -> DisplayItem {
     let side = BorderSide {
         width,
@@ -69,6 +90,13 @@ impl Painter<'_, '_> {
                 }
             }
             ReplacedContent::Iframe { .. } => {
+                // An iframe showing `about:blank` (no `src`, an empty one,
+                // or one naming about:blank, and no `srcdoc`) displays an
+                // empty document, whose canvas is transparent: nothing to
+                // paint (HTML §4.8.5 "process the iframe attributes").
+                if self.iframe_is_blank(b) {
+                    return;
+                }
                 self.rep.report(
                     "iframe",
                     "child documents are not composited yet; a placeholder is painted",
@@ -80,6 +108,25 @@ impl Painter<'_, '_> {
                 ));
             }
             ReplacedContent::FormControl => self.form_control(b, &g),
+        }
+    }
+
+    /// Does the `<iframe>` of `b` show the initial `about:blank` document?
+    /// HTML §4.8.5 "process the iframe attributes" and "shared attribute
+    /// processing steps": without `srcdoc`, the URL is `about:blank` unless
+    /// `src` is present and not the empty string, and a URL that matches
+    /// about:blank (scheme `about`, path `blank`, any query or fragment,
+    /// URL §4.1) keeps it. Without the document nothing is known: `false`.
+    fn iframe_is_blank(&self, b: &BoxFragment) -> bool {
+        let Some(el) = b.node.and_then(|n| self.env.doc.and_then(|d| d.element(n))) else {
+            return false;
+        };
+        if el.has_attr(&Atom::from("srcdoc")) {
+            return false;
+        }
+        match el.get_attr(&Atom::from("src")) {
+            None | Some("") => true,
+            Some(src) => matches_about_blank(src),
         }
     }
 
@@ -308,6 +355,36 @@ impl Painter<'_, '_> {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_about_blank;
+
+    #[test]
+    fn about_blank_urls() {
+        for yes in [
+            "about:blank",
+            "ABOUT:blank",
+            "  about:blank\n",
+            "about:bl\tank",
+            "about:blank?x=1",
+            "about:blank#top",
+        ] {
+            assert!(matches_about_blank(yes), "{yes:?}");
+        }
+        for no in [
+            "about:BLANK",
+            "about:srcdoc",
+            "about:blankx",
+            "blank",
+            "https://example.com/",
+            "about:",
+            "",
+        ] {
+            assert!(!matches_about_blank(no), "{no:?}");
         }
     }
 }
