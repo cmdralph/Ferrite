@@ -138,7 +138,13 @@ struct Job {
     captures: Vec<Capture>,
     /// Window scale factor seen at the first capture.
     scale: Option<f32>,
+    /// Tiles captured again because the page had scrolled away from the
+    /// requested offset (wheel input over the window during the capture).
+    retries: u32,
 }
+
+/// Recaptures allowed when the page scrolls under the capture.
+const MAX_RETRIES: u32 = 8;
 
 /// Vertical scroll offsets that cover a `canvas`-tall page with a
 /// `viewport`-tall window: one per viewport, the last one aligned with the
@@ -245,6 +251,7 @@ pub fn run(options: CompareOptions) -> ExitCode {
             surface,
             captures: Vec::new(),
             scale: None,
+            retries: 0,
         }));
         let started = window.update(cx, move |_, window, _| begin_tile(window, job, 0));
         if let Err(err) = started {
@@ -310,6 +317,34 @@ fn capture_tile(window: &mut Window, job: Rc<RefCell<Job>>, index: usize) {
         ));
     }
     let scale = window.scale_factor();
+    // The scene being captured was painted at the surface's current scroll
+    // position. Wheel input over the window (it floats above the others)
+    // can move it away from the tile's offset: capture that tile again.
+    let (painted, wanted) = {
+        let job = job.borrow();
+        let painted = job.surface.borrow().scroll_position();
+        let wanted = clamp_scroll(
+            job.tiles.get(index).copied().unwrap_or(0.0),
+            job.list.canvas_size.height,
+            want_h,
+        );
+        (painted, wanted)
+    };
+    if (painted.y - wanted).abs() > 0.5 || painted.x != 0.0 {
+        let retries = {
+            let mut job = job.borrow_mut();
+            job.retries += 1;
+            job.retries
+        };
+        if retries > MAX_RETRIES {
+            unavailable(format!(
+                "the page kept scrolling during the capture (wheel input over the window?): \
+                 painted at {painted:?}, wanted y = {wanted}"
+            ));
+        }
+        begin_tile(window, job, index);
+        return;
+    }
     let image = match window.render_to_image() {
         Ok(image) => image,
         Err(err) => unavailable(format!("offscreen capture failed: {err:#}")),
@@ -329,8 +364,10 @@ fn capture_tile(window: &mut Window, job: Rc<RefCell<Job>>, index: usize) {
             ));
         }
         job.scale = Some(scale);
-        let scroll = job.surface.borrow().scroll_position();
-        job.captures.push(Capture { scroll, image });
+        job.captures.push(Capture {
+            scroll: painted,
+            image,
+        });
         (index + 1 < job.tiles.len()).then_some(index + 1)
     };
     match next {
