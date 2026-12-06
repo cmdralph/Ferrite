@@ -229,3 +229,89 @@ fn empty_and_rootless_trees() {
     assert_eq!(list.canvas_size, size(0.0, 0.0));
     let _: Option<&BoxFragment> = None;
 }
+
+/// Milestone 3 effects with hostile values and deep nesting: `clip`,
+/// `clip-path`, sticky frames, border images. Lists stay valid and
+/// finite; nesting is bounded.
+#[test]
+fn hostile_clips_sticky_and_border_images() {
+    let nan = f32::NAN;
+    let inf = f32::INFINITY;
+    let st = |i: u32| {
+        let mut s = St::block().bg(GREEN).border(3.0, LineStyle::Solid, RED);
+        {
+            let b = Arc::make_mut(&mut s.0.box_);
+            match i % 4 {
+                0 => {
+                    b.position = Position::Absolute;
+                    b.clip = Some(ClipRect {
+                        top: Some(nan),
+                        right: Some(inf),
+                        bottom: Some(-inf),
+                        left: Some(1.0e30),
+                    });
+                }
+                1 => {
+                    b.clip_path = ClipPathValue::Shape {
+                        shape: Some(Arc::new(BasicShape::Polygon {
+                            fill_rule: FillRule::EvenOdd,
+                            points: Arc::from(vec![
+                                (LengthPercentage::Px(nan), LengthPercentage::Px(inf)),
+                                (LengthPercentage::Percent(1.0e30), LengthPercentage::ZERO),
+                            ]),
+                        })),
+                        reference: GeometryBox::MarginBox,
+                    };
+                }
+                2 => {
+                    b.position = Position::Sticky;
+                    b.inset = [
+                        LengthPercentageOrAuto::Length(LengthPercentage::Px(nan)),
+                        LengthPercentageOrAuto::Length(LengthPercentage::Px(-inf)),
+                        LengthPercentageOrAuto::Auto,
+                        LengthPercentageOrAuto::Length(LengthPercentage::Percent(1.0e38)),
+                    ];
+                }
+                _ => {
+                    b.clip_path = ClipPathValue::Shape {
+                        shape: Some(Arc::new(BasicShape::Circle {
+                            radius: ShapeRadius::Length(LengthPercentage::Px(inf)),
+                            position: PositionValue {
+                                x: LengthPercentage::Px(nan),
+                                y: LengthPercentage::Percent(-1.0e30),
+                            },
+                        })),
+                        reference: GeometryBox::ContentBox,
+                    };
+                }
+            }
+        }
+        let bi = &mut Arc::make_mut(&mut s.0.border).border_image;
+        bi.source = Some(ImageValue::Gradient(Arc::new(Gradient::Linear {
+            direction: LinearDirection::Angle(nan),
+            items: vec![],
+            repeating: true,
+        })));
+        bi.slice = [NumberOrPercentage::Number(inf); 4];
+        bi.width = [
+            BorderImageWidth::Number(nan),
+            BorderImageWidth::Length(LengthPercentage::Px(1.0e30)),
+            BorderImageWidth::Auto,
+            BorderImageWidth::Number(1.0e-30),
+        ];
+        bi.outset = [BorderImageOutset::Px(inf); 4];
+        bi.repeat = (BorderImageRepeat::Round, BorderImageRepeat::Space);
+        bi.fill = true;
+        s
+    };
+    let t = deep_tree(20_000, st);
+    let list = build(&t);
+    assert!(list.validate().is_ok());
+    assert!(
+        list.items
+            .iter()
+            .filter_map(DisplayItem::paint_bounds)
+            .all(|b| b.is_finite())
+    );
+    drop_deep(t);
+}
