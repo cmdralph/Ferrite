@@ -125,6 +125,9 @@ pub(crate) fn dump_layout(doc: &Document, layout: &LayoutTree) -> String {
                     BoxFragmentKind::AtomicInline => "AtomicInline".to_string(),
                     BoxFragmentKind::Replaced(r) => format!("Replaced({r:?})"),
                     BoxFragmentKind::Marker => "Marker".to_string(),
+                    BoxFragmentKind::CollapsedBorders(c) => {
+                        format!("CollapsedBorders({} pieces)", c.segments.len())
+                    }
                 };
                 let node = b
                     .node

@@ -8,7 +8,7 @@
             "y": 1.0
           },
           "size": {
-            "width": 120.0,
+            "width": 60.0,
             "height": 24.0
           }
         },
@@ -72,6 +72,44 @@
           "r": 0.93333334,
           "g": 0.93333334,
           "b": 0.93333334,
+          "a": 1.0
+        }
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "origin": {
+            "x": 61.0,
+            "y": 1.0
+          },
+          "size": {
+            "width": 60.0,
+            "height": 24.0
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "top_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_right": {
+            "width": 0.0,
+            "height": 0.0
+          },
+          "bottom_left": {
+            "width": 0.0,
+            "height": 0.0
+          }
+        },
+        "color": {
+          "r": 0.8666667,
+          "g": 0.8666667,
+          "b": 0.8666667,
           "a": 1.0
         }
       }

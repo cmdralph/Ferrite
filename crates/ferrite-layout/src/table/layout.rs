@@ -8,7 +8,6 @@ use ferrite_css::values::{
     BorderCollapse, BorderSide, BoxSizing, CaptionSide, ColorValue, Direction, Display, EmptyCells,
     LengthPercentage, LineStyle, MaxSize, Position, Size, TableLayout, VerticalAlign, Visibility,
 };
-use ferrite_gfx::compat::{self, CompatArea};
 use ferrite_gfx::{Point, Rect, SideOffsets};
 
 use super::collapse::{self, Collapsed};
@@ -20,7 +19,7 @@ use crate::flow::{
     BoxOutput, Cb, Hoisted, IntrinsicSizes, Layouter, WidthMode, overflow_of, positioned,
     relative_offset,
 };
-use crate::fragment::{BoxFragment, BoxFragmentKind, Fragment, LineFragment};
+use crate::fragment::{BoxFragment, BoxFragmentKind, CollapsedBorders, Fragment, LineFragment};
 use crate::fxhash::FxHashMap;
 use crate::style::{self, border, clamp_len, lp_opt, margins_zero_auto, non_neg, padding};
 
@@ -42,6 +41,9 @@ struct Setup {
     fixed: Option<Vec<FixedWidth>>,
     capmin: f32,
     rtl: bool,
+    /// Tracks without `visibility: collapse` (CSS 2.1 §17.5.5).
+    row_visible: Vec<bool>,
+    col_visible: Vec<bool>,
 }
 
 /// How a cell's layout box maps onto its grid slot.
@@ -138,7 +140,8 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
     let g = grid::build(l, id);
     let collapse = is_collapse(&st);
     let rtl = st.inherited.direction == Direction::Rtl;
-    let collapsed = collapse.then(|| collapse::resolve(l, &g, &st));
+    let (row_visible, col_visible) = track_visibility(l, &g);
+    let collapsed = collapse.then(|| collapse::resolve(l, &g, &st, &row_visible, &col_visible));
     let (hs, vs) = if collapse {
         (0.0, 0.0)
     } else {
@@ -156,11 +159,16 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
     // Cell frames and measures.
     let mut frames = Vec::with_capacity(g.cells.len());
     let mut cell_measures = Vec::with_capacity(g.cells.len());
+    // Per cell: horizontal padding plus slot border.
+    let mut cell_offs = Vec::with_capacity(g.cells.len());
     for (ci, c) in g.cells.iter().enumerate() {
         let cst = l.b(c.id).style.clone();
         let style_border = border(&cst);
-        let (slot_border, frag_border) = match collapsed.as_ref().and_then(|x| x.cells.get(ci)) {
-            Some(e) => {
+        let (slot_border, frag_border) = match collapsed
+            .as_ref()
+            .and_then(|x| Some((x.cells.get(ci)?, x.grid.is_some())))
+        {
+            Some((e, grid)) => {
                 let full = SideOffsets::new(e[0].used(), e[1].used(), e[2].used(), e[3].used());
                 let half = SideOffsets::new(
                     full.top / 2.0,
@@ -168,7 +176,11 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
                     full.bottom / 2.0,
                     full.left / 2.0,
                 );
-                (half, full)
+                // With the edge grid the table paints the borders and the
+                // cell's box ends at its grid lines; otherwise (huge
+                // tables) the cell paints its own borders, extending half
+                // a border past its grid lines.
+                (half, if grid { half } else { full })
             }
             None => (style_border, style_border),
         };
@@ -188,12 +200,18 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
             l.intrinsic(c.id)
         };
         let offs = cpd.left + cpd.right + slot_border.left + slot_border.right;
+        cell_offs.push(match cst.box_.box_sizing {
+            BoxSizing::ContentBox => offs,
+            BoxSizing::BorderBox => 0.0,
+        });
         let content_min = non_neg(i.min - style_pbh);
         let content_max = non_neg(i.max - style_pbh).max(content_min);
         let w = outer_len(&cst, &cst.box_.width, None, offs);
         let minw = outer_len(&cst, &cst.box_.min_width, None, offs).unwrap_or(0.0);
         let maxw = outer_max_len(&cst, &cst.box_.max_width, None, offs);
         let min = minw.max(content_min + offs);
+        // CSS 2.1 §10.4: `max-width` clamps `width`, `min-width` wins.
+        let w = w.map(|w| maxw.map_or(w, |m| w.min(m)));
         let max = match w {
             Some(w) => minw.max(w).max(min),
             None => minw.max(min).max(match maxw {
@@ -226,12 +244,16 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
             .unwrap_or(0.0);
         let maxw = style::max_size_length(&st.box_.max_width, None).map(non_neg);
         match w {
-            Some(w) => Measure {
-                min: minw.max(w),
-                max: minw.max(maxw.map_or(w, |m| m.min(w))),
-                pct: 0.0,
-                fixed: true,
-            },
+            Some(w) => {
+                // CSS 2.1 §10.4: `max-width`, then `min-width`.
+                let w = minw.max(maxw.map_or(w, |m| m.min(w)));
+                Measure {
+                    min: w,
+                    max: w,
+                    pct: 0.0,
+                    fixed: true,
+                }
+            }
             None => Measure {
                 min: minw,
                 max: minw,
@@ -256,7 +278,7 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
         };
     }
     let cols = columns::measure(ncols, &col_measures, &cell_measures, hs);
-    let fixed = fixed_mode.then(|| fixed_columns(l, &g, &col_measures, &cell_measures));
+    let fixed = fixed_mode.then(|| fixed_columns(l, &g, &col_measures, &cell_measures, &cell_offs));
     let mut capmin = 0.0f32;
     for &c in &g.captions {
         capmin = capmin.max(l.contribution(c).min);
@@ -274,7 +296,35 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
         fixed,
         capmin,
         rtl,
+        row_visible,
+        col_visible,
     }
+}
+
+/// Which rows and columns are not `visibility: collapse` (CSS 2.1
+/// §17.5.5; a collapsed row or column group collapses its tracks).
+fn track_visibility(l: &Layouter<'_>, g: &Grid) -> (Vec<bool>, Vec<bool>) {
+    let col_visible = g
+        .cols
+        .iter()
+        .map(|c| {
+            !(c.id.is_some_and(|i| collapsed_visibility(&l.b(i).style))
+                || c.group
+                    .and_then(|gi| g.col_groups.get(gi as usize))
+                    .is_some_and(|cg| collapsed_visibility(&l.b(cg.id).style)))
+        })
+        .collect();
+    let row_visible = g
+        .rows
+        .iter()
+        .map(|r| {
+            !(r.id.is_some_and(|i| collapsed_visibility(&l.b(i).style))
+                || r.group
+                    .and_then(|gi| g.groups.get(gi as usize))
+                    .is_some_and(|gr| collapsed_visibility(&l.b(gr.id).style)))
+        })
+        .collect();
+    (row_visible, col_visible)
 }
 
 /// Column widths for fixed layout: columns' own widths, else the widths
@@ -284,6 +334,7 @@ fn fixed_columns(
     g: &Grid,
     col_measures: &[Measure],
     cells: &[SpanMeasure],
+    cell_offs: &[f32],
 ) -> Vec<FixedWidth> {
     let n = g.ncols();
     let mut out = vec![FixedWidth::Auto; n];
@@ -291,10 +342,10 @@ fn fixed_columns(
         if m.fixed {
             out[k] = FixedWidth::Length(m.min);
         } else if m.pct > 0.0 {
-            out[k] = FixedWidth::Percent(m.pct);
+            out[k] = FixedWidth::Percent(m.pct, 0.0);
         }
     }
-    for (c, sm) in g.cells.iter().zip(cells) {
+    for ((c, sm), &offs) in g.cells.iter().zip(cells).zip(cell_offs) {
         if c.row != 0 {
             break;
         }
@@ -303,7 +354,7 @@ fn fixed_columns(
         let w = if sm.m.fixed {
             Some(FixedWidth::Length(sm.m.max / span))
         } else {
-            pct_of(&st.box_.width).map(|p| FixedWidth::Percent(p / span))
+            pct_of(&st.box_.width).map(|p| FixedWidth::Percent(p / span, offs / span))
         };
         if let Some(w) = w {
             for slot in out.iter_mut().skip(c.col).take(c.colspan) {
@@ -328,7 +379,9 @@ pub(crate) fn intrinsic(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
     let sp = spacing_total(s.hs, s.g.ncols());
     let spec = outer_len(st, &st.box_.width, None, pbh);
     let minw = outer_len(st, &st.box_.min_width, None, pbh).unwrap_or(0.0);
+    let maxw = outer_max_len(st, &st.box_.max_width, None, pbh);
     if let (Some(fixed), Some(w)) = (&s.fixed, spec) {
+        let w = maxw.map_or(w, |m| w.min(m));
         let ws = columns::fixed_widths(fixed, non_neg(w - pbh - sp));
         let v = w
             .max(ws.iter().sum::<f32>() + pbh + sp)
@@ -359,7 +412,8 @@ fn table_width(s: &Setup, cb: Cb, mode: WidthMode, margin: &SideOffsets) -> (f32
     let minw = outer_len(st, &st.box_.min_width, Some(cb.width), pbh).unwrap_or(0.0);
     let maxw = outer_max_len(st, &st.box_.max_width, Some(cb.width), pbh);
     if let (Some(fixed), Some(w)) = (&s.fixed, spec) {
-        let w = w.max(minw).max(s.capmin);
+        // CSS 2.1 §10.4: `max-width`, then `min-width`.
+        let w = maxw.map_or(w, |m| w.min(m)).max(minw).max(s.capmin);
         let ws = columns::fixed_widths(fixed, non_neg(w - pbh - sp));
         let used = w.max(ws.iter().sum::<f32>() + pbh + sp);
         return (used, ws);
@@ -457,15 +511,15 @@ fn collapsed_style(
     s
 }
 
-/// Move a laid-out cell into its slot: resize it, give it its fragment
-/// border and shift its content (vertical alignment, collapsed borders).
 /// How a cell's fragment style is derived from its own style.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CellStyle {
     Own,
-    /// `empty-cells: hide`: no borders.
-    Hidden,
-    /// Collapsing borders: the resolved winners (see `collapsed_style`).
+    /// No borders: `empty-cells: hide`, or collapsed borders painted by
+    /// the table ([`crate::fragment::CollapsedBorders`]).
+    NoBorders,
+    /// Collapsing borders painted by the cell (huge tables): the resolved
+    /// winners (see `collapsed_style`).
     Collapsed([u32; 24]),
 }
 
@@ -479,6 +533,9 @@ struct PlaceKey {
     empty: bool,
     style: CellStyle,
     base_style: usize,
+    /// Content cut off by collapsed tracks, and clipping.
+    cut: (u32, u32),
+    clip: bool,
 }
 
 /// The placed fragment of a table cell, cached in the cell's `BoxCache`
@@ -508,18 +565,22 @@ fn edges_key(e: &[collapse::Edge; 4]) -> [u32; 24] {
     key
 }
 
+/// Move a laid-out cell into its slot: resize it, give it its fragment
+/// border and shift its content (vertical alignment, collapsed borders).
 #[allow(clippy::too_many_arguments)]
 fn place_cell_content(
     frag: &Arc<BoxFragment>,
     frame: &CellFrame,
     origin: Point,
     size: (f32, f32),
-    shift: f32,
+    cut: (f32, f32),
     empty: bool,
     style: Option<Arc<ComputedStyle>>,
 ) -> Arc<BoxFragment> {
-    let dx = frame.frag_border.left - frame.style_border.left;
-    let dy = frame.frag_border.top - frame.style_border.top + shift;
+    // `cut`: how far the content moves left and up (a negative `y` moves
+    // it down: vertical alignment).
+    let dx = frame.frag_border.left - frame.style_border.left - cut.0;
+    let dy = frame.frag_border.top - frame.style_border.top - cut.1;
     let mut f = (**frag).clone();
     f.border_box.origin = Point::new(clamp_len(origin.x), clamp_len(origin.y));
     f.border_box.size.width = non_neg(size.0);
@@ -570,6 +631,46 @@ fn shift_fragment(c: &Fragment, dx: f32, dy: f32) -> Fragment {
     }
 }
 
+/// A cell style clipping its content to its border box: cells spanning
+/// collapsed tracks (CSS Tables 3 §5.4).
+fn with_clip(st: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+    use ferrite_css::values::Overflow;
+    let mut s = (**st).clone();
+    let b = Arc::make_mut(&mut s.box_);
+    b.overflow_x = Overflow::Clip;
+    b.overflow_y = Overflow::Clip;
+    Arc::new(s)
+}
+
+/// The fragment style of a row, row group, column or column group: no
+/// borders (see [`without_borders`]), no overflow clipping (`overflow`
+/// applies to block containers only, CSS Overflow 3 §3), and for columns
+/// and column groups no outline (CSS 2.1 §17.3: only `border`,
+/// `background`, `width` and `visibility` apply to them).
+fn part_style(st: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+    use ferrite_css::values::{DisplayInternal, OutlineStyle, Overflow};
+    let st = without_borders(st);
+    let column = matches!(
+        st.display(),
+        Display::Internal(DisplayInternal::TableColumn | DisplayInternal::TableColumnGroup)
+    );
+    let clips = st.box_.overflow_x != Overflow::Visible || st.box_.overflow_y != Overflow::Visible;
+    let outline = column && st.border.outline_style != OutlineStyle::None;
+    if !clips && !outline {
+        return st;
+    }
+    let mut s = (*st).clone();
+    if clips {
+        let b = Arc::make_mut(&mut s.box_);
+        b.overflow_x = Overflow::Visible;
+        b.overflow_y = Overflow::Visible;
+    }
+    if outline {
+        Arc::make_mut(&mut s.border).outline_style = OutlineStyle::None;
+    }
+    Arc::new(s)
+}
+
 /// A part box's fragment (row, row group, column, column group).
 fn part_fragment(
     l: &Layouter<'_>,
@@ -582,7 +683,7 @@ fn part_fragment(
     let (node, pseudo, style) = match id {
         Some(i) => {
             let b = l.b(i);
-            (b.node, b.pseudo, without_borders(&b.style))
+            (b.node, b.pseudo, part_style(&b.style))
         }
         None => (None, None, anon.clone()),
     };
@@ -614,8 +715,126 @@ fn part_fragment(
     }))
 }
 
+/// The fragment carrying a table's collapsed borders: anonymous, covering
+/// the table grid box, with the painted pieces as its kind.
+fn borders_fragment(
+    table: &Arc<ComputedStyle>,
+    borders: CollapsedBorders,
+    tw: f32,
+    th: f32,
+) -> Fragment {
+    let bounds = Rect::new(0.0, 0.0, non_neg(tw), non_neg(th));
+    let ov = borders
+        .segments
+        .iter()
+        .fold(bounds, |acc, seg| acc.union(&seg.rect));
+    Fragment::Box(Arc::new(BoxFragment {
+        node: None,
+        pseudo: None,
+        style: Arc::new(ComputedStyle::anonymous(table, Display::BLOCK)),
+        kind: BoxFragmentKind::CollapsedBorders(Arc::new(borders)),
+        border_box: bounds,
+        border: SideOffsets::ZERO,
+        padding: SideOffsets::ZERO,
+        margin: SideOffsets::ZERO,
+        children: Vec::new(),
+        scrollable_overflow: ov,
+        baseline: None,
+        scroll_id: None,
+    }))
+}
+
 fn collapsed_visibility(st: &ComputedStyle) -> bool {
     st.inherited.visibility == Visibility::Collapse
+}
+
+/// Can the layout of cell `id`'s content depend on the cell's final
+/// height: a child (or a child of its anonymous or inline boxes) with a
+/// percentage height, min-height or max-height, or an absolutely
+/// positioned one? (Deeper percentages resolve against those children.)
+/// Unsure after a bounded walk: yes.
+fn depends_on_cell_height(l: &Layouter<'_>, id: BoxId) -> bool {
+    fn pct(st: &ComputedStyle) -> bool {
+        let b = &st.box_;
+        matches!(&b.height, Size::Length(lp) if lp.has_percentage())
+            || matches!(&b.min_height, Size::Length(lp) if lp.has_percentage())
+            || matches!(&b.max_height, MaxSize::Length(lp) if lp.has_percentage())
+    }
+    let mut stack: Vec<(BoxId, u8)> = l.b(id).children.iter().map(|&c| (c, 0)).collect();
+    let mut steps = 0;
+    while let Some((c, depth)) = stack.pop() {
+        steps += 1;
+        if steps > 512 {
+            return true;
+        }
+        let b = l.b(c);
+        if pct(&b.style) || b.style.box_.position.is_absolutely_positioned() {
+            return true;
+        }
+        let through = b.node.is_none() || matches!(b.kind, BoxKind::Inline { .. });
+        if through && depth < 4 {
+            stack.extend(b.children.iter().map(|&k| (k, depth + 1)));
+        }
+    }
+    false
+}
+
+/// Bottom of a laid-out cell's in-flow content plus its bottom padding
+/// and border, relative to its border-box top (its height without the
+/// effect of its own `height`).
+fn content_extent(f: &BoxFragment) -> f32 {
+    let mut bottom = f.border.top + f.padding.top;
+    for c in &f.children {
+        let b = match c {
+            Fragment::Box(b) => {
+                if b.style.box_.position.is_absolutely_positioned() {
+                    continue;
+                }
+                b.border_box.max_y() + b.margin.bottom.max(trailing_margin(b, 8)).max(0.0)
+            }
+            Fragment::Line(line) => line.rect.max_y(),
+            Fragment::Text(t) => t.rect.max_y(),
+        };
+        if b.is_finite() {
+            bottom = bottom.max(b);
+        }
+    }
+    bottom + f.padding.bottom + f.border.bottom
+}
+
+/// The (positive) bottom margin of `f`'s last in-flow block child when it
+/// collapses through `f`'s bottom edge (CSS 2.1 §8.3.1), recursively up
+/// to `depth` levels: block layout does not record it on `f`.
+fn trailing_margin(f: &BoxFragment, depth: u8) -> f32 {
+    use ferrite_css::values::Overflow;
+    let bx = &f.style.box_;
+    if depth == 0
+        || f.border.bottom > 0.0
+        || f.padding.bottom > 0.0
+        || !matches!(bx.height, Size::Auto)
+        || bx.overflow_x != Overflow::Visible
+        || bx.overflow_y != Overflow::Visible
+        || f.kind != BoxFragmentKind::Block
+        || !matches!(
+            f.style.display(),
+            Display::Normal {
+                inside: ferrite_css::values::DisplayInside::Flow,
+                ..
+            }
+        )
+    {
+        return 0.0;
+    }
+    let last = f.children.iter().rev().find(|c| match c {
+        Fragment::Box(b) => !b.style.is_out_of_flow(),
+        _ => true,
+    });
+    match last {
+        Some(Fragment::Box(b)) if b.border_box.max_y() >= f.border_box.height() - 0.01 => {
+            b.margin.bottom.max(trailing_margin(b, depth - 1)).max(0.0)
+        }
+        _ => 0.0,
+    }
 }
 
 /// Lay out a table (wrapper + grid) as an independent formatting context.
@@ -640,33 +859,14 @@ pub(crate) fn layout_table(
     let (mut tw, widths) = table_width(&s, cb, mode, &margin);
 
     // ---- visibility: collapse (CSS 2.1 §17.5.5) ----
-    let col_visible: Vec<bool> = g
-        .cols
-        .iter()
-        .map(|c| {
-            !(c.id.is_some_and(|i| collapsed_visibility(&l.b(i).style))
-                || c.group
-                    .and_then(|gi| g.col_groups.get(gi as usize))
-                    .is_some_and(|cg| collapsed_visibility(&l.b(cg.id).style)))
-        })
-        .collect();
-    let row_visible: Vec<bool> = g
-        .rows
-        .iter()
-        .map(|r| {
-            !(r.id.is_some_and(|i| collapsed_visibility(&l.b(i).style))
-                || r.group
-                    .and_then(|gi| g.groups.get(gi as usize))
-                    .is_some_and(|gr| collapsed_visibility(&l.b(gr.id).style)))
-        })
-        .collect();
-    if col_visible.iter().chain(&row_visible).any(|v| !v) {
-        compat::report(
-            CompatArea::Layout,
-            "visibility: collapse on table rows/columns",
-            "collapsed tracks take no space; spanning cells are not clipped",
-        );
-    }
+    // The table is laid out as if every track were visible; collapsed
+    // tracks are then removed, and cells spanning them clipped to their
+    // remaining part, their content keeping its place relative to the
+    // visible tracks ("the suppression does not otherwise affect the
+    // layout of the table").
+    let col_visible = &s.col_visible;
+    let row_visible = &s.row_visible;
+    let full_widths = widths.clone();
     let mut widths = widths;
     for (k, w) in widths.iter_mut().enumerate() {
         if !col_visible[k] {
@@ -678,6 +878,13 @@ pub(crate) fn layout_table(
     if vis_cols == 0 && nc > 0 {
         tw = non_neg(tw - hs);
     }
+    // Filling a containing block (the root): auto margins share the free
+    // space (CSS 2.1 §10.3.3). Block formatting contexts place tables
+    // themselves (crate::flow) and ignore these.
+    let margin = match mode {
+        WidthMode::Fill(a) => fill_margins(l, id, &st, cb.width, a, tw, margin),
+        _ => margin,
+    };
 
     // ---- column positions (logical, from the inline-start border edge) ----
     let start_bp = if s.rtl {
@@ -694,6 +901,13 @@ pub(crate) fn layout_table(
         }
     }
     let col_right = |k: usize| col_left[k] + widths[k];
+    // A cell's visible columns (first, last), if any.
+    let vis_span = |c: &grid::GCell| -> Option<(usize, usize)> {
+        let end = (c.col + c.colspan).min(nc);
+        let a = (c.col..end).find(|&k| col_visible[k])?;
+        let z = (c.col..end).rev().find(|&k| col_visible[k])?;
+        Some((a, z))
+    };
     // Logical [start, end) → physical x of the left edge.
     let phys = |l0: f32, l1: f32| if s.rtl { tw - l1 } else { l0 };
     let content_w = non_neg(tw - pbh);
@@ -706,21 +920,49 @@ pub(crate) fn layout_table(
     let spec_table_h = outer_len_h(&st, cb.height, pbv);
     let mut outs: Vec<BoxOutput> = Vec::with_capacity(g.cells.len());
     let mut slot_w: Vec<f32> = Vec::with_capacity(g.cells.len());
+    // Per cell spanning collapsed columns: the part of its full box cut
+    // off on the physical left.
+    let mut cut_x: Vec<f32> = vec![0.0; g.cells.len()];
+    let mut clipped: Vec<bool> = vec![false; g.cells.len()];
+    let mut lay_w: Vec<f32> = Vec::with_capacity(g.cells.len());
     for (ci, c) in g.cells.iter().enumerate() {
-        let last = (c.col + c.colspan).min(nc).saturating_sub(1);
-        let w = if c.col < nc {
-            non_neg(col_right(last) - col_left[c.col])
-        } else {
-            0.0
+        let end = (c.col + c.colspan).min(nc);
+        let (w, layout_w) = match vis_span(c) {
+            Some((a, z)) => {
+                let w = non_neg(col_right(z) - col_left[a]);
+                if end - c.col > z + 1 - a || (a..=z).any(|k| !col_visible[k]) {
+                    // Lay it out as wide as all its columns.
+                    let full: f32 =
+                        full_widths[c.col..end].iter().sum::<f32>() + hs * (end - c.col - 1) as f32;
+                    // The collapsed columns' widths (their spacing goes
+                    // to the content's end), as browsers do.
+                    let before: f32 = full_widths[c.col..a].iter().sum();
+                    let after: f32 = full_widths[(z + 1).min(end)..end].iter().sum();
+                    cut_x[ci] = if s.rtl { after } else { before };
+                    clipped[ci] = true;
+                    (w, full)
+                } else {
+                    (w, w)
+                }
+            }
+            None => (0.0, 0.0),
         };
         slot_w.push(w);
+        lay_w.push(layout_w);
         let frame = &s.frames[ci];
-        let o = l.layout_independent(c.id, cell_cb, WidthMode::Exact(frame.layout_width(w)), None);
+        let o = l.layout_independent(
+            c.id,
+            cell_cb,
+            WidthMode::Exact(frame.layout_width(layout_w)),
+            None,
+        );
         outs.push(o);
     }
 
     // ---- row heights (CSS Tables 3 §3.10.2, CSS 2.1 §17.5.3) ----
-    let row_pct_basis = spec_table_h.map(|h| non_neg(h - pbv));
+    let row_pct_basis = spec_table_h
+        .filter(|_| matches!(st.box_.height, Size::Length(_)))
+        .map(|h| non_neg(h - pbv));
     let mut row_h = vec![0.0f32; nr];
     let mut row_spec = vec![false; nr];
     for (r, row) in g.rows.iter().enumerate() {
@@ -731,12 +973,17 @@ pub(crate) fn layout_table(
             row_spec[r] = true;
         }
     }
+    // Baselines of the rows with baseline-aligned cells that have content.
     let mut row_base: Vec<Option<f32>> = vec![None; nr];
     let mut row_below = vec![0.0f32; nr];
-    // Per cell: natural slot height, baseline (slot coordinates), alignment.
+    // Per cell: natural slot height, height of its in-flow content (for
+    // alignment), baseline (slot coordinates), alignment.
     let mut nat_h = Vec::with_capacity(g.cells.len());
+    let mut cell_content_h = Vec::with_capacity(g.cells.len());
     let mut cell_base = Vec::with_capacity(g.cells.len());
     let mut aligns = Vec::with_capacity(g.cells.len());
+    // Per cell: does it take part in its row's baseline alignment?
+    let mut on_baseline = Vec::with_capacity(g.cells.len());
     for (ci, c) in g.cells.iter().enumerate() {
         let frame = &s.frames[ci];
         let o = &outs[ci];
@@ -758,12 +1005,25 @@ pub(crate) fn layout_table(
         }
         let eff = h.max(spec.unwrap_or(0.0));
         let va = valign(cst);
-        if va == VAlign::Baseline {
+        // Empty cells do not take part in baseline alignment: they are
+        // placed at the top and give their row a baseline only when no
+        // other cell does (as browsers do; CSS Tables 3 §3.10.2 "row
+        // baseline").
+        let joins = va == VAlign::Baseline && !o.frag.children.is_empty();
+        if joins {
             let rb = row_base[c.row].get_or_insert(0.0);
             *rb = rb.max(base);
         }
+        // A cell's `height` makes it taller than its content; alignment
+        // moves the content within it (CSS 2.1 §17.5.4). Without one the
+        // laid-out height is the content's.
+        cell_content_h.push(if spec.is_some() {
+            frame.slot_height(content_extent(&o.frag)).min(h)
+        } else {
+            h
+        });
         if c.rowspan == 1 {
-            if va == VAlign::Baseline {
+            if joins {
                 row_below[c.row] = row_below[c.row].max(eff - base);
             } else {
                 row_h[c.row] = row_h[c.row].max(eff);
@@ -772,6 +1032,7 @@ pub(crate) fn layout_table(
         nat_h.push(eff);
         cell_base.push(base);
         aligns.push(va);
+        on_baseline.push(joins);
     }
     for r in 0..nr {
         row_h[r] = row_h[r].max(row_base[r].unwrap_or(0.0) + row_below[r]);
@@ -784,10 +1045,8 @@ pub(crate) fn layout_table(
     spanning.sort_by_key(|&ci| g.cells[ci].rowspan);
     for ci in spanning {
         let c = &g.cells[ci];
-        let rows: Vec<usize> = (c.row..(c.row + c.rowspan).min(nr))
-            .filter(|&r| row_visible[r])
-            .collect();
-        if rows.is_empty() {
+        let rows: Vec<usize> = (c.row..(c.row + c.rowspan).min(nr)).collect();
+        if rows.is_empty() || !rows.iter().any(|&r| row_visible[r]) {
             continue;
         }
         let have: f32 =
@@ -816,6 +1075,7 @@ pub(crate) fn layout_table(
             }
         }
     }
+    let full_row_h = row_h.clone();
     for (r, h) in row_h.iter_mut().enumerate() {
         if !row_visible[r] {
             *h = 0.0;
@@ -866,6 +1126,9 @@ pub(crate) fn layout_table(
     let pct_second_pass = matches!(st.box_.height, Size::Length(_));
     let mut row_children: Vec<Vec<Fragment>> = (0..nr).map(|_| Vec::new()).collect();
     let mut row_baseline: Vec<Option<f32>> = row_base.clone();
+    // Rows without baseline-aligned content: the bottom of the content
+    // box of their lowest cell (CSS 2.1 §17.5.3, CSS Tables 3 §3.10.2).
+    let mut row_fallback: Vec<Option<f32>> = vec![None; nr];
     let mut hoisted: Vec<Hoisted> = Vec::new();
 
     for (ci, c) in g.cells.iter().enumerate() {
@@ -878,44 +1141,74 @@ pub(crate) fn layout_table(
         }
         let frame = s.frames[ci];
         let top = row_y[c.row];
-        let bottom = row_y[last_row] + row_h[last_row];
+        // The last visible row and column it spans (collapsed tracks at the
+        // end of a span take no space).
+        let last_vis_row = (c.row..=last_row)
+            .rev()
+            .find(|&r| row_visible[r])
+            .unwrap_or(last_row);
+        let first_vis_row = (c.row..=last_row)
+            .find(|&r| row_visible[r])
+            .unwrap_or(c.row);
+        let (first_col, last_col) = vis_span(c).unwrap_or((c.col, last_col));
+        let bottom = row_y[last_vis_row] + row_h[last_vis_row];
         let cell_h = non_neg(bottom - top);
-        let free = non_neg(cell_h - nat_h[ci]);
-        let base = cell_base[ci];
-        let shift = match aligns[ci] {
-            VAlign::Top => 0.0,
-            VAlign::Middle => free / 2.0,
-            VAlign::Bottom => free,
-            VAlign::Baseline => non_neg(row_base[c.row].map_or(0.0, |rb| rb - base)).min(free),
-        };
+        // Collapsed rows before its first visible one are cut off its top.
+        let cut_y: f32 = full_row_h[c.row..first_vis_row].iter().sum();
+        if cut_y > 0.0 || last_vis_row != last_row {
+            clipped[ci] = true;
+        }
+        let mut content_h = cell_content_h[ci];
         let cid = c.id;
         let cst = l.b(cid).style.clone();
         // Second pass for percentage heights inside cells with a definite
-        // height (CSS Tables 3 §3.10.6).
-        if free > 0.01 && (pct_second_pass || matches!(cst.box_.height, Size::Length(_))) {
-            let w = slot_w[ci];
+        // height (CSS Tables 3 §3.10.6), when something inside can depend
+        // on it; the content is then measured again for alignment.
+        if cell_h - content_h > 0.01
+            && (pct_second_pass || matches!(cst.box_.height, Size::Length(_)))
+            && depends_on_cell_height(l, cid)
+        {
+            let w = lay_w[ci];
             outs[ci] = l.layout_independent(
                 cid,
                 cell_cb,
                 WidthMode::Exact(frame.layout_width(w)),
                 Some(frame.layout_height(cell_h)),
             );
+            content_h = frame
+                .slot_height(content_extent(&outs[ci].frag))
+                .min(cell_h);
         }
+        let free = non_neg(cell_h - content_h);
+        let base = cell_base[ci];
+        let shift = match aligns[ci] {
+            VAlign::Top => 0.0,
+            VAlign::Middle => free / 2.0,
+            VAlign::Bottom => free,
+            VAlign::Baseline if on_baseline[ci] => {
+                non_neg(row_base[c.row].map_or(0.0, |rb| rb - base)).min(free)
+            }
+            VAlign::Baseline => 0.0,
+        };
         let o = &outs[ci];
         let out = frame.out();
         let empty = is_empty_cell(l, cid);
         let hide = empty && s.collapsed.is_none() && cst.inherited.empty_cells == EmptyCells::Hide;
-        let edges = s.collapsed.as_ref().and_then(|x| x.cells.get(ci));
+        let edges = s
+            .collapsed
+            .as_ref()
+            .filter(|x| x.grid.is_none())
+            .and_then(|x| x.cells.get(ci));
         let style_choice = match edges {
             Some(e) => CellStyle::Collapsed(edges_key(e)),
-            None if hide => CellStyle::Hidden,
+            None if hide || s.collapsed.is_some() => CellStyle::NoBorders,
             None => CellStyle::Own,
         };
         let size = (
             slot_w[ci] + out.left + out.right,
             cell_h + out.top + out.bottom,
         );
-        let x_phys = phys(col_left[c.col], col_right(last_col));
+        let x_phys = phys(col_left[first_col], col_right(last_col));
         let rel = o.rel;
         let origin = Point::new(
             x_phys - out.left - rows_x + rel.x,
@@ -934,6 +1227,8 @@ pub(crate) fn layout_table(
             empty,
             style: style_choice,
             base_style: Arc::as_ptr(&cst) as usize,
+            cut: (cut_x[ci].to_bits(), cut_y.to_bits()),
+            clip: clipped[ci],
         };
         let cached = l
             .cache(cid)
@@ -948,10 +1243,24 @@ pub(crate) fn layout_table(
                     (CellStyle::Collapsed(k), Some(e)) => {
                         Some(collapsed_style(collapse_cache, &cst, e, k))
                     }
-                    (CellStyle::Hidden, _) => Some(without_borders(&cst)),
+                    (CellStyle::NoBorders, _) => Some(without_borders(&cst)),
                     _ => None,
                 };
-                let f = place_cell_content(&o.frag, &frame, origin, size, shift, empty, style);
+                // Cells spanning collapsed tracks are clipped to their box.
+                let style = if clipped[ci] {
+                    Some(with_clip(style.as_ref().unwrap_or(&cst)))
+                } else {
+                    style
+                };
+                let f = place_cell_content(
+                    &o.frag,
+                    &frame,
+                    origin,
+                    size,
+                    (cut_x[ci], cut_y - shift),
+                    empty,
+                    style,
+                );
                 l.cache(cid).table_cell = Some(Box::new(PlacedCell {
                     source: o.frag.clone(),
                     key,
@@ -960,18 +1269,29 @@ pub(crate) fn layout_table(
                 f
             }
         };
-        if row_baseline[c.row].is_none() && aligns[ci] != VAlign::Baseline && c.rowspan == 1 {
-            // A row without baseline-aligned cells: the bottom of the
-            // content box of its cells (CSS 2.1 §17.5.3).
+        if row_base[c.row].is_none() && c.rowspan == 1 {
+            // The bottom of the cell's content box: an empty baseline cell's
+            // at its final height, otherwise where its content ends.
             let cpd = padding(&cst, cb.width);
-            row_baseline[c.row] = Some(non_neg(
-                shift + nat_h[ci] - frame.slot_border.bottom - cpd.bottom,
-            ));
+            let pb = frame.slot_border.bottom + cpd.bottom;
+            if aligns[ci] == VAlign::Baseline {
+                let v = non_neg(cell_h - pb);
+                let fb = row_fallback[c.row].get_or_insert(v);
+                *fb = fb.max(v);
+            } else if row_fallback[c.row].is_none() {
+                row_fallback[c.row] = Some(non_neg(shift + nat_h[ci] - pb));
+            }
         }
         for h in &o.hoisted {
             hoisted.push(h.shifted(x_phys - out.left + rel.x, top - out.top + rel.y));
         }
         row_children[c.row].push(Fragment::Box(placed));
+    }
+
+    for (bl, fb) in row_baseline.iter_mut().zip(&row_fallback) {
+        if bl.is_none() {
+            *bl = *fb;
+        }
     }
 
     // ---- rows and row groups ----
@@ -980,6 +1300,17 @@ pub(crate) fn layout_table(
         Display::Internal(ferrite_css::values::DisplayInternal::TableRow),
     ));
     let mut grid_children: Vec<Fragment> = Vec::new();
+    // The collapsed borders, painted by the table (CSS 2.1 §17.6.2).
+    if let Some(eg) = s.collapsed.as_ref().and_then(|c| c.grid.as_ref())
+        && let (Some(&lc), Some(&lr)) = (eg.cols.last(), eg.rows.last())
+    {
+        let mut xs: Vec<f32> = eg.cols.iter().map(|&k| col_left[k]).collect();
+        xs.push(col_right(lc));
+        let mut ys: Vec<f32> = eg.rows.iter().map(|&r| row_y[r]).collect();
+        ys.push(row_y[lr] + row_h[lr]);
+        let borders = collapse::segments(eg, &xs, &ys, s.rtl, tw);
+        grid_children.push(borders_fragment(&st, borders, tw, th));
+    }
     // Columns and column groups first (painted below rows, CSS 2.1 §17.5.1).
     let first_row_y = (0..nr).find(|&r| row_visible[r]).map(|r| row_y[r]);
     let last_row_bottom = (0..nr)
@@ -1208,8 +1539,7 @@ pub(crate) fn layout_table(
     }
     // Caption margins do not collapse with the table box.
     let table_y = caps.y;
-    caps.children
-        .push(Fragment::Box(positioned(&grid, Point::new(0.0, table_y))));
+    let grid_frag = Fragment::Box(positioned(&grid, Point::new(0.0, table_y)));
     caps.y += th;
     caps.prev_mb = None;
     for c in bottom_caps {
@@ -1221,6 +1551,10 @@ pub(crate) fn layout_table(
         hoisted: caption_hoisted,
         ..
     } = caps;
+    // The grid box is the wrapper's first child: captions paint (and are
+    // hit) above the table's background and borders, as in browsers (a
+    // caption pulled over the table by a negative margin covers it).
+    children.insert(0, grid_frag);
     let wh = non_neg(y);
     let mut all_hoisted: Vec<Hoisted> = hoisted
         .into_iter()
@@ -1264,6 +1598,29 @@ pub(crate) fn layout_table(
     }
 }
 
+/// Horizontal margins of a table filling width `avail` with auto margins
+/// resolved (CSS 2.1 §10.3.3, by the containing block's direction).
+fn fill_margins(
+    l: &Layouter<'_>,
+    id: BoxId,
+    st: &ComputedStyle,
+    cb_width: f32,
+    avail: f32,
+    tw: f32,
+    zero_auto: SideOffsets,
+) -> SideOffsets {
+    let m = style::margins(st, cb_width);
+    if m[1].is_some() && m[3].is_some() {
+        return zero_auto;
+    }
+    let b = l.b(id);
+    let dir = b
+        .parent
+        .map_or(st.inherited.direction, |p| l.b(p).style.inherited.direction);
+    let (ml, mr) = crate::flow::resolve_auto_margins(m[3], m[1], avail, tw, dir, None);
+    SideOffsets::new(zero_auto.top, mr, zero_auto.bottom, ml)
+}
+
 /// Captions stacked above and below the table grid box.
 struct Captions {
     cb: Cb,
@@ -1295,15 +1652,35 @@ impl Captions {
 }
 
 /// Specified table height as a border-box length.
+/// The table's height as a border-box minimum for its rows: `height`
+/// clamped by `max-height` and `min-height` (CSS 2.1 §10.7, §17.5.3), or
+/// `min-height` alone.
 fn outer_len_h(st: &ComputedStyle, cb_h: Option<f32>, pbv: f32) -> Option<f32> {
-    let v = match &st.box_.height {
-        Size::Length(lp) => lp_opt(lp, cb_h)?,
-        _ => return None,
-    };
-    Some(match st.box_.box_sizing {
+    let outer = |v: f32| match st.box_.box_sizing {
         BoxSizing::BorderBox => non_neg(v).max(pbv),
         BoxSizing::ContentBox => non_neg(v) + pbv,
-    })
+    };
+    let h = match &st.box_.height {
+        Size::Length(lp) => lp_opt(lp, cb_h).map(outer),
+        _ => None,
+    };
+    let max = match &st.box_.max_height {
+        MaxSize::Length(lp) => lp_opt(lp, cb_h).map(outer),
+        _ => None,
+    };
+    let min = match &st.box_.min_height {
+        Size::Length(lp) => lp_opt(lp, cb_h).map(outer).filter(|&m| m > pbv),
+        _ => None,
+    };
+    let h = match (h, max) {
+        (Some(h), Some(m)) => Some(h.min(m)),
+        (h, _) => h,
+    };
+    match (h, min) {
+        (Some(h), Some(m)) => Some(h.max(m)),
+        (None, m) => m,
+        (h, None) => h,
+    }
 }
 
 /// Grow `rows` by `extra` in proportion to their heights (equally when

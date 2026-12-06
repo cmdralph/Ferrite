@@ -125,6 +125,13 @@ pub(crate) enum Item<'f> {
     Node(NodeIdx),
     /// A table's layered backgrounds and borders ([`TableLayers`]).
     Table(u32),
+    /// A table's collapsed borders (`BoxFragmentKind::CollapsedBorders`,
+    /// painted by `crate::table`).
+    CollapsedBorders {
+        frag: &'f BoxFragment,
+        origin: Point,
+        clip: ClipId,
+    },
 }
 
 /// A painting node (real or pseudo stacking context).
@@ -226,6 +233,8 @@ pub(crate) struct TableLayers<'f> {
     pub groups: Vec<Item<'f>>,
     pub rows: Vec<Item<'f>>,
     pub cells: Vec<Item<'f>>,
+    /// Collapsed borders, painted after every other border.
+    pub collapsed: Vec<Item<'f>>,
 }
 
 /// Output of phase 1.
@@ -821,6 +830,17 @@ impl<'f> TreeBuilder<'f, '_, '_> {
         };
         let mut child_table = NO_TABLE;
         match &b.kind {
+            BoxFragmentKind::CollapsedBorders(_) => {
+                let item = Item::CollapsedBorders {
+                    frag: b,
+                    origin: abs,
+                    clip: ctx.clip,
+                };
+                match self.tree.tables.get_mut(ctx.table as usize) {
+                    Some(layers) => layers.collapsed.push(item),
+                    None => self.push_content(target, item),
+                }
+            }
             BoxFragmentKind::Inline { edges } => {
                 // `clone` repeats borders, padding and radii on every
                 // piece; paint follows the edges layout gives each piece.

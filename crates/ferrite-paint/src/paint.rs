@@ -259,6 +259,10 @@ impl Painter<'_, '_> {
             }
             Item::Node(n) => self.emit_node(n),
             Item::Table(t) => self.paint_table(t),
+            Item::CollapsedBorders { frag, origin, clip } => {
+                self.em.set_clip(clip, tree);
+                self.paint_collapsed_borders(frag, origin);
+            }
         }
     }
 
@@ -317,32 +321,17 @@ impl Painter<'_, '_> {
         }
     }
 
-    /// CSS 2.1 §E.2 step 2 for tables (§17.5.1 layers): all backgrounds
-    /// bottom layer first, then all borders in tree order.
+    /// CSS 2.1 §E.2 step 2 for tables: backgrounds, then borders
+    /// (`crate::table`).
     fn paint_table(&mut self, t: u32) {
         let tree = self.tree;
         let Some(layers) = tree.tables.get(t as usize) else {
             return;
         };
-        if let Some(table) = layers.table {
-            self.paint_part(table, Part::Background);
-        }
-        for list in [&layers.columns, &layers.groups, &layers.rows, &layers.cells] {
-            for &it in list {
-                self.paint_part(it, Part::Background);
-            }
-        }
-        if let Some(table) = layers.table {
-            self.paint_part(table, Part::Border);
-        }
-        for list in [&layers.groups, &layers.rows, &layers.cells] {
-            for &it in list {
-                self.paint_part(it, Part::Border);
-            }
-        }
+        self.paint_table_layers(layers);
     }
 
-    fn paint_part(&mut self, it: Item<'_>, part: Part) {
+    pub(crate) fn paint_part(&mut self, it: Item<'_>, part: Part) {
         if let Item::Box {
             frag, origin, clip, ..
         } = it

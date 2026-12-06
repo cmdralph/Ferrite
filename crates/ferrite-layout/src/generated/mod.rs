@@ -258,6 +258,12 @@ impl Builder<'_> {
             return;
         }
         let outer = classify(&style, cont.blockify);
+        if outer == Outer::TableInternal {
+            // A table part: wrapped in an anonymous table like an element
+            // (crate::table::build).
+            self.misparented_table_pseudo(cont, element, pseudo, &style, depth + 1);
+            return;
+        }
         match style.display() {
             Display::Normal {
                 list_item: true, ..
@@ -358,7 +364,7 @@ impl Builder<'_> {
     /// Inline boxes for generated content pieces: generated text, and
     /// replaced boxes for available images (missing images generate
     /// nothing).
-    fn piece_boxes(
+    pub(crate) fn piece_boxes(
         &mut self,
         element: NodeId,
         pseudo: PseudoElement,
