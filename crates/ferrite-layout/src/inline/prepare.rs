@@ -40,6 +40,10 @@ use crate::unicode::GeneralCategory;
 /// Bound on the text of one IFC (longer content is truncated, reported).
 pub(crate) const MAX_IFC_TEXT: usize = 16 << 20;
 
+/// Bound on the texts the `::first-letter` text may span (punctuation in
+/// earlier texts, then the letter).
+const MAX_FIRST_LETTER_PIECES: usize = 32;
+
 /// Shaping input chunks longer than this are split at a space (bounded
 /// shaper input, finer cache granularity).
 const MAX_SHAPE_CHUNK: usize = 16 << 10;
@@ -798,6 +802,12 @@ fn push_text(
                 let fls = derive_first_letter(&style, &origin, &pseudo);
                 report_float_first_letter(&fls);
                 split = Some((start + a, start + b, fls, origin_node));
+            }
+            // (Bounded: wrapping the pieces later inserts items, and
+            // punctuation spread over this many texts is not a typographic
+            // first letter anyway.)
+            FirstLetter::Pending if bld.fl_pending.len() >= MAX_FIRST_LETTER_PIECES => {
+                bld.no_first_letter();
             }
             FirstLetter::Pending => {
                 let a = if was_pending {

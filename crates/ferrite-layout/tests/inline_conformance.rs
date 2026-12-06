@@ -12,6 +12,7 @@ use ferrite_css::PseudoElement;
 use ferrite_css::computed::FontVariantCaps;
 use ferrite_css::values::{
     ColorValue, Content, ContentItem, Direction, Display, DisplayInternal, TextWrapMode,
+    VerticalAlign,
 };
 use ferrite_gfx::{Color, Point};
 use ferrite_layout::fragment::{
@@ -143,6 +144,31 @@ fn first_letter_punctuation_in_generated_content_extends_to_the_letter() {
     assert_eq!(l.lines("d")[1].height(), 10.0);
 }
 
+#[test]
+fn first_letter_punctuation_over_many_texts_is_bounded() {
+    // Punctuation spread over thousands of elements before the letter: no
+    // first letter (bounded work), and nothing panics.
+    let html = format!(
+        "<body><div id=d>{}T</div></body>",
+        "<span>(</span>".repeat(20_000)
+    );
+    let l = layout(
+        &html,
+        &[pseudo_rule("#d", PseudoElement::FirstLetter, |s| {
+            font(s).size = 30.0;
+        })],
+    );
+    assert_eq!(first_letter_text(&l, "d"), "");
+    // A few pieces are fine.
+    let l = layout(
+        "<body><div id=d><span>(</span><b>\u{AB}</b>T</div></body>",
+        &[pseudo_rule("#d", PseudoElement::FirstLetter, |s| {
+            font(s).size = 30.0;
+        })],
+    );
+    assert_eq!(first_letter_text(&l, "d"), "(\u{AB}T");
+}
+
 // ---------------------------------------------------------------------
 // text-indent (CSS 2.1 §16.1)
 // ---------------------------------------------------------------------
@@ -224,6 +250,29 @@ fn first_line_background_gets_a_box_around_the_line_content() {
             .iter()
             .all(|c| !matches!(c, Fragment::Box(_)))
     );
+}
+
+#[test]
+fn first_line_vertical_align_moves_the_first_line_box() {
+    // The ::first-line box is an inline box in the block's root inline
+    // box: raised by 5px, the first line grows from 10px to 15px.
+    let l = layout(
+        "<body><div id=d>aa bb cc dd</div></body>",
+        &[
+            rule("#d", |s| width(s, 50.0)),
+            pseudo_rule("#d", PseudoElement::FirstLine, |s| {
+                b(s).vertical_align = VerticalAlign::Length(px(5.0));
+            }),
+        ],
+    );
+    let lines = l.lines("d");
+    assert_eq!(lines[0].height(), 15.0);
+    assert_eq!(lines[1].height(), 10.0);
+    let lf = line_frags(&l, "d");
+    assert_eq!(lf[0].baseline, 13.0);
+    // The text sits 5px above the baseline: its top at 13 - 5 - 8.
+    let (_, t) = &texts(&lf[0])[0];
+    assert_eq!(t.rect.y(), 0.0);
 }
 
 // ---------------------------------------------------------------------
@@ -423,6 +472,57 @@ fn list_item_pseudo_elements_get_markers() {
     let mut t = String::new();
     collect_text(&m.children, &mut t);
     assert_eq!(t, "\u{2022} ");
+}
+
+#[test]
+fn preserved_white_space_between_table_parts_is_dropped() {
+    // CSS Tables 3 §3.2: white space before a table part (or at the end)
+    // is irrelevant even when preserved; before inline content it is kept
+    // (in the anonymous cell around that content).
+    let l = layout(
+        "<body><div id=t>  <div id=r><div id=c>x</div></div>  </div>\
+         <div id=w><div id=u><div class=c>a</div> <span>b</span></div></div></body>",
+        &[
+            rule("#t", |s| {
+                let d = Display::Normal {
+                    outside: ferrite_css::values::DisplayOutside::Block,
+                    inside: ferrite_css::values::DisplayInside::Table,
+                    list_item: false,
+                };
+                b(s).display = d;
+                b(s).original_display = d;
+                inh(s).white_space_collapse = ferrite_css::values::WhiteSpaceCollapse::Preserve;
+            }),
+            rule("#u", |s| {
+                let d = Display::Internal(DisplayInternal::TableRow);
+                b(s).display = d;
+                b(s).original_display = d;
+                inh(s).white_space_collapse = ferrite_css::values::WhiteSpaceCollapse::Preserve;
+            }),
+            rule("#r", |s| {
+                let d = Display::Internal(DisplayInternal::TableRow);
+                b(s).display = d;
+                b(s).original_display = d;
+            }),
+            rule("#c", |s| {
+                let d = Display::Internal(DisplayInternal::TableCell);
+                b(s).display = d;
+                b(s).original_display = d;
+            }),
+            rule(".c", |s| {
+                let d = Display::Internal(DisplayInternal::TableCell);
+                b(s).display = d;
+                b(s).original_display = d;
+            }),
+        ],
+    );
+    // One row, no anonymous rows of spaces.
+    assert_eq!(l.rect("t").height(), 10.0);
+    // The space before the span stays: " b" in the anonymous cell.
+    let (w, _) = l.frag("w");
+    let mut s = String::new();
+    collect_text(&w.children, &mut s);
+    assert_eq!(s, "a b");
 }
 
 #[test]
