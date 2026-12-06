@@ -488,9 +488,19 @@ impl<'a> Layouter<'a> {
             .map(|p| self.b(p).style.inherited.text_align)
     }
 
+    /// The containing block's `direction`: it decides which margin gives
+    /// way when a block's margins are over-constrained (CSS 2.1 §10.3.3).
+    fn parent_direction(&self, id: BoxId) -> Direction {
+        let b = self.b(id);
+        b.parent.map_or(b.style.inherited.direction, |p| {
+            self.b(p).style.inherited.direction
+        })
+    }
+
     /// Horizontal geometry (CSS 2.1 §10.3) and specified vertical sizes.
     pub(crate) fn geometry(&mut self, id: BoxId, cb: Cb, mode: WidthMode) -> Geometry {
         let parent_align = self.parent_align(id);
+        let parent_dir = self.parent_direction(id);
         let b = self.b(id);
         let st = &b.style;
         let bd = border(st);
@@ -554,14 +564,7 @@ impl<'a> Layouter<'a> {
                 let auto_width = specified.is_none()
                     && (w - non_neg(a - ml.unwrap_or(0.0) - mr.unwrap_or(0.0) - pbh)).abs() < 0.001;
                 if !auto_width {
-                    let (l, r) = resolve_auto_margins(
-                        ml,
-                        mr,
-                        a,
-                        w + pbh,
-                        st.inherited.direction,
-                        parent_align,
-                    );
+                    let (l, r) = resolve_auto_margins(ml, mr, a, w + pbh, parent_dir, parent_align);
                     ml = Some(l);
                     mr = Some(r);
                 }
@@ -931,7 +934,7 @@ impl<'a> Layouter<'a> {
                 m[1],
                 cb.width,
                 w,
-                st.inherited.direction,
+                self.parent_direction(id),
                 self.parent_align(id),
             );
             (out, cb_left + ml, y0)
@@ -964,7 +967,7 @@ impl<'a> Layouter<'a> {
                     m[1].map(|_| 0.0),
                     non_neg(right - left),
                     w,
-                    st.inherited.direction,
+                    self.parent_direction(id),
                     parent_align,
                 );
                 let x = left + dx.max(0.0);

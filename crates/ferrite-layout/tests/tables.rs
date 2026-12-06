@@ -1432,6 +1432,27 @@ fn table_min_max_height_and_cell_max_width() {
     assert_eq!(l.rect("d").width(), 100.0);
 }
 
+/// WPT css/CSS2/bidi-text/direction-applies-to-013: an `rtl` table in an
+/// `ltr` block sits at the left (the containing block's direction decides
+/// which margin gives way, CSS 2.1 §10.3.3); its columns run right to left.
+#[test]
+fn rtl_table_in_ltr_block_is_placed_by_the_containing_block() {
+    let l = layout(
+        "<body><table id=t><tr><td id=a>X</td><td id=b></td></tr></table></body>",
+        &[
+            rule("table", |s| {
+                inh(s).direction = Direction::Rtl;
+                Arc::make_mut(&mut s.content).table_layout = TableLayout::Fixed;
+                width(s, 100.0);
+            }),
+            rule("td", |s| height(s, 50.0)),
+        ],
+    );
+    assert_eq!(l.rect("t").x(), 0.0);
+    assert_eq!(l.rect("a").x(), 50.0, "first column on the right");
+    assert_eq!(l.rect("b").x(), 0.0);
+}
+
 /// WPT css/CSS2/ui/overflow-applies-to-001, outline-applies-to-005:
 /// `overflow` does not apply to rows and row groups, `outline` not to
 /// columns and column groups.
