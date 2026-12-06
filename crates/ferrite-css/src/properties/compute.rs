@@ -132,6 +132,8 @@ struct Units<'a> {
     fonts: &'a dyn TextMeasurer,
     metrics: Cell<Option<UnitMetrics>>,
     root_metrics: Cell<Option<UnitMetrics>>,
+    /// Set when a viewport-percentage unit is resolved.
+    viewport_used: &'a Cell<bool>,
 }
 
 impl Units<'_> {
@@ -157,6 +159,17 @@ impl Units<'_> {
 impl UnitResolver for Units<'_> {
     fn px_per(&self, unit: LengthUnit) -> f32 {
         let (w, h) = (self.viewport.width / 100.0, self.viewport.height / 100.0);
+        if matches!(
+            unit,
+            LengthUnit::Vw
+                | LengthUnit::Vh
+                | LengthUnit::Vi
+                | LengthUnit::Vb
+                | LengthUnit::Vmin
+                | LengthUnit::Vmax
+        ) {
+            self.viewport_used.set(true);
+        }
         match unit {
             LengthUnit::Px => 1.0,
             LengthUnit::Em => self.em,
@@ -317,6 +330,9 @@ struct Computer<'a> {
     outline_width: f32,
     bg: Option<BgLists>,
     budget: Cell<usize>,
+    /// A viewport-percentage length was resolved (the style depends on
+    /// the viewport size).
+    viewport_used: Cell<bool>,
 }
 
 macro_rules! set {
@@ -401,6 +417,7 @@ impl<'a> Computer<'a> {
             fonts: self.ctx.fonts,
             metrics: Cell::new(None),
             root_metrics: Cell::new(None),
+            viewport_used: &self.viewport_used,
         };
         f(&u)
     }
@@ -419,6 +436,7 @@ impl<'a> Computer<'a> {
             fonts: self.ctx.fonts,
             metrics: Cell::new(None),
             root_metrics: Cell::new(None),
+            viewport_used: &self.viewport_used,
         };
         f(&u)
     }
@@ -439,6 +457,7 @@ impl<'a> Computer<'a> {
             fonts: self.ctx.fonts,
             metrics: Cell::new(None),
             root_metrics: Cell::new(None),
+            viewport_used: &self.viewport_used,
         };
         f(&u)
     }
@@ -1893,6 +1912,19 @@ pub(crate) fn compute_style(
     parent_is_flex_or_grid: bool,
     ctx: &ComputeContext<'_>,
 ) -> ComputedStyle {
+    compute_style_tracked(decls, parent, parent_is_flex_or_grid, ctx).0
+}
+
+/// [`compute_style`], also telling whether the computed values depend on
+/// the viewport size (a viewport-percentage length was resolved, CSS
+/// Values 4 §6.1.2): only such styles change when the viewport is resized
+/// and no media query changes result.
+pub(crate) fn compute_style_tracked(
+    decls: &[ApplicableDeclaration<'_>],
+    parent: Option<&ComputedStyle>,
+    parent_is_flex_or_grid: bool,
+    ctx: &ComputeContext<'_>,
+) -> (ComputedStyle, bool) {
     let initial = ComputedStyle::initial_ref();
     let style = match parent {
         Some(p) => ComputedStyle::inherit_from(p),
@@ -1908,6 +1940,7 @@ pub(crate) fn compute_style(
         outline_width: MEDIUM_WIDTH,
         bg: None,
         budget: Cell::new(SUBSTITUTION_BUDGET),
+        viewport_used: Cell::new(false),
     };
 
     // 1. Cascaded value per property: the last declaration wins. The few
@@ -2003,7 +2036,8 @@ pub(crate) fn compute_style(
     }
 
     c.finish(parent_is_flex_or_grid);
-    c.style
+    let viewport = c.viewport_used.get();
+    (c.style, viewport)
 }
 
 impl Computer<'_> {

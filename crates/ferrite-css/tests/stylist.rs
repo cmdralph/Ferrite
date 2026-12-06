@@ -664,14 +664,50 @@ fn device_and_sheet_changes() {
     });
     let s = p.restyle();
     assert_eq!(s.elements_styled + s.elements_reused, n);
-    // Viewport units: a resize restyles everything.
-    let mut p = Page::new(PAGE, "li { --w: 1vw }");
+    // Viewport units: a resize restyles the elements whose styles resolved
+    // one (custom properties keep tokens) and what inherits from them.
+    let mut p = Page::new(
+        PAGE,
+        "li { --w: 1vw } #l2 { width: var(--w) } #side { font-size: 2vw } \
+         #p3::before { content: 'x'; width: 2vh }",
+    );
+    let before: Vec<_> = p
+        .elements()
+        .into_iter()
+        .map(|e| (e, p.styles.get(e).cloned()))
+        .collect();
     p.stylist.set_device(Device {
         viewport: Size::new(900.0, 700.0),
         ..Device::default()
     });
     let s = p.restyle();
-    assert_eq!(s.elements_styled + s.elements_reused, n);
+    // #l2, #side, #side's span (inherited font size) and #p3 (pseudo).
+    assert_eq!(s.elements_styled + s.elements_reused, 4);
+    let width = |p: &Page, id: &str| p.styles.get(p.id(id)).map(|s| s.box_.width.clone());
+    use ferrite_css::values::{LengthPercentage, Size as CssSize};
+    assert_eq!(
+        width(&p, "l2"),
+        Some(CssSize::Length(LengthPercentage::Px(9.0)))
+    );
+    assert_eq!(p.styles.get(p.id("s1")).map(|s| s.font_size()), Some(18.0));
+    for (e, old) in before {
+        let changed = [p.id("l2"), p.id("side"), p.id("s1")].contains(&e);
+        let same = matches!((&old, p.styles.get(e)), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
+        assert_eq!(same, !changed, "{e:?}");
+    }
+    // A full restyle keeps the record: the next resize still finds them.
+    p.stylist.invalidate_sheets();
+    p.restyle();
+    p.stylist.set_device(Device {
+        viewport: Size::new(800.0, 700.0),
+        ..Device::default()
+    });
+    let s = p.restyle();
+    assert_eq!(s.elements_styled + s.elements_reused, 4);
+    assert_eq!(
+        width(&p, "l2"),
+        Some(CssSize::Length(LengthPercentage::Px(8.0)))
+    );
 }
 
 #[test]

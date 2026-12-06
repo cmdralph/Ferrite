@@ -94,6 +94,7 @@
 //! | Devtools: why does this element look like this? | [`Stylist::applicable_declarations`] → [`CascadeEntry`] list in cascade order |
 //! | `querySelector`-style matching | [`SelectorList::parse`] + [`matching::matches_list`] |
 //! | `@font-face` | [`Stylist::font_faces`] |
+//! | A `<length>` outside elements (`<img sizes>`, with `calc()`/`min()`/`max()`) | [`eval_length`] with the [`Device`] |
 //! | Skip unchanged elements | [`StyleMap`] keeps an element's `Arc<ComputedStyle>` across restyles when its values did not change: compare with `Arc::ptr_eq` |
 //! | Does an element have `::before`/`::after`/`::marker`/... styles? | [`StyleMap::has_pseudo`] (O(1)), then [`StyleMap::pseudo`] |
 //! | `open-quote`/`close-quote` marks | [`ComputedStyle::quote_pair`] with [`matching::element_language`] (`quotes: auto` uses [`quotes::auto_quotes`]) |
@@ -133,6 +134,6 @@ pub use parser::{
     parse_unicode_ranges,
 };
 pub use selectors::{SelectorList, Specificity};
-pub use stylist::{Device, FontFaceRule, RestyleStats, StyleMap, Stylesheet, Stylist};
+pub use stylist::{Device, FontFaceRule, RestyleStats, StyleMap, Stylesheet, Stylist, eval_length};
 pub use syntax::{ComponentValue, RawDeclaration, Token};
 pub use tokenizer::tokenize;
