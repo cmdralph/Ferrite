@@ -223,6 +223,7 @@
         "blend_mode": "Normal",
         "filters": [],
         "id": 2952790016,
+        "isolate": true,
         "fixed": false
       }
     },
@@ -310,6 +311,7 @@
           }
         ],
         "id": 3221225472,
+        "isolate": false,
         "fixed": false
       }
     },
@@ -473,6 +475,7 @@
         "blend_mode": "Normal",
         "filters": [],
         "id": 8053063680,
+        "isolate": false,
         "fixed": true
       }
     },

@@ -201,6 +201,7 @@ fn wikipedia_scale_build_time() {
             scroll_offsets: &inputs.scroll_offsets,
             visible: r(0.0, 0.0, 1024.0, 768.0),
             doc: None,
+            styles: None,
         });
         best = best.min(start.elapsed());
         items = list.items.len();

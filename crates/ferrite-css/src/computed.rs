@@ -136,6 +136,14 @@ pub struct InheritedGroup {
     /// `tab-size` given as a `<length>` (px); `tab_size` (a number of
     /// spaces) applies when this is `None`.
     pub tab_size_length: Option<f32>,
+    // --- Milestone 3 paint properties (CSS Text Decoration 4) ---
+    /// `text-underline-offset` (§2.4): `None` = `auto`. Percentages stay
+    /// percentages (of 1em of the decorating box) when inherited.
+    pub text_underline_offset: Option<LengthPercentage>,
+    /// `text-underline-position` (§2.6).
+    pub text_underline_position: TextUnderlinePosition,
+    /// `text-decoration-skip-ink` (§2.5).
+    pub text_decoration_skip_ink: TextDecorationSkipInk,
 }
 
 impl Default for InheritedGroup {
@@ -172,6 +180,9 @@ impl Default for InheritedGroup {
             accent_color: None,
             color_scheme: ColorScheme::default(),
             tab_size_length: None,
+            text_underline_offset: None,
+            text_underline_position: TextUnderlinePosition::default(),
+            text_decoration_skip_ink: TextDecorationSkipInk::Auto,
         }
     }
 }
@@ -227,6 +238,29 @@ pub struct BoxGroup {
     /// fonts' replacements draw `background-color: currentcolor` through an
     /// SVG mask).
     pub mask_image: Arc<[ImageValue]>,
+    // --- Milestone 3 paint properties ---
+    /// `clip` (CSS 2.1 §11.1.2): `None` = `auto`. Applies only to
+    /// absolutely positioned boxes.
+    pub clip: Option<ClipRect>,
+    /// `clip-path` (CSS Masking 1 §5.1).
+    pub clip_path: ClipPathValue,
+    /// `box-decoration-break` (CSS Fragmentation 3 §5.4).
+    pub box_decoration_break: BoxDecorationBreak,
+    /// The individual transform properties `translate`, `rotate` and
+    /// `scale` (CSS Transforms 2 §6), each computed to transform functions
+    /// (empty = `none`). [`BoxGroup::transform`] already holds them,
+    /// composed before the `transform` property's functions; these keep
+    /// the separate values for inheritance.
+    pub individual_transforms: [Arc<[TransformFunction]>; 3],
+}
+
+impl BoxGroup {
+    /// The `transform` property's own functions: [`BoxGroup::transform`]
+    /// without the composed individual transforms in front.
+    pub fn transform_property(&self) -> &[TransformFunction] {
+        let n: usize = self.individual_transforms.iter().map(|t| t.len()).sum();
+        self.transform.get(n..).unwrap_or(&[])
+    }
 }
 
 impl Default for BoxGroup {
@@ -272,6 +306,14 @@ impl Default for BoxGroup {
             contain_layout: false,
             appearance: Appearance::Auto,
             mask_image: Arc::from(Vec::new()),
+            clip: None,
+            clip_path: ClipPathValue::None,
+            box_decoration_break: BoxDecorationBreak::Slice,
+            individual_transforms: [
+                Arc::from(Vec::new()),
+                Arc::from(Vec::new()),
+                Arc::from(Vec::new()),
+            ],
         }
     }
 }
@@ -303,7 +345,7 @@ impl Default for SpacingGroup {
 }
 
 /// Borders, radii, outline and box shadows.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BorderGroup {
     /// `[top, right, bottom, left]`.
     pub sides: [BorderSide; 4],
@@ -314,6 +356,35 @@ pub struct BorderGroup {
     pub outline_color: ColorValue,
     pub outline_offset: f32,
     pub box_shadow: Arc<[Shadow]>,
+    /// `border-image-*` (CSS Backgrounds 3 §4).
+    pub border_image: BorderImage,
+    /// The computed `border-*-width`s (`[top, right, bottom, left]`):
+    /// unlike [`BorderSide::width`], which holds the used width (0 when the
+    /// side's style is `none` or `hidden`), not zeroed by the style (CSS
+    /// Backgrounds 3 §3.3: "the *used* width is 0"). Inherited by
+    /// `border-width: inherit`.
+    pub computed_widths: [f32; 4],
+    /// The computed `outline-width`, likewise not zeroed by `outline-style:
+    /// none` (`outline_width` is the used width).
+    pub outline_width_computed: f32,
+}
+
+impl Default for BorderGroup {
+    fn default() -> Self {
+        Self {
+            sides: Default::default(),
+            radii: Default::default(),
+            outline_width: 0.0,
+            outline_style: OutlineStyle::default(),
+            outline_color: ColorValue::default(),
+            outline_offset: 0.0,
+            box_shadow: Arc::from(Vec::new()),
+            border_image: BorderImage::default(),
+            // `medium` (Backgrounds 3 §3.2).
+            computed_widths: [3.0; 4],
+            outline_width_computed: 3.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -528,8 +599,10 @@ impl ComputedStyle {
         self.is_floating() || self.box_.position.is_absolutely_positioned()
     }
     /// True when this element creates a stacking context (CSS 2.1 §9.9.1 +
-    /// modern triggers: opacity, transform, filter, isolation, mix-blend-mode,
-    /// position fixed/sticky, contain: paint).
+    /// modern triggers: opacity, transform (and the individual transform
+    /// properties), filter, isolation, mix-blend-mode, position
+    /// fixed/sticky, contain: paint, mask-image, clip-path (CSS Masking 1
+    /// §5.1)).
     pub fn creates_stacking_context(&self) -> bool {
         let b = &self.box_;
         (b.position != Position::Static && b.z_index != ZIndex::Auto)
@@ -541,6 +614,7 @@ impl ComputedStyle {
             || b.mix_blend_mode != BlendModeValue::Normal
             || b.contain_paint
             || !b.mask_image.is_empty()
+            || b.clip_path != ClipPathValue::None
     }
     /// The border color of a side with `currentcolor` resolved.
     pub fn border_color(&self, side: usize) -> Color {

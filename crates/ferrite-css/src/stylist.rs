@@ -80,6 +80,58 @@ impl Default for Device {
     }
 }
 
+/// Font size of the initial font, the basis of font-relative units
+/// outside elements (Media Queries 4 §1.3: "relative length units in media
+/// queries are based on the initial value").
+const INITIAL_FONT_SIZE: f32 = 16.0;
+
+/// Relative units for a [`Device`] without an element: font-relative units
+/// at the initial font size (the `ex`, `ch` and `lh` ratios media queries
+/// use), viewport units from the device viewport.
+struct DeviceUnits<'a>(&'a Device);
+
+impl properties::numeric::UnitResolver for DeviceUnits<'_> {
+    fn px_per(&self, unit: properties::numeric::LengthUnit) -> f32 {
+        use properties::numeric::LengthUnit as U;
+        let (w, h) = (
+            self.0.viewport.width / 100.0,
+            self.0.viewport.height / 100.0,
+        );
+        match unit {
+            U::Px => 1.0,
+            U::Em | U::Rem | U::Cap | U::Rcap | U::Ic | U::Ric => INITIAL_FONT_SIZE,
+            U::Ex | U::Rex | U::Ch | U::Rch => INITIAL_FONT_SIZE / 2.0,
+            U::Lh | U::Rlh => INITIAL_FONT_SIZE * 1.2,
+            U::Vw | U::Vi => w,
+            U::Vh | U::Vb => h,
+            U::Vmin => w.min(h),
+            U::Vmax => w.max(h),
+        }
+    }
+}
+
+/// Evaluate a `<length>` (CSS Values 4 §6, math functions such as
+/// `calc()`, `min()`, `max()` and `clamp()` included) for `device`, the way
+/// media queries and `<img sizes>` (HTML §4.8.4.3.11) evaluate lengths:
+/// font-relative units use the initial font size (16px) and viewport units
+/// the device's viewport. `None` unless `values` are exactly one
+/// `<length>` (percentages are not lengths here). The result is finite.
+pub fn eval_length(values: &[crate::syntax::ComponentValue], device: &Device) -> Option<f32> {
+    use properties::input::Input;
+    use properties::numeric::{Range, parse_length};
+    let ctx = properties::ParserContext::default();
+    let cx = properties::ParseCx {
+        ctx: &ctx,
+        quirky_length: false,
+        quirky_color: false,
+    };
+    let mut i = Input::new(values);
+    let len = parse_length(&mut i, &cx, Range::All).ok()?;
+    i.expect_exhausted().ok()?;
+    let px = len.compute_px(&DeviceUnits(device));
+    px.is_finite().then_some(px)
+}
+
 /// A parsed stylesheet.
 #[derive(Debug, Default)]
 pub struct Stylesheet {
@@ -158,11 +210,17 @@ impl Stylesheet {
 #[derive(Clone, Debug, Default)]
 pub struct StyleMap {
     elements: Vec<Option<Arc<ComputedStyle>>>,
-    pseudos: HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+    /// Per node (by arena index): its pseudo-element styles, indexed by
+    /// `pseudo_index` (allocated only for nodes that have one, so a lookup
+    /// is two indexing operations and no hashing).
+    pseudos: Vec<Option<Box<PseudoSlots>>>,
     /// Per node (by arena index): bit `pseudo_index(p)` is set when `p`
     /// has a style in `pseudos`.
     pseudo_bits: Vec<u8>,
 }
+
+/// One node's pseudo-element styles.
+type PseudoSlots = [Option<Arc<ComputedStyle>>; PSEUDO_ELEMENTS.len()];
 
 /// Bits of the pseudo-elements [`StyleMap::has_pseudo`] counts: every
 /// pseudo-element except the `::selection` highlight, which never
@@ -206,7 +264,11 @@ impl StyleMap {
         if self.pseudo_bits_of(node) & (1 << pseudo_index(pseudo)) == 0 {
             return None;
         }
-        self.pseudos.get(&(node, pseudo))
+        self.pseudos
+            .get(node.index())?
+            .as_deref()?
+            .get(pseudo_index(pseudo))?
+            .as_ref()
     }
 
     /// Whether `node` has a style for any pseudo-element that can
@@ -222,32 +284,48 @@ impl StyleMap {
         if self.pseudo_bits.len() <= i {
             self.pseudo_bits.resize(i + 1, 0);
         }
-        if let Some(b) = self.pseudo_bits.get_mut(i) {
-            *b |= 1 << pseudo_index(pseudo);
+        if self.pseudos.len() <= i {
+            self.pseudos.resize_with(i + 1, || None);
         }
-        self.pseudos.insert((node, pseudo), style);
+        let Some(slots) = self.pseudos.get_mut(i) else {
+            return;
+        };
+        let slots = slots.get_or_insert_with(Default::default);
+        if let Some(slot) = slots.get_mut(pseudo_index(pseudo)) {
+            *slot = Some(style);
+            if let Some(b) = self.pseudo_bits.get_mut(i) {
+                *b |= 1 << pseudo_index(pseudo);
+            }
+        }
     }
 
     /// Remove one pseudo-element style.
     pub fn remove_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
-        if let Some(b) = self.pseudo_bits.get_mut(node.index()) {
-            *b &= !(1 << pseudo_index(pseudo));
+        let i = node.index();
+        let Some(b) = self.pseudo_bits.get_mut(i) else {
+            return;
+        };
+        *b &= !(1 << pseudo_index(pseudo));
+        let empty = *b == 0;
+        if let Some(entry) = self.pseudos.get_mut(i) {
+            if empty {
+                *entry = None;
+            } else if let Some(slot) = entry
+                .as_deref_mut()
+                .and_then(|s| s.get_mut(pseudo_index(pseudo)))
+            {
+                *slot = None;
+            }
         }
-        self.pseudos.remove(&(node, pseudo));
     }
 
     pub fn clear_pseudos_of(&mut self, node: NodeId) {
-        let Some(b) = self.pseudo_bits.get_mut(node.index()) else {
-            return;
-        };
-        let bits = std::mem::take(b);
-        if bits == 0 {
-            return;
+        let i = node.index();
+        if let Some(b) = self.pseudo_bits.get_mut(i) {
+            *b = 0;
         }
-        for p in PSEUDO_ELEMENTS {
-            if bits & (1 << pseudo_index(p)) != 0 {
-                self.pseudos.remove(&(node, p));
-            }
+        if let Some(entry) = self.pseudos.get_mut(i) {
+            *entry = None;
         }
     }
 
@@ -316,6 +394,30 @@ pub struct Stylist {
     /// Some `style` attribute uses viewport units.
     style_attr_viewport_units: bool,
     caches: MatchCaches,
+    /// Bit per node (arena index): the element's style or one of its
+    /// pseudo-elements' resolved a viewport-percentage length when last
+    /// computed. A resize that changes no media query result restyles
+    /// only these elements (and what inherits from them).
+    viewport_dependent: Vec<u64>,
+    /// The viewport size changed since the last restyle.
+    viewport_changed: bool,
+}
+
+fn bit_set(bits: &mut Vec<u64>, i: usize, on: bool) {
+    let w = i / 64;
+    if bits.len() <= w {
+        if !on {
+            return;
+        }
+        bits.resize(w + 1, 0);
+    }
+    if let Some(word) = bits.get_mut(w) {
+        if on {
+            *word |= 1 << (i % 64);
+        } else {
+            *word &= !(1 << (i % 64));
+        }
+    }
 }
 
 impl std::fmt::Debug for Stylist {
@@ -343,6 +445,8 @@ impl Stylist {
             style_attrs: HashMap::new(),
             style_attr_viewport_units: false,
             caches: MatchCaches::new(),
+            viewport_dependent: Vec::new(),
+            viewport_changed: false,
         }
     }
 
@@ -363,14 +467,18 @@ impl Stylist {
         if c.media_changed(&self.device) {
             self.cascade = None;
             self.force_full = true;
-        } else if old.viewport != self.device.viewport
-            && (c.uses_viewport_units || self.style_attr_viewport_units)
-        {
-            // Viewport-relative lengths are absolutized at computed-value time.
-            self.force_full = true;
-        } else if old.prefers_dark != self.device.prefers_dark {
+            return;
+        }
+        if old.prefers_dark != self.device.prefers_dark {
             // `color-scheme`-dependent computed values.
             self.force_full = true;
+        }
+        if old.viewport != self.device.viewport
+            && (c.uses_viewport_units || self.style_attr_viewport_units)
+        {
+            // Viewport-relative lengths are absolutized at computed-value
+            // time: the elements whose styles resolved one restyle.
+            self.viewport_changed = true;
         }
     }
 
@@ -459,7 +567,23 @@ impl Stylist {
             // in the tree (bounded growth).
             self.style_attrs.clear();
             self.style_attr_viewport_units = false;
+            self.viewport_dependent.clear();
+        } else if std::mem::take(&mut self.viewport_changed) {
+            for (w, word) in self.viewport_dependent.iter().enumerate() {
+                let mut bits = *word;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let index = w * 64 + b;
+                    if let Some(n) = u32::try_from(index + 1).ok().and_then(NodeId::from_u32)
+                        && doc.get(n).is_some()
+                    {
+                        doc.mark_dirty(n, NodeFlags::STYLE_DIRTY);
+                    }
+                }
+            }
         }
+        self.viewport_changed = false;
         self.caches.clear();
         let Some(cascade) = self.cascade.as_ref() else {
             return RestyleStats::default();
@@ -473,6 +597,7 @@ impl Stylist {
             caches: &mut self.caches,
             style_attrs: &mut self.style_attrs,
             style_attr_viewport_units: &mut self.style_attr_viewport_units,
+            viewport_dependent: &mut self.viewport_dependent,
             stats: RestyleStats::default(),
             bloom: BloomFilter::new(),
             restyled: vec![false; doc.len()],
@@ -799,6 +924,8 @@ struct Candidate {
     hints: Vec<PropertyDeclaration>,
     revalidation: Option<Vec<(u32, u32)>>,
     pseudos: Vec<(PseudoElement, Arc<ComputedStyle>)>,
+    /// The styles resolved viewport-percentage lengths.
+    viewport: bool,
 }
 
 struct RestylePass<'a> {
@@ -810,6 +937,7 @@ struct RestylePass<'a> {
     caches: &'a mut MatchCaches,
     style_attrs: &'a mut HashMap<NodeId, StyleAttr>,
     style_attr_viewport_units: &'a mut bool,
+    viewport_dependent: &'a mut Vec<u64>,
     stats: RestyleStats,
     bloom: BloomFilter,
     /// Elements restyled in this pass (by arena index).
@@ -927,6 +1055,9 @@ fn style_change(old: &ComputedStyle, new: &ComputedStyle) -> Change {
         o.caret_color = n.caret_color;
         o.accent_color = n.accent_color;
         o.image_rendering = n.image_rendering;
+        o.text_underline_offset = n.text_underline_offset.clone();
+        o.text_underline_position = n.text_underline_position;
+        o.text_decoration_skip_ink = n.text_decoration_skip_ink;
         bump(if o == *n {
             Change::Paint
         } else {
@@ -944,6 +1075,9 @@ fn style_change(old: &ComputedStyle, new: &ComputedStyle) -> Change {
         o.filter = n.filter.clone();
         o.z_index = n.z_index.clone();
         o.user_select = n.user_select;
+        o.individual_transforms = n.individual_transforms.clone();
+        o.clip = n.clip;
+        o.clip_path = n.clip_path.clone();
         bump(if o == *n {
             Change::Paint
         } else {
@@ -1159,10 +1293,11 @@ impl<'a> RestylePass<'a> {
         // Style sharing.
         if let Some(ps) = parent_style
             && !is_root
-            && let Some((style, pseudos)) =
+            && let Some((style, pseudos, viewport)) =
                 self.find_shared(e, data, parent, ps, flex_parent, &hints)
         {
             self.stats.elements_reused += 1;
+            bit_set(self.viewport_dependent, e.index(), viewport);
             self.apply_pseudos(e, &old_pseudos, &pseudos, styles);
             return keep(style);
         }
@@ -1204,17 +1339,20 @@ impl<'a> RestylePass<'a> {
             prefers_dark: self.device.prefers_dark,
             device_pixel_ratio: self.device.device_pixel_ratio,
         };
-        let style = keep(Arc::new(properties::compute_style(
+        let (computed, own_viewport) = properties::compute::compute_style_tracked(
             &decls,
             parent_style.map(|s| &**s),
             flex_parent,
             &ctx,
-        )));
+        );
+        let style = keep(Arc::new(computed));
         drop(decls);
         self.matched = matched;
 
-        let pseudos = self.pseudo_styles(e, data, &style, is_root);
+        let (pseudos, pseudo_viewport) = self.pseudo_styles(e, data, &style, is_root);
         self.apply_pseudos(e, &old_pseudos, &pseudos, styles);
+        let viewport = own_viewport || pseudo_viewport;
+        bit_set(self.viewport_dependent, e.index(), viewport);
 
         if let Some(ps) = parent_style
             && !is_root
@@ -1231,6 +1369,7 @@ impl<'a> RestylePass<'a> {
                 hints,
                 revalidation: None,
                 pseudos,
+                viewport,
             });
         }
         style
@@ -1317,9 +1456,10 @@ impl<'a> RestylePass<'a> {
         data: &ElementData,
         style: &Arc<ComputedStyle>,
         is_root: bool,
-    ) -> Vec<(PseudoElement, Arc<ComputedStyle>)> {
+    ) -> (PseudoStyles, bool) {
         let doc = self.doc;
         let mut out = Vec::new();
+        let mut viewport = false;
         let list_item = is_list_item(style.display());
         for &p in &PSEUDO_ELEMENTS {
             let Some(map) = self.cascade.pseudos.get(pseudo_index(p)) else {
@@ -1363,12 +1503,13 @@ impl<'a> RestylePass<'a> {
                 prefers_dark: self.device.prefers_dark,
                 device_pixel_ratio: self.device.device_pixel_ratio,
             };
-            let mut ps = properties::compute_style(
+            let (mut ps, vp) = properties::compute::compute_style_tracked(
                 &decls,
                 Some(style),
                 is_flex_or_grid(style.display()),
                 &ctx,
             );
+            viewport |= vp;
             ps.pseudo = Some(p);
             if matches!(p, PseudoElement::Before | PseudoElement::After)
                 && matches!(ps.content.content, Content::None | Content::Normal)
@@ -1377,7 +1518,7 @@ impl<'a> RestylePass<'a> {
             }
             out.push((p, Arc::new(ps)));
         }
-        out
+        (out, viewport)
     }
 
     /// The revalidation selectors matching `e`, as sorted `(order,
@@ -1432,7 +1573,7 @@ impl<'a> RestylePass<'a> {
         parent_style: &Arc<ComputedStyle>,
         flex_parent: bool,
         hints: &[PropertyDeclaration],
-    ) -> Option<(Arc<ComputedStyle>, PseudoStyles)> {
+    ) -> Option<(Arc<ComputedStyle>, PseudoStyles, bool)> {
         let doc = self.doc;
         let mut own_revalidation: Option<Vec<(u32, u32)>> = None;
         for i in 0..self.sharing.len() {
@@ -1499,7 +1640,7 @@ impl<'a> RestylePass<'a> {
                 }
             }
             let c = self.sharing.get(i)?;
-            return Some((c.style.clone(), c.pseudos.clone()));
+            return Some((c.style.clone(), c.pseudos.clone(), c.viewport));
         }
         None
     }

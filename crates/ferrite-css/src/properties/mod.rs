@@ -19,6 +19,8 @@
 //! | `color.rs` | `<color>` (CSS Color 4/5) |
 //! | `image.rs` | `<url>`, `<position>`, `<image>`, gradients |
 //! | `font.rs`, `effects.rs`, `grid.rs`, `content.rs` | grammars of those property families |
+//! | `shapes.rs` | `clip-path`, `<basic-shape>` and SVG path data (CSS Masking 1, CSS Shapes 1) |
+//! | `border_image.rs` | `border-image` and its longhands (CSS Backgrounds 3 §4) |
 //! | `custom.rs` | custom properties and `var()`/`env()` substitution (CSS Variables 1) |
 //! | `compute.rs` | [`compute_style`]: cascade value processing (CSS Cascade 5 §4) |
 
@@ -32,6 +34,7 @@ use ferrite_gfx::{Color, Size, TextMeasurer};
 use crate::computed::ComputedStyle;
 use crate::syntax::{ComponentValue, RawDeclaration, Token};
 
+pub(crate) mod border_image;
 pub(crate) mod color;
 pub(crate) mod compute;
 pub(crate) mod content;
@@ -43,6 +46,7 @@ pub(crate) mod image;
 pub(crate) mod input;
 pub(crate) mod longhands;
 pub(crate) mod numeric;
+pub(crate) mod shapes;
 pub(crate) mod shorthands;
 
 use input::Input;

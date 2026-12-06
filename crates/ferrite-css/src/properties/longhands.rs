@@ -11,6 +11,10 @@ use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_gfx::{FamilyName, FontStyle};
 
 use super::ParseCx;
+use super::border_image::{
+    SpecBiOutset, SpecBiWidth, parse_border_image_outset, parse_border_image_repeat,
+    parse_border_image_slice, parse_border_image_width,
+};
 use super::color::{SpecColor, parse_color};
 use super::content::{
     SpecContent, parse_content, parse_counters, parse_list_style_type, parse_quotes,
@@ -39,6 +43,7 @@ use super::numeric::{
     NumberOrPercent, Range, SpecLength, SpecNumber, parse_integer, parse_length,
     parse_length_percentage, parse_number, parse_number_or_percentage, parse_time,
 };
+use super::shapes::{SpecClipPath, parse_clip_path};
 use crate::computed::{GridTemplateAreas, Quotes};
 use crate::syntax::{ComponentValue, Token};
 use crate::values::*;
@@ -129,8 +134,8 @@ longhands! {
     WebkitTextFillColor "-webkit-text-fill-color" I RP;
     WebkitTextStrokeColor "-webkit-text-stroke-color" I RP;
     WebkitTextStrokeWidth "-webkit-text-stroke-width" I RP;
-    TextUnderlinePosition "text-underline-position" I RP;
-    TextUnderlineOffset "text-underline-offset" I RP;
+    TextUnderlinePosition "text-underline-position" I;
+    TextUnderlineOffset "text-underline-offset" I;
     TextDecorationSkipInk "text-decoration-skip-ink" I RP;
     TextEmphasisStyle "text-emphasis-style" I RP;
     TextEmphasisColor "text-emphasis-color" I RP;
@@ -192,8 +197,8 @@ longhands! {
     ContainIntrinsicHeight "contain-intrinsic-height" RP;
     ContainerType "container-type" RP;
     ContainerName "container-name" RP;
-    Clip "clip" QL RP;
-    ClipPath "clip-path" RP;
+    Clip "clip" QL;
+    ClipPath "clip-path";
     MaskImage "mask-image" RP;
     MaskMode "mask-mode" RP;
     MaskRepeat "mask-repeat" RP;
@@ -232,7 +237,7 @@ longhands! {
     OverflowAnchor "overflow-anchor" RP;
     OverflowClipMargin "overflow-clip-margin" RP;
     Zoom "zoom" RP;
-    BoxDecorationBreak "box-decoration-break" RP;
+    BoxDecorationBreak "box-decoration-break";
     BreakBefore "break-before" RP;
     BreakAfter "break-after" RP;
     BreakInside "break-inside" RP;
@@ -274,11 +279,11 @@ longhands! {
     BorderTopRightRadius "border-top-right-radius";
     BorderBottomRightRadius "border-bottom-right-radius";
     BorderBottomLeftRadius "border-bottom-left-radius";
-    BorderImageSource "border-image-source" RP;
-    BorderImageSlice "border-image-slice" RP;
-    BorderImageWidth "border-image-width" RP;
-    BorderImageOutset "border-image-outset" RP;
-    BorderImageRepeat "border-image-repeat" RP;
+    BorderImageSource "border-image-source";
+    BorderImageSlice "border-image-slice";
+    BorderImageWidth "border-image-width";
+    BorderImageOutset "border-image-outset";
+    BorderImageRepeat "border-image-repeat";
     BoxShadow "box-shadow";
     // --- backgrounds ---------------------------------------------------------
     BackgroundColor "background-color" QC;
@@ -515,6 +520,18 @@ pub(crate) enum Specified {
     TableLayout(TableLayout),
     FontVariantCaps(crate::computed::FontVariantCaps),
     Appearance(Appearance),
+    // --- Milestone 3 paint properties ---
+    /// `clip`: `None` = `auto`; each side `None` = `auto`.
+    ClipRect(Option<[Option<SpecLength>; 4]>),
+    ClipPath(SpecClipPath),
+    /// `border-image-slice` values and `fill`.
+    BorderImageSlice([NumberOrPercent; 4], bool),
+    BorderImageWidth([SpecBiWidth; 4]),
+    BorderImageOutset([SpecBiOutset; 4]),
+    BorderImageRepeat(BorderImageRepeat, BorderImageRepeat),
+    UnderlinePosition(TextUnderlinePosition),
+    SkipInk(TextDecorationSkipInk),
+    BoxDecorationBreak(BoxDecorationBreak),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1253,71 +1270,29 @@ fn one_of(i: &mut Input<'_>, kws: &[&str]) -> PResult<Specified> {
     }
 }
 
-/// `border-image-slice: [ <number [0,∞]> | <percentage [0,∞]> ]{1,4} &&
-/// fill?` (Backgrounds 3 §4.3).
-pub(crate) fn parse_border_image_slice(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<()> {
-    let mut fill = i.try_ident("fill");
-    let mut n = 0;
-    while n < 4 && parse_number_or_percentage(i, cx, Range::NonNegative).is_ok() {
-        n += 1;
+/// `text-underline-position: auto | [ from-font | under ] || [ left |
+/// right ]` (CSS Text Decoration 4 §2.6).
+fn parse_underline_position(i: &mut Input<'_>) -> PResult<TextUnderlinePosition> {
+    if i.try_ident("auto") {
+        return Ok(TextUnderlinePosition::default());
     }
-    if n == 0 {
-        return Err(ParseError);
-    }
-    if !fill {
-        fill = i.try_ident("fill");
-    }
-    let _ = fill;
-    Ok(())
-}
-
-/// `border-image-width: [ <length-percentage [0,∞]> | <number [0,∞]> |
-/// auto ]{1,4}`.
-pub(crate) fn parse_border_image_width(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<()> {
-    let mut n = 0;
-    while n < 4 {
-        if i.try_ident("auto")
-            || parse_number(i, cx, Range::NonNegative).is_ok()
-            || parse_length_percentage(i, cx, Range::NonNegative).is_ok()
-        {
-            n += 1;
-        } else {
-            break;
-        }
-    }
-    if n == 0 { Err(ParseError) } else { Ok(()) }
-}
-
-/// `border-image-outset: [ <length [0,∞]> | <number [0,∞]> ]{1,4}`.
-pub(crate) fn parse_border_image_outset(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<()> {
-    let mut n = 0;
-    while n < 4
-        && (parse_number(i, cx, Range::NonNegative).is_ok()
-            || parse_length(i, cx, Range::NonNegative).is_ok())
-    {
-        n += 1;
-    }
-    if n == 0 { Err(ParseError) } else { Ok(()) }
-}
-
-/// `border-image-repeat: [ stretch | repeat | round | space ]{1,2}`.
-pub(crate) fn parse_border_image_repeat(i: &mut Input<'_>) -> PResult<()> {
-    let t = [
-        ("stretch", ()),
-        ("repeat", ()),
-        ("round", ()),
-        ("space", ()),
-    ];
-    kw(i, &t)?;
-    let _ = i.try_keyword(&t);
-    Ok(())
+    let groups: &[&[&str]] = &[&["from-font", "under"], &["left", "right"]];
+    let chosen = parse_keyword_groups(i, groups)?;
+    let first = chosen.first().copied().flatten();
+    let side = chosen.get(1).copied().flatten();
+    Ok(TextUnderlinePosition {
+        from_font: first == Some(0),
+        under: first == Some(1),
+        side: side.map(|s| s == 1),
+    })
 }
 
 /// `clip: rect( <top>, <right>, <bottom>, <left> ) | auto` (CSS 2.1
-/// §11.1.2; commas optional for compatibility).
-fn parse_clip(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<()> {
+/// §11.1.2, CSS Masking 1 §6.1; commas optional for compatibility). Each
+/// side is a `<length>` or `auto` (`None`).
+fn parse_clip(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Option<[Option<SpecLength>; 4]>> {
     if i.try_ident("auto") {
-        return Ok(());
+        return Ok(None);
     }
     let (name, args) = i.expect_function()?;
     if !name.eq_ignore_ascii_case("rect") {
@@ -1333,59 +1308,17 @@ fn parse_clip(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<()> {
             let _ = probe.next();
             matches!(probe.peek(), Some(ComponentValue::Token(Token::Comma)))
         };
-        for k in 0..4 {
+        let mut sides: [Option<SpecLength>; 4] = [None, None, None, None];
+        for (k, side) in sides.iter_mut().enumerate() {
             if k > 0 && comma {
                 a.expect_comma()?;
             }
             if !a.try_ident("auto") {
-                parse_length(a, &qcx, Range::All)?;
+                *side = Some(parse_length(a, &qcx, Range::All)?);
             }
         }
-        Ok(())
+        Ok(Some(sides))
     })
-}
-
-/// `clip-path: <clip-source> | [ <basic-shape> || <geometry-box> ] |
-/// none` (Masking 1 §5.1): validated loosely (shape functions and boxes).
-fn parse_clip_path(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<()> {
-    if i.try_ident("none") {
-        return Ok(());
-    }
-    if parse_url(i, cx).is_ok() {
-        return Ok(());
-    }
-    let boxes = [
-        "border-box",
-        "padding-box",
-        "content-box",
-        "margin-box",
-        "fill-box",
-        "stroke-box",
-        "view-box",
-    ];
-    let mut any = false;
-    for _ in 0..2 {
-        if let Some(name) = i.peek_function_name() {
-            let shapes = [
-                "inset", "circle", "ellipse", "polygon", "path", "rect", "xywh", "shape",
-            ];
-            if shapes.iter().any(|s| name.eq_ignore_ascii_case(s)) {
-                i.next();
-                any = true;
-                continue;
-            }
-            return Err(ParseError);
-        }
-        if let Some(s) = i.peek_ident()
-            && boxes.iter().any(|b| s.eq_ignore_ascii_case(b))
-        {
-            i.next();
-            any = true;
-            continue;
-        }
-        break;
-    }
-    if any { Ok(()) } else { Err(ParseError) }
 }
 
 fn parse_will_change(i: &mut Input<'_>) -> PResult<()> {
@@ -1798,20 +1731,20 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
             parse_line_width(i, cx)?;
             S::Unstored
         }
-        L::TextUnderlinePosition => {
-            if !i.try_ident("auto") {
-                let groups: &[&[&str]] = &[&["from-font", "under"], &["left", "right"]];
-                parse_keyword_groups(i, groups)?;
-            }
-            S::Unstored
-        }
-        L::TextUnderlineOffset => {
-            if !i.try_ident("auto") {
-                lp(i, Range::All)?;
-            }
-            S::Unstored
-        }
-        L::TextDecorationSkipInk => one_of(i, &["auto", "none", "all"])?,
+        L::TextUnderlinePosition => S::UnderlinePosition(parse_underline_position(i)?),
+        L::TextUnderlineOffset => S::LengthOrAuto(if i.try_ident("auto") {
+            None
+        } else {
+            Some(lp(i, Range::All)?)
+        }),
+        L::TextDecorationSkipInk => S::SkipInk(kw(
+            i,
+            &[
+                ("auto", TextDecorationSkipInk::Auto),
+                ("none", TextDecorationSkipInk::None),
+                ("all", TextDecorationSkipInk::All),
+            ],
+        )?),
         L::TextEmphasisStyle => {
             if !i.try_ident("none") && i.try_parse(|i| i.expect_string()).is_err() {
                 let groups: &[&[&str]] = &[
@@ -2073,10 +2006,11 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
             }
             S::Unstored
         }
-        L::Clip => unstored(parse_clip(i, cx))?,
-        L::ClipPath => unstored(parse_clip_path(i, cx))?,
+        L::Clip => S::ClipRect(parse_clip(i, cx)?),
+        L::ClipPath => S::ClipPath(parse_clip_path(i, cx)?),
         L::MaskImage => S::Images(parse_layer_list(i, |i| parse_image_or_none(i, cx))?),
-        L::MaskBorderSource | L::BorderImageSource => {
+        L::BorderImageSource => S::Image(parse_image_or_none(i, cx)?),
+        L::MaskBorderSource => {
             parse_image_or_none(i, cx)?;
             S::Unstored
         }
@@ -2126,10 +2060,20 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
             S::Unstored
         }
         L::MaskType | L::MaskBorderMode => one_of(i, &["luminance", "alpha"])?,
-        L::MaskBorderSlice | L::BorderImageSlice => unstored(parse_border_image_slice(i, cx))?,
-        L::MaskBorderWidth | L::BorderImageWidth => unstored(parse_border_image_width(i, cx))?,
-        L::MaskBorderOutset | L::BorderImageOutset => unstored(parse_border_image_outset(i, cx))?,
-        L::MaskBorderRepeat | L::BorderImageRepeat => unstored(parse_border_image_repeat(i))?,
+        L::BorderImageSlice => {
+            let (v, fill) = parse_border_image_slice(i, cx)?;
+            S::BorderImageSlice(v, fill)
+        }
+        L::BorderImageWidth => S::BorderImageWidth(parse_border_image_width(i, cx)?),
+        L::BorderImageOutset => S::BorderImageOutset(parse_border_image_outset(i, cx)?),
+        L::BorderImageRepeat => {
+            let (h, v) = parse_border_image_repeat(i)?;
+            S::BorderImageRepeat(h, v)
+        }
+        L::MaskBorderSlice => unstored(parse_border_image_slice(i, cx).map(|_| ()))?,
+        L::MaskBorderWidth => unstored(parse_border_image_width(i, cx).map(|_| ()))?,
+        L::MaskBorderOutset => unstored(parse_border_image_outset(i, cx).map(|_| ()))?,
+        L::MaskBorderRepeat => unstored(parse_border_image_repeat(i).map(|_| ()))?,
         L::WillChange => unstored(parse_will_change(i))?,
         L::Resize => one_of(
             i,
@@ -2229,7 +2173,13 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
             }
             S::Unstored
         }
-        L::BoxDecorationBreak => one_of(i, &["slice", "clone"])?,
+        L::BoxDecorationBreak => S::BoxDecorationBreak(kw(
+            i,
+            &[
+                ("slice", BoxDecorationBreak::Slice),
+                ("clone", BoxDecorationBreak::Clone),
+            ],
+        )?),
         L::BreakBefore | L::BreakAfter => one_of(
             i,
             &[
@@ -2398,11 +2348,24 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
             )
         })?),
         L::BackgroundOrigin => S::Boxes(parse_layer_list(i, |i| kw(i, BOXES))?),
+        // `text` (CSS Backgrounds 4 §2.1) needs the display list to clip to
+        // glyph shapes, which it cannot yet; rejecting the value (rather
+        // than painting an unclipped box) keeps `@supports` fallbacks and
+        // earlier declarations in effect.
         L::BackgroundClip => S::Boxes(parse_layer_list(i, |i| {
-            if i.peek_ident().is_some_and(|s| {
-                s.eq_ignore_ascii_case("text") || s.eq_ignore_ascii_case("border-area")
-            }) {
-                report(CompatArea::Css, "background-clip: text", "");
+            if let Some(s) = i
+                .peek_ident()
+                .filter(|s| s.eq_ignore_ascii_case("text") || s.eq_ignore_ascii_case("border-area"))
+            {
+                report(
+                    CompatArea::Css,
+                    if s.eq_ignore_ascii_case("text") {
+                        "background-clip: text"
+                    } else {
+                        "background-clip: border-area"
+                    },
+                    "not supported (no glyph-shaped clip in the display list); declaration dropped",
+                );
                 return Err(ParseError);
             }
             kw(i, BOXES)

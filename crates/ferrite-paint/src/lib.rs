@@ -9,7 +9,9 @@
 
 mod background;
 mod border;
+mod border_image;
 pub mod builder;
+mod clip;
 pub mod demo;
 pub mod display_list;
 mod effects;

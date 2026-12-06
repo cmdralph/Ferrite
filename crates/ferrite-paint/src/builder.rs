@@ -15,11 +15,42 @@
 //!    descendants and real stacking contexts to the nearest real stacking
 //!    context. Entries carry absolute positions and a clip chain (overflow
 //!    clips and scroll frames of fragment ancestors).
+//!    Positioned boxes and stacking contexts are then ordered by DOM tree
+//!    order (with the document): layout places out-of-flow fragments under
+//!    their containing block, which is not tree order.
 //! 2. **Emission** (`paint`): the painting tree is walked in §E.2 order:
 //!    canvas background, own background, negative z, block backgrounds,
 //!    floats, inline content, z = 0 / auto, positive z, outlines.
 //!    Clip chains are opened and closed lazily (siblings share pushes), and
 //!    stacking-context bounds are accumulated from the items inside.
+//!
+//! # Clipping, sticky positioning and compositing groups
+//!
+//! - `clip` (CSS 2.1 §11.1.2) and `clip-path` (CSS Masking 1 §5.1, `clip`
+//!   module): a real stacking context opens them around everything it
+//!   paints (`PushClip` / `PushClipPath`, outside its `StackingContext` so
+//!   they apply after filters and opacity, or inside it when it is
+//!   transformed or fixed, since they are in the element's local space).
+//!   `clip` on an absolutely positioned box with `z-index: auto` extends
+//!   the clip chain instead, which its positioned descendants inherit.
+//! - `position: sticky` (CSS Position 3 §3.4): a `PushStickyFrame` around
+//!   the sticky stacking context, with the nearest scroll container (or
+//!   the root viewport), its scrollport, the box, its containing block and
+//!   the resolved insets; layout keeps sticky boxes at their in-flow
+//!   position and the compositor applies the offset.
+//! - Isolation (CSS Compositing 1 §3.2): every stacking context with a
+//!   blending child (`mix-blend-mode`) is emitted with `isolate: true`;
+//!   without one, `isolation: isolate` changes nothing visible and forces
+//!   no group.
+//! - Blocks inside inline boxes (CSS 2.1 §9.2.1.1) take the opacity,
+//!   filters, blending and z-order of an inline ancestor that creates a
+//!   stacking context or is positioned (needs `PaintInput::styles`).
+//! - Border images (`border_image`), sliced inline backgrounds
+//!   (`box-decoration-break: slice`), underline offset and position, and
+//!   `text-decoration-skip-ink` (reported: glyph outlines are not available
+//!   to paint, so underlines are not interrupted). `background-clip: text`
+//!   is rejected at parse time (reported) until the display list can clip
+//!   to glyph shapes.
 //!
 //! # Coordinate spaces
 //!
@@ -105,6 +136,7 @@ pub fn build_display_list(ctx: &PaintContext<'_>) -> DisplayList {
         scroll_offsets: ctx.scroll_offsets,
         visible: ctx.visible,
         doc: Some(ctx.doc),
+        styles: Some(ctx.styles),
     })
 }
 
@@ -120,6 +152,10 @@ pub struct PaintInput<'a> {
     pub scroll_offsets: &'a HashMap<u64, Point>,
     pub visible: Rect,
     pub doc: Option<&'a Document>,
+    /// Computed styles of elements, for elements without boxes of their
+    /// own whose effects reach blocks inside them (an inline box with
+    /// `opacity` around a block, CSS 2.1 §9.2.1.1). Optional, like `doc`.
+    pub styles: Option<&'a StyleMap>,
 }
 
 fn sanitize_size(s: Size) -> Size {
@@ -146,19 +182,22 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
         return list;
     };
     let mut rep = Reporter::default();
-    let tree = build_tree(
-        root,
-        &TreeEnv {
-            scroll_offsets: input.scroll_offsets,
-            body: input.doc.and_then(|d| d.body()),
-        },
-        &mut rep,
-    );
     let icb = if frags.initial_containing_block.is_finite() {
         frags.initial_containing_block
     } else {
         Rect::ZERO
     };
+    let tree = build_tree(
+        root,
+        &TreeEnv {
+            scroll_offsets: input.scroll_offsets,
+            viewport: icb.size,
+            body: input.doc.and_then(|d| d.body()),
+            doc: input.doc,
+            styles: input.styles,
+        },
+        &mut rep,
+    );
     let canvas = Rect::new(0.0, 0.0, canvas_size.width, canvas_size.height);
     let root_box = Rect {
         origin: root.border_box.origin,
@@ -192,6 +231,7 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
         images: BTreeMap::new(),
         scratch: Vec::new(),
         effect_ids: 0,
+        composed: HashMap::new(),
     };
     painter.emit_node(0);
     let images = std::mem::take(&mut painter.images);

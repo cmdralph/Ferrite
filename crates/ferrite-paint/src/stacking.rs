@@ -36,11 +36,12 @@
 //! parents are containing blocks for out-of-flow boxes, CSS 2.1 §11.1.1).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ferrite_css::ComputedStyle;
 use ferrite_css::values::{
-    Direction, Display, DisplayInside, DisplayInternal, EmptyCells, Overflow, Position,
-    TextDecorationLine, TextDecorationStyle, ZIndex,
+    Direction, Display, DisplayInside, DisplayInternal, EmptyCells, LengthPercentageOrAuto,
+    Overflow, Position, TextDecorationLine, TextDecorationStyle, ZIndex,
 };
 use ferrite_dom::NodeId;
 use ferrite_gfx::{Color, CornerRadii, Point, Rect, Size};
@@ -49,7 +50,8 @@ use ferrite_layout::fragment::{
 };
 
 use crate::border::{inner_radii, resolve_radii};
-use crate::display_list::ScrollId;
+use crate::clip::{clip_path, css_clip_rect};
+use crate::display_list::{ClipPath, ScrollId, StickyFrame};
 use crate::util::{Reporter, add, finite_or, point_finite, rect_at, sanitize_sides};
 
 pub(crate) type NodeIdx = u32;
@@ -139,6 +141,23 @@ pub(crate) struct Node<'f> {
     pub fixed: bool,
     /// Stable identity for `StackingContext::id`.
     pub id: u64,
+    /// The style whose effects (opacity, filters, blending) the node
+    /// applies instead of its fragment's: the inline ancestor of a block
+    /// in an inline box (block-in-inline, CSS 2.1 §9.2.1.1).
+    pub effects: Option<Arc<ComputedStyle>>,
+    /// Real nodes: the `clip` rectangle (CSS 2.1 §11.1.2), applied to
+    /// everything the context paints. (Pseudo nodes put theirs in the clip
+    /// chain instead.)
+    pub css_clip: Option<Rect>,
+    /// Real nodes: the `clip-path` (CSS Masking 1 §5.1).
+    pub clip_path: Option<ClipPath>,
+    /// Real nodes: `position: sticky` parameters (CSS Position 3 §3.4).
+    pub sticky: Option<StickyFrame>,
+    /// Real nodes: a child stacking context blends (`mix-blend-mode`), so
+    /// this context must be an isolated group (CSS Compositing 1 §3.2:
+    /// "everything in CSS that creates a stacking context must be
+    /// considered an 'isolated' group").
+    pub blends: bool,
     pub own: Option<Item<'f>>,
     pub bg: Vec<Item<'f>>,
     pub floats: Vec<NodeIdx>,
@@ -187,6 +206,14 @@ pub(crate) struct Deco {
     /// position on each line, §2.9); `None` for block containers, which use
     /// the line box's baseline.
     pub baseline: Option<f32>,
+    /// `text-underline-offset` of the decorating box in px (`None` =
+    /// `auto`; percentages are of its font size, §2.8).
+    pub underline_offset: Option<f32>,
+    /// `text-underline-position: under` (§2.7): measured from the
+    /// text-under edge instead of the alphabetic baseline.
+    pub underline_under: bool,
+    /// `text-decoration-skip-ink` is not `none` (§2.5).
+    pub skip_ink: bool,
 }
 
 /// A table's internal boxes in the layers of CSS 2.1 §E.2 step 2 /
@@ -208,6 +235,11 @@ pub(crate) struct PaintTree<'f> {
     pub clips: Vec<ClipNode>,
     pub decos: Vec<Deco>,
     pub tables: Vec<TableLayers<'f>>,
+    /// `box-decoration-break: slice` for inline boxes split into several
+    /// pieces (CSS Fragmentation 3 §5.4): per piece (by fragment address),
+    /// the inline offset of the piece within the unbroken box and the
+    /// unbroken box's width, for positioning background images.
+    pub inline_slices: HashMap<usize, (f32, f32)>,
 }
 
 impl PaintTree<'_> {
@@ -241,9 +273,17 @@ impl PaintTree<'_> {
 /// Inputs of phase 1 besides the fragments.
 pub(crate) struct TreeEnv<'a> {
     pub scroll_offsets: &'a HashMap<u64, Point>,
+    /// The viewport size (percentage basis of root-scroller sticky insets).
+    pub viewport: Size,
     /// The `<body>` element, whose overflow propagates to the viewport when
     /// the root's is `visible` (CSS Overflow 3 §3.3).
     pub body: Option<NodeId>,
+    /// The document, for the tree order of positioned boxes (§E.2 steps 3,
+    /// 8 and 9 paint in tree order, while layout places out-of-flow
+    /// fragments under their containing block).
+    pub doc: Option<&'a ferrite_dom::Document>,
+    /// Computed styles, for inline ancestors of blocks in inline boxes.
+    pub styles: Option<&'a ferrite_css::StyleMap>,
 }
 
 /// Traversal state handed from a fragment to its children.
@@ -260,6 +300,12 @@ struct Ctx {
     flex_parent: bool,
     table: u32,
     depth: u16,
+    /// Absolute content box of the nearest block container ancestor: the
+    /// containing block of a sticky box (CSS Position 3 §3.4).
+    cb_content: Rect,
+    /// The nearest ancestor scroll container: its scroll frame id and
+    /// padding box (the scrollport at scroll offset zero).
+    scroller: Option<(ScrollId, Rect)>,
 }
 
 enum Work<'f> {
@@ -280,6 +326,9 @@ struct TreeBuilder<'f, 'a, 'r> {
     rep: &'r mut Reporter,
     /// Number of stacking contexts created per node (split inline pieces).
     ordinals: HashMap<u64, u32>,
+    /// Pieces of inline boxes with background images, in visit order:
+    /// (fragment address, element and pseudo-element key, width).
+    inline_pieces: Vec<(usize, u64, f32)>,
     anon_ids: u64,
     root_overflow_visible: bool,
 }
@@ -295,6 +344,7 @@ pub(crate) fn build_tree<'f>(
         env,
         rep,
         ordinals: HashMap::new(),
+        inline_pieces: Vec::new(),
         anon_ids: 0,
         root_overflow_visible: root.style.box_.overflow_x == Overflow::Visible
             && root.style.box_.overflow_y == Overflow::Visible,
@@ -317,14 +367,141 @@ pub(crate) fn build_tree<'f>(
         thickness: None,
         font_size: 0.0,
         baseline: None,
+        underline_offset: None,
+        underline_under: false,
+        skip_ink: false,
     });
     b.run(root);
-    for node in &mut b.tree.nodes {
-        // Stable: equal z-index keeps tree order (§E.2 steps 3 and 9).
-        node.neg.sort_by_key(|&(z, _)| z);
-        node.pos.sort_by_key(|&(z, _)| z);
+    b.slice_inline_pieces();
+    let order = env.doc.and_then(|doc| TreeOrder::if_needed(&b.tree, doc));
+    let mut tree = b.tree;
+    let key = |tree: &PaintTree<'_>, idx: NodeIdx, prev: u64| -> u64 {
+        match (&order, tree.nodes.get(idx as usize)) {
+            (Some(o), Some(n)) => o.key(n.frag).unwrap_or(prev),
+            _ => prev,
+        }
+    };
+    for i in 0..tree.nodes.len() {
+        // Stable: equal z-index keeps tree order (§E.2 steps 3, 8 and 9).
+        // Fragment order is tree order except for out-of-flow boxes, which
+        // layout places under their containing block: with the document,
+        // sort by DOM tree order (pseudo-elements at their box-tree place).
+        if order.is_some() {
+            let mut prev = 0;
+            let Some(node) = tree.nodes.get(i) else { break };
+            let zero_keys: Vec<(u64, NodeIdx)> = node
+                .zero
+                .iter()
+                .map(|&c| {
+                    prev = key(&tree, c, prev);
+                    (prev, c)
+                })
+                .collect();
+            prev = 0;
+            let neg_keys: Vec<(i32, u64, NodeIdx)> = node
+                .neg
+                .iter()
+                .map(|&(z, c)| {
+                    prev = key(&tree, c, prev);
+                    (z, prev, c)
+                })
+                .collect();
+            prev = 0;
+            let pos_keys: Vec<(i32, u64, NodeIdx)> = node
+                .pos
+                .iter()
+                .map(|&(z, c)| {
+                    prev = key(&tree, c, prev);
+                    (z, prev, c)
+                })
+                .collect();
+            let Some(node) = tree.nodes.get_mut(i) else {
+                break;
+            };
+            let mut zero_keys = zero_keys;
+            zero_keys.sort_by_key(|&(k, _)| k);
+            node.zero = zero_keys.into_iter().map(|(_, c)| c).collect();
+            let mut neg_keys = neg_keys;
+            neg_keys.sort_by_key(|&(z, k, _)| (z, k));
+            node.neg = neg_keys.into_iter().map(|(z, _, c)| (z, c)).collect();
+            let mut pos_keys = pos_keys;
+            pos_keys.sort_by_key(|&(z, k, _)| (z, k));
+            node.pos = pos_keys.into_iter().map(|(z, _, c)| (z, c)).collect();
+        } else if let Some(node) = tree.nodes.get_mut(i) {
+            node.neg.sort_by_key(|&(z, _)| z);
+            node.pos.sort_by_key(|&(z, _)| z);
+        }
     }
-    b.tree
+    tree
+}
+
+/// DOM tree order of elements and their pseudo-elements: preorder
+/// positions and, per element, the last position in its subtree (for
+/// `::after`, which follows the element's children).
+struct TreeOrder {
+    pre: Vec<u32>,
+    end: Vec<u32>,
+}
+
+impl TreeOrder {
+    /// Only when some stacking context paints an absolutely positioned
+    /// box among other positioned boxes or contexts (otherwise fragment
+    /// order already is tree order).
+    fn if_needed(tree: &PaintTree<'_>, doc: &ferrite_dom::Document) -> Option<TreeOrder> {
+        let abspos = |idx: &NodeIdx| {
+            tree.nodes
+                .get(*idx as usize)
+                .is_some_and(|n| n.frag.style.box_.position.is_absolutely_positioned())
+        };
+        let needed = tree.nodes.iter().any(|n| {
+            (n.zero.len() > 1 && n.zero.iter().any(abspos))
+                || (n.neg.len() > 1 && n.neg.iter().any(|(_, c)| abspos(c)))
+                || (n.pos.len() > 1 && n.pos.iter().any(|(_, c)| abspos(c)))
+        });
+        if !needed {
+            return None;
+        }
+        let len = doc.len().saturating_add(1);
+        let mut pre = vec![u32::MAX; len];
+        let mut end = vec![0u32; len];
+        let mut seq: Vec<NodeId> = Vec::with_capacity(len);
+        for (i, n) in doc.descendants(doc.root()).enumerate() {
+            let i = u32::try_from(i).unwrap_or(u32::MAX);
+            if let Some(slot) = pre.get_mut(n.index()) {
+                *slot = i;
+            }
+            if let Some(slot) = end.get_mut(n.index()) {
+                *slot = i;
+            }
+            seq.push(n);
+        }
+        // Children come after their parents in preorder: fold subtree ends
+        // upward in reverse.
+        for &n in seq.iter().rev() {
+            if let Some(p) = doc.parent(n) {
+                let e = end.get(n.index()).copied().unwrap_or(0);
+                if let Some(slot) = end.get_mut(p.index()) {
+                    *slot = (*slot).max(e);
+                }
+            }
+        }
+        Some(TreeOrder { pre, end })
+    }
+
+    /// The tree-order key of a box: its element (or pseudo-element) in
+    /// box-tree order (`::marker`, `::before`, children, `::after`).
+    fn key(&self, b: &BoxFragment) -> Option<u64> {
+        let n = b.node?;
+        let pre = u64::from(*self.pre.get(n.index()).filter(|&&p| p != u32::MAX)?);
+        Some(match b.pseudo {
+            None => pre * 4,
+            Some(ferrite_css::PseudoElement::Marker) => pre * 4 + 1,
+            Some(ferrite_css::PseudoElement::After) => {
+                u64::from(self.end.get(n.index()).copied().unwrap_or(0)) * 4 + 3
+            }
+            Some(_) => pre * 4 + 2,
+        })
+    }
 }
 
 fn is_flex_or_grid(style: &ComputedStyle) -> bool {
@@ -344,6 +521,22 @@ fn is_table_box(style: &ComputedStyle) -> bool {
             inside: DisplayInside::Table,
             ..
         }
+    )
+}
+
+/// Table rows, row groups, columns and column groups (internal table
+/// boxes that are not block containers).
+fn is_table_track_or_group(style: &ComputedStyle) -> bool {
+    matches!(
+        style.display(),
+        Display::Internal(
+            DisplayInternal::TableRowGroup
+                | DisplayInternal::TableHeaderGroup
+                | DisplayInternal::TableFooterGroup
+                | DisplayInternal::TableRow
+                | DisplayInternal::TableColumnGroup
+                | DisplayInternal::TableColumn
+        )
     )
 }
 
@@ -380,6 +573,7 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             Point::ZERO
         };
         let id = self.context_id(root);
+        let root_clip_path = clip_path(root, origin, self.rep);
         let idx = self.push_node(Node {
             frag: root,
             origin,
@@ -388,6 +582,11 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             root: true,
             fixed: false,
             id,
+            effects: None,
+            css_clip: None,
+            clip_path: root_clip_path,
+            sticky: None,
+            blends: false,
             own: None,
             bg: Vec::new(),
             floats: Vec::new(),
@@ -397,6 +596,10 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             zero: Vec::new(),
             pos: Vec::new(),
         });
+        let icb = Rect {
+            origin: Point::ZERO,
+            size: self.env.viewport,
+        };
         let ctx = Ctx {
             origin: Point::ZERO,
             clip: NO_CLIP,
@@ -408,6 +611,8 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             flex_parent: false,
             table: NO_TABLE,
             depth: 0,
+            cb_content: icb,
+            scroller: None,
         };
         let mut stack: Vec<Work<'f>> = Vec::new();
         self.visit_box(root, ctx, Some(idx), &mut stack);
@@ -512,13 +717,6 @@ impl<'f> TreeBuilder<'f, '_, '_> {
         let floating = !ctx.flex_parent && style.is_floating();
         let atomic = matches!(b.kind, BoxFragmentKind::AtomicInline);
         let replaced = matches!(b.kind, BoxFragmentKind::Replaced(_));
-        if position == Position::Sticky {
-            self.rep.report(
-                "position: sticky",
-                "painted at its laid-out position; the compositor does not stick it",
-            );
-        }
-
         let node_idx = if let Some(idx) = root_node {
             Some(idx)
         } else {
@@ -538,6 +736,23 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             } else {
                 None
             };
+            // A block inside an inline box that creates a stacking context
+            // or is positioned paints as part of that inline (CSS 2.1
+            // §9.2.1.1 block-in-inline; the inline has no box around it).
+            let owner = match (&want, &b.kind) {
+                (None, BoxFragmentKind::Block) if !ctx.in_line => self.inline_owner(b),
+                _ => None,
+            };
+            let want = match &owner {
+                Some(o) if o.creates_stacking_context() => Some(NewNode::Real(
+                    match (o.box_.position != Position::Static, &o.box_.z_index) {
+                        (true, ZIndex::Integer(z)) => *z,
+                        _ => 0,
+                    },
+                )),
+                Some(_) => Some(NewNode::Positioned),
+                None => want,
+            };
             match want {
                 Some(_) if ctx.depth >= MAX_NODE_DEPTH => {
                     self.rep.report(
@@ -546,23 +761,92 @@ impl<'f> TreeBuilder<'f, '_, '_> {
                     );
                     None
                 }
-                Some(kind) => Some(self.new_node(b, abs, ctx, kind, position)),
+                Some(kind) => {
+                    let idx = self.new_node(b, abs, ctx, kind, position);
+                    if let Some(o) = owner
+                        && let Some(n) = self.node_mut(idx)
+                    {
+                        n.effects = Some(o);
+                    }
+                    Some(idx)
+                }
                 None => None,
             }
         };
         let target = node_idx.unwrap_or(ctx.node);
         let is_table = is_table_box(style);
 
+        // ---- clipping of the box itself and its descendants ----
+        // `clip` (CSS 2.1 §11.1.2) and `clip-path` (CSS Masking 1 §5.1)
+        // clip the element's own painting and its descendants'. Real
+        // stacking contexts apply them around everything they paint
+        // (hoisted descendants included); other boxes (`clip` on an
+        // absolutely positioned box with `z-index: auto`) extend the clip
+        // chain, which their hoisted positioned descendants inherit through
+        // the fragment tree (the box is their containing block).
+        let real_node = node_idx
+            .and_then(|n| self.tree.nodes.get(n as usize))
+            .is_some_and(|n| n.real);
+        let css_clip = if root_node.is_none() {
+            css_clip_rect(b, abs)
+        } else {
+            None
+        };
+        let mut own_clip = ctx.clip;
+        if let Some(rect) = css_clip {
+            if real_node {
+                if let Some(n) = node_idx.and_then(|n| self.node_mut(n)) {
+                    n.css_clip = Some(rect);
+                }
+            } else {
+                own_clip = self.push_clip_node(
+                    ctx.clip,
+                    ClipKind::Rect {
+                        rect,
+                        radii: CornerRadii::ZERO,
+                    },
+                );
+                if let Some(n) = node_idx.and_then(|n| self.node_mut(n)) {
+                    n.clip = own_clip;
+                }
+            }
+        }
+
         // ---- the box's own decorations ----
         let deco_item = Item::Box {
             frag: b,
             origin: abs,
-            clip: ctx.clip,
+            clip: own_clip,
             part: Part::All,
         };
         let mut child_table = NO_TABLE;
         match &b.kind {
-            BoxFragmentKind::Inline { .. } => self.push_content(target, deco_item),
+            BoxFragmentKind::Inline { edges } => {
+                // `clone` repeats borders, padding and radii on every
+                // piece; paint follows the edges layout gives each piece.
+                if style.box_.box_decoration_break == ferrite_css::values::BoxDecorationBreak::Clone
+                    && !(edges.start && edges.end)
+                {
+                    self.rep.report(
+                        "box-decoration-break: clone",
+                        "split inline boxes keep sliced edges (layout does not repeat borders and padding); backgrounds are positioned per piece",
+                    );
+                }
+                if style.box_.box_decoration_break == ferrite_css::values::BoxDecorationBreak::Slice
+                    && style.background.layers.iter().any(|l| l.image.is_some())
+                    && let Some(n) = b.node
+                {
+                    let key =
+                        (u64::from(n.to_u32()) << 8) | b.pseudo.map_or(0u64, |p| p as u64 + 1);
+                    let addr = std::ptr::from_ref::<BoxFragment>(b) as usize;
+                    self.inline_pieces.push((
+                        addr,
+                        key,
+                        finite_or(b.border_box.width(), 0.0).max(0.0),
+                    ));
+                }
+                self.push_content(target, deco_item)
+            }
             BoxFragmentKind::Marker => {
                 self.push_content(target, deco_item);
                 if !marker_has_content(b) {
@@ -571,7 +855,7 @@ impl<'f> TreeBuilder<'f, '_, '_> {
                         Item::Bullet {
                             frag: b,
                             origin: abs,
-                            clip: ctx.clip,
+                            clip: own_clip,
                         },
                     );
                 }
@@ -580,7 +864,7 @@ impl<'f> TreeBuilder<'f, '_, '_> {
                 let content = Item::Replaced {
                     frag: b,
                     origin: abs,
-                    clip: ctx.clip,
+                    clip: own_clip,
                 };
                 if let Some(n) = node_idx {
                     if let Some(node) = self.node_mut(n) {
@@ -619,13 +903,19 @@ impl<'f> TreeBuilder<'f, '_, '_> {
                 }
             }
         }
+        // Columns and column groups take only borders, backgrounds, width
+        // and visibility (CSS 2.1 §17.3): no outline.
         if has_outline(style)
+            && !matches!(
+                style.display(),
+                Display::Internal(DisplayInternal::TableColumn | DisplayInternal::TableColumnGroup)
+            )
             && let Some(node) = self.node_mut(target)
         {
             node.outlines.push(Item::Outline {
                 frag: b,
                 origin: abs,
-                clip: ctx.clip,
+                clip: own_clip,
             });
         }
 
@@ -676,10 +966,88 @@ impl<'f> TreeBuilder<'f, '_, '_> {
         if !style.text_reset.text_decoration_line.is_none() {
             child.deco = self.push_deco(child.deco, b, abs);
         }
-        child.clip = self.children_clip(b, abs, ctx.clip, root_node.is_some());
+        // Sticky boxes' containing block: the nearest block container
+        // (table rows and groups are not; sticky cells stick in the table).
+        if matches!(
+            b.kind,
+            BoxFragmentKind::Block | BoxFragmentKind::AtomicInline
+        ) && !is_table_track_or_group(style)
+        {
+            let pad = sanitize_sides(&b.padding);
+            let mut content = rect_at(abs, b.border_box.size)
+                .inset(&sanitize_sides(&b.border))
+                .inset(&pad);
+            // In a scroll container the containing block extends over the
+            // scrolled content: a sticky child sticks while any of it
+            // scrolls by (as browsers use the scrollable overflow area).
+            if b.scroll_id.is_some() {
+                let so = b.scrollable_overflow.translate(abs.x, abs.y);
+                if so.is_finite() {
+                    content = content.union(&Rect::from_points(
+                        content.origin,
+                        Point::new(so.max_x() - pad.right, so.max_y() - pad.bottom),
+                    ));
+                }
+            }
+            if content.is_finite() {
+                child.cb_content = content;
+            }
+        }
+        child.clip = self.children_clip(b, abs, own_clip, root_node.is_some(), &mut child);
         for c in b.children.iter().rev() {
             stack.push(Work::Frag(c, child));
         }
+    }
+
+    /// Offsets and widths of the unbroken boxes of sliced inline pieces
+    /// (pieces are visited in line order, left to right on each line).
+    fn slice_inline_pieces(&mut self) {
+        if self.inline_pieces.is_empty() {
+            return;
+        }
+        let mut totals: HashMap<u64, (f32, u32)> = HashMap::new();
+        for &(_, key, w) in &self.inline_pieces {
+            let e = totals.entry(key).or_insert((0.0, 0));
+            e.0 += w;
+            e.1 += 1;
+        }
+        let mut offsets: HashMap<u64, f32> = HashMap::new();
+        for &(addr, key, w) in &self.inline_pieces {
+            let Some(&(total, count)) = totals.get(&key) else {
+                continue;
+            };
+            if count < 2 {
+                continue;
+            }
+            let off = offsets.entry(key).or_insert(0.0);
+            self.tree.inline_slices.insert(addr, (*off, total));
+            *off += w;
+        }
+    }
+
+    /// For an in-flow block whose DOM parent is an inline box (the block
+    /// split the inline, CSS 2.1 §9.2.1.1): the style of the nearest
+    /// inline ancestor (up to the block container) that creates a stacking
+    /// context or is positioned. Needs the document and the styles.
+    fn inline_owner(&mut self, b: &BoxFragment) -> Option<Arc<ComputedStyle>> {
+        let (doc, styles) = (self.env.doc?, self.env.styles?);
+        let n = b.node?;
+        if b.pseudo.is_some() || b.style.is_out_of_flow() {
+            return None;
+        }
+        let mut cur = doc.parent_element(n);
+        for _ in 0..MAX_DECO_DEPTH {
+            let p = cur?;
+            let s = styles.get(p)?;
+            if s.display() != Display::INLINE {
+                return None;
+            }
+            if s.creates_stacking_context() || s.position() != Position::Static {
+                return Some(Arc::clone(s));
+            }
+            cur = doc.parent_element(p);
+        }
+        None
     }
 
     fn push_content(&mut self, node: NodeIdx, item: Item<'f>) {
@@ -743,6 +1111,24 @@ impl<'f> TreeBuilder<'f, '_, '_> {
     ) -> NodeIdx {
         let real = matches!(kind, NewNode::Real(_));
         let id = if real { self.context_id(b) } else { 0 };
+        let (clip_path, sticky) = if real {
+            (
+                clip_path(b, abs, self.rep),
+                if position == Position::Sticky {
+                    self.sticky_frame(b, abs, ctx, id)
+                } else {
+                    None
+                },
+            )
+        } else {
+            (None, None)
+        };
+        if real
+            && b.style.box_.mix_blend_mode != ferrite_css::values::BlendModeValue::Normal
+            && let Some(parent) = self.node_mut(ctx.real)
+        {
+            parent.blends = true;
+        }
         let idx = self.push_node(Node {
             frag: b,
             origin: abs,
@@ -751,6 +1137,11 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             root: false,
             fixed: real && position == Position::Fixed,
             id,
+            effects: None,
+            css_clip: None,
+            clip_path,
+            sticky,
+            blends: false,
             own: None,
             bg: Vec::new(),
             floats: Vec::new(),
@@ -825,6 +1216,14 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             thickness,
             font_size,
             baseline,
+            underline_offset: style
+                .inherited
+                .text_underline_offset
+                .as_ref()
+                .map(|o| finite_or(o.resolve(font_size), 0.0).clamp(-1.0e4, 1.0e4)),
+            underline_under: style.inherited.text_underline_position.under,
+            skip_ink: style.inherited.text_decoration_skip_ink
+                != ferrite_css::values::TextDecorationSkipInk::None,
         });
         id
     }
@@ -850,7 +1249,14 @@ impl<'f> TreeBuilder<'f, '_, '_> {
     /// The clip chain for `b`'s descendants: `parent` extended by `b`'s
     /// overflow clip or scroll frame (CSS Overflow 3 §3; `contain: paint`,
     /// CSS Contain 2 §3.3; replaced content clipped to the content box).
-    fn children_clip(&mut self, b: &BoxFragment, abs: Point, parent: ClipId, root: bool) -> ClipId {
+    fn children_clip(
+        &mut self,
+        b: &BoxFragment,
+        abs: Point,
+        parent: ClipId,
+        root: bool,
+        child: &mut Ctx,
+    ) -> ClipId {
         let bx = &b.style.box_;
         if bx.overflow_x == Overflow::Visible
             && bx.overflow_y == Overflow::Visible
@@ -884,11 +1290,15 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             );
         }
         // `overflow` and `contain: paint` do not apply to non-atomic inline
-        // boxes (CSS Overflow 3 §3, CSS Contain 2 §3.3).
+        // boxes (CSS Overflow 3 §3, CSS Contain 2 §3.3), nor to internal
+        // table boxes other than cells: `overflow` applies to block
+        // containers (CSS 2.1 §11.1.1), and table rows, row groups,
+        // columns and column groups are not.
         if matches!(
             b.kind,
             BoxFragmentKind::Inline { .. } | BoxFragmentKind::Marker
-        ) {
+        ) || is_table_track_or_group(style)
+        {
             return parent;
         }
         // The root's overflow (and `<body>`'s when the root's is `visible`)
@@ -960,8 +1370,59 @@ impl<'f> TreeBuilder<'f, '_, '_> {
                     offset,
                 },
             );
+            child.scroller = Some((ScrollId(sid), pb));
         }
         id
+    }
+
+    /// The `position: sticky` frame of a box (CSS Position 3 §3.4): its
+    /// border box, its containing block's content box, the nearest
+    /// scrollport (the nearest ancestor scroll container's padding box,
+    /// or the viewport) and the resolved insets. Percentage insets are of
+    /// the scrollport's size. Rects are in page coordinates at scroll
+    /// offset zero (scroll frame content keeps its laid-out coordinates).
+    /// `None` when every inset is `auto` (the box never sticks).
+    fn sticky_frame(
+        &mut self,
+        b: &BoxFragment,
+        abs: Point,
+        ctx: Ctx,
+        id: u64,
+    ) -> Option<StickyFrame> {
+        let (scroll, port) = match ctx.scroller {
+            Some((sid, pb)) => (Some(sid), Some(pb)),
+            None => (None, None),
+        };
+        let basis = port.map_or(self.env.viewport, |p| p.size);
+        let inset = |k: usize, along: f32| -> Option<f32> {
+            match b.style.box_.inset.get(k)? {
+                LengthPercentageOrAuto::Auto => None,
+                LengthPercentageOrAuto::Length(l) => {
+                    Some(finite_or(l.resolve(along), 0.0).clamp(-1.0e7, 1.0e7))
+                }
+            }
+        };
+        let insets = [
+            inset(0, basis.height),
+            inset(1, basis.width),
+            inset(2, basis.height),
+            inset(3, basis.width),
+        ];
+        if insets.iter().all(Option::is_none) {
+            return None;
+        }
+        let sticky_rect = rect_at(abs, b.border_box.size);
+        if !sticky_rect.is_finite() || !ctx.cb_content.is_finite() {
+            return None;
+        }
+        Some(StickyFrame {
+            id,
+            scroll,
+            scrollport: port,
+            sticky_rect,
+            containing_rect: ctx.cb_content,
+            insets,
+        })
     }
 }
 

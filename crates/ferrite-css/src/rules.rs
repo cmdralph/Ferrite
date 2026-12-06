@@ -327,11 +327,14 @@ impl RuleParser {
                                 out.push(r);
                             }
                         }
+                        // CSS Cascade 5 §2.1: `@import` must precede all
+                        // other *valid* at-rules and style rules; dropped
+                        // (invalid) rules do not end the import section.
                         _ => {
-                            phase = Phase::Body;
                             if let Some(r) =
                                 self.at_rule(&lower, prelude, block.as_ref(), *line, None)
                             {
+                                phase = Phase::Body;
                                 out.push(r);
                             }
                         }
@@ -342,8 +345,8 @@ impl RuleParser {
                     block,
                     line,
                 } => {
-                    phase = Phase::Body;
                     if let Some(r) = self.style_rule(prelude, block, *line, None) {
+                        phase = Phase::Body;
                         out.push(r);
                     }
                 }
@@ -570,6 +573,9 @@ impl RuleParser {
             | "-ms-viewport"
                 if parent.is_none() =>
             {
+                // Each of these grammars requires a block: `@page;` is
+                // invalid (and so does not end the `@import` section).
+                block?;
                 compat::report(
                     CompatArea::Css,
                     &format!("@{lower}"),

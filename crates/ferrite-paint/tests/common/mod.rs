@@ -278,6 +278,7 @@ pub fn build_with(t: &FragmentTree, inputs: &Inputs) -> DisplayList {
         scroll_offsets: &inputs.scroll_offsets,
         visible: inputs.visible.unwrap_or(icb),
         doc: None,
+        styles: None,
     });
     if let Err(e) = list.validate() {
         panic!("invalid display list: {e}\n{list:#?}");

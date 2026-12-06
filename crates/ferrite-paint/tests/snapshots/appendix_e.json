@@ -260,6 +260,7 @@
         "blend_mode": "Normal",
         "filters": [],
         "id": 4294967296,
+        "isolate": false,
         "fixed": false
       }
     },

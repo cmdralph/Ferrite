@@ -27,6 +27,8 @@ struct Line {
     thickness: f32,
     /// Second line of `double` goes upward (overlines).
     upward: bool,
+    /// `text-decoration-skip-ink` asks for gaps around glyph ink.
+    skip_ink: bool,
 }
 
 /// Resolve the decorations of `deco` (outermost decorating box first) for
@@ -86,22 +88,31 @@ fn resolve_lines(
                     top,
                     thickness,
                     upward,
+                    skip_ink: d.skip_ink,
                 });
             }
         };
         if lines.contains(TextDecorationLine::UNDERLINE) {
-            // §2.7 auto: at or under the alphabetic baseline, from the font.
-            let off = if m.underline_offset > 0.0 {
-                m.underline_offset * scale
+            // §2.7/§2.8: the offset is measured from the alphabetic baseline
+            // (`auto`, `from-font`) or from the text-under edge (`under`);
+            // `text-underline-offset: auto` uses the font's position (the
+            // font's descent edge itself for `under`).
+            let zero = if d.underline_under {
+                base + if m.descent > 0.0 {
+                    m.descent * scale
+                } else {
+                    em * 0.2
+                }
             } else {
-                em * 0.1
+                base
             };
-            push(
-                out,
-                TextDecorationLine::UNDERLINE,
-                base + off.max(0.0),
-                false,
-            );
+            let off = match d.underline_offset {
+                Some(o) => o,
+                None if d.underline_under => 0.0,
+                None if m.underline_offset > 0.0 => m.underline_offset * scale,
+                None => em * 0.1,
+            };
+            push(out, TextDecorationLine::UNDERLINE, zero + off, false);
         }
         if lines.contains(TextDecorationLine::OVERLINE) {
             let ascent = if m.ascent > 0.0 {
@@ -209,6 +220,16 @@ impl Painter<'_, '_> {
         d: (f32, f32),
         shadow: Option<Color>,
     ) {
+        if shadow.is_none()
+            && lines
+                .iter()
+                .any(|l| l.skip_ink && l.kind != TextDecorationLine::LINE_THROUGH)
+        {
+            self.rep.report(
+                "text-decoration-skip-ink",
+                "underlines and overlines are not interrupted around glyph ink (glyph outlines are not available to paint)",
+            );
+        }
         for kind in [TextDecorationLine::UNDERLINE, TextDecorationLine::OVERLINE] {
             for l in lines.iter().filter(|l| l.kind == kind) {
                 self.decoration(l, x0 + d.0, x1 + d.0, d.1, shadow);

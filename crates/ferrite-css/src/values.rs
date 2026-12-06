@@ -475,7 +475,8 @@ pub enum LineStyle {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BorderSide {
-    /// Computed width in px: 0 when style is none/hidden (CSS Backgrounds 3 §3.3).
+    /// Used width in px: 0 when the style is none/hidden (CSS Backgrounds 3
+    /// §3.3); the computed width is `BorderGroup::computed_widths`.
     pub width: f32,
     pub style: LineStyle,
     pub color: ColorValue,
@@ -1219,4 +1220,228 @@ pub enum EmptyCells {
     #[default]
     Show,
     Hide,
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 3 paint properties: clipping, clip paths, border images, text
+// decoration placement, box decoration breaks. (Grouped to ease merging.)
+// ---------------------------------------------------------------------------
+
+/// `clip: rect(<top>, <right>, <bottom>, <left>)` (CSS 2.1 §11.1.2, CSS
+/// Masking 1 §6.1): offsets in px from the top-left corner of the
+/// element's border box. `None` is `auto`, which stays symbolic in the
+/// computed value and resolves at used-value time to the matching border
+/// edge (the top/left edge for `top`/`left`, the bottom/right edge for
+/// `bottom`/`right`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClipRect {
+    pub top: Option<f32>,
+    pub right: Option<f32>,
+    pub bottom: Option<f32>,
+    pub left: Option<f32>,
+}
+
+impl ClipRect {
+    /// The clipping region for a border box of `width` × `height` at the
+    /// origin: `(left, top, right, bottom)` (CSS 2.1 §11.1.2).
+    pub fn resolve(&self, width: f32, height: f32) -> (f32, f32, f32, f32) {
+        (
+            self.left.unwrap_or(0.0),
+            self.top.unwrap_or(0.0),
+            self.right.unwrap_or(width),
+            self.bottom.unwrap_or(height),
+        )
+    }
+}
+
+/// `<geometry-box>` (CSS Masking 1 §5.1, CSS Shapes 1 §4): the reference
+/// box of a clip path. For boxes with a CSS layout box, `fill-box` behaves
+/// as `content-box` and `stroke-box`/`view-box` as `border-box`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GeometryBox {
+    #[default]
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+    MarginBox,
+    FillBox,
+    StrokeBox,
+    ViewBox,
+}
+
+/// SVG 2 `fill-rule` of `polygon()` and `path()` (CSS Shapes 1 §3.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FillRule {
+    #[default]
+    NonZero,
+    EvenOdd,
+}
+
+/// `<shape-radius>` of `circle()`/`ellipse()` (CSS Shapes 1 §3.1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShapeRadius {
+    Length(LengthPercentage),
+    ClosestSide,
+    FarthestSide,
+}
+
+/// One absolute segment of a `path()` (SVG 2 path data, §9.3), in px
+/// relative to the reference box's top-left corner. Elliptical arcs are
+/// converted to cubic Béziers when computed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathCommand {
+    MoveTo(f32, f32),
+    LineTo(f32, f32),
+    QuadTo(f32, f32, f32, f32),
+    CubicTo(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+/// A computed `<basic-shape>` (CSS Shapes 1 §3.1). `rect()` and `xywh()`
+/// compute to the equivalent `inset()`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BasicShape {
+    /// Offsets from the reference box edges (`[top, right, bottom,
+    /// left]`), rounded by `radii` (`[top-left, top-right, bottom-right,
+    /// bottom-left]`, the `border-radius` grammar).
+    Inset {
+        offsets: [LengthPercentage; 4],
+        radii: [CornerRadius; 4],
+    },
+    Circle {
+        radius: ShapeRadius,
+        position: PositionValue,
+    },
+    Ellipse {
+        rx: ShapeRadius,
+        ry: ShapeRadius,
+        position: PositionValue,
+    },
+    Polygon {
+        fill_rule: FillRule,
+        points: Arc<[(LengthPercentage, LengthPercentage)]>,
+    },
+    Path {
+        fill_rule: FillRule,
+        commands: Arc<[PathCommand]>,
+    },
+}
+
+/// Computed `clip-path` (CSS Masking 1 §5.1).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ClipPathValue {
+    #[default]
+    None,
+    /// `url()` reference to an SVG `<clipPath>` (not supported: reported,
+    /// and the element is painted unclipped).
+    Url(Arc<str>),
+    /// `<basic-shape> || <geometry-box>`: a shape in the reference box, or
+    /// the reference box itself (with its border radii) when the shape is
+    /// omitted.
+    Shape {
+        shape: Option<Arc<BasicShape>>,
+        reference: GeometryBox,
+    },
+}
+
+/// `border-image-repeat` keywords (CSS Backgrounds 3 §4.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BorderImageRepeat {
+    #[default]
+    Stretch,
+    Repeat,
+    Round,
+    Space,
+}
+
+/// A `<number>` or `<percentage>` (border-image-slice).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NumberOrPercentage {
+    Number(f32),
+    /// 0–100 scale.
+    Percent(f32),
+}
+
+/// One side of `border-image-width` (CSS Backgrounds 3 §4.4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BorderImageWidth {
+    /// Multiple of the computed `border-width`.
+    Number(f32),
+    /// Length, or percentage of the border image area.
+    Length(LengthPercentage),
+    /// The natural width/height of the corresponding image slice.
+    Auto,
+}
+
+/// One side of `border-image-outset` (CSS Backgrounds 3 §4.6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BorderImageOutset {
+    /// Multiple of the computed `border-width`.
+    Number(f32),
+    Px(f32),
+}
+
+/// The `border-image-*` longhands (CSS Backgrounds 3 §4). Sides are
+/// `[top, right, bottom, left]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BorderImage {
+    /// `border-image-source` (`None` = `none`: the border styles paint).
+    pub source: Option<ImageValue>,
+    pub slice: [NumberOrPercentage; 4],
+    /// `fill`: the middle part is drawn over the background.
+    pub fill: bool,
+    pub width: [BorderImageWidth; 4],
+    pub outset: [BorderImageOutset; 4],
+    /// Horizontal and vertical `border-image-repeat`.
+    pub repeat: (BorderImageRepeat, BorderImageRepeat),
+}
+
+impl Default for BorderImage {
+    fn default() -> Self {
+        Self {
+            source: None,
+            slice: [NumberOrPercentage::Percent(100.0); 4],
+            fill: false,
+            width: [
+                BorderImageWidth::Number(1.0),
+                BorderImageWidth::Number(1.0),
+                BorderImageWidth::Number(1.0),
+                BorderImageWidth::Number(1.0),
+            ],
+            outset: [BorderImageOutset::Number(0.0); 4],
+            repeat: (BorderImageRepeat::Stretch, BorderImageRepeat::Stretch),
+        }
+    }
+}
+
+/// `text-underline-position` (CSS Text Decoration 4 §2.6). The default
+/// (all false/`None`) is `auto`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextUnderlinePosition {
+    /// `from-font`: the font's underline position.
+    pub from_font: bool,
+    /// `under`: below the text's under edge (no descender crossings).
+    pub under: bool,
+    /// `left`/`right` (vertical writing modes only): `Some(true)` = right.
+    pub side: Option<bool>,
+}
+
+/// `text-decoration-skip-ink` (CSS Text Decoration 4 §2.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDecorationSkipInk {
+    #[default]
+    Auto,
+    None,
+    All,
+}
+
+/// `box-decoration-break` (CSS Fragmentation 3 §5.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BoxDecorationBreak {
+    /// The box is decorated as if unbroken, then sliced at the breaks.
+    #[default]
+    Slice,
+    /// Each fragment is decorated independently (borders, padding,
+    /// radii, shadows and backgrounds wrap every fragment).
+    Clone,
 }

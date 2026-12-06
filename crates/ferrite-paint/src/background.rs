@@ -12,7 +12,9 @@ use ferrite_gfx::{CornerRadii, Point, Rect, Size};
 use ferrite_layout::fragment::BoxFragment;
 
 use crate::border::{BoxGeom, fill};
-use crate::display_list::{DisplayItem, ImageKey, ImageRendering};
+use std::sync::Arc;
+
+use crate::display_list::{DisplayItem, ImageData, ImageKey, ImageRendering};
 use crate::gradient::{GradientNote, GradientPaint, paint_gradient};
 use crate::paint::Painter;
 use crate::util::finite_or;
@@ -245,7 +247,23 @@ impl Painter<'_, '_> {
                     );
                     g.area(layer.origin).0
                 }
-                _ => g.area(layer.origin).0,
+                _ => {
+                    let own = g.area(layer.origin).0;
+                    // `box-decoration-break: slice` (CSS Fragmentation 3
+                    // §5.4): a piece of an inline box split across lines
+                    // positions its images as part of the unbroken box,
+                    // its pieces laid end to end.
+                    let addr = std::ptr::from_ref::<BoxFragment>(b) as usize;
+                    match self.tree.inline_slices.get(&addr) {
+                        Some(&(offset, total)) => Rect::new(
+                            own.x() - offset,
+                            own.y(),
+                            own.width() + (total - b.border_box.width()).max(0.0),
+                            own.height(),
+                        ),
+                        None => own,
+                    }
+                }
             };
             self.paint_layer(layer, style, area, radii, positioning);
         }
@@ -339,6 +357,25 @@ impl Painter<'_, '_> {
                 layer.position.y.resolve(positioning.height() - tile.height),
                 0.0,
             );
+        // Tiny repeated raster tiles (1×1 pixels stretched over a page)
+        // would need thousands of items: tile a pre-repeated image instead
+        // (same pixels, same grid).
+        let (img, tile) = match img {
+            LayerImage::Raster { key, w, h } => {
+                match self.repeated_tile(key, (w, h), tile, area, layer.repeat_x, layer.repeat_y) {
+                    Some((k, nx, ny)) => (
+                        LayerImage::Raster {
+                            key: k,
+                            w: w.saturating_mul(nx),
+                            h: h.saturating_mul(ny),
+                        },
+                        Size::new(tile.width * nx as f32, tile.height * ny as f32),
+                    ),
+                    None => (img, tile),
+                }
+            }
+            other => (other, tile),
+        };
         let ax = axis(
             layer.repeat_x,
             area.min_x(),
@@ -453,7 +490,96 @@ impl Painter<'_, '_> {
         }
     }
 
-    fn gradient_tile(
+    /// For a small raster tile repeated over a large area: an image of the
+    /// tile repeated `nx` × `ny` times (added to the list's image table
+    /// under a key derived from the source's), so the layer needs far
+    /// fewer items. Only along axes that tile edge to edge (`repeat`,
+    /// `round`); `None` when not worth it or not possible.
+    fn repeated_tile(
+        &mut self,
+        key: ImageKey,
+        (w, h): (u32, u32),
+        tile: Size,
+        area: Rect,
+        rx: BackgroundRepeatKeyword,
+        ry: BackgroundRepeatKeyword,
+    ) -> Option<(ImageKey, u32, u32)> {
+        /// Composed tiles aim at this many CSS px per axis...
+        const TARGET: f32 = 64.0;
+        /// ...within this many image pixels per axis.
+        const MAX_PIXELS: u32 = 256;
+        let edge_to_edge = |r: BackgroundRepeatKeyword| {
+            matches!(
+                r,
+                BackgroundRepeatKeyword::Repeat | BackgroundRepeatKeyword::Round
+            )
+        };
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let tiles = (area.width() / tile.width).max(1.0) * (area.height() / tile.height).max(1.0);
+        if !(tiles.is_finite() && tiles > 256.0) {
+            return None;
+        }
+        let factor = |repeat: BackgroundRepeatKeyword, size: f32, px: u32| -> u32 {
+            if !edge_to_edge(repeat) || size >= TARGET {
+                return 1;
+            }
+            let want = (TARGET / size).ceil();
+            let want = if want.is_finite() { want as u32 } else { 1 };
+            want.clamp(1, (MAX_PIXELS / px).max(1))
+        };
+        let nx = factor(rx, tile.width, w);
+        let ny = factor(ry, tile.height, h);
+        if nx.saturating_mul(ny) < 4 {
+            return None;
+        }
+        if let Some(&k) = self.composed.get(&(key, nx, ny)) {
+            return Some((k, nx, ny));
+        }
+        let src = Arc::clone(self.env.images.get(&key)?);
+        if src.width != w || src.height != h {
+            return None;
+        }
+        // FNV-1a over the source key and the factors.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in key
+            .0
+            .to_le_bytes()
+            .iter()
+            .chain(&nx.to_le_bytes())
+            .chain(&ny.to_le_bytes())
+            .chain(b"repeated-tile")
+        {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let derived = ImageKey(hash);
+        if self.env.images.contains_key(&derived) {
+            return None;
+        }
+        let (cw, ch) = (w.checked_mul(nx)?, h.checked_mul(ny)?);
+        let row_bytes = usize::try_from(w).ok()?.checked_mul(4)?;
+        let mut rgba = Vec::with_capacity(
+            usize::try_from(cw)
+                .ok()?
+                .checked_mul(usize::try_from(ch).ok()?)?
+                .checked_mul(4)?,
+        );
+        for _ in 0..ny {
+            for row in src.rgba.chunks_exact(row_bytes) {
+                for _ in 0..nx {
+                    rgba.extend_from_slice(row);
+                }
+            }
+        }
+        let data = ImageData::new(cw, ch, rgba)?;
+        self.images.insert(derived, Arc::new(data));
+        self.composed.insert((key, nx, ny), derived);
+        Some((derived, nx, ny))
+    }
+
+    pub(crate) fn gradient_tile(
         &mut self,
         g: &ferrite_css::values::Gradient,
         tile: Rect,
