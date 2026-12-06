@@ -2348,11 +2348,24 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
             )
         })?),
         L::BackgroundOrigin => S::Boxes(parse_layer_list(i, |i| kw(i, BOXES))?),
+        // `text` (CSS Backgrounds 4 §2.1) needs the display list to clip to
+        // glyph shapes, which it cannot yet; rejecting the value (rather
+        // than painting an unclipped box) keeps `@supports` fallbacks and
+        // earlier declarations in effect.
         L::BackgroundClip => S::Boxes(parse_layer_list(i, |i| {
-            if i.peek_ident().is_some_and(|s| {
-                s.eq_ignore_ascii_case("text") || s.eq_ignore_ascii_case("border-area")
-            }) {
-                report(CompatArea::Css, "background-clip: text", "");
+            if let Some(s) = i
+                .peek_ident()
+                .filter(|s| s.eq_ignore_ascii_case("text") || s.eq_ignore_ascii_case("border-area"))
+            {
+                report(
+                    CompatArea::Css,
+                    if s.eq_ignore_ascii_case("text") {
+                        "background-clip: text"
+                    } else {
+                        "background-clip: border-area"
+                    },
+                    "not supported (no glyph-shaped clip in the display list); declaration dropped",
+                );
                 return Err(ParseError);
             }
             kw(i, BOXES)
