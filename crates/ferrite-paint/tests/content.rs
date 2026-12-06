@@ -314,8 +314,11 @@ fn table_backgrounds_before_borders() {
         kinds,
         vec![
             "#ffffffff", // table
-            "#0000ffff", // row
-            "#ff0000ff", // cells
+            // Each cell paints its row's background, then its own (CSS
+            // Tables 3 §5.3.2; crate::table).
+            "#0000ffff",
+            "#ff0000ff",
+            "#0000ffff",
             "#00ff00ff",
             "border", // table border
             "border", // cell borders

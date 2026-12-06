@@ -75,6 +75,43 @@ fn row_background_is_painted_in_its_cells_only() {
     );
 }
 
+/// A positioned cell still shows its row's background (painted with the
+/// table), its own background comes with its stacking context, later.
+#[test]
+fn positioned_cells_get_their_row_background() {
+    let cell = internal(DisplayInternal::TableCell);
+    let positioned = internal(DisplayInternal::TableCell)
+        .position(Position::Relative)
+        .bg(BLACK);
+    let row = internal(DisplayInternal::TableRow).bg(GREEN);
+    let cells = vec![
+        block(4, Rect::new(0.0, 0.0, 30.0, 20.0), &cell, vec![]),
+        block(5, Rect::new(30.0, 0.0, 30.0, 20.0), &positioned, vec![]),
+    ];
+    let rowf = block(3, Rect::new(0.0, 0.0, 60.0, 20.0), &row, cells);
+    let table = block(
+        2,
+        Rect::new(0.0, 0.0, 60.0, 20.0),
+        &table_style(),
+        vec![rowf],
+    );
+    let root = block(
+        1,
+        Rect::new(0.0, 0.0, 200.0, 100.0),
+        &St::block(),
+        vec![table],
+    );
+    let list = build(&tree(root, 200.0, 100.0));
+    assert_eq!(
+        rects(&list),
+        vec![
+            (Rect::new(0.0, 0.0, 30.0, 20.0), GREEN),
+            (Rect::new(30.0, 0.0, 30.0, 20.0), GREEN),
+            (Rect::new(30.0, 0.0, 30.0, 20.0), BLACK),
+        ]
+    );
+}
+
 /// Columns paint in the cells that start in them, below the row group and
 /// row backgrounds, and a cell's own background is on top.
 #[test]

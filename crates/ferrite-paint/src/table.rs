@@ -12,7 +12,10 @@
 //! table's background, never a row's or a column's. (Simplification:
 //! `background-origin: border-box` on a part positions against the cell.)
 //! A cell starts in the row whose fragment holds it and the column (and
-//! column group) containing its inline-start edge.
+//! column group) containing its inline-start edge. Positioned cells get
+//! their parts' backgrounds here too (their own is painted with their
+//! stacking context); cells of positioned rows and groups are painted
+//! with those.
 //!
 //! Layout resolves the collapsed borders and places every piece
 //! ([`ferrite_layout::fragment::CollapsedBorders`]: each grid edge's
@@ -33,7 +36,7 @@ use ferrite_layout::fragment::{BoxFragment, BoxFragmentKind, CollapsedBorderSegm
 use crate::border::{BoxGeom, fill, line_style};
 use crate::display_list::{Border, BorderSide, BorderStyle, DisplayItem};
 use crate::paint::Painter;
-use crate::stacking::{Item, Part, TableLayers};
+use crate::stacking::{ClipId, Item, Part, TableLayers};
 use crate::util::rect_at;
 
 /// Identity of a fragment (its address; fragments are `Arc`-shared and
@@ -46,6 +49,16 @@ fn key(f: &BoxFragment) -> usize {
 fn has_background(f: &BoxFragment) -> bool {
     let bg = &f.style.background;
     !f.style.background_color().is_transparent() || bg.layers.iter().any(|l| l.image.is_some())
+}
+
+/// An empty cell whose background `empty-cells: hide` suppresses (CSS 2.1
+/// §17.6.1.1, separated borders): it paints no part backgrounds either.
+fn hidden_empty_cell(f: &BoxFragment) -> bool {
+    use ferrite_css::values::{BorderCollapse, EmptyCells};
+    let inh = &f.style.inherited;
+    inh.empty_cells == EmptyCells::Hide
+        && inh.border_collapse == BorderCollapse::Separate
+        && f.children.is_empty()
 }
 
 /// Collapsed-border pieces above this count are not painted (hostile
@@ -100,79 +113,16 @@ impl Painter<'_, '_> {
         if let Some(table) = layers.table {
             self.paint_part(table, Part::Background);
         }
-        let rtl = matches!(layers.table, Some(Item::Box { frag, .. })
-            if frag.style.inherited.direction == Direction::Rtl);
-        // Parents by fragment identity: a cell's row, a row's group.
-        let mut row_of: HashMap<usize, usize> = HashMap::new();
-        for (i, it) in layers.rows.iter().enumerate() {
-            if let Item::Box { frag, .. } = it {
-                for c in &frag.children {
-                    if let Fragment::Box(b) = c {
-                        row_of.insert(key(b), i);
-                    }
-                }
+        let part_bg = |it: &Item<'_>| matches!(it, Item::Box { frag, .. } if has_background(frag));
+        if layers.rows.iter().any(part_bg)
+            || layers.groups.iter().any(part_bg)
+            || layers.columns.iter().any(part_bg)
+        {
+            self.paint_cells_with_parts(layers);
+        } else {
+            for &cell in &layers.cells {
+                self.paint_part(cell, Part::Background);
             }
-        }
-        let mut group_of: HashMap<usize, usize> = HashMap::new();
-        for (i, it) in layers.groups.iter().enumerate() {
-            if let Item::Box { frag, .. } = it {
-                for c in &frag.children {
-                    if let Fragment::Box(b) = c {
-                        group_of.insert(key(b), i);
-                    }
-                }
-            }
-        }
-        // Columns and column groups (tree order: a group before its
-        // columns) with a background, and their absolute x ranges.
-        let cols: Vec<(f32, f32, Item<'_>)> = layers
-            .columns
-            .iter()
-            .filter_map(|&it| match it {
-                Item::Box { frag, origin, .. } if has_background(frag) => {
-                    Some((origin.x, origin.x + frag.border_box.width(), it))
-                }
-                _ => None,
-            })
-            .collect();
-        const EPS: f32 = 0.01;
-        let mut parts: Vec<Item<'_>> = Vec::new();
-        for &cell in &layers.cells {
-            let Item::Box { frag, origin, .. } = cell else {
-                continue;
-            };
-            let cell_rect = rect_at(origin, frag.border_box.size);
-            parts.clear();
-            let sx = if rtl {
-                cell_rect.max_x()
-            } else {
-                cell_rect.min_x()
-            };
-            for &(x0, x1, it) in &cols {
-                let inside = if rtl {
-                    sx > x0 + EPS && sx <= x1 + EPS
-                } else {
-                    sx >= x0 - EPS && sx < x1 - EPS
-                };
-                if inside {
-                    parts.push(it);
-                }
-            }
-            if let Some(&ri) = row_of.get(&key(frag))
-                && let Some(row) = layers.rows.get(ri)
-            {
-                if let Item::Box { frag: rf, .. } = row
-                    && let Some(&gi) = group_of.get(&key(rf))
-                    && let Some(&group) = layers.groups.get(gi)
-                {
-                    parts.push(group);
-                }
-                parts.push(*row);
-            }
-            for &part in &parts {
-                self.paint_part_in_cell(part, cell, cell_rect);
-            }
-            self.paint_part(cell, Part::Background);
         }
         if let Some(table) = layers.table {
             self.paint_part(table, Part::Border);
@@ -188,10 +138,128 @@ impl Painter<'_, '_> {
         }
     }
 
-    /// The background of table part `part` within cell `cell` (border box
-    /// `cell_rect`), see the module docs.
-    fn paint_part_in_cell(&mut self, part: Item<'_>, cell: Item<'_>, cell_rect: Rect) {
-        let (Item::Box { frag, origin, .. }, Item::Box { clip, .. }) = (part, cell) else {
+    /// Cell backgrounds when some row, group or column has one: every cell
+    /// of the table's rows in tree order (positioned cells included; their
+    /// own background is painted with their stacking context) paints its
+    /// parts' backgrounds, then its own.
+    fn paint_cells_with_parts(&mut self, layers: &TableLayers<'_>) {
+        let rtl = matches!(layers.table, Some(Item::Box { frag, .. })
+            if frag.style.inherited.direction == Direction::Rtl);
+        // A row's group, by fragment identity.
+        let mut group_of: HashMap<usize, usize> = HashMap::new();
+        for (i, it) in layers.groups.iter().enumerate() {
+            if let Item::Box { frag, .. } = it {
+                for c in &frag.children {
+                    if let Fragment::Box(b) = c {
+                        group_of.insert(key(b), i);
+                    }
+                }
+            }
+        }
+        // The cells painted in the table's layers (not hidden, not
+        // positioned), by identity.
+        let own: HashMap<usize, Item<'_>> = layers
+            .cells
+            .iter()
+            .filter_map(|&it| match it {
+                Item::Box { frag, .. } => Some((key(frag), it)),
+                _ => None,
+            })
+            .collect();
+        // Columns and column groups (tree order: a group before its
+        // columns) with a background, and their absolute x ranges.
+        let cols: Vec<(f32, f32, Item<'_>)> = layers
+            .columns
+            .iter()
+            .filter_map(|&it| match it {
+                Item::Box { frag, origin, .. } if has_background(frag) => {
+                    Some((origin.x, origin.x + frag.border_box.width(), it))
+                }
+                _ => None,
+            })
+            .collect();
+        const EPS: f32 = 0.01;
+        let mut painted = 0usize;
+        let mut parts: Vec<Item<'_>> = Vec::new();
+        for &row in &layers.rows {
+            let Item::Box {
+                frag: rf,
+                origin: ro,
+                clip,
+                ..
+            } = row
+            else {
+                continue;
+            };
+            let group = group_of.get(&key(rf)).and_then(|&gi| layers.groups.get(gi));
+            for c in &rf.children {
+                let Fragment::Box(cell) = c else { continue };
+                let own_item = own.get(&key(cell)).copied();
+                if own_item.is_none() && hidden_empty_cell(cell) {
+                    continue;
+                }
+                let cell_rect = rect_at(ro + cell.border_box.origin, cell.border_box.size);
+                if !cell_rect.is_finite() {
+                    continue;
+                }
+                parts.clear();
+                let sx = if rtl {
+                    cell_rect.max_x()
+                } else {
+                    cell_rect.min_x()
+                };
+                for &(x0, x1, it) in &cols {
+                    let inside = if rtl {
+                        sx > x0 + EPS && sx <= x1 + EPS
+                    } else {
+                        sx >= x0 - EPS && sx < x1 - EPS
+                    };
+                    if inside {
+                        parts.push(it);
+                    }
+                }
+                if let Some(&g) = group {
+                    parts.push(g);
+                }
+                parts.push(row);
+                for &part in &parts {
+                    self.paint_part_in_cell(part, clip, cell_rect);
+                }
+                if let Some(it) = own_item {
+                    self.paint_part(it, Part::Background);
+                    painted += 1;
+                }
+            }
+        }
+        if painted < layers.cells.len() {
+            // Cells not reached through a row of the table's layers.
+            let reached: std::collections::HashSet<usize> = layers
+                .rows
+                .iter()
+                .filter_map(|it| match it {
+                    Item::Box { frag, .. } => Some(frag),
+                    _ => None,
+                })
+                .flat_map(|rf| rf.children.iter())
+                .filter_map(|c| match c {
+                    Fragment::Box(b) => Some(key(b)),
+                    _ => None,
+                })
+                .collect();
+            for &cell in &layers.cells {
+                if let Item::Box { frag, .. } = cell
+                    && !reached.contains(&key(frag))
+                {
+                    self.paint_part(cell, Part::Background);
+                }
+            }
+        }
+    }
+
+    /// The background of table part `part` within a cell (border box
+    /// `cell_rect`, clip chain `clip`), see the module docs.
+    fn paint_part_in_cell(&mut self, part: Item<'_>, clip: ClipId, cell_rect: Rect) {
+        let Item::Box { frag, origin, .. } = part else {
             return;
         };
         if !Self::is_visible(&frag.style) || !has_background(frag) || cell_rect.is_empty() {

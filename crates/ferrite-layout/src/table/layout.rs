@@ -748,6 +748,37 @@ fn collapsed_visibility(st: &ComputedStyle) -> bool {
     st.inherited.visibility == Visibility::Collapse
 }
 
+/// Can the layout of cell `id`'s content depend on the cell's final
+/// height: a child (or a child of its anonymous or inline boxes) with a
+/// percentage height, min-height or max-height, or an absolutely
+/// positioned one? (Deeper percentages resolve against those children.)
+/// Unsure after a bounded walk: yes.
+fn depends_on_cell_height(l: &Layouter<'_>, id: BoxId) -> bool {
+    fn pct(st: &ComputedStyle) -> bool {
+        let b = &st.box_;
+        matches!(&b.height, Size::Length(lp) if lp.has_percentage())
+            || matches!(&b.min_height, Size::Length(lp) if lp.has_percentage())
+            || matches!(&b.max_height, MaxSize::Length(lp) if lp.has_percentage())
+    }
+    let mut stack: Vec<(BoxId, u8)> = l.b(id).children.iter().map(|&c| (c, 0)).collect();
+    let mut steps = 0;
+    while let Some((c, depth)) = stack.pop() {
+        steps += 1;
+        if steps > 512 {
+            return true;
+        }
+        let b = l.b(c);
+        if pct(&b.style) || b.style.box_.position.is_absolutely_positioned() {
+            return true;
+        }
+        let through = b.node.is_none() || matches!(b.kind, BoxKind::Inline { .. });
+        if through && depth < 4 {
+            stack.extend(b.children.iter().map(|&k| (k, depth + 1)));
+        }
+    }
+    false
+}
+
 /// Bottom of a laid-out cell's in-flow content plus its bottom padding
 /// and border, relative to its border-box top (its height without the
 /// effect of its own `height`).
@@ -1120,7 +1151,28 @@ pub(crate) fn layout_table(
         if cut_y > 0.0 || last_vis_row != last_row {
             clipped[ci] = true;
         }
-        let free = non_neg(cell_h - cell_content_h[ci]);
+        let mut content_h = cell_content_h[ci];
+        let cid = c.id;
+        let cst = l.b(cid).style.clone();
+        // Second pass for percentage heights inside cells with a definite
+        // height (CSS Tables 3 §3.10.6), when something inside can depend
+        // on it; the content is then measured again for alignment.
+        if cell_h - content_h > 0.01
+            && (pct_second_pass || matches!(cst.box_.height, Size::Length(_)))
+            && depends_on_cell_height(l, cid)
+        {
+            let w = lay_w[ci];
+            outs[ci] = l.layout_independent(
+                cid,
+                cell_cb,
+                WidthMode::Exact(frame.layout_width(w)),
+                Some(frame.layout_height(cell_h)),
+            );
+            content_h = frame
+                .slot_height(content_extent(&outs[ci].frag))
+                .min(cell_h);
+        }
+        let free = non_neg(cell_h - content_h);
         let base = cell_base[ci];
         let shift = match aligns[ci] {
             VAlign::Top => 0.0,
@@ -1131,19 +1183,6 @@ pub(crate) fn layout_table(
             }
             VAlign::Baseline => 0.0,
         };
-        let cid = c.id;
-        let cst = l.b(cid).style.clone();
-        // Second pass for percentage heights inside cells with a definite
-        // height (CSS Tables 3 §3.10.6).
-        if free > 0.01 && (pct_second_pass || matches!(cst.box_.height, Size::Length(_))) {
-            let w = lay_w[ci];
-            outs[ci] = l.layout_independent(
-                cid,
-                cell_cb,
-                WidthMode::Exact(frame.layout_width(w)),
-                Some(frame.layout_height(cell_h)),
-            );
-        }
         let o = &outs[ci];
         let out = frame.out();
         let empty = is_empty_cell(l, cid);

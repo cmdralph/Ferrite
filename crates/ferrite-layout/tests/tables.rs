@@ -1296,6 +1296,31 @@ fn cell_alignment_counts_margins_collapsing_through_the_last_child() {
     assert_eq!(l.rect("i").y(), l.rect("c").y());
 }
 
+/// The second layout of a cell at its final height (percentage heights
+/// inside it resolve, CSS Tables 3 §3.10.6) is measured again before its
+/// content is aligned.
+#[test]
+fn percentage_height_content_is_aligned_after_the_second_pass() {
+    let l = layout(
+        "<body><table id=t><tr><td id=c><div id=d></div></td><td id=e>x</td></tr></table></body>",
+        &[
+            rule("table", |s| height(s, 100.0)),
+            rule("td", |s| b(s).vertical_align = VerticalAlign::Middle),
+            rule("#d", |s| {
+                b(s).height = ferrite_css::values::Size::Length(pct(50.0));
+                width(s, 10.0);
+            }),
+        ],
+    );
+    let c = l.rect("c");
+    assert_eq!(c.height(), 100.0);
+    let d = l.rect("d");
+    assert_eq!(d.height(), 50.0);
+    assert_eq!(d.y(), c.y() + 25.0);
+    // The text cell has no percentage content: aligned from one layout.
+    assert_eq!(l.lines("e")[0].y(), l.rect("e").y() + 45.0);
+}
+
 /// WPT css/CSS2/tables/table-anonymous-objects-167: white space after
 /// the last of a run of misparented cells stays inline (only white space
 /// between two of them belongs to their anonymous table).
