@@ -260,8 +260,12 @@ fn distribute(dist: Dist, pos: Pos, free: f32, count: usize) -> (f32, f32) {
             Dist::None => {}
         }
     }
+    // Fallbacks: `space-between` and `stretch` fall back to `flex-start`,
+    // `space-around` and `space-evenly` to `safe center` (start when the
+    // subjects overflow).
     let pos = match dist {
         Dist::Between | Dist::Stretch => Pos::Start,
+        Dist::Around | Dist::Evenly if free < 0.0 => Pos::Start,
         Dist::Around | Dist::Evenly => Pos::Center,
         Dist::None => pos,
     };
@@ -964,6 +968,13 @@ fn final_layout(l: &mut Layouter<'_>, ctx: &Ctx, it: &mut FlexItem, line_cross: 
     } else {
         let bw = if it.stretched {
             stretched_bw()
+        } else if ctx.wrap && it.def_cross.is_none() && !it.replaced {
+            // An item sized fit-content in a multi-line container was
+            // measured against the container; once its line's cross size is
+            // known it is sized against the line (§9.4 step 11: its cross
+            // size depends on the available space).
+            let g = l.geometry(it.id, ctx.cb(), WidthMode::Shrink(line_cross));
+            g.content_width + it.cross_pb
         } else {
             it.hypo_cross
         };

@@ -180,7 +180,104 @@ fn replaced_and_atomic_items_stretch_in_column_containers() {
         "",
     ));
     assert_eq!(l.rect("i").width(), 300.0);
-    // A replaced item without an aspect ratio... canvas has one: its height
-    // follows the stretched width (§9.2 step 3 case B).
+    // A canvas has an aspect ratio: its height follows the stretched width
+    // (§9.2 step 3 case B).
     assert_eq!(l.rect("k"), r(0.0, l.rect("k").y(), 300.0, 150.0));
+}
+
+#[test]
+fn replaced_item_content_size_ignores_its_own_min_main_size() {
+    // WPT flex-aspect-ratio-img-row-007: the flex base size of an image is
+    // its natural width (1px), not its min-width (100px), so growing
+    // shares the free space from 1px and the min-width then freezes it.
+    let l = css(&doc(
+        "<div class=f style='width:200px'><canvas id=i width=1 height=1 \
+         style='min-width:100px;flex:1 0 auto'></canvas>\
+         <div id=d style='flex:1 0 1px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i"), r(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(l.rect("d"), r(100.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn replaced_item_min_size_is_transferred_from_a_definite_cross_size() {
+    // WPT flex-minimum-width-flex-items-007: min-width: auto of an image
+    // with a definite height is its height through the aspect ratio.
+    let l = css(&doc(
+        "<div class=f style='width:10px'><canvas id=i width=60 height=60 \
+         style='height:100px'></canvas></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i").width(), 100.0);
+}
+
+#[test]
+fn space_around_overflowing_falls_back_to_start() {
+    // Box Alignment 3: the fallback of space-around is `safe center`.
+    let l = css(&doc(
+        "<div class=f style='width:100px;justify-content:space-around'>\
+         <div id=a style='flex:none;width:60px'></div>\
+         <div id=b style='flex:none;width:60px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("a").x(), 0.0);
+    assert_eq!(l.rect("b").x(), 60.0);
+}
+
+#[test]
+fn over_constrained_margins_follow_the_containing_block_direction() {
+    // CSS 2.1 §10.3.3: an rtl box in an ltr containing block keeps its
+    // left margin; the right one gives way (and the other way round).
+    let l = css(&doc(
+        "<div id=a style='direction:rtl;width:100px;height:10px'></div>\
+         <div style='direction:rtl'><div id=b style='direction:ltr;width:100px;height:10px'>\
+         </div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("a").x(), 0.0);
+    assert_eq!(l.rect("b").x(), 700.0);
+}
+
+#[test]
+fn column_wrap_fit_content_item_is_resized_against_its_line() {
+    // WPT align-self-016: after the line grows to 200px, the
+    // `align-self: start` item is shrink-to-fit against the line.
+    let l = css(&doc(
+        "<div class=c style='flex-wrap:wrap;width:100px'>\
+         <div id=i style='align-self:start'>\
+         <div style='float:left;width:100px;height:100px'></div>\
+         <div style='float:left;width:100px;height:100px'></div></div>\
+         <div style='width:200px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i"), r(0.0, 0.0, 200.0, 200.0));
+}
+
+#[test]
+fn nested_flex_container_content_height_ignores_its_definite_height() {
+    // WPT flex-minimum-height-flex-items-029: the automatic minimum height
+    // of a column flex container with height 500px is its content height
+    // (100px), not 500px.
+    let l = css(&doc(
+        "<div class=c><div class=c id=inner \
+         style='flex-wrap:wrap;flex:1 0 0px;height:500px'>\
+         <div style='flex:1 0 0px;width:100px'><div style='height:50px'></div></div>\
+         <div style='flex:1 0 0px;width:100px'><div style='height:50px'></div></div>\
+         </div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("inner").height(), 100.0);
+}
+
+#[test]
+fn indefinite_column_item_keeps_percentages_indefinite() {
+    // WPT percentage-heights-008 (§9.8): the inner column container's
+    // height is not definite, so its 50% item has an auto height.
+    let l = css(&doc(
+        "<div class=c><div class=c><div style='height:100px;width:100px'></div>\
+         <div id=p style='height:50%'></div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("p").height(), 0.0);
 }
