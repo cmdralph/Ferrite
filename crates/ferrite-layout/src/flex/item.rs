@@ -437,6 +437,18 @@ impl FlexItem {
             // `content` (§7.2.3).
             s => self.main_value(l, ctx, s),
         };
+        // A table's `height`, and so a definite flex basis, sizes its grid
+        // box (CSS 2.1 §17.4); the flex item is the wrapper box, captions
+        // included (WPT table-as-item-inflexible-in-column-2,
+        // table-as-item-stretch-cross-size-3). Layout takes the captions
+        // back off the final main size (crate::table).
+        let basis = match basis {
+            Some(v) if !ctx.row && matches!(l.b(self.id).kind, BoxKind::Table) => {
+                let bw = self.measure_cross_bw(l, ctx);
+                Some(v + crate::table::captions_outer_height(l, self.id, bw))
+            }
+            b => b,
+        };
         self.basis_definite = basis.is_some();
         let base = match basis {
             // Case A: a definite flex basis.

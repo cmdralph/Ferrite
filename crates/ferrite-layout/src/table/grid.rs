@@ -105,7 +105,7 @@ pub(crate) fn is_cell(l: &Layouter<'_>, id: BoxId) -> bool {
         && b.style.display() == Display::Internal(DisplayInternal::TableCell)
 }
 
-fn is_caption(l: &Layouter<'_>, id: BoxId) -> bool {
+pub(super) fn is_caption(l: &Layouter<'_>, id: BoxId) -> bool {
     let b = l.b(id);
     matches!(b.kind, BoxKind::Block { .. })
         && b.outer == Outer::TableInternal

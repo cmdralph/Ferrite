@@ -389,13 +389,73 @@ pub(crate) fn intrinsic(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
             .max(minw);
         return IntrinsicSizes { min: v, max: v };
     }
-    let mut min = (s.cols.sum_min() + sp + pbh).max(s.capmin).max(minw);
-    let mut max = (columns::max_with_percentages(&s.cols, style::MAX_LENGTH) + sp + pbh).max(min);
+    if let Some(fixed) = &s.fixed {
+        // A fixed-layout table whose width is a percentage (of a size not
+        // known here) has an "infinite" max-content width, so it fills
+        // the space it is offered, as in Gecko (FixedTableLayoutStrategy)
+        // and Blink (WPT css-flexbox/fixed-table-layout-with-percentage-
+        // width-in-flex-item). Its min-content width is that of its fixed
+        // columns. Automatic-layout tables keep content-based widths
+        // (CSS2 positioning/abspos-width-001).
+        let ws = columns::fixed_widths(fixed, 0.0);
+        let min = (ws.iter().sum::<f32>() + pbh + sp).max(s.capmin).max(minw);
+        return IntrinsicSizes {
+            min,
+            max: style::MAX_LENGTH.max(min),
+        };
+    }
+    let content = content_widths(&s, pbh, sp);
+    let mut min = content.min.max(minw);
+    let mut max = content.max.max(min);
+    match &st.box_.width {
+        // `width: min-content` / `max-content` (CSS Sizing 3 §3.2).
+        Size::MinContent => max = min,
+        Size::MaxContent => {
+            min = (s.cols.sum_max() + sp + pbh).max(min);
+            max = min;
+        }
+        _ => {}
+    }
     if let Some(w) = spec {
         min = min.max(w);
         max = min;
     }
     IntrinsicSizes { min, max }
+}
+
+/// The table's content-based min/max-content widths (border box,
+/// captions included): its columns, spacing, borders and padding, with
+/// percentage columns making the maximum "infinite" (CSS Tables 3 §3.9.1
+/// `GRIDMAX`), ignoring `width`, `min-width` and `max-width`.
+fn content_widths(s: &Setup, pbh: f32, sp: f32) -> IntrinsicSizes {
+    let min = (s.cols.sum_min() + sp + pbh).max(s.capmin);
+    let max = (columns::max_with_percentages(&s.cols, style::MAX_LENGTH) + sp + pbh).max(min);
+    IntrinsicSizes { min, max }
+}
+
+/// The table's min/max-content widths from its contents alone, ignoring
+/// its own `width`, `min-width` and `max-width` (border box, captions
+/// included): the content size suggestion of a table flex item, where the
+/// specified width is not another minimum (WPT css-flexbox/table-as-item-
+/// specified-width). Fixed-layout tables use their fixed columns. The
+/// maximum is the `width: max-content` one, without the percentage
+/// columns' expansion: a content-sized table item is sized like a
+/// `max-content` table in a block (WPT css-flexbox/table-as-item-percent-
+/// width-cell-001).
+pub(crate) fn intrinsic_content(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
+    let s = setup(l, id, None);
+    let pbh = s.bd.left + s.bd.right + s.pd.left + s.pd.right;
+    let sp = spacing_total(s.hs, s.g.ncols());
+    if let Some(fixed) = &s.fixed {
+        let ws = columns::fixed_widths(fixed, 0.0);
+        let v = (ws.iter().sum::<f32>() + pbh + sp).max(s.capmin);
+        return IntrinsicSizes { min: v, max: v };
+    }
+    let c = content_widths(&s, pbh, sp);
+    IntrinsicSizes {
+        min: c.min,
+        max: (s.cols.sum_max() + sp + pbh).max(c.min),
+    }
 }
 
 /// The table's border-box width and its column widths.
@@ -412,8 +472,12 @@ fn table_width(s: &Setup, cb: Cb, mode: WidthMode, margin: &SideOffsets) -> (f32
     let minw = outer_len(st, &st.box_.min_width, Some(cb.width), pbh).unwrap_or(0.0);
     let maxw = outer_max_len(st, &st.box_.max_width, Some(cb.width), pbh);
     if let (Some(fixed), Some(w)) = (&s.fixed, spec) {
-        // CSS 2.1 §10.4: `max-width`, then `min-width`.
-        let w = maxw.map_or(w, |m| w.min(m)).max(minw).max(s.capmin);
+        // CSS 2.1 §10.4: `max-width`, then `min-width`. A width imposed
+        // by the parent (a flex or grid item's used size) replaces both.
+        let w = match mode {
+            WidthMode::Exact(bw) => non_neg(bw).max(s.capmin),
+            _ => maxw.map_or(w, |m| w.min(m)).max(minw).max(s.capmin),
+        };
         let ws = columns::fixed_widths(fixed, non_neg(w - pbh - sp));
         let used = w.max(ws.iter().sum::<f32>() + pbh + sp);
         return (used, ws);
@@ -421,9 +485,16 @@ fn table_width(s: &Setup, cb: Cb, mode: WidthMode, margin: &SideOffsets) -> (f32
     let gridmin = s.cols.sum_min() + sp + pbh;
     let gridmax = columns::max_with_percentages(&s.cols, non_neg(avail - sp - pbh)) + sp + pbh;
     let used_min = minw.max(s.capmin).max(gridmin);
-    let mut used = match (mode, spec) {
-        (WidthMode::Exact(bw), _) => non_neg(bw).max(used_min),
-        (_, Some(w)) => w.max(used_min),
+    let mut used = match (mode, spec, &st.box_.width) {
+        (WidthMode::Exact(bw), _, _) => non_neg(bw).max(used_min),
+        (_, Some(w), _) => w.max(used_min),
+        // Intrinsic size keywords (CSS Sizing 3 §3.2): the min-content
+        // width (WPT css-flexbox/table-as-item-percent-width-cell-001's
+        // reference), the max-content width without the percentage
+        // columns' expansion, or the available width.
+        (_, None, Size::MinContent) => used_min,
+        (_, None, Size::MaxContent) => (s.cols.sum_max() + sp + pbh).max(used_min),
+        (_, None, Size::Stretch) => avail.max(used_min),
         _ => gridmax.min(avail).max(used_min),
     };
     if let Some(m) = maxw {
@@ -1086,6 +1157,17 @@ pub(crate) fn layout_table(
     let rows_total: f32 = row_h.iter().sum::<f32>() + spacing_total(vs, vis_rows);
     // Table height (CSS Tables 3 §3.10.1, §3.10.5): a specified height is a
     // minimum; extra height goes to the auto rows, else to all rows.
+    // A forced height (a stretched or flexed flex or grid item, CSS
+    // Flexbox 1 §9.4 step 11, Grid 2 §6.2) sizes the table wrapper box,
+    // captions included: the grid box gets what the captions leave, as in
+    // browsers (`height` itself sizes the grid box alone, CSS 2.1 §17.4).
+    let forced_height = forced_height.map(|f| {
+        if s.g.captions.is_empty() {
+            f
+        } else {
+            non_neg(f - captions_height(l, &s.g.captions, tw))
+        }
+    });
     let target = forced_height.or(spec_table_h);
     let mut content_h = rows_total;
     if let Some(t) = target {
@@ -1619,6 +1701,52 @@ fn fill_margins(
         .map_or(st.inherited.direction, |p| l.b(p).style.inherited.direction);
     let (ml, mr) = crate::flow::resolve_auto_margins(m[3], m[1], avail, tw, dir, None);
     SideOffsets::new(zero_auto.top, mr, zero_auto.bottom, ml)
+}
+
+/// The total outer height of table `id`'s captions when its wrapper box
+/// is `tw` wide: what a flex item's main size adds to the table's grid
+/// box height (crate::flex; WPT css-flexbox/table-as-item-inflexible-in-
+/// column-2, where `flex-basis` sizes the grid box like `height` does).
+pub(crate) fn captions_outer_height(l: &mut Layouter<'_>, id: BoxId, tw: f32) -> f32 {
+    let captions: Vec<BoxId> = l
+        .b(id)
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| grid::is_caption(l, c))
+        .collect();
+    if captions.is_empty() {
+        return 0.0;
+    }
+    captions_height(l, &captions, tw)
+}
+
+/// The total outer height of a table's captions laid out at width `tw`:
+/// the top ones stacked, then the bottom ones, as [`layout_table`] places
+/// them (their layouts are cached, so placing them again is cheap).
+fn captions_height(l: &mut Layouter<'_>, captions: &[BoxId], tw: f32) -> f32 {
+    let mut caps = Captions {
+        cb: Cb {
+            width: tw,
+            height: None,
+        },
+        tw,
+        y: 0.0,
+        prev_mb: None,
+        children: Vec::new(),
+        hoisted: Vec::new(),
+    };
+    let (top, bottom): (Vec<BoxId>, Vec<BoxId>) = captions
+        .iter()
+        .partition(|&&c| l.b(c).style.inherited.caption_side == CaptionSide::Top);
+    for c in top {
+        caps.place(l, c);
+    }
+    caps.prev_mb = None;
+    for c in bottom {
+        caps.place(l, c);
+    }
+    caps.y
 }
 
 /// Captions stacked above and below the table grid box.

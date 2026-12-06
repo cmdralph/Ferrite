@@ -117,4 +117,6 @@ mod columns;
 pub(crate) mod grid;
 mod layout;
 
-pub(crate) use layout::{PlacedCell, intrinsic, layout_table};
+pub(crate) use layout::{
+    PlacedCell, captions_outer_height, intrinsic, intrinsic_content, layout_table,
+};
