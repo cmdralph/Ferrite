@@ -300,6 +300,28 @@ fn sticky_frames() {
     let green = index_of(&list, |i| is_color(i, GREEN));
     let pop = index_of(&list, |i| matches!(i, DisplayItem::PopStickyFrame));
     assert!(scroll < push && push < green && green < pop);
+    // A direct child of the scroll container: its containing block spans
+    // the scrolled content.
+    let mut direct = (*bx(
+        BoxFragmentKind::Block,
+        5,
+        r(20.0, 30.0, 200.0, 100.0),
+        &St::block().overflow(Overflow::Auto),
+        vec![block(7, r(0.0, 50.0, 200.0, 20.0), &sticky, vec![])],
+    ))
+    .clone();
+    direct.scroll_id = Some(78);
+    direct.scrollable_overflow = r(0.0, 0.0, 200.0, 500.0);
+    let list = build(&page(vec![Fragment::Box(Arc::new(direct))]));
+    let f = list
+        .items
+        .iter()
+        .find_map(|i| match i {
+            DisplayItem::PushStickyFrame(f) => Some(f.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no sticky frame"));
+    assert_eq!(f.containing_rect, Rect::new(20.0, 30.0, 200.0, 500.0));
     // Root scroller: no scroll id; all-auto insets: no frame.
     let t = page(vec![block(2, r(0.0, 0.0, 10.0, 10.0), &sticky, vec![])]);
     let list = build(&t);

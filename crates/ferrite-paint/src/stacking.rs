@@ -964,9 +964,21 @@ impl<'f> TreeBuilder<'f, '_, '_> {
         ) && !is_table_track_or_group(style)
         {
             let pad = sanitize_sides(&b.padding);
-            let content = rect_at(abs, b.border_box.size)
+            let mut content = rect_at(abs, b.border_box.size)
                 .inset(&sanitize_sides(&b.border))
                 .inset(&pad);
+            // In a scroll container the containing block extends over the
+            // scrolled content: a sticky child sticks while any of it
+            // scrolls by (as browsers use the scrollable overflow area).
+            if b.scroll_id.is_some() {
+                let so = b.scrollable_overflow.translate(abs.x, abs.y);
+                if so.is_finite() {
+                    content = content.union(&Rect::from_points(
+                        content.origin,
+                        Point::new(so.max_x() - pad.right, so.max_y() - pad.bottom),
+                    ));
+                }
+            }
             if content.is_finite() {
                 child.cb_content = content;
             }
