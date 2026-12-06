@@ -593,6 +593,58 @@ fn image_inputs(url: &str, w: u32, h: u32) -> Inputs {
     inputs
 }
 
+/// A 1×1 image repeated over a page-sized box is drawn as a pre-repeated
+/// 64×64 image on the same grid (no capped tiles, few items); `space`
+/// axes keep single tiles.
+#[test]
+fn tiny_repeated_backgrounds_use_repeated_tiles() {
+    let url = "https://example.org/dot.png";
+    let layer = |rx, ry| BackgroundLayer {
+        image: Some(ImageValue::Url(Arc::from(url))),
+        repeat_x: rx,
+        repeat_y: ry,
+        ..BackgroundLayer::default()
+    };
+    let st = St::block().layers(vec![layer(
+        BackgroundRepeatKeyword::Repeat,
+        BackgroundRepeatKeyword::Repeat,
+    )]);
+    let t = page(vec![block(2, r(0.0, 0.0, 400.0, 300.0), &st, vec![])]);
+    let list = build_with(&t, &image_inputs(url, 1, 1));
+    let images: Vec<(Rect, ImageKey)> = list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Image { rect, image, .. } => Some((*rect, *image)),
+            _ => None,
+        })
+        .collect();
+    // ceil(400 / 64) × ceil(300 / 64) tiles of 64×64 px.
+    assert_eq!(images.len(), 7 * 5);
+    assert!(
+        images
+            .iter()
+            .all(|(r, k)| r.width() == 64.0 && *k != ImageKey(9))
+    );
+    let composed = &list.images[&images[0].1];
+    assert_eq!((composed.width, composed.height), (64, 64));
+    assert!(composed.rgba.iter().all(|&b| b == 255));
+    // The union of the tiles covers the box.
+    let all = images.iter().fold(images[0].0, |a, (r, _)| a.union(r));
+    assert!(all.min_x() <= 0.0 && all.max_x() >= 400.0 && all.max_y() >= 300.0);
+    // `space` vertically: rows stay single tiles, columns are combined.
+    let st = St::block().layers(vec![layer(
+        BackgroundRepeatKeyword::Repeat,
+        BackgroundRepeatKeyword::Space,
+    )]);
+    let t = page(vec![block(2, r(0.0, 0.0, 400.0, 30.0), &st, vec![])]);
+    let list = build_with(&t, &image_inputs(url, 1, 1));
+    assert!(list.items.iter().all(|i| match i {
+        DisplayItem::Image { rect, .. } => rect.height() == 1.0 && rect.width() == 64.0,
+        _ => true,
+    }));
+}
+
 /// A 30×30 image sliced at 10 into a box with 10px borders: four corners
 /// and four stretched edges, each an image item mapping its slice; the
 /// border styles do not paint.

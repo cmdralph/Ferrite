@@ -51,6 +51,9 @@ pub(crate) struct Painter<'a, 'f> {
     pub scratch: Vec<DisplayItem>,
     /// Counter for ids of text-shadow blur groups.
     pub effect_ids: u64,
+    /// Pre-repeated background tiles made this build: (source, nx, ny) to
+    /// the derived image key.
+    pub composed: std::collections::HashMap<(ImageKey, u32, u32), ImageKey>,
 }
 
 impl Painter<'_, '_> {

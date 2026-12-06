@@ -231,6 +231,7 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
         images: BTreeMap::new(),
         scratch: Vec::new(),
         effect_ids: 0,
+        composed: HashMap::new(),
     };
     painter.emit_node(0);
     let images = std::mem::take(&mut painter.images);

@@ -159,8 +159,18 @@ fn tiles_are_capped_and_limited_to_the_visible_region() {
     let tiles = images(&build_with(&t, &inputs));
     assert!(tiles.len() as u64 <= 4096, "{}", tiles.len());
     assert!(!tiles.is_empty());
-    // The visible region's first row is painted.
-    assert!(tiles.iter().any(|t| t.y() == 50_000.0));
+    // The visible region's first row is painted (by pre-repeated tiles
+    // on the 1px grid).
+    assert!(
+        tiles
+            .iter()
+            .any(|t| t.y() <= 50_000.0 && t.max_y() > 50_000.0 && t.min_x() <= 0.0)
+    );
+    assert!(
+        tiles
+            .iter()
+            .all(|t| (t.y() - 50_000.0).rem_euclid(1.0) == 0.0)
+    );
     let mut inputs = image_inputs("dot.png", 20, 20);
     inputs.visible = Some(r(0.0, 50_000.0, 400.0, 400.0));
     let tiles = images(&build_with(&t, &inputs));
