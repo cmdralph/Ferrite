@@ -565,8 +565,14 @@ impl<'a> Builder<'a> {
             return;
         }
         let run = std::mem::take(&mut cont.inline_run);
+        // In a flex container a run of only document white space is not
+        // rendered, whatever `white-space` says (CSS Flexbox 1 §4).
+        let flex = is_flex(&cont.style);
         let only_ws_and_oof = run.iter().all(|&b| match self.tree.get(b) {
             Some(x) => match &x.kind {
+                BoxKind::Text { text, .. } if flex => text
+                    .bytes()
+                    .all(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')),
                 BoxKind::Text { text, .. } => is_collapsible_ws(text, &x.style),
                 _ => matches!(x.outer, Outer::Float | Outer::Abspos),
             },

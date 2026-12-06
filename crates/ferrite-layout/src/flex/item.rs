@@ -309,11 +309,15 @@ impl FlexItem {
             Size::MaxContent => Some(self.content_widths(l).1),
             Size::FitContent(limit) => {
                 let (min, max) = self.content_widths(l);
+                // CSS Sizing 3 §3.2: the argument replaces the available
+                // space (of the margin box).
                 let avail = match limit {
-                    Some(lv) => lp_opt(lv, Some(ctx.inner_w)).map(|v| to_content(st, v, pbh)),
+                    Some(lv) => lp_opt(lv, Some(ctx.inner_w)),
                     None => None,
                 }
-                .unwrap_or(ctx.inner_w - margins_h - pbh);
+                .unwrap_or(ctx.inner_w)
+                    - margins_h
+                    - pbh;
                 Some(non_neg(max.min(avail.max(min))))
             }
             Size::Stretch => Some(non_neg(ctx.inner_w - margins_h - pbh)),
@@ -452,6 +456,17 @@ impl FlexItem {
             Size::Auto => self.auto_min_main(l, ctx, prop),
             s => self.main_value(l, ctx, s).unwrap_or(0.0),
         };
+        if ctx.row
+            && matches!(l.b(self.id).kind, BoxKind::Table)
+            && matches!(st.box_.width, Size::Auto)
+        {
+            // A table is never narrower than its min-content width (CSS
+            // Tables 3 §3.9.3), whatever its min-width says. (Its specified
+            // width, which table layout also treats as a minimum, does not
+            // count here: WPT table-as-item-specified-width.)
+            let i = l.intrinsic(self.id);
+            self.min_main = self.min_main.max(non_neg(i.min - self.main_pb));
+        }
         self.hypo = clamp_min_max(self.base, self.min_main, self.max_main);
         self.target = self.hypo;
     }

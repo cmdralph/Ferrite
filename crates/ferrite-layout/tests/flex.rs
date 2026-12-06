@@ -379,6 +379,46 @@ fn container_aspect_ratio_gives_a_definite_height() {
 }
 
 #[test]
+fn table_items_never_shrink_below_their_min_content() {
+    // WPT table-as-item-fixed-min-width-3.
+    let l = css(&doc(
+        "<div class=f style='width:100px'>\
+         <div id=t style='display:table;min-width:50px'><div style='display:table-cell'>\
+         <div style='width:100px;height:100px'></div></div></div>\
+         <div id=s style='height:100px;flex-basis:100px;min-width:0'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("t").width(), 100.0);
+    assert_eq!(l.rect("s").width(), 0.0);
+}
+
+#[test]
+fn white_space_only_runs_are_not_items_even_when_preserved() {
+    // WPT whitespace-in-flexitem-001 (§4).
+    let l = css(&doc(
+        "<div class=f id=f style='white-space:pre;justify-content:space-around;width:100px'>\
+         <div id=a style='flex:none;width:30px;height:10px'></div> &#9;\n</div>",
+        "",
+    ));
+    assert_eq!(l.rect("a").x(), 35.0);
+}
+
+#[test]
+fn wrap_reverse_container_baseline_comes_from_the_top_line() {
+    // WPT flexbox-baseline-multi-line-horiz-002: the first baseline set is
+    // the block-start-most line's.
+    let l = css(&doc(
+        "<div>a<div class=f id=f style='display:inline-flex;flex-wrap:wrap-reverse;width:40px'>\
+         <div style='width:40px;font-size:20px;line-height:20px'>x</div>\
+         <div id=t style='width:40px'>y</div></div></div>",
+        "",
+    ));
+    // The top line holds `t`, whose baseline is 8px below its top.
+    assert_eq!(l.rect("t").y(), l.rect("f").y());
+    assert_eq!(l.frag("f").0.baseline, Some(8.0));
+}
+
+#[test]
 fn indefinite_column_item_keeps_percentages_indefinite() {
     // WPT percentage-heights-008 (§9.8): the inner column container's
     // height is not definite, so its 50% item has an auto height.

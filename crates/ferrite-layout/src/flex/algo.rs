@@ -1196,24 +1196,44 @@ fn container_baselines(
 ) -> (Option<f32>, Option<f32>) {
     let visible = |it: &&FlexItem| !is_strut(it) && it.out.is_some();
     let border_h = |it: &FlexItem| it.out.as_ref().map_or(0.0, |o| o.frag.border_box.height());
-    let first = lines.first().and_then(|ln| {
+    // The first baseline comes from the block-start-most line (the last
+    // one with wrap-reverse) and, in column containers, its block-start-most
+    // item (the last one with column-reverse); the last baseline from the
+    // other end.
+    let (top_line, bottom_line) = if ctx.row && ctx.cross_phys_rev {
+        (lines.last(), lines.first())
+    } else {
+        (lines.first(), lines.last())
+    };
+    let reverse_items = !ctx.row && ctx.main_phys_rev;
+    let first = top_line.and_then(|ln| {
         let line = &items[ln.start..ln.end];
         // Items aligned by their (horizontal) first baselines share them
         // (row containers); otherwise the startmost item gives it.
+        let startmost = if reverse_items {
+            line.iter().rev().find(visible)
+        } else {
+            line.iter().find(visible)
+        };
         let it = line
             .iter()
             .filter(visible)
             .find(|it| ctx.row && first_baseline_item(ctx, it))
-            .or_else(|| line.iter().find(visible))?;
+            .or(startmost)?;
         Some(it.y + it.baseline.unwrap_or_else(|| border_h(it)))
     });
-    let last = lines.last().and_then(|ln| {
+    let last = bottom_line.and_then(|ln| {
         let line = &items[ln.start..ln.end];
+        let endmost = if reverse_items {
+            line.iter().find(visible)
+        } else {
+            line.iter().rev().find(visible)
+        };
         let it = line
             .iter()
             .filter(visible)
             .find(|it| ctx.row && last_baseline_item(ctx, it))
-            .or_else(|| line.iter().rev().find(visible))?;
+            .or(endmost)?;
         Some(it.y + it.last_baseline.unwrap_or_else(|| border_h(it)))
     });
     (first, last)
