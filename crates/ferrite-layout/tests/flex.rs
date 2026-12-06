@@ -332,6 +332,53 @@ fn out_of_flow_children_split_anonymous_items() {
 }
 
 #[test]
+fn relatively_positioned_items_contain_their_abspos_descendants() {
+    // WPT flex-item-position-relative-001.
+    let l = css(&doc(
+        "<div class=f style='width:100px;height:100px'>\
+         <div id=i style='width:50px;height:50px;position:relative;top:50px;left:50px'>\
+         <div id=a style='position:absolute;width:50px;height:50px;left:100%;top:100%'>\
+         </div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i"), r(50.0, 50.0, 50.0, 50.0));
+    assert_eq!(l.rect("a"), r(100.0, 100.0, 50.0, 50.0));
+}
+
+#[test]
+fn intrinsic_width_with_negative_margins_and_stretched_ratio_items() {
+    // WPT negative-margins-001: contributions may be negative.
+    let l = css(&doc(
+        "<div style='width:40px'><div class=f id=a style='display:inline-flex'>\
+         <div style='width:40px;height:10px'></div>\
+         <div style='width:20px;height:10px;margin-left:-40px'></div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("a").width(), 20.0);
+    // WPT aspect-ratio-intrinsic-size-003: an item with an aspect ratio
+    // stretched to a fixed-height container contributes its transferred
+    // width.
+    let l = css(&doc(
+        "<div class=f id=b style='display:inline-flex;height:100px'>\
+         <div style='aspect-ratio:1/1'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("b").width(), 100.0);
+}
+
+#[test]
+fn container_aspect_ratio_gives_a_definite_height() {
+    // WPT flex-aspect-ratio-cross-size-001.
+    let l = css(&doc(
+        "<div class=f id=f style='width:400px;aspect-ratio:2/1'>\
+         <canvas id=i width=1 height=1></canvas></div>",
+        "",
+    ));
+    assert_eq!(l.rect("f").height(), 200.0);
+    assert_eq!(l.rect("i"), r(0.0, 0.0, 200.0, 200.0));
+}
+
+#[test]
 fn indefinite_column_item_keeps_percentages_indefinite() {
     // WPT percentage-heights-008 (§9.8): the inner column container's
     // height is not definite, so its 50% item has an auto height.

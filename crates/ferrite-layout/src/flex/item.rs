@@ -55,6 +55,17 @@ pub(super) fn item_ratio(b: &LayoutBox) -> Option<f32> {
     }
 }
 
+/// Does the item's aspect ratio apply to its border box (CSS Sizing 4
+/// §2.1: an `aspect-ratio` ratio applies to the `box-sizing` box; a
+/// natural ratio to the content box)?
+pub(super) fn ratio_on_border_box(b: &LayoutBox) -> bool {
+    let st = &b.style;
+    let natural = matches!(&b.kind, BoxKind::Replaced(r) if r.natural_ratio.is_some());
+    st.box_.aspect_ratio.is_some()
+        && !(st.box_.aspect_ratio_auto && natural)
+        && st.box_.box_sizing == ferrite_css::values::BoxSizing::BorderBox
+}
+
 /// One flex item and its layout state. Main/cross sizes are content-box
 /// sizes unless named `*_bw` (border box) or `outer` (margin box).
 pub(super) struct FlexItem {
@@ -62,6 +73,8 @@ pub(super) struct FlexItem {
     pub style: Arc<ComputedStyle>,
     pub replaced: bool,
     pub ratio: Option<f32>,
+    /// The ratio relates border-box sizes (else content-box sizes).
+    pub ratio_bb: bool,
     /// Physical margins (top, right, bottom, left); `None` is `auto`.
     pub margin: [Option<f32>; 4],
     /// Used margins after auto margins are resolved (§8.1).
@@ -148,6 +161,7 @@ impl FlexItem {
             id,
             replaced,
             ratio,
+            ratio_bb: ratio_on_border_box(b),
             margin: m,
             used_margin: [
                 m[0].unwrap_or(0.0),
@@ -259,13 +273,23 @@ impl FlexItem {
     /// aspect ratio.
     fn cross_to_main(&self, ctx: &Ctx, cross: f32) -> Option<f32> {
         let r = self.ratio?;
-        Some(non_neg(if ctx.row { cross * r } else { cross / r }))
+        let (c, pb) = if self.ratio_bb {
+            (cross + self.cross_pb, self.main_pb)
+        } else {
+            (cross, 0.0)
+        };
+        Some(non_neg(if ctx.row { c * r } else { c / r } - pb))
     }
 
     /// Transfer a content-box main size to the cross axis.
     pub(super) fn main_to_cross(&self, ctx: &Ctx, main: f32) -> Option<f32> {
         let r = self.ratio?;
-        Some(non_neg(if ctx.row { main / r } else { main * r }))
+        let (m, pb) = if self.ratio_bb {
+            (main + self.main_pb, self.cross_pb)
+        } else {
+            (main, 0.0)
+        };
+        Some(non_neg(if ctx.row { m / r } else { m * r } - pb))
     }
 
     // ------------------------------------------------------------------
@@ -510,9 +534,13 @@ impl FlexItem {
             (None, None, None) => (300.0, 150.0),
         };
         let mut main = if ctx.row { w } else { h };
-        // With a definite cross size, the intrinsic sizes come through the
-        // aspect ratio (CSS Sizing 4 §5.1).
-        if let Some(t) = self.def_cross.and_then(|c| self.cross_to_main(ctx, c)) {
+        // With a definite cross size (specified, or stretched in a
+        // single-line container with a definite cross size, §9.8), the
+        // intrinsic sizes come through the aspect ratio (CSS Sizing 4 §5.1).
+        if let Some(t) = self
+            .ratio_cross(ctx)
+            .and_then(|c| self.cross_to_main(ctx, c))
+        {
             main = t;
         }
         if self.ratio.is_some() {

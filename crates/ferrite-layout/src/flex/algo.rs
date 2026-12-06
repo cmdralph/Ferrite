@@ -407,6 +407,7 @@ pub(super) fn layout(
         Some(f) => Some(non_neg(f - pbv)),
         None => g
             .height
+            .or_else(|| ratio_height(&st, &g))
             .map(|h| clamp_min_max(h, g.min_height, g.max_height)),
     };
     let ctx = Ctx::new(&st, g.content_width, def_h, g.min_height, g.max_height);
@@ -477,6 +478,24 @@ pub(super) fn layout(
         rel,
         last_baseline: if inline_level { first } else { last },
     }
+}
+
+/// The content height of a container with `height: auto` and an
+/// `aspect-ratio` (CSS Sizing 4 §2.1; the ratio applies to the
+/// `box-sizing` box).
+fn ratio_height(st: &ComputedStyle, g: &crate::flow::Geometry) -> Option<f32> {
+    let (rw, rh) = st.box_.aspect_ratio?;
+    if !(rw.is_finite() && rh.is_finite() && rw > 0.0 && rh > 0.0) {
+        return None;
+    }
+    let pbh = pb_h(&g.padding, &g.border);
+    let pbv = pb_v(&g.padding, &g.border);
+    Some(match st.box_.box_sizing {
+        ferrite_css::values::BoxSizing::BorderBox => {
+            non_neg((g.content_width + pbh) * rh / rw - pbv)
+        }
+        ferrite_css::values::BoxSizing::ContentBox => non_neg(g.content_width * rh / rw),
+    })
 }
 
 /// §9.1 / §5.4: the flex items of `id` in order-modified document order,

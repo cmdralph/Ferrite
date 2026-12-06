@@ -12,15 +12,15 @@
 //! height, whose max-content width is the sum of their columns' widths.
 
 use ferrite_css::values::{
-    DisplayInside, FlexDirection, FlexWrap, Gap, LengthPercentage, MaxSize, Size, Visibility,
-    WritingMode,
+    Align, DisplayInside, FlexDirection, FlexWrap, Gap, LengthPercentage, MaxSize, Size,
+    Visibility, WritingMode,
 };
 
 use super::layout_item;
 use crate::box_tree::{BoxId, BoxKind, Outer};
 use crate::flow::{Cb, IntrinsicSizes, Layouter, WidthMode, inner_display, is_table_cell};
 use crate::style::{
-    self, border, clamp_min_max, margins, non_neg, padding, pb_h, pb_v, to_content,
+    self, border, clamp_len, clamp_min_max, margins, non_neg, padding, pb_h, pb_v, to_content,
 };
 
 /// A length that does not depend on a percentage basis (percentages of
@@ -134,9 +134,20 @@ pub(super) fn container_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> Intrin
     let column_gap = fixed_gap(&fg.column_gap);
     if row {
         let gaps = column_gap * (n - 1) as f32;
+        // A single-line container with a fixed height stretches its items
+        // to it (§9.8 rule 3), which items with an aspect ratio transfer
+        // to their widths.
+        let pbv = pb_v(&padding(&st, 0.0), &border(&st));
+        let fixed_h = match &st.box_.height {
+            Size::Length(lv) if !wrap => fixed(lv).map(|v| to_content(&st, v, pbv)),
+            _ => None,
+        };
         let (mut sum_min, mut sum_max, mut max_min) = (0.0f32, 0.0f32, 0.0f32);
         for c in children {
-            let (mn, mx) = row_contribution(l, c);
+            let (mn, mx) = match fixed_h.and_then(|h| stretched_ratio_width(l, &st, c, h)) {
+                Some(w) => (w, w),
+                None => row_contribution(l, c),
+            };
             sum_min += mn;
             sum_max += mx;
             max_min = max_min.max(mn);
@@ -169,13 +180,59 @@ pub(super) fn container_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> Intrin
     }
 }
 
+/// The outer width of row item `c` with an aspect ratio, stretched to the
+/// container's inner height `h` (the item's height is `auto`, its
+/// `align-self` stretches it and its width is `auto`), or `None`.
+fn stretched_ratio_width(
+    l: &mut Layouter<'_>,
+    container: &ferrite_css::ComputedStyle,
+    c: BoxId,
+    h: f32,
+) -> Option<f32> {
+    let b = l.b(c);
+    let st = &b.style;
+    let ratio = super::item::item_ratio(b)?;
+    let align = match st.flex_grid.align_self {
+        Align::Auto => container.flex_grid.align_items,
+        a => a,
+    };
+    let m = margins(st, 0.0);
+    if !matches!(align, Align::Normal | Align::Stretch | Align::Auto)
+        || !matches!(st.box_.height, Size::Auto)
+        || !matches!(st.box_.width, Size::Auto)
+        || !matches!(st.flex_grid.flex_basis, Size::Auto | Size::MaxContent)
+        || m[0].is_none()
+        || m[2].is_none()
+    {
+        return None;
+    }
+    let pbh = pb_h(&padding(st, 0.0), &border(st));
+    let pbv = pb_v(&padding(st, 0.0), &border(st));
+    let mv = m[0].unwrap_or(0.0) + m[2].unwrap_or(0.0);
+    let mh = m[1].unwrap_or(0.0) + m[3].unwrap_or(0.0);
+    let bw = if super::item::ratio_on_border_box(b) {
+        non_neg(non_neg(h - mv) * ratio).max(pbh)
+    } else {
+        non_neg(non_neg(h - mv - pbv) * ratio) + pbh
+    };
+    Some(bw + mh)
+}
+
 /// §9.9.3: min-/max-content contributions (margin box) of a row item.
 fn row_contribution(l: &mut Layouter<'_>, c: BoxId) -> (f32, f32) {
-    let ci = l.contribution(c);
     let st = l.b(c).style.clone();
     let pbh = pb_h(&padding(&st, 0.0), &border(&st));
     let m = margins(&st, 0.0);
     let mh = m[1].unwrap_or(0.0) + m[3].unwrap_or(0.0);
+    // Margin-box contributions; negative margins may make them negative
+    // (an item can take up less than no space).
+    let ci = {
+        let i = l.intrinsic(c);
+        IntrinsicSizes {
+            min: i.min + mh,
+            max: i.max + mh,
+        }
+    };
     let fg = &st.flex_grid;
     let width = match &st.box_.width {
         Size::Length(lv) => fixed(lv).map(|v| to_content(&st, v, pbh)),
@@ -215,7 +272,7 @@ fn row_contribution(l: &mut Layouter<'_>, c: BoxId) -> (f32, f32) {
         Size::Auto => {
             let (ox, oy) = l.used_overflow(l.b(c));
             if style::is_scroll_container(ox, oy) {
-                0.0
+                pbh + mh
             } else {
                 let content = if matches!(l.b(c).kind, BoxKind::Block { .. }) {
                     item_content_sizes(l, c).min
@@ -233,12 +290,16 @@ fn row_contribution(l: &mut Layouter<'_>, c: BoxId) -> (f32, f32) {
                 non_neg(s) + pbh + mh
             }
         }
-        _ => 0.0,
+        _ => pbh + mh,
     };
-    (
-        clamp_min_max(mn, min_main, max_main),
-        clamp_min_max(mx, min_main, max_main),
-    )
+    let clamp = |v: f32| {
+        let v = match max_main {
+            Some(m) if v > m => m,
+            _ => v,
+        };
+        clamp_len(v.max(min_main))
+    };
+    (clamp(mn), clamp(mx))
 }
 
 /// The height at which a multi-line column container breaks its lines
