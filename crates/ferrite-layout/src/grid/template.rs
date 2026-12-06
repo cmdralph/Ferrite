@@ -308,7 +308,11 @@ fn fixed_size(t: &TrackSize, basis: Option<f32>) -> f32 {
     };
     let v = match t {
         TrackSize::Breadth(b) => def(b),
-        TrackSize::MinMax(a, b) => def(b).or_else(|| def(a)),
+        // A max below the min is ignored (§7.2.1 `minmax()`).
+        TrackSize::MinMax(a, b) => match (def(a), def(b)) {
+            (Some(lo), Some(hi)) => Some(lo.max(hi)),
+            (lo, hi) => hi.or(lo),
+        },
         TrackSize::FitContent(l) => fit_arg(l, basis),
     };
     non_neg(v.unwrap_or(0.0))

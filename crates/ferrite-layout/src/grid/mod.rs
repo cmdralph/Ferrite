@@ -83,6 +83,10 @@ type ItemKey = (u32, u64, (u8, u32), u64);
 /// different area sizes.
 const ITEM_CACHE_ENTRIES: usize = 4;
 
+/// Max-content contributions at least this large are "infinite" (tables
+/// whose percentage columns add up to 100% report the layout limit).
+const INFINITE_CONTRIBUTION: f32 = 1.0e6;
+
 fn mode_key(m: WidthMode) -> (u8, u32) {
     match m {
         WidthMode::Fill(v) => (0, key(v)),
@@ -420,6 +424,19 @@ fn used_tracks(items: &[Item], count: usize, col: bool) -> Vec<bool> {
     used
 }
 
+/// Does any track of the axis have a percentage sizing function?
+fn has_percent_tracks(t: &AxisTemplate, origin: i32, count: usize) -> bool {
+    let pct = |b: &TrackBreadth| matches!(b, TrackBreadth::Length(l) if l.has_percentage());
+    (0..count).any(|i| {
+        let explicit = i32::try_from(i).unwrap_or(template::MAX_LINE) + origin;
+        match t.track(explicit) {
+            TrackSize::Breadth(b) => pct(b),
+            TrackSize::MinMax(a, b) => pct(a) || pct(b),
+            TrackSize::FitContent(l) => l.has_percentage(),
+        }
+    })
+}
+
 fn gap(g: &Gap, basis: Option<f32>) -> f32 {
     match g {
         Gap::Normal => 0.0,
@@ -468,20 +485,47 @@ fn column_contribution(
     tracks: &[Track],
     gap: f32,
 ) -> Contribution {
-    let c = l.contribution(it.id);
     let st = &it.style;
     let (s, e) = it.area.col;
     let ts = tracks.get(s..e).unwrap_or(&[]);
     let m = margins(st, 0.0);
     let mh = m[1].unwrap_or(0.0) + m[3].unwrap_or(0.0);
     let pbh = pb_h(&padding(st, 0.0), &border(st));
+    let i = l.intrinsic(it.id);
+    // Keyword sizes (CSS Sizing 3 §3.2): the min-/max-content
+    // contributions follow the preferred size, floored by `min-width` and
+    // capped by `max-width`.
+    let (mut min_c, mut max_c) = match &st.box_.width {
+        Size::MinContent => (i.min, i.min),
+        Size::MaxContent => (i.max, i.max),
+        _ => (i.min, i.max),
+    };
+    let cap = match &st.box_.max_width {
+        MaxSize::MinContent => Some(i.min),
+        MaxSize::MaxContent => Some(i.max),
+        _ => None,
+    };
+    let floor = match &st.box_.min_width {
+        Size::MinContent | Size::FitContent(_) => Some(i.min),
+        Size::MaxContent => Some(i.max),
+        _ => None,
+    };
+    if let Some(c) = cap {
+        min_c = min_c.min(c);
+        max_c = max_c.min(c);
+    }
+    if let Some(f) = floor {
+        min_c = min_c.max(f);
+        max_c = max_c.max(f);
+    }
     let behaves_auto = match &st.box_.width {
-        Size::Auto => true,
+        Size::Auto | Size::Stretch => true,
         Size::Length(l) => l.has_percentage(),
-        Size::Stretch => true,
         _ => false,
     };
     let minimum = if behaves_auto {
+        // The outer size with the used minimum size as the preferred size
+        // (§12.5 "minimum contribution").
         match &st.box_.min_width {
             Size::Length(lv) if !lv.has_percentage() => {
                 to_content(st, lv.resolve(0.0), pbh) + pbh + mh
@@ -489,12 +533,17 @@ fn column_contribution(
             Size::Auto => {
                 let scroll = st.box_.overflow_x.is_scrollable();
                 if auto_min_applies(scroll, ts) {
-                    let i = l.intrinsic(it.id);
+                    // Content-based minimum: the content size suggestion,
+                    // capped by `max-width` and, across fixed tracks, by
+                    // the area (§6.6).
                     let mut v = i.min;
                     if let MaxSize::Length(lv) = &st.box_.max_width
                         && !lv.has_percentage()
                     {
                         v = v.min(to_content(st, lv.resolve(0.0), pbh) + pbh);
+                    }
+                    if let Some(c) = cap {
+                        v = v.min(c);
                     }
                     if let Some(cap) = fixed_max_span(ts, gap) {
                         v = v.min(non_neg(cap - mh));
@@ -504,18 +553,18 @@ fn column_contribution(
                     pbh + mh
                 }
             }
-            Size::MinContent | Size::FitContent(_) => l.intrinsic(it.id).min + mh,
-            Size::MaxContent => l.intrinsic(it.id).max + mh,
+            Size::MinContent | Size::FitContent(_) => i.min + mh,
+            Size::MaxContent => i.max + mh,
             _ => pbh + mh,
         }
     } else {
-        c.min
+        min_c + mh
     };
     Contribution {
         start: s,
         end: e,
-        min_content: c.min,
-        max_content: c.max,
+        min_content: non_neg(min_c + mh),
+        max_content: non_neg(max_c.max(min_c) + mh),
         minimum: non_neg(minimum),
     }
 }
@@ -780,7 +829,16 @@ pub(crate) fn layout_grid_container(
     let mut cols = make_tracks(&col_t, pl.col_origin, pl.cols, Some(content_w), &used_c);
     let col_contribs: Vec<Contribution> = items
         .iter()
-        .map(|it| column_contribution(l, it, &cols, col_gap))
+        .map(|it| {
+            let mut c = column_contribution(l, it, &cols, col_gap);
+            // An "infinite" max-content width (a table with 100%
+            // columns, CSS Tables 3 leaves it undefined) behaves as the
+            // available space, as in shrink-to-fit sizing.
+            if c.max_content >= INFINITE_CONTRIBUTION {
+                c.max_content = c.min_content.max(content_w);
+            }
+            c
+        })
         .collect();
     sizing::size_tracks(
         &mut cols,
@@ -802,6 +860,8 @@ pub(crate) fn layout_grid_container(
     // §12.1 step 2: rows, measuring every item at its column area width.
     let used_r = used_tracks(&items, pl.rows, false);
     let mut rows = make_tracks(&row_t, pl.row_origin, pl.rows, def_h, &used_r);
+    let mut items = items;
+    exclude_cyclic_baselines(&mut items, &rows, &st, def_h.is_some());
     let mut measured: Vec<BoxOutput> = Vec::with_capacity(items.len());
     for it in &items {
         let (_, area_w) = col_layout.span(it.area.col);
@@ -837,8 +897,37 @@ pub(crate) fn layout_grid_container(
             max_size: if def_h.is_none() { g.max_height } else { None },
         },
     );
-    let rows_total = sizing::grid_size(&rows, row_gap);
+    let mut rows_total = sizing::grid_size(&rows, row_gap);
     let content_h = def_h.unwrap_or_else(|| clamp_min_max(rows_total, g.min_height, g.max_height));
+    let mut row_gap = row_gap;
+    if def_h.is_none()
+        && (has_percent_tracks(&row_t, pl.row_origin, pl.rows)
+            || matches!(&fg.row_gap, Gap::Length(lv) if lv.has_percentage()))
+    {
+        // §7.2.1: percentages of the auto height were sized as `auto`;
+        // they now resolve against the resulting height for layout.
+        row_gap = gap(&fg.row_gap, Some(content_h));
+        rows = make_tracks(&row_t, pl.row_origin, pl.rows, Some(content_h), &used_r);
+        let row_contribs: Vec<Contribution> = items
+            .iter()
+            .zip(&measured)
+            .zip(&shims)
+            .map(|((it, out), &shim)| row_contribution(it, out, shim, &rows, row_gap))
+            .collect();
+        sizing::size_tracks(
+            &mut rows,
+            &row_contribs,
+            &Params {
+                gap: row_gap,
+                available: Some(content_h),
+                constraint: Constraint::None,
+                stretch_auto: matches!(fg.align_content, Align::Normal | Align::Stretch),
+                min_size: None,
+                max_size: None,
+            },
+        );
+        rows_total = sizing::grid_size(&rows, row_gap);
+    }
     let n_rows = rows.iter().filter(|t| !t.collapsed).count();
     let (r_off, r_extra) = content_distribution(
         fg.align_content,
@@ -922,11 +1011,11 @@ pub(crate) fn layout_grid_container(
     let h = content_h + pbv;
     let positioned_cb = st.position() != Position::Static || !st.box_.transform.is_empty();
     let mut children: Vec<Fragment> = Vec::with_capacity(finals.len() + abspos.len());
-    let mut hoisted: Vec<Hoisted> = Vec::new();
-    for f in &finals {
+    let mut origins: std::collections::HashMap<BoxId, usize> = std::collections::HashMap::new();
+    for (i, f) in finals.iter().enumerate() {
         let o = Point::new(f.origin.x + f.out.rel.x, f.origin.y + f.out.rel.y);
-        hoisted.extend(f.out.hoisted.iter().map(|hh| hh.shifted(o.x, o.y)));
         children.push(Fragment::Box(positioned(&f.out.frag, o)));
+        origins.insert(items[i].id, i);
     }
     let pad = Rect::new(
         g.border.left,
@@ -934,12 +1023,31 @@ pub(crate) fn layout_grid_container(
         non_neg(w - g.border.left - g.border.right),
         non_neg(h - g.border.top - g.border.bottom),
     );
-    // Absolutely positioned children (§10).
+    // Absolutely positioned children (§10) and the items' absolutely
+    // positioned descendants, in tree order.
+    let keeps_fixed = !st.box_.transform.is_empty();
     let mut remaining: Vec<Hoisted> = Vec::new();
-    for &a in &abspos {
+    for &a in &l.b(id).children {
+        if let Some(&i) = origins.get(&a) {
+            let f = &finals[i];
+            let o = Point::new(f.origin.x + f.out.rel.x, f.origin.y + f.out.rel.y);
+            for hh in &f.out.hoisted {
+                let hh = hh.shifted(o.x, o.y);
+                if positioned_cb && (!hh.fixed || keeps_fixed) {
+                    let f = l.layout_abspos(hh.id, pad, hh.static_pos);
+                    children.push(Fragment::Box(f));
+                } else {
+                    remaining.push(hh);
+                }
+            }
+            continue;
+        }
+        if l.b(a).outer != Outer::Abspos {
+            continue;
+        }
         let ast = &l.b(a).style;
         let fixed = ast.position() == Position::Fixed;
-        if positioned_cb && !(fixed && st.box_.transform.is_empty()) {
+        if positioned_cb && (!fixed || keeps_fixed) {
             let s = &ast.flex_grid;
             let area = abspos_area(
                 &col_t,
@@ -954,35 +1062,20 @@ pub(crate) fn layout_grid_container(
                 content_w,
                 rtl,
             );
-            let f = l.layout_abspos(a, area, area.origin);
+            let sp = abspos_static_position(l, a, area, &st, rtl);
+            let f = l.layout_abspos(a, area, sp);
             children.push(Fragment::Box(f));
         } else {
             // §10.2: the static position is that of the sole item in an
             // area covering the content box.
-            let sx = if rtl {
-                content_left + content_w
-            } else {
-                content_left
-            };
+            let content = Rect::new(content_left, content_top, content_w, content_h);
+            let sp = abspos_static_position(l, a, content, &st, rtl);
             remaining.push(Hoisted {
                 id: a,
-                static_pos: Point::new(sx, content_top),
+                static_pos: sp,
                 fixed,
             });
         }
-    }
-    // Absolutely positioned descendants of the items.
-    if positioned_cb {
-        for hh in hoisted {
-            if hh.fixed && st.box_.transform.is_empty() {
-                remaining.push(hh);
-            } else {
-                let f = l.layout_abspos(hh.id, pad, hh.static_pos);
-                children.push(Fragment::Box(f));
-            }
-        }
-    } else {
-        remaining.extend(hoisted);
     }
     let first_baseline = container_baseline(&items, &finals);
     let b = l.b(id);
@@ -1105,6 +1198,49 @@ fn item_block_stretch(it: &Item, aw: f32, ah: f32) -> Option<f32> {
     };
     let content = non_neg(ah - m[0].unwrap_or(0.0) - m[2].unwrap_or(0.0) - pbv);
     Some(clamp_min_max(content, min_h, max_h) + pbv)
+}
+
+/// Items whose block size depends on an intrinsically sized row they span
+/// (percentage heights, orthogonal flows) do not take part in baseline
+/// alignment and use the fallback alignment instead (§11.4 "baseline
+/// alignment cycles"; flexible rows count as intrinsic when the container
+/// height is indefinite).
+fn exclude_cyclic_baselines(
+    items: &mut [Item],
+    rows: &[Track],
+    container: &ComputedStyle,
+    definite_height: bool,
+) {
+    let pct = |s: &Size| matches!(s, Size::Length(l) if l.has_percentage());
+    for it in items.iter_mut() {
+        if !matches!(it.align, SelfAlign::Baseline | SelfAlign::LastBaseline) {
+            continue;
+        }
+        let st = &it.style;
+        let depends = pct(&st.box_.height)
+            || pct(&st.box_.min_height)
+            || matches!(&st.box_.max_height, MaxSize::Length(l) if l.has_percentage())
+            || st.inherited.writing_mode != container.inherited.writing_mode;
+        let intrinsic_row = rows
+            .get(it.area.row.0..it.area.row.1)
+            .unwrap_or(&[])
+            .iter()
+            .any(|t| {
+                !matches!(t.min, MinFn::Fixed(_))
+                    || matches!(
+                        t.max,
+                        MaxFn::MinContent | MaxFn::MaxContent | MaxFn::Auto | MaxFn::FitContent(_)
+                    )
+                    || (t.is_flex() && !definite_height)
+            });
+        if depends && intrinsic_row {
+            it.align = if it.align == SelfAlign::Baseline {
+                SelfAlign::Start
+            } else {
+                SelfAlign::End
+            };
+        }
+    }
 }
 
 /// An item's first baseline offset from its margin-box top, and its last
@@ -1240,6 +1376,73 @@ fn container_baseline(items: &[Item], finals: &[Final]) -> Option<f32> {
     let h = f.out.frag.border_box.height();
     let bl = f.out.frag.baseline.unwrap_or(h);
     Some(clamp_len(f.origin.y + bl))
+}
+
+/// The static position (margin-box top-left) of an absolutely positioned
+/// child of a grid container within the rectangle `rect` (its grid area,
+/// or the content box, §10.2), aligned by its `justify-self`/`align-self`
+/// (Box Alignment 3 §6.1: `normal` and `stretch` behave as `start`). The
+/// box is measured against `rect` when the alignment needs its size.
+fn abspos_static_position(
+    l: &mut Layouter<'_>,
+    a: BoxId,
+    rect: Rect,
+    container: &ComputedStyle,
+    rtl: bool,
+) -> Point {
+    let st = l.b(a).style.clone();
+    let item_rtl = st.inherited.direction == Direction::Rtl;
+    let fg = &container.flex_grid;
+    let j = resolve_self(
+        st.flex_grid.justify_self,
+        fg.justify_items,
+        true,
+        rtl,
+        item_rtl,
+        true,
+    );
+    let al = resolve_self(
+        st.flex_grid.align_self,
+        fg.align_items,
+        false,
+        rtl,
+        item_rtl,
+        true,
+    );
+    let at_start = |a: SelfAlign| {
+        matches!(
+            a,
+            SelfAlign::Start | SelfAlign::Stretch | SelfAlign::Baseline
+        )
+    };
+    if !rtl && at_start(j) && at_start(al) {
+        return rect.origin;
+    }
+    let out = layout_item(
+        l,
+        a,
+        Cb {
+            width: rect.width(),
+            height: Some(rect.height()),
+        },
+        WidthMode::Shrink(rect.width()),
+        None,
+    );
+    let m = out.margin;
+    let outer_w = out.frag.border_box.width() + m.left + m.right;
+    let outer_h = out.frag.border_box.height() + m.top + m.bottom;
+    let align_of = |a: SelfAlign| match a {
+        SelfAlign::Stretch | SelfAlign::Baseline => SelfAlign::Start,
+        a => a,
+    };
+    let off_x = self_offset(align_of(j), rect.width(), outer_w);
+    let off_y = self_offset(align_of(al), rect.height(), outer_h);
+    let x = if rtl {
+        rect.max_x() - off_x - outer_w
+    } else {
+        rect.x() + off_x
+    };
+    Point::new(clamp_len(x), clamp_len(rect.y() + off_y))
 }
 
 /// The containing block of an absolutely positioned child of a positioned

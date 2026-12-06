@@ -572,12 +572,14 @@ fn maximize(tracks: &mut [Track], gap: f32, p: &Params) {
     let free = match p.constraint {
         Constraint::MaxContent => f32::INFINITY,
         Constraint::MinContent => 0.0,
-        Constraint::None => match (p.available, p.max_size) {
-            (Some(a), _) => a - used,
-            // Indefinite: grow to the limits, but no further than the
-            // container's max size allows.
-            (None, Some(m)) => m - used,
-            (None, None) => f32::INFINITY,
+        // Indefinite space (an auto-height grid's rows): the tracks grow
+        // to their limits; the container's max size does not limit them
+        // (it clamps the container, whose content then overflows), as in
+        // Gecko, Blink and WebKit
+        // (css/css-grid/layout-algorithm/grid-track-ignores-max-size-*).
+        Constraint::None => match p.available {
+            Some(a) => a - used,
+            None => f32::INFINITY,
         },
     };
     if free.is_nan() || free <= 0.0 {
