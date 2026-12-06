@@ -1076,7 +1076,9 @@ impl<'a> Layouter<'a> {
             inline_content: true,
         } = b.kind
         {
-            if b.children.is_empty() {
+            // (An empty list item with an outside marker still gets a line
+            // box for the marker, see `inline::layout`.)
+            if b.children.is_empty() && b.marker.is_none() {
                 return kids;
             }
             let out = inline::layout(self, id, content_width, content_x, child_cb, seq);
@@ -1142,7 +1144,18 @@ impl<'a> Layouter<'a> {
                     {
                         kids.first_baseline = Some(p.origin.y + bl);
                     }
-                    if let Some(bl) = p.last_baseline {
+                    // (The block-end margin edge baseline of a clipping
+                    // child, CSS Align 3 §9.1, is for block containers;
+                    // flex and grid containers, laid out as blocks until
+                    // those layouts land, take item baselines by their
+                    // own rules.)
+                    if let Some(bl) = p.last_baseline
+                        && !(crate::positioned::is_flex_or_grid(&b.style)
+                            && style::clips(
+                                p.frag.style.box_.overflow_x,
+                                p.frag.style.box_.overflow_y,
+                            ))
+                    {
                         kids.last_baseline = Some(p.origin.y + bl);
                     }
                     kids.placed.push(p);
@@ -1895,6 +1908,7 @@ impl<'a> Layouter<'a> {
                 content_left,
                 content_top,
                 g.content_width,
+                &children,
             )
         {
             children.push(f);
@@ -1946,10 +1960,15 @@ impl<'a> Layouter<'a> {
             None => BoxFragmentKind::Block,
         };
         // An inline-block's baseline is its last line box's, unless it has
-        // none or clips its overflow (CSS 2.1 §10.8.1, as every browser
-        // does; the CSS 2.2 change to "the higher of the two" is not
-        // implemented anywhere).
-        let last = if clip { None } else { last_baseline };
+        // none or clips its overflow (CSS 2.1 §10.8.1). A block container
+        // that clips has a last baseline at its block-end margin edge, also
+        // for the boxes containing it (CSS Align 3 §9.1, legacy scroll
+        // container rule; inline/text agent, Milestone 3: was none).
+        let last = if clip {
+            Some(h + g.margin.bottom)
+        } else {
+            last_baseline
+        };
         let frag = BoxFragment {
             node: b.node,
             pseudo: b.pseudo,

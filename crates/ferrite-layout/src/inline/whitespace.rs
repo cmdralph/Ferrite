@@ -14,9 +14,97 @@
 //! layout.
 
 use ferrite_css::ComputedStyle;
-use ferrite_css::values::{TextTransform, WhiteSpaceCollapse};
+use ferrite_css::computed::FontVariantCaps;
+use ferrite_css::values::{TextTransform, TextWrapMode, WhiteSpaceCollapse};
 
+use super::prepare::is_bidi_control;
 use super::transform::{CaseState, push_transformed};
+
+/// Side outputs of [`process`] for one inline formatting context.
+#[derive(Debug, Default)]
+pub(crate) struct WsOut {
+    /// Positions in the output of the soft wrap opportunities kept by
+    /// white space collapsed away after a space of an earlier box (§4.1.1:
+    /// "It is invisible, but retains its soft wrap opportunity, if any"),
+    /// where the collapsed space's box allows wrapping.
+    pub breaks: Vec<u32>,
+    /// Byte ranges of the output holding lowercase letters replaced by
+    /// uppercase ones for synthesized small capitals (`font-variant-caps:
+    /// small-caps` without a small-caps face, CSS Fonts 4 §6.5): their
+    /// text is set at a reduced size.
+    pub small_caps: Vec<(u32, u32)>,
+}
+
+/// Size of synthesized small capitals relative to the font size (as Blink,
+/// WebKit and Gecko).
+pub(crate) const SMALL_CAPS_SCALE: f32 = 0.7;
+
+/// Replace the lowercase letters among the characters at `out[at..]` by
+/// their uppercase forms and record them in `small` (merging adjacent
+/// ranges). Returns false when the UTF-8 length changed.
+fn synthesize_small_caps(out: &mut String, at: usize, small: &mut Vec<(u32, u32)>) -> bool {
+    let Some(tail) = out.get(at..) else {
+        return true;
+    };
+    if !tail.chars().any(|c| c.is_lowercase()) {
+        return true;
+    }
+    let old_len = tail.len();
+    // Fast path: one character with a one-character uppercase form.
+    let mut chars = tail.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        let mut up = c.to_uppercase();
+        if let (Some(u), None) = (up.next(), up.next())
+            && u != c
+        {
+            out.truncate(at);
+            out.push(u);
+            let (a, b) = (
+                u32::try_from(at).unwrap_or(u32::MAX),
+                u32::try_from(out.len()).unwrap_or(u32::MAX),
+            );
+            match small.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => small.push((a, b)),
+            }
+            return out.len() - at == old_len;
+        }
+    }
+    let mut new = String::with_capacity(old_len + 4);
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for c in tail.chars() {
+        let mut up = c.to_uppercase();
+        let lower = c.is_lowercase() && !(up.len() == 1 && up.clone().next() == Some(c));
+        if lower {
+            let a = at + new.len();
+            new.extend(&mut up);
+            let b = at + new.len();
+            let (a, b) = (
+                u32::try_from(a).unwrap_or(u32::MAX),
+                u32::try_from(b).unwrap_or(u32::MAX),
+            );
+            match ranges.last_mut() {
+                Some(r) if r.1 == a => r.1 = b,
+                _ => ranges.push((a, b)),
+            }
+        } else {
+            new.push(c);
+        }
+    }
+    out.truncate(at);
+    out.push_str(&new);
+    for r in ranges {
+        match small.last_mut() {
+            Some(last) if last.1 == r.0 => last.1 = r.1,
+            _ => small.push(r),
+        }
+    }
+    new.len() == old_len
+}
+
+/// Bound on the recorded opportunities of collapsed white space per
+/// inline formatting context (each costs one sorted insertion later).
+const MAX_COLLAPSED_BREAKS: usize = 1 << 20;
 
 /// Processing state carried across the text of one inline formatting
 /// context.
@@ -76,15 +164,18 @@ fn break_removed(before: Option<char>, after: Option<char>) -> bool {
 /// Process `src` per `style` and append it to `out`. `map` receives
 /// `(offset in out, offset in src)` segments: within a segment the mapping
 /// is 1:1 in bytes (offsets relative to the start of this call's output).
+/// Side outputs go to `extra` (see [`WsOut`]).
 pub(crate) fn process(
     src: &str,
     style: &ComputedStyle,
     out: &mut String,
     st: &mut WsState,
     map: &mut Vec<(u32, u32)>,
+    extra: &mut WsOut,
 ) -> Processed {
     let mode = style.inherited.white_space_collapse;
     let tt = style.inherited.text_transform;
+    let small_caps = style.font.variant_caps == FontVariantCaps::SmallCaps;
     let base = out.len();
     let mut res = Processed::default();
     let push_seg = |map: &mut Vec<(u32, u32)>, o: usize, s: usize| {
@@ -110,6 +201,7 @@ pub(crate) fn process(
         // as is (white space bytes are ASCII, so the run ends on a char
         // boundary; no transform applies).
         if tt == TextTransform::None
+            && !small_caps
             && bytes
                 .get(i)
                 .is_some_and(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
@@ -122,10 +214,15 @@ pub(crate) fn process(
                 })
                 .map_or(src.len(), |k| i + k);
             if let Some(run) = src.get(i..j) {
-                st.prev_space = false;
+                // Bidi formatting characters are ignored by white space
+                // processing: a run of only those keeps a preceding
+                // collapsible space collapsing the next one.
+                if !run.chars().all(is_bidi_control) {
+                    st.prev_space = false;
+                    last_plain = run.chars().rev().find(|&c| !is_bidi_control(c));
+                }
                 push_seg(map, out.len() - base, i);
                 out.push_str(run);
-                last_plain = run.chars().next_back();
                 i = j;
                 continue;
             }
@@ -134,6 +231,14 @@ pub(crate) fn process(
             break;
         };
         let clen = c.len_utf8();
+        if is_bidi_control(c) {
+            // CSS Text 3 §4.1.1: processed "ignoring bidi formatting
+            // characters as if they were not there" (copied unchanged).
+            push_seg(map, out.len() - base, i);
+            out.push(c);
+            i += clen;
+            continue;
+        }
         let is_ws = matches!(c, ' ' | '\t' | '\n' | '\r');
         if collapse && is_ws {
             // A run of white space (spaces, tabs, CR, segment breaks).
@@ -164,13 +269,24 @@ pub(crate) fn process(
                 st.case.boundary();
                 last_plain = None;
             } else {
-                let before = out.chars().next_back();
-                let after = src.get(j..).and_then(|s| s.chars().next());
+                let before = out.chars().rev().find(|&c| !is_bidi_control(c));
+                let after = src
+                    .get(j..)
+                    .and_then(|s| s.chars().find(|&c| !is_bidi_control(c)));
                 let removed = has_break && break_removed(before, after);
                 if !st.prev_space && !removed {
                     push_seg(map, out.len() - base, start);
                     out.push(' ');
                     st.prev_space = true;
+                } else if st.prev_space
+                    && !removed
+                    && !out.is_empty()
+                    && style.inherited.text_wrap_mode == TextWrapMode::Wrap
+                    && extra.breaks.len() < MAX_COLLAPSED_BREAKS
+                {
+                    extra
+                        .breaks
+                        .push(u32::try_from(out.len()).unwrap_or(u32::MAX));
                 }
                 st.case.boundary();
                 last_plain = None;
@@ -198,14 +314,18 @@ pub(crate) fn process(
         }
         st.prev_space = false;
         push_seg(map, rel, i);
-        if tt == TextTransform::None {
+        if tt == TextTransform::None && !small_caps {
             // Fast path: the case state only matters at the end of this
             // text (for a transformed text that follows).
             out.push(c);
             last_plain = Some(c);
         } else {
             let next = src.get(i + clen..).and_then(|s| s.chars().next());
+            let at = out.len();
             if !push_transformed(c, next, tt, &mut st.case, out) {
+                res.inexact = true;
+            }
+            if small_caps && !synthesize_small_caps(out, at, &mut extra.small_caps) {
                 res.inexact = true;
             }
         }
@@ -233,7 +353,14 @@ mod tests {
             ..Default::default()
         };
         let mut map = Vec::new();
-        process(src, &style, &mut out, &mut st, &mut map);
+        process(
+            src,
+            &style,
+            &mut out,
+            &mut st,
+            &mut map,
+            &mut WsOut::default(),
+        );
         (out, map)
     }
 
@@ -281,5 +408,27 @@ mod tests {
         let (out, map) = run("ab   cd", WhiteSpaceCollapse::Collapse);
         assert_eq!(out, "ab cd");
         assert_eq!(map, vec![(0, 0), (3, 5)]);
+    }
+
+    #[test]
+    fn small_caps_synthesis_marks_lowercase_runs() {
+        let mut style = ComputedStyle::initial();
+        Arc::make_mut(&mut style.font).variant_caps = FontVariantCaps::SmallCaps;
+        let mut out = String::from(">");
+        let mut st = WsState::default();
+        let mut extra = WsOut::default();
+        let res = process(
+            "Abc d\u{FB01}!",
+            &style,
+            &mut out,
+            &mut st,
+            &mut Vec::new(),
+            &mut extra,
+        );
+        // Lowercase letters become capitals (the fi ligature as FI, which
+        // changes the length).
+        assert_eq!(out, ">ABC DFI!");
+        assert_eq!(extra.small_caps, vec![(2, 4), (5, 8)]);
+        assert!(res.inexact);
     }
 }

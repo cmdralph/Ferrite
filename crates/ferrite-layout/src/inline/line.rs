@@ -14,17 +14,18 @@ use std::sync::Arc;
 use ferrite_css::ComputedStyle;
 use ferrite_css::values::{Direction, Display, DisplayOutside, Position, TextAlign, TextOverflow};
 use ferrite_gfx::compat::{self, CompatArea};
-use ferrite_gfx::{FontMetrics, ShapedText, SideOffsets};
+use ferrite_gfx::{FontMetrics, Rect, ShapedText, SideOffsets};
 
 use super::breaks::Brk;
 use super::fragments::{self, LineGeo};
-use super::prepare::metrics_for;
+use super::prepare::{is_bidi_control, metrics_for};
 use super::{
     F_COLLAPSIBLE, F_HANG, F_NOWRAP, F_OW_ANY, F_OW_BW, IBox, IfcOutput, Item, PreparedIfc, Tab,
     prepared,
 };
-use crate::box_tree::BoxId;
+use crate::box_tree::{BoxId, Outer};
 use crate::flow::{BoxOutput, Cb, Layouter, Seq, WidthMode};
+use crate::fragment::LineFragment;
 use crate::style::{border, lp, margins_zero_auto, non_neg, padding};
 
 /// Tolerance for "fits" comparisons (accumulated float error).
@@ -318,25 +319,54 @@ fn char_before(text: &str, pos: usize) -> Option<char> {
     text.get(..pos).and_then(|s| s.chars().next_back())
 }
 
-/// Skip collapsible spaces at the start of a line (Phase II rule 1).
+/// The bidi formatting character starting at byte `i`, if any (their UTF-8
+/// lead bytes are 0xD8 and 0xE2).
+#[inline]
+fn bidi_control_at(p: &PreparedIfc, i: usize) -> Option<char> {
+    match p.text.as_bytes().get(i) {
+        Some(0xD8 | 0xE2) => p
+            .text
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .filter(|&c| is_bidi_control(c)),
+        _ => None,
+    }
+}
+
+/// Skip collapsible spaces at the start of a line (Phase II rule 1), and
+/// bidi formatting characters among them (transparent to white space
+/// processing, CSS Text 3 §4.1.1).
 pub(super) fn skip_leading(p: &PreparedIfc, mut s: usize, e: usize) -> usize {
-    while s < e && p.flag(s) & F_COLLAPSIBLE != 0 {
-        s += 1;
+    let mut i = s;
+    while i < e {
+        if p.flag(i) & F_COLLAPSIBLE != 0 {
+            i += 1;
+            s = i;
+        } else if let Some(c) = bidi_control_at(p, i) {
+            i += c.len_utf8();
+        } else {
+            break;
+        }
     }
     s
 }
 
 /// Trim the end of a line: forced-break characters and collapsible spaces
-/// (Phase II rule 3), plus hanging white space when `hang` (rule 4).
+/// (Phase II rule 3), plus hanging white space when `hang` (rule 4); bidi
+/// formatting characters among or after them are trimmed with them.
 pub(super) fn trim_end(p: &PreparedIfc, s: usize, mut e: usize, hang: bool) -> usize {
-    while e > s {
-        let Some(c) = char_before(&p.text, e) else {
+    let mut x = e;
+    while x > s {
+        let Some(c) = char_before(&p.text, x) else {
             break;
         };
-        let at = e - c.len_utf8();
+        let at = x - c.len_utf8();
         let f = p.flag(at);
         if c == '\n' || f & F_COLLAPSIBLE != 0 || (hang && f & F_HANG != 0) {
+            x = at;
             e = at;
+        } else if !c.is_ascii() && is_bidi_control(c) {
+            x = at;
         } else {
             break;
         }
@@ -684,6 +714,18 @@ pub(super) fn build_line(
                             y = l1;
                         }
                     }
+                    // Only bidi formatting characters (invisible, and
+                    // resolved to the level of the text before them): no
+                    // leaf, so they cannot split an inline box into extra
+                    // pieces when reordered (UAX #9 X9 removes them).
+                    if p.text.as_bytes().get(x).is_some_and(|&b| b >= 0x80)
+                        && p.text
+                            .get(x..y)
+                            .is_some_and(|s| s.chars().all(is_bidi_control))
+                    {
+                        x = y;
+                        continue;
+                    }
                     let w = p.cum_at(y) - p.cum_at(x);
                     let seg_idx = t.segs.start as usize + si - 1;
                     line.leaves.push(leaf(
@@ -970,7 +1012,12 @@ pub(crate) fn layout(
     let m1 = p1
         .as_deref()
         .map(|p| Meas::with_bufs(p, width, &atomic_w, mb1));
-    let top = if p0.has_content {
+    // A list item with an outside marker and no line of its own gets one
+    // empty line box (with the strut) for the marker to sit in, as in
+    // Blink and Gecko (CSS Lists 3 §3.1 places the marker against the
+    // first line box).
+    let marker_line = !p0.has_content && l.b(id).marker.is_some();
+    let top = if p0.has_content || marker_line {
         Some(seq.resolve())
     } else {
         None
@@ -979,7 +1026,11 @@ pub(crate) fn layout(
     let base_y = top.unwrap_or_else(|| seq.position());
     let cstyle = l.b(id).style.clone();
     let rtl = cstyle.inherited.direction == Direction::Rtl;
-    let indent = lp(&cstyle.inherited.text_indent, width);
+    let indent = if indents_first_line(l, id) {
+        lp(&cstyle.inherited.text_indent, width)
+    } else {
+        0.0
+    };
     // `start`/`end` follow the container's direction, or each paragraph's
     // with `unicode-bidi: plaintext` (CSS Text 3 §6.1, Writing Modes 3
     // §2.4.1).
@@ -1219,6 +1270,27 @@ pub(crate) fn layout(
             break;
         }
     }
+    if marker_line
+        && out.lines.is_empty()
+        && let Some(strut) = p0.boxes.first()
+    {
+        let m = &strut.metrics;
+        let baseline = (strut.line_height - (m.ascent + m.descent)) / 2.0 + m.ascent;
+        let h = non_neg(strut.line_height);
+        // Shortened by floats like any line box (the marker sits beside
+        // them).
+        let (left, right) =
+            seq.floats
+                .available_inline_space(base_y + y, h, content_x, content_x + width);
+        out.lines.push(LineFragment {
+            rect: Rect::new(left - content_x, y, non_neg(right - left), h),
+            baseline,
+            children: Vec::new(),
+        });
+        out.first_baseline = Some(y + baseline);
+        out.last_baseline = Some(y + baseline);
+        y += h;
+    }
     out.height = y;
     if let Some(t) = top {
         seq.cursor = t + y;
@@ -1229,6 +1301,26 @@ pub(crate) fn layout(
     }
     l.inline_bufs = Some(bufs);
     out
+}
+
+/// Does `text-indent` apply to the first line of block container `id`?
+/// CSS 2.1 §16.1: only to the first formatted line of an element, so "the
+/// first line of an anonymous block box is only affected if it is the
+/// first child of its parent element" (CSS Text 3 §8.1 likewise).
+pub(super) fn indents_first_line(l: &Layouter<'_>, id: BoxId) -> bool {
+    let b = l.b(id);
+    if b.node.is_some() || b.pseudo.is_some() {
+        return true;
+    }
+    let Some(parent) = b.parent else {
+        return true;
+    };
+    l.b(parent)
+        .children
+        .iter()
+        .copied()
+        .find(|&c| l.b(c).outer != Outer::OutsideMarker)
+        == Some(id)
 }
 
 /// Resolved physical alignment of a line.

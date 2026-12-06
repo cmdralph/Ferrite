@@ -11,7 +11,9 @@
 //!   contribute their own min/max-content contributions; floats sit beside
 //!   each other at max-content.
 
-use super::line::{Cursor, LayoutBufs, Meas, hyphen_width, skip_leading, trim_end};
+use super::line::{
+    Cursor, LayoutBufs, Meas, hyphen_width, indents_first_line, skip_leading, trim_end,
+};
 use super::{F_NOWRAP, F_OW_ANY, Item, PreparedIfc, prepared};
 use crate::box_tree::BoxId;
 use crate::flow::{IntrinsicSizes, Layouter};
@@ -46,6 +48,7 @@ pub(crate) fn intrinsic(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
         }
     }
     let indent = match &l.b(id).style.inherited.text_indent {
+        _ if !indents_first_line(l, id) => 0.0,
         ferrite_css::values::LengthPercentage::Px(v) => clamp_len(*v),
         ferrite_css::values::LengthPercentage::Calc(c) => clamp_len(c.eval(0.0)),
         ferrite_css::values::LengthPercentage::Percent(_) => 0.0,

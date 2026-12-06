@@ -12,6 +12,8 @@
 
 use ferrite_css::values::TextTransform;
 
+use crate::unicode::GeneralCategory;
+
 /// State carried across characters (and across inline boundaries, since
 /// words and sigma contexts span them).
 #[derive(Clone, Copy, Debug, Default)]
@@ -39,26 +41,39 @@ fn word_joiner(c: char) -> bool {
     )
 }
 
-/// Case-ignorable characters for Final_Sigma (approximation of the Unicode
-/// property: combining marks, apostrophes, periods, colons, soft hyphen).
+/// Case_Ignorable (Unicode 3.13 D136): general category Mn, Me, Cf, Lm or
+/// Sk, or Word_Break MidLetter, MidNumLet or Single_Quote (those listed
+/// explicitly; WordBreakProperty.txt is not vendored).
 fn case_ignorable(c: char) -> bool {
+    use GeneralCategory::*;
     matches!(
         c,
-        '\u{0300}'..='\u{036F}' | '\u{00AD}' | '\'' | '\u{2019}' | '.' | ':' | '\u{00B7}'
-    )
+        '\'' | '.'
+            | ':'
+            | '\u{00B7}'
+            | '\u{0387}'
+            | '\u{055F}'
+            | '\u{05F4}'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{2024}'
+            | '\u{2027}'
+            | '\u{FE13}'
+            | '\u{FE52}'
+            | '\u{FE55}'
+            | '\u{FF07}'
+            | '\u{FF0E}'
+            | '\u{FF1A}'
+    ) || (!c.is_ascii() && matches!(GeneralCategory::of(c), Mn | Me | Cf | Lm | Sk))
 }
 
 fn is_cased(c: char) -> bool {
     c.is_lowercase() || c.is_uppercase() || is_titlecase(c)
 }
 
+/// General category Lt.
 fn is_titlecase(c: char) -> bool {
-    matches!(
-        c,
-        '\u{01C5}' | '\u{01C8}' | '\u{01CB}' | '\u{01F2}' | '\u{1F88}'..='\u{1F8F}'
-            | '\u{1F98}'..='\u{1F9F}' | '\u{1FA8}'..='\u{1FAF}' | '\u{1FBC}' | '\u{1FCC}'
-            | '\u{1FFC}'
-    )
+    !c.is_ascii() && GeneralCategory::of(c) == GeneralCategory::Lt
 }
 
 /// Titlecase mapping (UnicodeData.txt titlecase field and SpecialCasing.txt)

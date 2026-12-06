@@ -427,7 +427,13 @@ impl<'a> Pass<'a> {
         if let Some(ps) = styles.pseudo(n, PseudoElement::Before)
             && generates_box(ps)
         {
-            self.apply_counters(n, ps, me, is_list_item(ps));
+            let li = is_list_item(ps);
+            self.apply_counters(n, ps, me, li);
+            // A list-item ::before has a marker of its own (its
+            // `::before::marker` uses the UA defaults).
+            if li && let Some(pieces) = self.marker_content(n, ps, None, me) {
+                self.out.before_markers.insert(n, pieces);
+            }
             let pieces = self.content(n, ps, me);
             self.out.before.insert(n, pieces);
         }
@@ -458,7 +464,11 @@ impl<'a> Pass<'a> {
         if let Some(ps) = styles.pseudo(n, PseudoElement::After)
             && generates_box(ps)
         {
-            self.apply_counters(n, ps, me, is_list_item(ps));
+            let li = is_list_item(ps);
+            self.apply_counters(n, ps, me, li);
+            if li && let Some(pieces) = self.marker_content(n, ps, None, me) {
+                self.out.after_markers.insert(n, pieces);
+            }
             let pieces = self.content(n, ps, me);
             self.out.after.insert(n, pieces);
         }
@@ -532,6 +542,11 @@ impl<'a> Pass<'a> {
                 ContentItem::String(s) => text.push_str(s),
                 ContentItem::Attr(name) => {
                     if let Some(el) = self.doc.element(element) {
+                        // Matched case-sensitively. (HTML elements in HTML
+                        // documents should match ASCII case-insensitively,
+                        // DOM §4.9 "get an attribute by name"; that waits
+                        // for XHTML reftests to be parsed as XML, which
+                        // expect the case-sensitive match.)
                         let atom = ferrite_dom::Atom::from(&**name);
                         if let Some(v) = el.get_attr(&atom) {
                             text.push_str(v);

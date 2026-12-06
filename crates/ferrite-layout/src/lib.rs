@@ -51,11 +51,15 @@
 //!   (CSS 2.1 §9.5.1 rules 1–9, counting floats outside the containing
 //!   block).
 //! - [`inline`]: inline formatting contexts — white space processing,
-//!   `text-transform`, UAX #14 line breaking with the CSS tailorings, UAX #9
-//!   bidi, shaping through [`TextMeasurer`] with a cross-layout LRU cache,
-//!   inline boxes with `InlineEdges`, atomic inlines, `vertical-align` with
-//!   the strut, alignment and justification, `::first-line` /
+//!   `text-transform`, synthesized small capitals, UAX #14 line breaking
+//!   with the CSS tailorings, UAX #9 bidi, shaping through [`TextMeasurer`]
+//!   with a cross-layout LRU cache, inline boxes with `InlineEdges`, atomic
+//!   inlines, `vertical-align` with the strut, alignment and justification,
+//!   `::first-line` (with its own box for backgrounds and alignment) /
 //!   `::first-letter`, `text-overflow`, and text hit testing (see its docs).
+//! - `unicode`: the Unicode General_Category of every code point (Unicode
+//!   18.0.0, generated from the vendored `data/UnicodeData.txt`), for
+//!   `::first-letter` punctuation and case-related classes.
 //! - [`table`]: CSS 2.1 §17 / CSS Tables 3 tables: anonymous table objects,
 //!   the HTML table model (`colspan`/`rowspan`/`span`), automatic and
 //!   fixed layout, separated and collapsing borders, captions, row and
@@ -106,8 +110,10 @@
 //! - INLINE (src/inline): automatic hyphenation (`hyphens: auto`, needs
 //!   dictionaries), dictionary line breaking for Thai/Lao/Khmer/Myanmar,
 //!   inter-character justification for CJK, floating `::first-letter`
-//!   (needs a box-tree float), `::first-line` backgrounds, `text-indent:
-//!   each-line | hanging`, `line-break` strictness, `hanging-punctuation`.
+//!   (needs a box-tree float), `::first-line` styles on floats and other
+//!   out-of-flow descendants, `text-indent: each-line | hanging`,
+//!   `line-break` strictness, `hanging-punctuation`, synthetic bold
+//!   (`font-synthesis-weight`, a font-system concern).
 //! - TABLES/LISTS (src/table, src/generated): clipping of cells spanning
 //!   `visibility: collapse` tracks, vertical writing modes in tables,
 //!   per-segment collapsed borders along spanning cells' sides, author
@@ -129,6 +135,8 @@ mod positioned;
 mod replaced;
 pub mod style;
 pub mod table;
+// Unicode General_Category data (owned by the inline/text agent).
+pub(crate) mod unicode;
 
 use std::collections::HashMap;
 use std::sync::Arc;

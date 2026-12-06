@@ -22,7 +22,11 @@
 //!    per-byte advances (prefix sums, `letter-spacing` and `word-spacing`
 //!    included) and flags; tab stops; soft wrap opportunities ([`breaks`]).
 //!    `::first-line` content is prepared a second time with first-line
-//!    styles; `::first-letter` becomes a synthetic inline box.
+//!    styles; `::first-letter` becomes a synthetic inline box (around the
+//!    letter and its punctuation, by Unicode general category, also when
+//!    the punctuation is in an earlier text such as `::before` content);
+//!    lowercase letters in `font-variant: small-caps` text become
+//!    uppercase letters at 0.7 times the size (synthesized small caps).
 //! 2. [`line`]: greedy line breaking with prefix sums (inline box edges and
 //!    atomic inline widths as sparse extras), white space Phase II
 //!    (trimming, hanging, tab stops), emergency breaks for `overflow-wrap`,
@@ -32,7 +36,10 @@
 //!    `top`/`bottom` pass), UAX #9 L1/L2 reordering, reordering-induced box
 //!    fragmentation with edges assigned in visual order (Writing Modes 3
 //!    §2.4.5), `text-align`/`text-align-last`, justification, `text-indent`,
-//!    `text-overflow: ellipsis`, and the fragments.
+//!    `text-overflow: ellipsis`, and the fragments. On a first line with
+//!    `::first-line` styles the first-line box is an inline box inside the
+//!    block's root inline box (aligned by its `vertical-align`, and given a
+//!    fragment when it has a background or text decorations).
 //!
 //! Text hit testing ([`hit_text_offset`]) maps an x position to a source
 //! offset through glyph clusters.
@@ -207,6 +214,11 @@ pub(crate) struct PreparedIfc {
     pub src_maps: Vec<(u32, u32)>,
     /// The same content prepared with `::first-line` styles.
     pub first_line: Option<Arc<PreparedIfc>>,
+    /// In a `::first-line` variant (whose root box, `boxes[0]`, is the
+    /// `::first-line` box): the block container's own root inline box,
+    /// whose strut is part of the first line too, and in which the
+    /// `::first-line` box is aligned (`vertical-align`, CSS 2.1 §5.12.1).
+    pub outer_root: Option<IBox>,
 }
 
 impl PreparedIfc {
@@ -228,6 +240,7 @@ impl PreparedIfc {
             has_content: false,
             src_maps: Vec::new(),
             first_line: None,
+            outer_root: None,
         }
     }
 

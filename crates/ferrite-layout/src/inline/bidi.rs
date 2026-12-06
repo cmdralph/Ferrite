@@ -11,8 +11,9 @@
 //! - §2.4.3: atomic inlines are neutral (U+FFFC), except replaced elements
 //!   with `unicode-bidi: embed` or `bidi-override`, which are strong in their
 //!   `direction`.
-//! - §2.4.4: forced paragraph breaks (preserved newlines, `<br>`) close
-//!   every open embedding; they are reopened after the break.
+//! - §2.4.4: forced paragraph breaks (preserved newlines, `<br>`, other
+//!   bidi paragraph separators such as U+2029) close every open embedding;
+//!   they are reopened after the break.
 //! - Line-level reordering (UAX #9 L1/L2) is done by the line builder with
 //!   [`visual_order`].
 
@@ -78,6 +79,12 @@ pub(crate) fn has_rtl_or_controls(text: &str) -> bool {
                     | BidiClass::FSI
             )
     })
+}
+
+/// Paragraph separators: the characters of bidi class B (UAX #9 P1; forced
+/// breaks `\n` and U+2029 PARAGRAPH SEPARATOR among them).
+fn is_para_sep(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{1C}'..='\u{1E}' | '\u{85}' | '\u{2029}')
 }
 
 /// Control codes for an inline box (CSS Writing Modes 3 §2.2 table):
@@ -172,8 +179,8 @@ pub(crate) fn resolve(l: &Layouter<'_>, p: &PreparedIfc, container: &ComputedSty
         while *copied < to {
             let chunk_end = text
                 .get(*copied..to)
-                .and_then(|s| s.find('\n'))
-                .map_or(to, |i| *copied + i + 1);
+                .and_then(|s| s.char_indices().find(|&(_, c)| is_para_sep(c)))
+                .map_or(to, |(i, c)| *copied + i + c.len_utf8());
             let s = text.get(*copied..chunk_end).unwrap_or("");
             spans.push((
                 len32(*copied),
@@ -183,7 +190,7 @@ pub(crate) fn resolve(l: &Layouter<'_>, p: &PreparedIfc, container: &ComputedSty
             ));
             bt.push_str(s);
             *copied = chunk_end;
-            if s.ends_with('\n') {
+            if s.chars().next_back().is_some_and(is_para_sep) {
                 reopen(bt, open);
             }
         }
@@ -272,8 +279,11 @@ pub(crate) fn resolve(l: &Layouter<'_>, p: &PreparedIfc, container: &ComputedSty
             last = pinfo.level.number();
         }
         paras.push((start, last));
-        match text.get(start as usize..).and_then(|s| s.find('\n')) {
-            Some(i) => start += len32(i + 1),
+        match text
+            .get(start as usize..)
+            .and_then(|s| s.char_indices().find(|&(_, c)| is_para_sep(c)))
+        {
+            Some((i, c)) => start += len32(i + c.len_utf8()),
             None => break,
         }
         if start as usize >= text.len() {

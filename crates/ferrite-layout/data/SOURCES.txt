@@ -1,0 +1,16 @@
+Vendored data files (fetched 2026-12-06):
+
+UnicodeData.txt
+  https://www.unicode.org/Public/18.0.0/ucd/UnicodeData.txt
+  Unicode Character Database, version 18.0.0.
+  SHA-256 0736451de439ae7baf1425136617da495e09ee5afbe6e394374db7009ea08950
+  License: Unicode License v3 (UNICODE-LICENSE.txt,
+  https://www.unicode.org/license.txt).
+
+The General_Category table src/unicode/general_category.rs is generated
+from it (see the docs of src/unicode/mod.rs). To move to a new Unicode
+version, replace UnicodeData.txt, update the version here and in the
+generator (`render` in src/unicode/mod.rs), and run
+
+  cargo test -p ferrite-layout --lib regenerate_general_category_table -- --ignored
+  cargo test -p ferrite-layout --lib unicode
