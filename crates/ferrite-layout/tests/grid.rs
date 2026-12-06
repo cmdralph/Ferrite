@@ -325,6 +325,48 @@ fn nested_grids_lay_out_linearly() {
     );
 }
 
+#[test]
+fn subgrid_items_size_and_align_to_parent_tracks() {
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: auto auto 50px; column-gap: 10px }
+                #s { display: grid; grid-column: 1 / 4; grid-template-columns: subgrid;
+                     padding-left: 5px }
+                #a { width: 40px } #b { width: 70px; grid-column: 2 / 4 }
+                #c { grid-column: 2; grid-row: 2; width: 30px }
+                #g div { height: 10px }</style>
+         <div id=g><div id=s><div id=a></div><div id=b></div></div><div id=c></div></div>",
+    );
+    // Column 1 holds #a plus the subgrid's 5px padding: 45px. #b spans
+    // columns 2-3 (70px over 10px gap + 50px): column 2 needs 10px, but #c
+    // makes it 30px. The auto columns then share the free space.
+    let a = l.rect("a");
+    let c = l.rect("c");
+    let b = l.rect("b");
+    assert_eq!(a.y(), 0.0);
+    assert_eq!(a.width(), 40.0);
+    // #b starts at column 2, like #c in the parent.
+    assert_eq!(b.x(), c.x());
+    assert_eq!(a.x(), 5.0, "the subgrid's padding is an extra margin");
+    assert_eq!(l.rect("s").width(), 800.0);
+}
+
+#[test]
+fn subgrid_rows_share_parent_rows() {
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: 100px 100px; width: 200px }
+                #s { display: grid; grid-row: 1 / 3; grid-template-rows: subgrid }
+                #x { height: 30px } #y { height: 7px }
+                #p { height: 12px } #q { grid-row: 2; height: 25px }</style>
+         <div id=g><div id=s><div id=x></div><div id=y></div></div>
+           <div id=p></div><div id=q></div></div>",
+    );
+    // Rows: max(30, 12) = 30 and max(7, 25) = 25.
+    assert_eq!(l.rect("x"), r(0.0, 0.0, 100.0, 30.0));
+    assert_eq!(l.rect("y").y(), 30.0);
+    assert_eq!(l.rect("q").y(), 30.0);
+    assert_eq!(l.rect("s").height(), 55.0);
+}
+
 /// Debugging aid: `GRID_DUMP=path.html cargo test --test grid dump -- --ignored --nocapture`
 /// prints the fragment tree of a file.
 #[test]

@@ -55,6 +55,9 @@ pub(super) struct AxisTemplate {
     /// The `auto-fit` repetition's explicit track range (its empty tracks
     /// collapse after placement, §7.2.3.2).
     pub auto_fit: Option<(i32, i32)>,
+    /// Named areas of `grid-template-areas` (name, start line, end line),
+    /// for the implicit names subgrids inherit (§9).
+    areas: Vec<(Arc<str>, i32, i32)>,
 }
 
 /// A placement value resolved for one edge.
@@ -110,7 +113,51 @@ impl AxisTemplate {
             v.sort_unstable();
             v.dedup();
         }
+        t.areas = areas.to_vec();
         t
+    }
+
+    /// The axis of a subgrid spanning `count` parent tracks (§9): its
+    /// explicit grid is exactly those tracks, with the line names inherited
+    /// from the parent. Its track sizes come from the parent.
+    pub(super) fn subgrid(count: usize, names: &[(Arc<str>, i32)]) -> Self {
+        let mut t = AxisTemplate {
+            auto: Arc::from(vec![TrackSize::Breadth(TrackBreadth::Auto)]),
+            count: i32::try_from(count.min(MAX_EXPLICIT_TRACKS)).unwrap_or(MAX_LINE),
+            ..AxisTemplate::default()
+        };
+        for (n, line) in names {
+            t.names.entry(n.clone()).or_default().push(*line);
+        }
+        for v in t.names.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        t
+    }
+
+    /// The line names a subgrid spanning explicit lines `from ..= from +
+    /// count` inherits (§9): the names of those lines, and the implicit
+    /// `-start`/`-end` names of the named areas it overlaps, clamped to
+    /// its first and last lines. Lines are renumbered from 0.
+    pub(super) fn names_in(&self, from: i32, count: usize) -> Vec<(Arc<str>, i32)> {
+        let n = i32::try_from(count).unwrap_or(MAX_LINE);
+        let to = from.saturating_add(n);
+        let mut out = Vec::new();
+        for (name, lines) in &self.names {
+            for &l in lines {
+                if l >= from && l <= to {
+                    out.push((name.clone(), l - from));
+                }
+            }
+        }
+        for (name, s, e) in &self.areas {
+            if *s < to && *e > from {
+                out.push((Arc::from(format!("{name}-start")), (*s).max(from) - from));
+                out.push((Arc::from(format!("{name}-end")), (*e).min(to) - from));
+            }
+        }
+        out
     }
 
     /// Number of explicit tracks.
