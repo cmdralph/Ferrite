@@ -916,6 +916,15 @@ fn hypothetical_cross(l: &mut Layouter<'_>, ctx: &Ctx, it: &mut FlexItem, single
     }
     if let Some(c) = replaced_or_ratio_cross(l, ctx, it) {
         it.hypo_cross = c;
+        // Step 8 sizes the line from the items' baselines before the final
+        // layout (step 11) lays this item out at `c`. Replaced items can
+        // have one too (form controls showing a line of text), so a
+        // baseline-aligned item gets the baselines of that layout now.
+        if first_baseline_item(ctx, it) || last_baseline_item(ctx, it) {
+            let out = layout_item(l, it.id, ctx.cb(), WidthMode::Exact(main_bw), Some(c));
+            it.baseline = out.frag.baseline;
+            it.last_baseline = out.last_baseline;
+        }
         return;
     }
     let out = layout_item(l, it.id, ctx.cb(), WidthMode::Exact(main_bw), None);

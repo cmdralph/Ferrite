@@ -102,6 +102,48 @@ fn overflow_clip_inline_block_keeps_its_text_baseline() {
     assert_eq!(p.rect("c"), r(20.0, 44.0, 20.0, 60.0));
 }
 
+/// HTML §15.5.6/§15.5.16: text entry widgets and drop-down selects are
+/// inline-blocks holding one line of text, centred in the content box (the
+/// UA sheet's `align-content: center`), so their baseline is that line's,
+/// not the bottom margin edge. Found on docs.rs, GitHub and Wikipedia: the
+/// icon label next to a search box sat 11px low. With Ahem 20px/1 (ascent
+/// 16, descent 4), a 40px content box, 2px borders and 3px/5px padding the
+/// line's baseline is 2 + 3 + (40 − 20) / 2 + 16 = 31px below the top.
+#[test]
+fn text_inputs_and_selects_use_their_text_baseline() {
+    let p = page(
+        "<!doctype html><style>body{margin:0;font:20px/1 Ahem}
+         div{height:100px}
+         input,select,textarea{font:20px/1 Ahem;border:2px solid;padding:3px 0 5px;
+           margin:0;height:40px;width:100px;box-sizing:content-box}</style>
+         <div><span id=t1>X</span><input id=i1></div>
+         <div><span id=t2>X</span><select id=s2><option>Ab</select></div>
+         <div><span id=t3>X</span><input id=i3 type=search></div>
+         <div><span id=t4>X</span><textarea id=a4></textarea></div>
+         <div><span id=t5>X</span><select id=s5 multiple><option>Ab</select></div>
+         <div style='display:flex;align-items:baseline'><span id=t6>X</span><input
+         id=i6></div>
+         <div style='display:grid;grid:auto/auto auto;align-items:baseline'><span
+         id=t7>X</span><input id=i7></div>",
+    );
+    // Baseline 31px below the control's top; the span's top is 16px above.
+    for (t, c, y) in [("t1", "i1", 0.0), ("t2", "s2", 100.0), ("t3", "i3", 200.0)] {
+        assert_eq!(p.rect(c).y(), y, "#{c}");
+        assert_eq!(p.rect(t).y(), y + 15.0, "#{t} next to #{c}");
+    }
+    // Textareas (scroll containers) and list boxes keep the bottom margin
+    // edge (52px below the top), as in current browsers.
+    for (t, c, y) in [("t4", "a4", 300.0), ("t5", "s5", 400.0)] {
+        assert_eq!(p.rect(c).y(), y, "#{c}");
+        assert_eq!(p.rect(t).y(), y + 36.0, "#{t} next to #{c}");
+    }
+    // Flex and grid baseline alignment use the same first baseline.
+    for (t, c, y) in [("t6", "i6", 500.0), ("t7", "i7", 600.0)] {
+        assert_eq!(p.rect(c).y(), y, "#{c}");
+        assert_eq!(p.rect(t).y(), y + 15.0, "#{t} next to #{c}");
+    }
+}
+
 #[test]
 fn submit_input_and_button_share_a_baseline() {
     let p = page(
