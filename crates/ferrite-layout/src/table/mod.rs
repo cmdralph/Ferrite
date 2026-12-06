@@ -32,9 +32,13 @@
 //!    table `height` is a minimum whose extra goes to auto-height rows
 //!    (§3.10.5); cells are stretched to their rows and their content moved
 //!    per `vertical-align` (`top`, `middle`, `bottom`, everything else
-//!    `baseline`, CSS 2.1 §17.5.4). Cells with a definite height (or in a
-//!    table with one) get a second layout at their final height so that
-//!    percentage heights inside them resolve (§3.10.6).
+//!    `baseline`, CSS 2.1 §17.5.4) within the space their content leaves
+//!    (a cell's own `height` is not content). Empty cells take no part in
+//!    baseline alignment; a row without baseline-aligned content has its
+//!    baseline at the bottom of a cell's content box (§17.5.3). A table's
+//!    `min-height`/`max-height` clamp its `height`. Cells with a definite
+//!    height (or in a table with one) get a second layout at their final
+//!    height so that percentage heights inside them resolve (§3.10.6).
 //!
 //! # Fragments (CONTRACT for paint, see `crate::fragment`)
 //!
@@ -92,11 +96,14 @@
 //! follow HTML's clamps, collapsed-border resolution is bounded
 //! (`collapse::MAX_SLOTS`), and no step is worse than O(cells × span).
 //!
-//! `visibility: collapse` (CSS 2.1 §17.5.5) removes rows and columns:
-//! they take no space and border conflicts are resolved as if they were
-//! not there. Not supported (reported): cells spanning a collapsed track
-//! are not clipped; tables are laid out horizontally only (`writing-mode`
-//! is ignored).
+//! `visibility: collapse` (CSS 2.1 §17.5.5, CSS Tables 3 §5.4): the table
+//! is laid out as if every track were visible, then collapsed rows and
+//! columns are removed (they take no space; border conflicts are resolved
+//! as if they were not there). A cell spanning collapsed tracks keeps its
+//! full layout, moved left/up by the collapsed tracks before its visible
+//! ones, and is clipped to its remaining box (`overflow: clip` on its
+//! fragment style). Not supported: tables are laid out horizontally only
+//! (`writing-mode` is ignored).
 
 pub(crate) mod build;
 mod collapse;

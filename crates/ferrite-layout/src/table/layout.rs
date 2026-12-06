@@ -8,7 +8,6 @@ use ferrite_css::values::{
     BorderCollapse, BorderSide, BoxSizing, CaptionSide, ColorValue, Direction, Display, EmptyCells,
     LengthPercentage, LineStyle, MaxSize, Position, Size, TableLayout, VerticalAlign, Visibility,
 };
-use ferrite_gfx::compat::{self, CompatArea};
 use ferrite_gfx::{Point, Rect, SideOffsets};
 
 use super::collapse::{self, Collapsed};
@@ -211,6 +210,8 @@ fn setup(l: &mut Layouter<'_>, id: BoxId, cb_width: Option<f32>) -> Setup {
         let minw = outer_len(&cst, &cst.box_.min_width, None, offs).unwrap_or(0.0);
         let maxw = outer_max_len(&cst, &cst.box_.max_width, None, offs);
         let min = minw.max(content_min + offs);
+        // CSS 2.1 §10.4: `max-width` clamps `width`, `min-width` wins.
+        let w = w.map(|w| maxw.map_or(w, |m| w.min(m)));
         let max = match w {
             Some(w) => minw.max(w).max(min),
             None => minw.max(min).max(match maxw {
@@ -378,7 +379,9 @@ pub(crate) fn intrinsic(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
     let sp = spacing_total(s.hs, s.g.ncols());
     let spec = outer_len(st, &st.box_.width, None, pbh);
     let minw = outer_len(st, &st.box_.min_width, None, pbh).unwrap_or(0.0);
+    let maxw = outer_max_len(st, &st.box_.max_width, None, pbh);
     if let (Some(fixed), Some(w)) = (&s.fixed, spec) {
+        let w = maxw.map_or(w, |m| w.min(m));
         let ws = columns::fixed_widths(fixed, non_neg(w - pbh - sp));
         let v = w
             .max(ws.iter().sum::<f32>() + pbh + sp)
@@ -409,7 +412,8 @@ fn table_width(s: &Setup, cb: Cb, mode: WidthMode, margin: &SideOffsets) -> (f32
     let minw = outer_len(st, &st.box_.min_width, Some(cb.width), pbh).unwrap_or(0.0);
     let maxw = outer_max_len(st, &st.box_.max_width, Some(cb.width), pbh);
     if let (Some(fixed), Some(w)) = (&s.fixed, spec) {
-        let w = w.max(minw).max(s.capmin);
+        // CSS 2.1 §10.4: `max-width`, then `min-width`.
+        let w = maxw.map_or(w, |m| w.min(m)).max(minw).max(s.capmin);
         let ws = columns::fixed_widths(fixed, non_neg(w - pbh - sp));
         let used = w.max(ws.iter().sum::<f32>() + pbh + sp);
         return (used, ws);
@@ -529,6 +533,9 @@ struct PlaceKey {
     empty: bool,
     style: CellStyle,
     base_style: usize,
+    /// Content cut off by collapsed tracks, and clipping.
+    cut: (u32, u32),
+    clip: bool,
 }
 
 /// The placed fragment of a table cell, cached in the cell's `BoxCache`
@@ -566,12 +573,14 @@ fn place_cell_content(
     frame: &CellFrame,
     origin: Point,
     size: (f32, f32),
-    shift: f32,
+    cut: (f32, f32),
     empty: bool,
     style: Option<Arc<ComputedStyle>>,
 ) -> Arc<BoxFragment> {
-    let dx = frame.frag_border.left - frame.style_border.left;
-    let dy = frame.frag_border.top - frame.style_border.top + shift;
+    // `cut`: how far the content moves left and up (a negative `y` moves
+    // it down: vertical alignment).
+    let dx = frame.frag_border.left - frame.style_border.left - cut.0;
+    let dy = frame.frag_border.top - frame.style_border.top - cut.1;
     let mut f = (**frag).clone();
     f.border_box.origin = Point::new(clamp_len(origin.x), clamp_len(origin.y));
     f.border_box.size.width = non_neg(size.0);
@@ -620,6 +629,17 @@ fn shift_fragment(c: &Fragment, dx: f32, dy: f32) -> Fragment {
             Fragment::Text(Arc::new(nt))
         }
     }
+}
+
+/// A cell style clipping its content to its border box: cells spanning
+/// collapsed tracks (CSS Tables 3 §5.4).
+fn with_clip(st: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+    use ferrite_css::values::Overflow;
+    let mut s = (**st).clone();
+    let b = Arc::make_mut(&mut s.box_);
+    b.overflow_x = Overflow::Clip;
+    b.overflow_y = Overflow::Clip;
+    Arc::new(s)
 }
 
 /// The fragment style of a row, row group, column or column group: no
@@ -808,15 +828,14 @@ pub(crate) fn layout_table(
     let (mut tw, widths) = table_width(&s, cb, mode, &margin);
 
     // ---- visibility: collapse (CSS 2.1 §17.5.5) ----
+    // The table is laid out as if every track were visible; collapsed
+    // tracks are then removed, and cells spanning them clipped to their
+    // remaining part, their content keeping its place relative to the
+    // visible tracks ("the suppression does not otherwise affect the
+    // layout of the table").
     let col_visible = &s.col_visible;
     let row_visible = &s.row_visible;
-    if col_visible.iter().chain(row_visible.iter()).any(|v| !v) {
-        compat::report(
-            CompatArea::Layout,
-            "visibility: collapse on table rows/columns",
-            "collapsed tracks take no space; spanning cells are not clipped",
-        );
-    }
+    let full_widths = widths.clone();
     let mut widths = widths;
     for (k, w) in widths.iter_mut().enumerate() {
         if !col_visible[k] {
@@ -844,6 +863,13 @@ pub(crate) fn layout_table(
         }
     }
     let col_right = |k: usize| col_left[k] + widths[k];
+    // A cell's visible columns (first, last), if any.
+    let vis_span = |c: &grid::GCell| -> Option<(usize, usize)> {
+        let end = (c.col + c.colspan).min(nc);
+        let a = (c.col..end).find(|&k| col_visible[k])?;
+        let z = (c.col..end).rev().find(|&k| col_visible[k])?;
+        Some((a, z))
+    };
     // Logical [start, end) → physical x of the left edge.
     let phys = |l0: f32, l1: f32| if s.rtl { tw - l1 } else { l0 };
     let content_w = non_neg(tw - pbh);
@@ -856,21 +882,49 @@ pub(crate) fn layout_table(
     let spec_table_h = outer_len_h(&st, cb.height, pbv);
     let mut outs: Vec<BoxOutput> = Vec::with_capacity(g.cells.len());
     let mut slot_w: Vec<f32> = Vec::with_capacity(g.cells.len());
+    // Per cell spanning collapsed columns: the part of its full box cut
+    // off on the physical left.
+    let mut cut_x: Vec<f32> = vec![0.0; g.cells.len()];
+    let mut clipped: Vec<bool> = vec![false; g.cells.len()];
+    let mut lay_w: Vec<f32> = Vec::with_capacity(g.cells.len());
     for (ci, c) in g.cells.iter().enumerate() {
-        let last = (c.col + c.colspan).min(nc).saturating_sub(1);
-        let w = if c.col < nc {
-            non_neg(col_right(last) - col_left[c.col])
-        } else {
-            0.0
+        let end = (c.col + c.colspan).min(nc);
+        let (w, layout_w) = match vis_span(c) {
+            Some((a, z)) => {
+                let w = non_neg(col_right(z) - col_left[a]);
+                if end - c.col > z + 1 - a || (a..=z).any(|k| !col_visible[k]) {
+                    // Lay it out as wide as all its columns.
+                    let full: f32 =
+                        full_widths[c.col..end].iter().sum::<f32>() + hs * (end - c.col - 1) as f32;
+                    // The collapsed columns' widths (their spacing goes
+                    // to the content's end), as browsers do.
+                    let before: f32 = full_widths[c.col..a].iter().sum();
+                    let after: f32 = full_widths[(z + 1).min(end)..end].iter().sum();
+                    cut_x[ci] = if s.rtl { after } else { before };
+                    clipped[ci] = true;
+                    (w, full)
+                } else {
+                    (w, w)
+                }
+            }
+            None => (0.0, 0.0),
         };
         slot_w.push(w);
+        lay_w.push(layout_w);
         let frame = &s.frames[ci];
-        let o = l.layout_independent(c.id, cell_cb, WidthMode::Exact(frame.layout_width(w)), None);
+        let o = l.layout_independent(
+            c.id,
+            cell_cb,
+            WidthMode::Exact(frame.layout_width(layout_w)),
+            None,
+        );
         outs.push(o);
     }
 
     // ---- row heights (CSS Tables 3 §3.10.2, CSS 2.1 §17.5.3) ----
-    let row_pct_basis = spec_table_h.map(|h| non_neg(h - pbv));
+    let row_pct_basis = spec_table_h
+        .filter(|_| matches!(st.box_.height, Size::Length(_)))
+        .map(|h| non_neg(h - pbv));
     let mut row_h = vec![0.0f32; nr];
     let mut row_spec = vec![false; nr];
     for (r, row) in g.rows.iter().enumerate() {
@@ -881,9 +935,8 @@ pub(crate) fn layout_table(
             row_spec[r] = true;
         }
     }
+    // Baselines of the rows with baseline-aligned cells that have content.
     let mut row_base: Vec<Option<f32>> = vec![None; nr];
-    // Rows with a baseline-aligned cell that has a line box (or row).
-    let mut row_line_base = vec![false; nr];
     let mut row_below = vec![0.0f32; nr];
     // Per cell: natural slot height, height of its in-flow content (for
     // alignment), baseline (slot coordinates), alignment.
@@ -891,6 +944,8 @@ pub(crate) fn layout_table(
     let mut cell_content_h = Vec::with_capacity(g.cells.len());
     let mut cell_base = Vec::with_capacity(g.cells.len());
     let mut aligns = Vec::with_capacity(g.cells.len());
+    // Per cell: does it take part in its row's baseline alignment?
+    let mut on_baseline = Vec::with_capacity(g.cells.len());
     for (ci, c) in g.cells.iter().enumerate() {
         let frame = &s.frames[ci];
         let o = &outs[ci];
@@ -912,10 +967,14 @@ pub(crate) fn layout_table(
         }
         let eff = h.max(spec.unwrap_or(0.0));
         let va = valign(cst);
-        if va == VAlign::Baseline {
+        // Empty cells do not take part in baseline alignment: they are
+        // placed at the top and give their row a baseline only when no
+        // other cell does (as browsers do; CSS Tables 3 §3.10.2 "row
+        // baseline").
+        let joins = va == VAlign::Baseline && !o.frag.children.is_empty();
+        if joins {
             let rb = row_base[c.row].get_or_insert(0.0);
             *rb = rb.max(base);
-            row_line_base[c.row] |= o.frag.baseline.is_some();
         }
         // A cell's `height` makes it taller than its content; alignment
         // moves the content within it (CSS 2.1 §17.5.4). Without one the
@@ -926,7 +985,7 @@ pub(crate) fn layout_table(
             h
         });
         if c.rowspan == 1 {
-            if va == VAlign::Baseline {
+            if joins {
                 row_below[c.row] = row_below[c.row].max(eff - base);
             } else {
                 row_h[c.row] = row_h[c.row].max(eff);
@@ -935,6 +994,7 @@ pub(crate) fn layout_table(
         nat_h.push(eff);
         cell_base.push(base);
         aligns.push(va);
+        on_baseline.push(joins);
     }
     for r in 0..nr {
         row_h[r] = row_h[r].max(row_base[r].unwrap_or(0.0) + row_below[r]);
@@ -947,10 +1007,8 @@ pub(crate) fn layout_table(
     spanning.sort_by_key(|&ci| g.cells[ci].rowspan);
     for ci in spanning {
         let c = &g.cells[ci];
-        let rows: Vec<usize> = (c.row..(c.row + c.rowspan).min(nr))
-            .filter(|&r| row_visible[r])
-            .collect();
-        if rows.is_empty() {
+        let rows: Vec<usize> = (c.row..(c.row + c.rowspan).min(nr)).collect();
+        if rows.is_empty() || !rows.iter().any(|&r| row_visible[r]) {
             continue;
         }
         let have: f32 =
@@ -979,6 +1037,7 @@ pub(crate) fn layout_table(
             }
         }
     }
+    let full_row_h = row_h.clone();
     for (r, h) in row_h.iter_mut().enumerate() {
         if !row_visible[r] {
             *h = 0.0;
@@ -1029,14 +1088,9 @@ pub(crate) fn layout_table(
     let pct_second_pass = matches!(st.box_.height, Size::Length(_));
     let mut row_children: Vec<Vec<Fragment>> = (0..nr).map(|_| Vec::new()).collect();
     let mut row_baseline: Vec<Option<f32>> = row_base.clone();
-    // Rows whose baseline-aligned cells have no line box: their baseline
-    // is the bottom of those cells' content edges at their final height
-    // (CSS 2.1 §17.5.3), recomputed below.
-    for r in 0..nr {
-        if row_base[r].is_some() && !row_line_base[r] {
-            row_baseline[r] = Some(0.0);
-        }
-    }
+    // Rows without baseline-aligned content: the bottom of the content
+    // box of their lowest cell (CSS 2.1 §17.5.3, CSS Tables 3 §3.10.2).
+    let mut row_fallback: Vec<Option<f32>> = vec![None; nr];
     let mut hoisted: Vec<Hoisted> = Vec::new();
 
     for (ci, c) in g.cells.iter().enumerate() {
@@ -1049,22 +1103,40 @@ pub(crate) fn layout_table(
         }
         let frame = s.frames[ci];
         let top = row_y[c.row];
-        let bottom = row_y[last_row] + row_h[last_row];
+        // The last visible row and column it spans (collapsed tracks at the
+        // end of a span take no space).
+        let last_vis_row = (c.row..=last_row)
+            .rev()
+            .find(|&r| row_visible[r])
+            .unwrap_or(last_row);
+        let first_vis_row = (c.row..=last_row)
+            .find(|&r| row_visible[r])
+            .unwrap_or(c.row);
+        let (first_col, last_col) = vis_span(c).unwrap_or((c.col, last_col));
+        let bottom = row_y[last_vis_row] + row_h[last_vis_row];
         let cell_h = non_neg(bottom - top);
+        // Collapsed rows before its first visible one are cut off its top.
+        let cut_y: f32 = full_row_h[c.row..first_vis_row].iter().sum();
+        if cut_y > 0.0 || last_vis_row != last_row {
+            clipped[ci] = true;
+        }
         let free = non_neg(cell_h - cell_content_h[ci]);
         let base = cell_base[ci];
         let shift = match aligns[ci] {
             VAlign::Top => 0.0,
             VAlign::Middle => free / 2.0,
             VAlign::Bottom => free,
-            VAlign::Baseline => non_neg(row_base[c.row].map_or(0.0, |rb| rb - base)).min(free),
+            VAlign::Baseline if on_baseline[ci] => {
+                non_neg(row_base[c.row].map_or(0.0, |rb| rb - base)).min(free)
+            }
+            VAlign::Baseline => 0.0,
         };
         let cid = c.id;
         let cst = l.b(cid).style.clone();
         // Second pass for percentage heights inside cells with a definite
         // height (CSS Tables 3 §3.10.6).
         if free > 0.01 && (pct_second_pass || matches!(cst.box_.height, Size::Length(_))) {
-            let w = slot_w[ci];
+            let w = lay_w[ci];
             outs[ci] = l.layout_independent(
                 cid,
                 cell_cb,
@@ -1090,7 +1162,7 @@ pub(crate) fn layout_table(
             slot_w[ci] + out.left + out.right,
             cell_h + out.top + out.bottom,
         );
-        let x_phys = phys(col_left[c.col], col_right(last_col));
+        let x_phys = phys(col_left[first_col], col_right(last_col));
         let rel = o.rel;
         let origin = Point::new(
             x_phys - out.left - rows_x + rel.x,
@@ -1109,6 +1181,8 @@ pub(crate) fn layout_table(
             empty,
             style: style_choice,
             base_style: Arc::as_ptr(&cst) as usize,
+            cut: (cut_x[ci].to_bits(), cut_y.to_bits()),
+            clip: clipped[ci],
         };
         let cached = l
             .cache(cid)
@@ -1126,7 +1200,21 @@ pub(crate) fn layout_table(
                     (CellStyle::NoBorders, _) => Some(without_borders(&cst)),
                     _ => None,
                 };
-                let f = place_cell_content(&o.frag, &frame, origin, size, shift, empty, style);
+                // Cells spanning collapsed tracks are clipped to their box.
+                let style = if clipped[ci] {
+                    Some(with_clip(style.as_ref().unwrap_or(&cst)))
+                } else {
+                    style
+                };
+                let f = place_cell_content(
+                    &o.frag,
+                    &frame,
+                    origin,
+                    size,
+                    (cut_x[ci], cut_y - shift),
+                    empty,
+                    style,
+                );
                 l.cache(cid).table_cell = Some(Box::new(PlacedCell {
                     source: o.frag.clone(),
                     key,
@@ -1135,26 +1223,29 @@ pub(crate) fn layout_table(
                 f
             }
         };
-        if aligns[ci] == VAlign::Baseline
-            && c.rowspan == 1
-            && !row_line_base[c.row]
-            && let Some(rb) = row_baseline[c.row].as_mut()
-        {
+        if row_base[c.row].is_none() && c.rowspan == 1 {
+            // The bottom of the cell's content box: an empty baseline cell's
+            // at its final height, otherwise where its content ends.
             let cpd = padding(&cst, cb.width);
-            *rb = rb.max(non_neg(cell_h - frame.slot_border.bottom - cpd.bottom));
-        }
-        if row_baseline[c.row].is_none() && aligns[ci] != VAlign::Baseline && c.rowspan == 1 {
-            // A row without baseline-aligned cells: the bottom of the
-            // content box of its cells (CSS 2.1 §17.5.3).
-            let cpd = padding(&cst, cb.width);
-            row_baseline[c.row] = Some(non_neg(
-                shift + nat_h[ci] - frame.slot_border.bottom - cpd.bottom,
-            ));
+            let pb = frame.slot_border.bottom + cpd.bottom;
+            if aligns[ci] == VAlign::Baseline {
+                let v = non_neg(cell_h - pb);
+                let fb = row_fallback[c.row].get_or_insert(v);
+                *fb = fb.max(v);
+            } else if row_fallback[c.row].is_none() {
+                row_fallback[c.row] = Some(non_neg(shift + nat_h[ci] - pb));
+            }
         }
         for h in &o.hoisted {
             hoisted.push(h.shifted(x_phys - out.left + rel.x, top - out.top + rel.y));
         }
         row_children[c.row].push(Fragment::Box(placed));
+    }
+
+    for (bl, fb) in row_baseline.iter_mut().zip(&row_fallback) {
+        if bl.is_none() {
+            *bl = *fb;
+        }
     }
 
     // ---- rows and row groups ----
@@ -1489,15 +1580,35 @@ impl Captions {
 }
 
 /// Specified table height as a border-box length.
+/// The table's height as a border-box minimum for its rows: `height`
+/// clamped by `max-height` and `min-height` (CSS 2.1 §10.7, §17.5.3), or
+/// `min-height` alone.
 fn outer_len_h(st: &ComputedStyle, cb_h: Option<f32>, pbv: f32) -> Option<f32> {
-    let v = match &st.box_.height {
-        Size::Length(lp) => lp_opt(lp, cb_h)?,
-        _ => return None,
-    };
-    Some(match st.box_.box_sizing {
+    let outer = |v: f32| match st.box_.box_sizing {
         BoxSizing::BorderBox => non_neg(v).max(pbv),
         BoxSizing::ContentBox => non_neg(v) + pbv,
-    })
+    };
+    let h = match &st.box_.height {
+        Size::Length(lp) => lp_opt(lp, cb_h).map(outer),
+        _ => None,
+    };
+    let max = match &st.box_.max_height {
+        MaxSize::Length(lp) => lp_opt(lp, cb_h).map(outer),
+        _ => None,
+    };
+    let min = match &st.box_.min_height {
+        Size::Length(lp) => lp_opt(lp, cb_h).map(outer).filter(|&m| m > pbv),
+        _ => None,
+    };
+    let h = match (h, max) {
+        (Some(h), Some(m)) => Some(h.min(m)),
+        (h, _) => h,
+    };
+    match (h, min) {
+        (Some(h), Some(m)) => Some(h.max(m)),
+        (None, m) => m,
+        (h, None) => h,
+    }
 }
 
 /// Grow `rows` by `extra` in proportion to their heights (equally when

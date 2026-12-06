@@ -1203,6 +1203,22 @@ fn empty_cells_baseline_is_the_final_content_edge() {
     assert_eq!(l.rect("t").x(), 50.0);
 }
 
+/// WPT css/CSS2/normal-flow/width-applies-to-006: an empty cell does not
+/// take part in its row's baseline alignment, so it does not push the
+/// text cells down (rows stay as tall as the cells' `height`).
+#[test]
+fn empty_cells_do_not_join_baseline_alignment() {
+    let l = layout(
+        "<body><table id=t><tr><td id=a>a</td><td id=e></td></tr>\
+         <tr><td>c</td><td></td></tr></table></body>",
+        &[rule("td", |s| height(s, 48.0))],
+    );
+    assert_eq!(l.rect("t").height(), 96.0);
+    assert_eq!(l.rect("a").height(), 48.0);
+    assert_eq!(l.rect("e").y(), 0.0);
+    assert_eq!(l.lines("a")[0].y(), 0.0);
+}
+
 /// WPT css/CSS2/tables/caption-side-applies-to-007: an inline-table with
 /// a bottom caption is aligned by its first row (an empty cell with a
 /// height: its content edge), so its top is the line's top.
@@ -1365,6 +1381,32 @@ fn column_max_width_clamps_its_width() {
     assert_eq!(l.rect("c").width(), 100.0);
 }
 
+/// WPT css/CSS2/normal-flow/{max,min}-height-applies-to-013 and
+/// max-width-applies-to-007: `max-height`/`min-height` clamp a table's
+/// height, `max-width` a cell's `width`.
+#[test]
+fn table_min_max_height_and_cell_max_width() {
+    let l = layout(
+        "<body><table id=t><tr><td id=c>a</td></tr></table>\
+         <table id=u><tr><td id=d></td></tr></table></body>",
+        &[
+            rule("#t", |s| {
+                height(s, 300.0);
+                b(s).max_height = MaxSize::Length(px(100.0));
+            }),
+            rule("#u", |s| b(s).min_height = spx(50.0)),
+            rule("#d", |s| {
+                width(s, 300.0);
+                b(s).max_width = MaxSize::Length(px(100.0));
+            }),
+        ],
+    );
+    assert_eq!(l.rect("t").height(), 100.0);
+    assert_eq!(l.rect("c").height(), 100.0);
+    assert_eq!(l.rect("u").height(), 50.0);
+    assert_eq!(l.rect("d").width(), 100.0);
+}
+
 /// WPT css/CSS2/ui/overflow-applies-to-001, outline-applies-to-005:
 /// `overflow` does not apply to rows and row groups, `outline` not to
 /// columns and column groups.
@@ -1401,6 +1443,40 @@ fn part_fragments_drop_overflow_and_column_outlines() {
         r.style.border.outline_style,
         OutlineStyle::Line(LineStyle::Solid)
     );
+}
+
+/// WPT css/CSS2/tables/column-visibility-004: a cell spanning a collapsed
+/// column keeps its content where it was relative to its visible columns
+/// and is clipped to what remains of it (CSS 2.1 §17.5.5).
+#[test]
+fn cells_spanning_collapsed_columns_are_cut_and_clipped() {
+    let l = layout(
+        "<body><table id=t><col><col id=gone><col><col>\
+         <tr><td>a</td><td id=s colspan=2><span id=f>F</span><span id=p>P</span></td><td>d</td></tr>\
+         <tr><td>e</td><td>f</td><td id=g>g</td><td>h</td></tr></table></body>",
+        &[
+            rule("col", |s| {
+                b(s).display = Display::Internal(DisplayInternal::TableColumn)
+            }),
+            rule("colgroup", |s| {
+                b(s).display = Display::Internal(DisplayInternal::TableColumnGroup)
+            }),
+            rule("table", |s| spacing(s, 2.0, 2.0)),
+            rule("td", |s| width(s, 10.0)),
+            rule("#gone", |s| inh(s).visibility = Visibility::Collapse),
+        ],
+    );
+    // Columns 10 wide; column 1 collapsed: the table is 3 columns wide.
+    assert_eq!(l.rect("t").width(), 2.0 + 3.0 * 12.0);
+    let s = l.rect("s");
+    let g = l.rect("g");
+    assert_eq!((s.x(), s.width()), (g.x(), g.width()));
+    // The content moves left by the collapsed column's width: "P" sits on
+    // column 2 (where #g is); "F" is cut off (clipped).
+    assert_eq!(l.rect("p").x(), g.x());
+    assert_eq!(l.rect("f").x(), g.x() - 10.0);
+    let (sf, _) = l.frag("s");
+    assert_eq!(sf.style.box_.overflow_x, Overflow::Clip);
 }
 
 /// CSS 2.1 §17.5.5: a collapsed row is removed before border conflict
