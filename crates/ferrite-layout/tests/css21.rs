@@ -614,6 +614,32 @@ fn new_formatting_context_margins_apply_against_the_containing_block() {
 }
 
 #[test]
+fn float_between_blocks_goes_below_the_collapsed_margins() {
+    // WPT margin-collapse-039: a float after a block with a bottom margin
+    // sits where the next block's border edge would (Blink's "next border
+    // edge"), like an abspos static position.
+    let p = page(
+        "<!DOCTYPE html><style>body{margin:0} p{margin:0 0 16px;height:10px}</style>
+         <p></p><div id=a style='position:absolute'></div><div id=f style='float:left;width:10px;height:10px'></div>",
+    );
+    assert_eq!(p.rect("f").y(), 26.0);
+    assert_eq!(p.rect("a").y(), 26.0);
+}
+
+#[test]
+fn float_with_negative_margin_box_width_fits() {
+    // WPT floats/negative-margin-float-positioning: the second float's
+    // margin box is -100px wide; it fits beside the first at x = 150.
+    let p = page(
+        "<!DOCTYPE html><style>body{margin:0}</style><div style='width:100px'>
+         <div id=a style='float:left;width:50px;height:100px;margin:0 50px'></div>
+         <div id=b style='float:left;width:50px;height:100px;margin-left:-150px'></div></div>",
+    );
+    assert_eq!(p.rect("a"), r(50.0, 0.0, 50.0, 100.0));
+    assert_eq!(p.rect("b"), r(0.0, 0.0, 50.0, 100.0));
+}
+
+#[test]
 fn zero_width_floats_do_not_narrow_new_formatting_contexts() {
     // WPT floats/zero-width-floats.
     let p = page(
@@ -732,4 +758,3 @@ fn quirks_percentage_height_uses_nearest_ancestor_with_height() {
     );
     assert_eq!(p.rect("f").height(), 0.0);
 }
-

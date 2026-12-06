@@ -191,7 +191,10 @@ impl FloatContext {
     ) -> (f32, f32) {
         // Rule 5: not above the top of any earlier float.
         let mut y = min_y.max(self.last_top);
-        let w = width.max(0.0);
+        // Negative margins can make the margin box narrower than nothing:
+        // it is placed (and fits) with that negative width, but excludes
+        // nothing (WPT floats/negative-margin-float-positioning).
+        let w = if width.is_finite() { width } else { 0.0 };
         let h = height.max(0.0);
         // Rules 2, 3, 7, 8, 9: the highest position where it fits beside
         // the floats already there. Floats outside the containing block
@@ -232,12 +235,21 @@ impl FloatContext {
                 _ => break (x, y),
             }
         };
-        let pf = PlacedFloat {
-            side,
-            left: x,
-            right: x + w,
-            top: y,
-            bottom: y + h,
+        let pf = match side {
+            FloatSide::Left => PlacedFloat {
+                side,
+                left: x,
+                right: x + w.max(0.0),
+                top: y,
+                bottom: y + h,
+            },
+            FloatSide::Right => PlacedFloat {
+                side,
+                left: x + w - w.max(0.0),
+                right: x + w,
+                top: y,
+                bottom: y + h,
+            },
         };
         self.floats.push(pf);
         let pm = self

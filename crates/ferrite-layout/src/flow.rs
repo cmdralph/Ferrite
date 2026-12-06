@@ -107,6 +107,9 @@ pub(crate) struct Seq {
     resolutions: u64,
     /// Float fragments passed to an ancestor and not yet ordered.
     reowned: usize,
+    /// Top border edge of the last block-level box placed (CSS 2.1 §9.5.1
+    /// rule 6: a float's top is not above it).
+    floor: f32,
 }
 
 /// What it takes to place an adjoining float again.
@@ -140,6 +143,7 @@ impl Seq {
             clearance_through: false,
             resolutions: 0,
             reowned: 0,
+            floor: f32::NEG_INFINITY,
         }
     }
 
@@ -1090,7 +1094,13 @@ impl<'a> Layouter<'a> {
             let cbx = self.b(c);
             match cbx.outer {
                 Outer::Float => {
-                    let min_y = seq.position();
+                    // A float between blocks goes where the next block's
+                    // border edge would be: after the margins collapsed so
+                    // far (Blink's "next border edge"; WPT
+                    // margin-collapse-039). While an enclosing block's top
+                    // is unresolved it is adjoining and moves with later
+                    // margins too.
+                    let min_y = seq.position().max(seq.floor);
                     let hoisted =
                         self.layout_float(c, child_cb, content_x, content_width, min_y, seq);
                     // Tree order: before the next in-flow child.
@@ -1188,8 +1198,31 @@ impl<'a> Layouter<'a> {
         let (x, y) = seq
             .floats
             .place(side, w, h, min_y, content_x, content_x + content_width);
+        // The float belongs to the block container it is in; relatively
+        // positioned inline boxes around it move it too (CSS 2.1
+        // §9.2.1.1, §9.4.3: a visual shift that leaves the exclusion in
+        // place).
+        let mut owner = self.b(id).parent;
+        let mut shift = out.rel;
+        for _ in 0..MAX_LAYOUT_DEPTH {
+            match owner {
+                Some(o) if matches!(self.b(o).kind, BoxKind::Inline { .. }) => {
+                    let r = relative_offset_in(
+                        &self.b(o).style,
+                        Cb {
+                            width: content_width,
+                            height: None,
+                        },
+                        self.cb_direction(o),
+                    );
+                    shift = shift.translate(r.x, r.y);
+                    owner = self.b(o).parent;
+                }
+                _ => break,
+            }
+        }
         let origin = Point::new(x + m.left, y + m.top);
-        let frag = positioned(&out.frag, origin.translate(out.rel.x, out.rel.y));
+        let frag = positioned(&out.frag, origin.translate(shift.x, shift.y));
         if adjoining {
             seq.adjoining.push(AdjoiningFloat {
                 frag: seq.floats.fragments.len(),
@@ -1200,30 +1233,17 @@ impl<'a> Layouter<'a> {
                 direction: st.inherited.direction,
                 left_limit: content_x,
                 right_limit: content_x + content_width,
-                offset: Point::new(m.left + out.rel.x, m.top + out.rel.y),
+                offset: Point::new(m.left + shift.x, m.top + shift.y),
                 at,
             });
-        }
-        // The float belongs to the block container it is in (through any
-        // inline boxes).
-        let mut owner = self.b(id).parent;
-        for _ in 0..MAX_LAYOUT_DEPTH {
-            match owner {
-                Some(o) if matches!(self.b(o).kind, BoxKind::Inline { .. }) => {
-                    owner = self.b(o).parent;
-                }
-                _ => break,
-            }
         }
         seq.floats.fragments.push(Some(FloatFragment {
             frag: Fragment::Box(frag),
             owner: owner.unwrap_or(id),
             at: AT_END,
         }));
-        out.hoisted
-            .iter()
-            .map(|hh| hh.shifted(origin.x, origin.y))
-            .collect()
+        let o = origin.translate(shift.x, shift.y);
+        out.hoisted.iter().map(|hh| hh.shifted(o.x, o.y)).collect()
     }
 
     /// Clearance for an in-flow box (CSS 2.1 §9.5.2) whose top margin,
@@ -1369,6 +1389,7 @@ impl<'a> Layouter<'a> {
         let t0 = seq.resolve();
         let top = t0.max(y);
         let h = out.frag.border_box.height();
+        seq.floor = seq.floor.max(top);
         seq.cursor = top + h;
         seq.pending = CollapsedMargin::new(mb);
         let inl = self.enclosing_inline_offset(id, cb);
@@ -1532,6 +1553,7 @@ impl<'a> Layouter<'a> {
                 let st = self.b(id).style.clone();
                 self.block_relative_offset(id, &st, cb)
             };
+            seq.floor = seq.floor.max(c0 + c.border_top_off);
             return Placed {
                 origin: Point::new(content_x + c.margin_left, c0 + c.border_top_off),
                 frag: c.frag,
@@ -1646,6 +1668,7 @@ impl<'a> Layouter<'a> {
                     // parent's bottom margin (CSS 2.1 §8.3.1).
                     seq.pending = seq.pending.adjoin(CollapsedMargin::new(mb));
                     seq.clearance_through = true;
+                    seq.floor = seq.floor.max(t);
                     let rel = self.block_relative_offset(id, &st, cb);
                     let (frag, hoisted, last_baseline) = {
                         let parent = self.b(id).parent;
@@ -1701,6 +1724,7 @@ impl<'a> Layouter<'a> {
                 }
             }
         };
+        seq.floor = seq.floor.max(top);
         let rel = self.block_relative_offset(id, &st, cb);
         let (frag, hoisted, last_baseline) = {
             let parent = self.b(id).parent;
