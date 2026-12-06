@@ -305,6 +305,23 @@ fn collapsed_space_keeps_its_wrap_opportunity() {
     );
     // (Trailing collapsible spaces are trimmed from the line.)
     assert_eq!(l.line_texts("d"), vec!["aa", "bb"]);
+    // Within a run of spaces (preserved ones follow) there is no
+    // opportunity (UAX #14 LB7); the one after the run belongs to the
+    // last space's box, a nowrap one here: the line overflows.
+    use ferrite_css::values::WhiteSpaceCollapse as W;
+    let l = layout(
+        "<body><div id=d>aa<span class=n> </span><span class=w> </span><span class=n> </span>\
+         <span class=p>  </span>bb</div></body>",
+        &[
+            rule("#d", |s| width(s, 30.0)),
+            rule(".w", |s| inh(s).text_wrap_mode = TextWrapMode::NoWrap),
+            rule(".p", |s| {
+                inh(s).white_space_collapse = W::Preserve;
+                inh(s).text_wrap_mode = TextWrapMode::NoWrap;
+            }),
+        ],
+    );
+    assert_eq!(l.line_texts("d"), vec!["aa   bb"]);
 }
 
 #[test]

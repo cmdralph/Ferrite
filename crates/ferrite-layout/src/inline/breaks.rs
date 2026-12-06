@@ -263,7 +263,10 @@ pub(crate) fn compute(inp: &BreakInput<'_>) -> Vec<Brk> {
     }
     for &w in inp.collapsed {
         let w = w as usize;
-        if w > 0 && w < n && text.is_char_boundary(w) {
+        // Only where the run of spaces ends: within one (preserved spaces
+        // follow) UAX #14 LB7 allows no break.
+        if w > 0 && w < n && text.is_char_boundary(w) && !matches!(bytes.get(w), Some(b' ' | b'\t'))
+        {
             extra.push(w as u32);
         }
     }
