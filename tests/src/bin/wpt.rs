@@ -477,7 +477,7 @@ fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
         let kind = match doc.load {
             Load::Url => "loaded by URL",
             Load::PreprocessHtml => "preprocessed HTML",
-            Load::PreprocessXhtml => "XHTML converted to HTML",
+            Load::PreprocessXhtml => "XML with root-relative URLs mapped",
         };
         let items = renderer
             .display_list(doc)
@@ -495,10 +495,15 @@ fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
             };
             let pre = source::preprocess(&text, kind, Some(locations));
             let _ = std::fs::create_dir_all(&dir);
-            let name = if i == 0 {
-                "test.preprocessed.html".to_string()
+            let ext = if kind == SourceKind::Xhtml {
+                "xml"
             } else {
-                format!("ref-{i}.preprocessed.html")
+                "html"
+            };
+            let name = if i == 0 {
+                format!("test.preprocessed.{ext}")
+            } else {
+                format!("ref-{i}.preprocessed.{ext}")
             };
             let _ = std::fs::write(dir.join(name), pre.html);
         }
@@ -556,8 +561,11 @@ fn cmd_list(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     }
     let count = |p: &dyn Fn(&TestEntry) -> bool| entries.iter().filter(|e| p(e)).count();
     println!(
-        "XHTML parsed as HTML: {}",
-        count(&|e| e.notes.iter().any(|n| n == "XHTML parsed as HTML"))
+        "XML documents with root-relative URLs mapped: {}",
+        count(&|e| e
+            .documents()
+            .iter()
+            .any(|d| d.load == Load::PreprocessXhtml))
     );
     println!(
         "with reference chains: {}",

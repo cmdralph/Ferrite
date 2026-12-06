@@ -20,6 +20,7 @@ ferrite-compositor.workspace = true
 ferrite-paint.workspace = true
 ferrite-gfx.workspace = true
 ferrite-html.workspace = true
+ferrite-xml.workspace = true
 ferrite-dom.workspace = true
 ferrite-net.workspace = true
 url.workspace = true

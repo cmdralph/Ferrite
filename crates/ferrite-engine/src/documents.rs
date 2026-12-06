@@ -2,9 +2,11 @@
 //! "load a document" picks the loader from the response's MIME type).
 
 use encoding_rs::Encoding;
-use ferrite_dom::{Document, QuirksMode};
+use ferrite_dom::{Atom, Attribute, Document, Namespace, NodeData, NodeId, QualName, QuirksMode};
+use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_html::{ParseOptions, parse_document, parse_document_bytes};
 use ferrite_net::MimeType;
+use ferrite_xml::{XmlError, XmlParseOptions, parse_xml_document};
 use url::Url;
 
 /// How a response is shown.
@@ -12,9 +14,13 @@ use url::Url;
 pub(crate) enum ContentKind {
     /// `text/html`.
     Html,
-    /// `application/xhtml+xml` and other XML types, parsed as HTML (no XML
-    /// parser before a later milestone; reported to the compat log).
-    Xhtml,
+    /// An XML document (HTML §7.5.2 "loading XML documents"):
+    /// `application/xhtml+xml`, `application/xml`, `text/xml` and the other
+    /// `+xml` types, parsed with `ferrite-xml`.
+    Xml,
+    /// `image/svg+xml` navigated to: parsed as XML, but SVG rendering is
+    /// unsupported, so an informative document is shown.
+    Svg,
     /// HTML §7.5.4 "loading text documents": text/plain, text/css,
     /// JavaScript, JSON and other textual types.
     Text,
@@ -49,8 +55,13 @@ fn classify_essence(essence: &str, mime: Option<&MimeType>) -> ContentKind {
     if essence == "text/html" {
         return ContentKind::Html;
     }
-    if essence == "application/xhtml+xml" {
-        return ContentKind::Xhtml;
+    if essence == "image/svg+xml" {
+        return ContentKind::Svg;
+    }
+    // MIME Sniffing §4.6 "XML MIME type"; HTML §7.5 "load a document"
+    // loads every one as an XML document.
+    if essence == "application/xml" || essence == "text/xml" || essence.ends_with("+xml") {
+        return ContentKind::Xml;
     }
     if mime.is_some_and(MimeType::is_javascript)
         || essence == "text/plain"
@@ -60,9 +71,6 @@ fn classify_essence(essence: &str, mime: Option<&MimeType>) -> ContentKind {
         || essence == "text/vtt"
         || essence == "application/json"
         || essence.ends_with("+json")
-        || essence == "application/xml"
-        || essence == "text/xml"
-        || (essence.ends_with("+xml") && !essence.starts_with("image/"))
         || essence.starts_with("text/")
     {
         return ContentKind::Text;
@@ -113,6 +121,10 @@ fn sniff(body: &[u8]) -> ContentKind {
             return ContentKind::Html;
         }
     }
+    // MIME Sniffing §7.1: the "<?xml" pattern means text/xml.
+    if rest.starts_with(b"<?xml") {
+        return ContentKind::Xml;
+    }
     let image_signatures: &[&[u8]] = &[
         b"\x89PNG\r\n\x1a\n",
         b"\xff\xd8\xff",
@@ -146,6 +158,279 @@ pub(crate) fn html_document(bytes: &[u8], charset: Option<&str>) -> (Document, &
 /// Parse an internal (generated) HTML page.
 pub(crate) fn internal_document(html: &str) -> Document {
     parse_document(html, &parse_options())
+}
+
+/// An XML response turned into the document to show.
+pub(crate) struct XmlLoad {
+    pub doc: Document,
+    pub encoding: &'static Encoding,
+    /// Title for generated documents (source view, SVG notice).
+    pub title: Option<String>,
+    pub error: Option<XmlError>,
+}
+
+/// Style of the well-formedness error banner (after Chromium's).
+const ERROR_BANNER_STYLE: &str = "display: block; white-space: pre-wrap; \
+    border: 2px solid #c77; padding: 0 1em; margin: 1em; \
+    background-color: #fdd; color: black";
+
+/// HTML §7.5.2 "loading XML documents": parse with the XML parser
+/// (`ferrite-xml`). A well-formedness error keeps the document parsed so
+/// far and adds an error banner at its top, as Chromium does, and is
+/// reported to the compat log. A document with no style information (no
+/// `xml-stylesheet` processing instruction and nothing in the XHTML, SVG
+/// or MathML namespaces) is shown as its source, as browsers show such
+/// documents as a tree.
+pub(crate) fn xml_document(bytes: &[u8], charset: Option<&str>, url: &Url) -> XmlLoad {
+    let options = XmlParseOptions {
+        transport_charset: charset.map(str::to_string),
+    };
+    let result = parse_xml_document(bytes, &options);
+    let mut doc = result.document;
+    if let Some(e) = &result.error {
+        report(
+            CompatArea::Html,
+            "XML well-formedness error (partial document shown)",
+            &format!(
+                "{}: {e}",
+                crate::internal_pages::ellipsize(url.as_str(), 200)
+            ),
+        );
+    }
+    if !has_style_information(&doc) {
+        return XmlLoad {
+            doc: xml_source_document(&doc, result.error.as_ref()),
+            encoding: result.encoding,
+            title: Some(file_name_title(url)),
+            error: result.error,
+        };
+    }
+    if let Some(e) = &result.error {
+        insert_error_banner(&mut doc, e);
+    }
+    XmlLoad {
+        doc,
+        encoding: result.encoding,
+        title: None,
+        error: result.error,
+    }
+}
+
+/// An SVG document navigated to (`image/svg+xml`): parsed, then shown as a
+/// notice, since SVG rendering is not implemented (reported to the compat
+/// log).
+pub(crate) fn svg_document(bytes: &[u8], charset: Option<&str>, url: &Url) -> XmlLoad {
+    let options = XmlParseOptions {
+        transport_charset: charset.map(str::to_string),
+    };
+    let result = parse_xml_document(bytes, &options);
+    report(
+        CompatArea::Image,
+        "SVG document (not rendered)",
+        &crate::internal_pages::ellipsize(url.as_str(), 200),
+    );
+    let mut doc = Document::new();
+    let body = html_skeleton(&mut doc, SOURCE_STYLE);
+    let h1 = doc.create_html_element("h1", &[]);
+    let _ = doc.append_child(body, h1);
+    let _ = doc.append_text(h1, "SVG document");
+    let p = doc.create_html_element("p", &[]);
+    let _ = doc.append_child(body, p);
+    let _ = doc.append_text(
+        p,
+        "Ferrite cannot render SVG yet (SVG support is planned for Milestone 10).",
+    );
+    if let Some(e) = &result.error {
+        let err = doc.create_html_element("p", &[("class", "error")]);
+        let _ = doc.append_child(body, err);
+        let _ = doc.append_text(err, &error_line(e));
+    }
+    XmlLoad {
+        doc,
+        encoding: result.encoding,
+        title: Some(file_name_title(url)),
+        error: result.error,
+    }
+}
+
+/// The error line of the banner and source view.
+fn error_line(e: &XmlError) -> String {
+    format!(
+        "error on line {} at column {}: {}",
+        e.line, e.column, e.message
+    )
+}
+
+/// Whether an XML document can be rendered with CSS: it links a style
+/// sheet, or uses a vocabulary with built-in rendering.
+fn has_style_information(doc: &Document) -> bool {
+    let root = doc.root();
+    if doc.children(root).any(|n| {
+        matches!(doc.data(n), NodeData::ProcessingInstruction { target, .. } if target == "xml-stylesheet")
+    }) {
+        return true;
+    }
+    doc.descendants(root).any(|n| {
+        doc.element(n).is_some_and(|e| {
+            matches!(
+                e.name.ns,
+                Namespace::Html | Namespace::Svg | Namespace::MathMl
+            )
+        })
+    })
+}
+
+/// Style of generated XML documents (source view, SVG notice).
+const SOURCE_STYLE: &str = "body { font-family: sans-serif; margin: 1em; } \
+    pre { white-space: pre-wrap; overflow-wrap: break-word; font-family: monospace; \
+    border-top: 1px solid #ccc; padding-top: 1em; } \
+    .note { color: #555; } .error { color: #b00; font-family: monospace; }";
+
+/// A no-quirks HTML document `<html><head><style>…</style></head><body>`;
+/// returns the body.
+fn html_skeleton(doc: &mut Document, style_text: &str) -> NodeId {
+    doc.set_quirks_mode(QuirksMode::NoQuirks);
+    let root = doc.root();
+    let html = doc.create_html_element("html", &[]);
+    let head = doc.create_html_element("head", &[]);
+    let style = doc.create_html_element("style", &[]);
+    let body = doc.create_html_element("body", &[]);
+    let _ = doc.append_child(root, html);
+    let _ = doc.append_child(html, head);
+    let _ = doc.append_child(head, style);
+    let _ = doc.append_text(style, style_text);
+    let _ = doc.append_child(html, body);
+    body
+}
+
+/// The source view of an XML document without style information: the
+/// serialized document under a notice (and the error, if any).
+fn xml_source_document(xml: &Document, error: Option<&XmlError>) -> Document {
+    let mut doc = Document::new();
+    let body = html_skeleton(&mut doc, SOURCE_STYLE);
+    let note = doc.create_html_element("p", &[("class", "note")]);
+    let _ = doc.append_child(body, note);
+    let _ = doc.append_text(
+        note,
+        "This XML file does not appear to have any style information associated with it. \
+         The document tree is shown below.",
+    );
+    if let Some(e) = error {
+        let p = doc.create_html_element("p", &[("class", "error")]);
+        let _ = doc.append_child(body, p);
+        let _ = doc.append_text(p, &error_line(e));
+    }
+    let pre = doc.create_html_element("pre", &[]);
+    let _ = doc.append_child(body, pre);
+    let source = ferrite_xml::serialize_document(xml);
+    if !source.is_empty() {
+        let _ = doc.append_text(pre, &source);
+    }
+    doc
+}
+
+/// Insert the well-formedness error banner at the top of the rendering: at
+/// the start of the XHTML `body` (or the end of the XHTML `html` element
+/// when it has none), else first in the document element, else as a new
+/// XHTML document element.
+fn insert_error_banner(doc: &mut Document, e: &XmlError) {
+    let xhtml = |local: &str| QualName::new(None, Namespace::Html, Atom::from(local));
+    let style = Attribute::new(QualName::attr(Atom::from("style")), ERROR_BANNER_STYLE);
+    let banner = doc.create_element(xhtml("parsererror"), vec![style]);
+    let heading = doc.create_element(xhtml("h3"), Vec::new());
+    let _ = doc.append_text(heading, "This page contains the following errors:");
+    let message = doc.create_element(
+        xhtml("div"),
+        vec![Attribute::new(
+            QualName::attr(Atom::from("style")),
+            "font-family: monospace; font-size: 12px",
+        )],
+    );
+    let _ = doc.append_text(message, &error_line(e));
+    let footer = doc.create_element(xhtml("h3"), Vec::new());
+    let _ = doc.append_text(
+        footer,
+        "Below is a rendering of the page up to the first error.",
+    );
+    for child in [heading, message, footer] {
+        let _ = doc.append_child(banner, child);
+    }
+    let root = doc.root();
+    match doc.document_element() {
+        None => {
+            let html = doc.create_element(xhtml("html"), Vec::new());
+            let body = doc.create_element(xhtml("body"), Vec::new());
+            let _ = doc.append_child(root, html);
+            let _ = doc.append_child(html, body);
+            let _ = doc.append_child(body, banner);
+        }
+        Some(el) if doc.is_html_element(el, &ferrite_dom::atoms::HTML) => match doc.body() {
+            Some(body) => {
+                let first = doc.first_child(body);
+                let _ = doc.insert_before(body, banner, first);
+            }
+            None => {
+                let _ = doc.append_child(el, banner);
+            }
+        },
+        Some(el) => {
+            let first = doc.first_child(el);
+            let _ = doc.insert_before(el, banner, first);
+        }
+    }
+}
+
+/// The style sheet of an `xml-stylesheet` processing instruction (CSSOM
+/// §6.3.2 "The xml-stylesheet processing instruction"; Associating Style
+/// Sheets with XML documents 1.0).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XmlStylesheet {
+    pub href: String,
+    pub media: Option<String>,
+    pub title: String,
+    pub alternate: bool,
+}
+
+/// The CSS style sheet `node` links, if it is an `xml-stylesheet`
+/// processing instruction of an XML document with valid pseudo-attributes,
+/// a CSS (or absent) `type` and a non-empty `href`, and is not an untitled
+/// alternate. The caller only passes processing instructions of the
+/// prolog (children of the document before the document element).
+pub(crate) fn xml_stylesheet(doc: &Document, node: NodeId) -> Option<XmlStylesheet> {
+    if doc.kind != ferrite_dom::DocumentKind::Xml {
+        return None;
+    }
+    let NodeData::ProcessingInstruction { target, data } = doc.data(node) else {
+        return None;
+    };
+    if target != "xml-stylesheet" {
+        return None;
+    }
+    let attrs = ferrite_xml::parse_pseudo_attributes(data)?;
+    let get = |name: &str| {
+        attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    if let Some(t) = get("type") {
+        let essence = t.split(';').next().unwrap_or("").trim();
+        if !essence.eq_ignore_ascii_case("text/css") {
+            return None;
+        }
+    }
+    let href = get("href").filter(|h| !h.trim().is_empty())?.to_string();
+    let alternate = get("alternate") == Some("yes");
+    let title = get("title").unwrap_or("").to_string();
+    if alternate && title.is_empty() {
+        return None;
+    }
+    Some(XmlStylesheet {
+        href,
+        media: get("media").map(str::to_string),
+        title,
+        alternate,
+    })
 }
 
 /// Style added to plain-text documents (HTML §7.5.4 lets the UA add head
@@ -283,7 +568,11 @@ mod tests {
         use ContentKind::*;
         let cases: &[(&str, ContentKind)] = &[
             ("text/html; charset=utf-8", Html),
-            ("application/xhtml+xml", Xhtml),
+            ("application/xhtml+xml", Xml),
+            ("application/xml", Xml),
+            ("text/xml", Xml),
+            ("application/rss+xml", Xml),
+            ("image/svg+xml", Svg),
             ("text/plain", Text),
             ("text/css", Text),
             ("text/javascript", Text),
@@ -292,7 +581,6 @@ mod tests {
             ("application/ld+json", Text),
             ("text/x-rust", Text),
             ("image/png", Image),
-            ("image/svg+xml", Image),
             ("application/pdf", Unsupported("application/pdf".into())),
             ("application/zip", Unsupported("application/zip".into())),
         ];
@@ -313,6 +601,10 @@ mod tests {
             ContentKind::Image
         );
         assert_eq!(classify(None, b"just text", false), ContentKind::Text);
+        assert_eq!(
+            classify(None, b"\n<?xml version='1.0'?><r/>", false),
+            ContentKind::Xml
+        );
         assert!(matches!(
             classify(None, b"\x00\x01\x02bin", false),
             ContentKind::Unsupported(_)
@@ -344,6 +636,156 @@ mod tests {
 
     fn doc_text(doc: &Document) -> String {
         doc.text_content(doc.body().unwrap())
+    }
+
+    const XHTML: &str = "http://www.w3.org/1999/xhtml";
+
+    #[test]
+    fn xml_documents_parse_with_the_xml_parser() {
+        let url = Url::parse("https://a.test/x.xht").unwrap();
+        let src = format!("<html xmlns='{XHTML}'><body><div/><P>x</P></body></html>");
+        let loaded = xml_document(src.as_bytes(), None, &url);
+        assert!(loaded.error.is_none());
+        assert_eq!(loaded.doc.kind, ferrite_dom::DocumentKind::Xml);
+        let body = loaded.doc.body().unwrap();
+        let kids: Vec<String> = loaded
+            .doc
+            .element_children(body)
+            .map(|n| loaded.doc.element(n).unwrap().name.local.to_string())
+            .collect();
+        // `<div/>` is empty and `P` keeps its case.
+        assert_eq!(kids, ["div", "P"]);
+        assert!(loaded.title.is_none());
+    }
+
+    #[test]
+    fn well_formedness_errors_keep_the_partial_document_with_a_banner() {
+        let url = Url::parse("https://a.test/x.xht").unwrap();
+        let src = format!("<html xmlns='{XHTML}'><body><p>one</p><p>two</body></html>");
+        let loaded = xml_document(src.as_bytes(), None, &url);
+        let e = loaded.error.unwrap();
+        assert!(e.message.contains("mismatched"), "{e}");
+        let doc = &loaded.doc;
+        let body = doc.body().unwrap();
+        let first = doc.first_child(body).unwrap();
+        assert_eq!(
+            doc.element(first).unwrap().name.local.as_str(),
+            "parsererror"
+        );
+        let banner = doc.text_content(first);
+        assert!(banner.contains("error on line 1 at column"), "{banner}");
+        assert!(doc.text_content(body).contains("onetwo"));
+        // No document element at all: the banner becomes one.
+        let loaded = xml_document(b"<!-- only a comment -->", None, &url);
+        assert!(loaded.error.is_some());
+        assert!(loaded.doc.body().is_some());
+    }
+
+    #[test]
+    fn unstyled_xml_shows_its_source() {
+        let url = Url::parse("https://a.test/feed.xml").unwrap();
+        let loaded = xml_document(b"<feed><entry>a &amp; b</entry></feed>", None, &url);
+        let doc = &loaded.doc;
+        assert_eq!(doc.kind, ferrite_dom::DocumentKind::Html);
+        assert!(doc_text(doc).contains("<feed><entry>a &amp; b</entry></feed>"));
+        assert_eq!(loaded.title.as_deref(), Some("feed.xml"));
+        // A style sheet PI or a known vocabulary keeps the CSS rendering.
+        let styled = xml_document(b"<?xml-stylesheet href='a.css'?><feed/>", None, &url);
+        assert_eq!(styled.doc.kind, ferrite_dom::DocumentKind::Xml);
+    }
+
+    #[test]
+    fn svg_documents_show_a_notice() {
+        let url = Url::parse("https://a.test/i.svg").unwrap();
+        let loaded = svg_document(
+            b"<svg xmlns='http://www.w3.org/2000/svg'><rect/></svg>",
+            None,
+            &url,
+        );
+        assert!(loaded.error.is_none());
+        assert!(doc_text(&loaded.doc).contains("cannot render SVG"));
+    }
+
+    #[test]
+    fn xml_stylesheet_processing_instructions() {
+        let url = Url::parse("https://a.test/x.xml").unwrap();
+        let src = "<?xml-stylesheet href='a.css' media='print' title='T'?>\
+                   <?xml-stylesheet type='text/xsl' href='b.xsl'?>\
+                   <?xml-stylesheet alternate='yes' href='c.css'?>\
+                   <?xml-stylesheet href=d.css?>\
+                   <?xml-stylesheet alternate='yes' title='A' href='e.css'?><r/>";
+        let doc = xml_document(src.as_bytes(), None, &url).doc;
+        let sheets: Vec<Option<XmlStylesheet>> = doc
+            .children(doc.root())
+            .filter(|&n| !doc.is_element(n))
+            .map(|n| xml_stylesheet(&doc, n))
+            .collect();
+        assert_eq!(
+            sheets,
+            vec![
+                Some(XmlStylesheet {
+                    href: "a.css".into(),
+                    media: Some("print".into()),
+                    title: "T".into(),
+                    alternate: false,
+                }),
+                None,
+                None,
+                None,
+                Some(XmlStylesheet {
+                    href: "e.css".into(),
+                    media: None,
+                    title: "A".into(),
+                    alternate: true,
+                }),
+            ]
+        );
+        // Only XML documents have them.
+        let html = parse_document("<?xml-stylesheet href='a.css'?>", &parse_options());
+        assert!(
+            html.children(html.root())
+                .all(|n| xml_stylesheet(&html, n).is_none())
+        );
+    }
+
+    /// End to end: an XHTML document through `HeadlessPage::load_bytes`:
+    /// XML case rules in selectors, `<div/>` empty, `xml-stylesheet`
+    /// applied.
+    #[test]
+    fn xhtml_renders_through_the_xml_path() {
+        use std::sync::Arc;
+        let lime = ferrite_gfx::Color::from_rgba8(0, 255, 0, 255);
+        let red = ferrite_gfx::Color::from_rgba8(255, 0, 0, 255);
+        let rects = |list: &ferrite_paint::DisplayList, c: ferrite_gfx::Color| {
+            list.items
+                .iter()
+                .filter(
+                    |i| matches!(i, ferrite_paint::DisplayItem::Rect { color, .. } if *color == c),
+                )
+                .count()
+        };
+        let src = format!(
+            "<?xml-stylesheet href='data:text/css,%23s%7Bbackground:lime%7D'?>\
+             <html xmlns='{XHTML}'><head><style>\
+             div {{ height: 10px; background: lime }} DIV {{ background: red }}\
+             [ID=x] {{ background: red }}\
+             </style></head><body><div id='x'/><p id='s'>s</p></body></html>"
+        );
+        let mut page = crate::HeadlessPage::new(
+            Arc::new(ferrite_gfx::test_font::AhemFont),
+            None,
+            ferrite_gfx::Size::new(800.0, 600.0),
+        );
+        page.load_bytes(
+            src.as_bytes(),
+            "application/xhtml+xml",
+            "https://a.test/t.xht",
+        );
+        assert_eq!(page.document().kind, ferrite_dom::DocumentKind::Xml);
+        let list = page.render();
+        assert_eq!(rects(&list, red), 0);
+        // The div and the paragraph styled by the PI's sheet.
+        assert_eq!(rects(&list, lime), 2);
     }
 
     #[test]

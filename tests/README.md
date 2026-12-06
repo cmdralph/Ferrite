@@ -95,12 +95,12 @@ for every document the harness preprocesses. HTML documents without
 root-relative references (other than `/fonts/…`, irrelevant since every font
 is Ahem) go through `HeadlessPage::load_url`, so the engine decodes them.
 
-XHTML (`.xht`, `.xhtml`, `.xml`; most of `css/CSS2`) is parsed as HTML until
-Ferrite has an XML parser. The harness first converts it to the HTML
-serialization of the same tree (`src/source.rs`): no quirks mode, `<x/>`
-closed, CDATA sections and comments in `<style>` handled as XML does,
-`<?xml-stylesheet?>` turned into `<link>`, and records "XHTML parsed as HTML"
-in the compat log.
+XML documents (`.xht`, `.xhtml`, `.xml`, `.svg`; most of `css/CSS2`) go
+through the engine's XML parser (`ferrite-xml`), as in a browser: by URL like
+HTML documents, or, when they need the root mapping, as mapped bytes with
+their XML content type (`HeadlessPage::load_bytes`). The mapping is XML-aware
+(`src/source.rs`: rewritten values are escaped for XML, `<?xml-stylesheet?>`
+`href`s are mapped); nothing else in their source is changed.
 
 ## Baseline and TESTING.md
 

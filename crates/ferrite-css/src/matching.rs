@@ -13,11 +13,17 @@
 //! (`:nth-*`, `:has()`, form-group logic) linear over a restyle.
 //!
 //! HTML specifics follow HTML §4.16 ("Pseudo-classes") and §4.16.2
-//! ("Case-sensitivity of selectors"); every document is an HTML document.
+//! ("Case-sensitivity of selectors"). The HTML case rules (lowercased type
+//! selectors and attribute names, case-insensitive legacy attribute
+//! values) apply only to HTML elements in HTML documents
+//! (`Document::kind`); XML documents, XHTML included, match
+//! case-sensitively and are never in quirks mode.
 
 use std::collections::HashMap;
 
-use ferrite_dom::{Atom, Document, ElementData, ElementState, Namespace, NodeData, NodeId, atoms};
+use ferrite_dom::{
+    Atom, Document, DocumentKind, ElementData, ElementState, Namespace, NodeData, NodeId, atoms,
+};
 
 use crate::selectors::{
     AttrCase, AttrNamespace, AttrOperator, AttrSelector, Combinator, ComplexSelector, Compound,
@@ -209,10 +215,20 @@ fn is_html(data: &ElementData) -> bool {
     data.name.ns == Namespace::Html
 }
 
+/// Whether the HTML case rules apply to `data` (HTML §4.16.2
+/// "Case-sensitivity of selectors"; Selectors 4 §5.1, §6.1): only to HTML
+/// elements in HTML documents. In XML documents (XHTML included) type
+/// selectors and attribute names match case-sensitively, and the HTML
+/// list of case-insensitive attribute values does not apply.
+#[inline]
+fn html_case_rules(data: &ElementData, cx: &MatchingContext<'_>) -> bool {
+    is_html(data) && cx.doc.kind == DocumentKind::Html
+}
+
 fn matches_simple(s: &Simple, e: NodeId, data: &ElementData, cx: &mut MatchingContext<'_>) -> bool {
     match s {
         Simple::LocalName { name, lower } => {
-            if is_html(data) {
+            if html_case_rules(data, cx) {
                 data.name.local == *lower
             } else {
                 data.name.local == *name
@@ -233,7 +249,7 @@ fn matches_simple(s: &Simple, e: NodeId, data: &ElementData, cx: &mut MatchingCo
                 data.has_class(class)
             }
         }
-        Simple::Attr(a) => matches_attribute(a, data),
+        Simple::Attr(a) => matches_attribute(a, data, html_case_rules(data, cx)),
         Simple::PseudoClass(pc) => matches_pseudo_class(*pc, e, data, cx),
         Simple::Nth(nth) => matches_nth(nth, e, cx),
         Simple::Is(_, list) => matches_list(list, e, cx),
@@ -251,8 +267,8 @@ fn matches_simple(s: &Simple, e: NodeId, data: &ElementData, cx: &mut MatchingCo
 
 // --- attributes (§6) -------------------------------------------------------------
 
-fn matches_attribute(a: &AttrSelector, data: &ElementData) -> bool {
-    let html = is_html(data);
+/// `html`: the HTML case rules apply ([`html_case_rules`]).
+fn matches_attribute(a: &AttrSelector, data: &ElementData, html: bool) -> bool {
     let name = if html { &a.lower } else { &a.local };
     let insensitive = match a.case {
         AttrCase::Sensitive => false,
@@ -1403,6 +1419,54 @@ fn matches_pseudo_class(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SelectorList;
+    use ferrite_dom::{Attribute, QualName};
+
+    /// A document with an (X)HTML `<DIV TITLE=X type=A>` containing a
+    /// `<div title=x type=A>`.
+    fn case_document(kind: DocumentKind) -> (Document, NodeId, NodeId) {
+        let mut doc = Document::new();
+        doc.kind = kind;
+        let root = doc.root();
+        let upper = doc.create_element(
+            QualName::html(Atom::from("DIV")),
+            vec![
+                Attribute::new(QualName::attr(Atom::from("TITLE")), "X"),
+                Attribute::new(QualName::attr(atoms::TYPE), "A"),
+            ],
+        );
+        let lower = doc.create_html_element("div", &[("title", "x"), ("type", "A")]);
+        doc.append_child(root, upper).unwrap();
+        doc.append_child(upper, lower).unwrap();
+        (doc, upper, lower)
+    }
+
+    fn matches(doc: &Document, sel: &str, e: NodeId) -> bool {
+        let list = SelectorList::parse(sel).unwrap();
+        let mut caches = MatchCaches::new();
+        let mut cx = MatchingContext::new(doc, &mut caches);
+        matches_list(&list, e, &mut cx)
+    }
+
+    /// HTML §4.16.2: the HTML case rules hold only in HTML documents; in an
+    /// XML document type selectors, attribute names and the legacy
+    /// case-insensitive attribute values are all case-sensitive.
+    #[test]
+    fn case_rules_depend_on_the_document_kind() {
+        // (The HTML parser lowercases names, so only `lower` is realistic
+        // in an HTML document.)
+        let (html, _, lower) = case_document(DocumentKind::Html);
+        assert!(matches(&html, "div", lower) && matches(&html, "DIV", lower));
+        assert!(matches(&html, "[title]", lower) && matches(&html, "[TITLE]", lower));
+        assert!(matches(&html, "[type=a]", lower) && matches(&html, "[TYPE=a]", lower));
+        let (xml, upper, lower) = case_document(DocumentKind::Xml);
+        assert!(!matches(&xml, "[TITLE]", lower) && !matches(&xml, "[type=a]", lower));
+        assert!(!matches(&xml, "div", upper) && matches(&xml, "DIV", upper));
+        assert!(matches(&xml, "div", lower) && !matches(&xml, "DIV", lower));
+        assert!(!matches(&xml, "[title]", upper) && matches(&xml, "[TITLE]", upper));
+        assert!(!matches(&xml, "[type=a]", upper) && matches(&xml, "[type=A]", upper));
+        assert!(matches(&xml, "[type=a i]", upper));
+    }
 
     #[test]
     fn extended_filtering() {

@@ -106,6 +106,21 @@ impl HeadlessPage {
         self.wait_until_loaded();
     }
 
+    /// Load `bytes` as if fetched from `base_url` with the `Content-Type`
+    /// `content_type` (e.g. `application/xhtml+xml`): the document is built
+    /// as for a navigation response (HTML §7.5 "load a document" picks the
+    /// parser by type). Blocks like [`HeadlessPage::load_html`].
+    pub fn load_bytes(&mut self, bytes: &[u8], content_type: &str, base_url: &str) {
+        let url = Url::parse(base_url).unwrap_or_else(|_| about_blank());
+        self.sink.take();
+        let body = bytes.to_vec();
+        let content_type = content_type.to_string();
+        guarded(&mut self.engine, |e| {
+            e.commit_response(body, &content_type, url)
+        });
+        self.wait_until_loaded();
+    }
+
     /// Fetch and load a URL (blocking). Accepts absolute URLs and, as a
     /// convenience for the CLI, host names and file paths (address-bar
     /// fixup without search). Returns an error (the `LoadFailed` message)

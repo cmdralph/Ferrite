@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 ferrite-dom.workspace = true
 ferrite-html.workspace = true
+ferrite-xml.workspace = true
 ferrite-css.workspace = true
 ferrite-layout.workspace = true
 ferrite-paint.workspace = true

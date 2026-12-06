@@ -220,6 +220,7 @@ dependencies = [
  "ferrite-html",
  "ferrite-net",
  "ferrite-paint",
+ "ferrite-xml",
  "libfuzzer-sys",
 ]
 
@@ -287,6 +288,17 @@ dependencies = [
  "ferrite-layout",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "ferrite-xml"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "ferrite-dom",
+ "ferrite-html",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

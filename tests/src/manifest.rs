@@ -82,10 +82,13 @@ impl Relation {
 pub enum Load {
     /// `HeadlessPage::load_url` with its `file:` URL.
     Url,
-    /// Read and convert by the harness ([`crate::source::preprocess`]),
-    /// then `HeadlessPage::load_html` with the `file:` URL as base.
+    /// Root-relative URLs mapped by the harness
+    /// ([`crate::source::preprocess`]), then `HeadlessPage::load_html`
+    /// with the `file:` URL as base.
     PreprocessHtml,
-    /// Like [`Load::PreprocessHtml`], with the XHTML conversion.
+    /// An XML document with root-relative URLs mapped by the harness, then
+    /// `HeadlessPage::load_bytes` with its XML content type (the engine's
+    /// XML parser).
     PreprocessXhtml,
 }
 
@@ -115,7 +118,7 @@ pub struct TestEntry {
     pub refs: Vec<RefNode>,
     /// Why the test is not run, if it is not.
     pub notrun: Option<String>,
-    /// Discovery notes (XHTML parsed as HTML, ignored annotations, ...).
+    /// Discovery notes (reference chains, ignored annotations, ...).
     pub notes: Vec<String>,
 }
 
@@ -162,8 +165,8 @@ struct FileInfo {
 impl FileInfo {
     fn load(&self) -> Load {
         match self.kind {
-            Some(SourceKind::Xhtml) => Load::PreprocessXhtml,
-            _ if self.needs_root_mapping => Load::PreprocessHtml,
+            Some(SourceKind::Xhtml) if self.needs_root_mapping => Load::PreprocessXhtml,
+            Some(SourceKind::Html) if self.needs_root_mapping => Load::PreprocessHtml,
             _ => Load::Url,
         }
     }
@@ -220,14 +223,17 @@ fn inspect(locations: &Locations, id: &str) -> FileInfo {
     };
     let opts = ParseOptions { scripting: false };
     let doc = match kind {
+        // XML documents are discovered with the XML parser the engine
+        // renders them with (a partial document after an error).
         SourceKind::Xhtml => {
             let text = source::decode_xml(&bytes);
-            let converted = source::preprocess(&text, SourceKind::Xhtml, None);
-            ferrite_html::parse_document(&converted.html, &opts)
+            info.needs_root_mapping = source::needs_root_mapping(&text, kind, locations);
+            ferrite_xml::parse_xml_document(&bytes, &ferrite_xml::XmlParseOptions::default())
+                .document
         }
         SourceKind::Html => {
             let (text, _) = source::decode_html(&bytes);
-            info.needs_root_mapping = source::needs_root_mapping(&text, locations);
+            info.needs_root_mapping = source::needs_root_mapping(&text, kind, locations);
             ferrite_html::parse_document(&text, &opts)
         }
     };
@@ -424,7 +430,6 @@ impl<'a> Discoverer<'a> {
             stack.push(r.doc.id.clone());
             stack_refs.extend(r.refs.iter());
         }
-        let mut xhtml = false;
         for doc_id in &stack {
             let i = self.info(doc_id);
             let own = doc_id == id;
@@ -442,18 +447,12 @@ impl<'a> Discoverer<'a> {
                     set(format!("flag {f}"));
                 }
             }
-            if i.kind == Some(SourceKind::Xhtml) && !i.svg {
-                xhtml = true;
-            }
             for bad in &i.invalid_fuzzy {
                 notes.push(format!(
                     "ignored malformed fuzzy annotation in {}: {bad:?}",
                     if own { "test" } else { doc_id.as_str() }
                 ));
             }
-        }
-        if xhtml {
-            notes.push("XHTML parsed as HTML".into());
         }
         notes.sort();
         notes.dedup();
