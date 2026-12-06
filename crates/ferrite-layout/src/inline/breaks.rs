@@ -12,9 +12,12 @@
 //!   to WJ/ZWJ/other GL characters.
 //! - §4.1.1/§3: `white-space: break-spaces` adds an opportunity after every
 //!   preserved space and tab.
+//! - White space collapsed away keeps its opportunity (§4.1.1), decided by
+//!   its own box even when the space it collapsed into may not wrap.
 //! - `<wbr>` is an opportunity; U+00AD SOFT HYPHEN (class BA) is one with a
 //!   visible hyphen when taken (`hyphens: manual`, §5.4).
-//! - Only preserved segment breaks / `<br>` (U+000A) are forced breaks.
+//! - Forced breaks: preserved segment breaks and `<br>` (U+000A), and any
+//!   character of class BK or NL whatever `white-space` says (§5.1).
 //!
 //! Emergency opportunities from `overflow-wrap` (§5.5) are not listed here;
 //! the line breaker introduces them only when a line would overflow.
@@ -56,8 +59,22 @@ pub(crate) struct BreakInput<'a> {
     pub boxes: &'a [IBox],
     /// Positions of `<wbr>` elements.
     pub wbr: &'a [u32],
+    /// Opportunities kept by collapsed white space whose own box allows
+    /// wrapping (CSS Text 3 §4.1.1), after a kept space of a box that may
+    /// not: not subject to the `nowrap` check of the space before them.
+    pub collapsed: &'a [u32],
     /// Positions of atomic inline placeholders (U+FFFC).
     pub atomics: &'a [u32],
+}
+
+/// Characters of line breaking class BK or NL other than U+000A, which are
+/// forced line breaks "regardless of the white-space value" (CSS Text 3
+/// §5.1); white space processing never removes them.
+pub(crate) fn is_bk_or_nl(c: char) -> bool {
+    matches!(
+        c,
+        '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 fn letter_like(c: BreakClass) -> bool {
@@ -152,8 +169,8 @@ pub(crate) fn compute(inp: &BreakInput<'_>) -> Vec<Brk> {
             continue;
         }
         let before = inp.char_before(pos);
-        let forced =
-            matches!(opp, BreakOpportunity::Mandatory) && before.is_some_and(|(_, c)| c == '\n');
+        let forced = matches!(opp, BreakOpportunity::Mandatory)
+            && before.is_some_and(|(_, c)| c == '\n' || is_bk_or_nl(c));
         if forced {
             out.push(Brk {
                 pos: pos as u32,
@@ -241,6 +258,12 @@ pub(crate) fn compute(inp: &BreakInput<'_>) -> Vec<Brk> {
     for &w in inp.wbr {
         let w = w as usize;
         if w > 0 && w < n && text.is_char_boundary(w) && !inp.nowrap_at(w) {
+            extra.push(w as u32);
+        }
+    }
+    for &w in inp.collapsed {
+        let w = w as usize;
+        if w > 0 && w < n && text.is_char_boundary(w) {
             extra.push(w as u32);
         }
     }

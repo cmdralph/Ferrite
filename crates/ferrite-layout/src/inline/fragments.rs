@@ -16,8 +16,9 @@
 use std::sync::Arc;
 
 use ferrite_css::values::{Direction, VerticalAlign};
+use ferrite_css::{ComputedStyle, PseudoElement};
 use ferrite_gfx::compat::{self, CompatArea};
-use ferrite_gfx::{Point, Rect, ShapedGlyph};
+use ferrite_gfx::{Point, Rect, ShapedGlyph, SideOffsets};
 use smallvec::SmallVec;
 
 use super::bidi;
@@ -67,9 +68,13 @@ struct Root {
 /// and atomic leaf's baseline shift relative to the root baseline; returns
 /// the line box's top and bottom relative to the root baseline.
 pub(super) fn vertical(l: &mut Layouter<'_>, p: &PreparedIfc, line: &mut Line) -> (f32, f32) {
-    let Some(strut) = p.boxes.first() else {
+    let Some(root) = p.boxes.first() else {
         return (0.0, 0.0);
     };
+    // The strut: the block container's root inline box (for a first line
+    // with `::first-line` styles, the block's own, not the first-line box).
+    let outer = p.outer_root.as_ref();
+    let strut = outer.unwrap_or(root);
     let half = (strut.line_height - (strut.metrics.ascent + strut.metrics.descent)) / 2.0;
     let mut roots: SmallVec<[Root; 4]> = smallvec::smallvec![Root {
         min: -(strut.metrics.ascent + half),
@@ -82,6 +87,28 @@ pub(super) fn vertical(l: &mut Layouter<'_>, p: &PreparedIfc, line: &mut Line) -
             x.max = x.max.max(hi);
         }
     };
+    // The `::first-line` box (line box 0 of a first-line variant) is an
+    // inline box in the block's root inline box: its line-height box takes
+    // part in the line box, aligned per its `vertical-align`.
+    if let (Some(outer), Some(lb0)) = (outer, line.boxes.first_mut()) {
+        let (a, d, lh) = (root.metrics.ascent, root.metrics.descent, root.line_height);
+        let half = (lh - (a + d)) / 2.0;
+        let va = &root.style.box_.vertical_align;
+        if matches!(va, VerticalAlign::Top | VerticalAlign::Bottom) {
+            lb0.aroot = u32::try_from(roots.len()).unwrap_or(0);
+            lb0.shift = 0.0;
+            roots.push(Root {
+                min: -(a + half),
+                max: d + half,
+                top: matches!(va, VerticalAlign::Top),
+            });
+        } else {
+            let off = clamp_len(valign_offset(va, a + half, d + half, lh, outer));
+            lb0.aroot = 0;
+            lb0.shift = off;
+            extend(&mut roots, 0, off - a - half, off + d + half);
+        }
+    }
     for lb in 1..line.boxes.len() {
         let (ibox, parent) = (line.boxes[lb].ibox, line.boxes[lb].parent as usize);
         let Some(b) = p.boxes.get(ibox as usize) else {
@@ -91,7 +118,7 @@ pub(super) fn vertical(l: &mut Layouter<'_>, p: &PreparedIfc, line: &mut Line) -
             .boxes
             .get(parent)
             .and_then(|x| p.boxes.get(x.ibox as usize))
-            .unwrap_or(strut);
+            .unwrap_or(root);
         let (pshift, proot) = line
             .boxes
             .get(parent)
@@ -131,7 +158,7 @@ pub(super) fn vertical(l: &mut Layouter<'_>, p: &PreparedIfc, line: &mut Line) -
             .boxes
             .get(parent)
             .and_then(|x| p.boxes.get(x.ibox as usize))
-            .unwrap_or(strut);
+            .unwrap_or(root);
         let (pshift, proot) = line
             .boxes
             .get(parent)
@@ -834,13 +861,25 @@ pub(super) fn emit(
         };
         sc.abs.push(pt);
     }
+    // The `::first-line` box around the contents, when it paints.
+    let wrap = p
+        .boxes
+        .first()
+        .filter(|root| {
+            root.pseudo == Some(PseudoElement::FirstLine) && first_line_paints(&root.style)
+        })
+        .map(|root| {
+            let shift = line.boxes.first().map_or(0.0, |b| b.shift);
+            (root, first_line_rect(root, sc, baseline, shift))
+        });
+    let root_abs = wrap.map_or(Point::ZERO, |(_, r)| r.origin);
     // Fragments bottom-up (children are created after their parents).
     sc.built.clear();
     sc.built.resize(sc.nodes.len(), None);
     for i in (0..sc.nodes.len()).rev() {
         let n = sc.nodes[i];
         let parent_abs = match n.parent {
-            NONE => Point::ZERO,
+            NONE => root_abs,
             pi => sc.abs.get(pi as usize).copied().unwrap_or(Point::ZERO),
         };
         let me = sc.abs[i];
@@ -885,11 +924,80 @@ pub(super) fn emit(
             .iter()
             .filter_map(|&r| sc.built.get_mut(r as usize).and_then(Option::take)),
     );
+    if let Some((root, r)) = wrap {
+        children = vec![first_line_box(root, r, children)];
+    }
     LineFragment {
         rect: Rect::new(geo.line_x, geo.line_y, geo.avail, line_h),
         baseline,
         children,
     }
+}
+
+/// Does a `::first-line` style paint anything of its own (a background or
+/// text decorations)?
+fn first_line_paints(style: &ComputedStyle) -> bool {
+    style.background_color().a > 0.0
+        || style.background.layers.iter().any(|l| l.image.is_some())
+        || !style.text_reset.text_decoration_line.is_none()
+}
+
+/// The rectangle (line relative) of the `::first-line` box around the
+/// line's contents: from the left edge of the first piece to the right
+/// edge of the last, with the content area of the first-line font around
+/// the line's baseline.
+fn first_line_rect(root: &super::IBox, sc: &Scratch, baseline: f32, shift: f32) -> Rect {
+    let (mut x0, mut x1) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &r in &sc.roots {
+        if let Some(n) = sc.nodes.get(r as usize) {
+            x0 = x0.min(n.x);
+            x1 = x1.max(n.x + n.w);
+        }
+    }
+    if !x0.is_finite() || !x1.is_finite() {
+        (x0, x1) = (0.0, 0.0);
+    }
+    let m = &root.metrics;
+    Rect::new(
+        x0,
+        baseline + shift - m.ascent,
+        non_neg(x1 - x0),
+        m.ascent + m.descent,
+    )
+}
+
+/// The `::first-line` box fragment (CSS Pseudo 4 §2.1: it acts like an
+/// inline box around the first line's content, so its background and text
+/// decorations paint) with `children` already relative to `rect`.
+/// Anonymous (no node), so queries for the block's own boxes and hit
+/// testing are unaffected.
+fn first_line_box(root: &super::IBox, rect: Rect, children: Vec<Fragment>) -> Fragment {
+    let ov = overflow_of(
+        rect.width(),
+        rect.height(),
+        &SideOffsets::ZERO,
+        &children,
+        false,
+    );
+    Fragment::Box(Arc::new(BoxFragment {
+        node: None,
+        pseudo: Some(PseudoElement::FirstLine),
+        style: root.style.clone(),
+        kind: BoxFragmentKind::Inline {
+            edges: InlineEdges {
+                start: true,
+                end: true,
+            },
+        },
+        border_box: rect,
+        border: SideOffsets::ZERO,
+        padding: SideOffsets::ZERO,
+        margin: SideOffsets::ZERO,
+        children,
+        scrollable_overflow: ov,
+        baseline: Some(root.metrics.ascent),
+        scroll_id: None,
+    }))
 }
 
 fn box_fragment(

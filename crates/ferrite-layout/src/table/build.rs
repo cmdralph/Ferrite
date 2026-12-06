@@ -54,7 +54,16 @@ impl Builder<'_> {
                 NodeData::Text(t) => {
                     // White space between table parts is irrelevant (rules
                     // 1.3/1.4); inside an open anonymous cell it is content.
-                    if anon_cell.is_none() && is_collapsible_ws(t, style) {
+                    // CSS Tables 3 §3.2 "Remove irrelevant boxes" drops
+                    // preserved white space too when the next sibling is a
+                    // table part or there is none (inline/text agent,
+                    // Milestone 3: was collapsible white space only).
+                    if anon_cell.is_none()
+                        && (is_collapsible_ws(t, style)
+                            || t.bytes()
+                                .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'))
+                                && self.next_is_table_part_or_none(c))
+                    {
                         continue;
                     }
                     (None, None)
@@ -194,6 +203,29 @@ impl Builder<'_> {
         out.push(r);
         *anon_row = Some(r);
         r
+    }
+
+    /// Is the next rendered sibling of `node` an in-flow table-internal
+    /// element, or is there none (CSS Tables 3 §3.2: white space before
+    /// it is irrelevant)? Comments and `display: none` elements are
+    /// skipped; text is not a table part.
+    fn next_is_table_part_or_none(&self, node: NodeId) -> bool {
+        let mut cur = self.doc.next_sibling(node);
+        while let Some(n) = cur {
+            match &self.doc.node(n).data {
+                NodeData::Text(_) => return false,
+                NodeData::Element(_) => match self.styles.get(n) {
+                    Some(s) if s.display().is_none() => {}
+                    Some(s) => {
+                        return matches!(s.display(), Display::Internal(_)) && !s.is_out_of_flow();
+                    }
+                    None => {}
+                },
+                _ => {}
+            }
+            cur = self.doc.next_sibling(n);
+        }
+        true
     }
 
     /// A table-internal box whose parent is a block container or inline

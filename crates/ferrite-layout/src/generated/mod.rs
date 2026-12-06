@@ -17,13 +17,17 @@
 //!    item's box as `LayoutBox::marker`; inside: an inline box at the start
 //!    of its content), `Builder::build_pseudo` the `::before`/`::after`
 //!    boxes (inline, block, floated or absolutely positioned per their
-//!    `display`, `float` and `position`). Text pieces become generated
-//!    text boxes, `url()` images replaced boxes (when the image is
-//!    available in `ImageResources::by_url`).
+//!    `display`, `float` and `position`; table parts get anonymous table
+//!    wrappers, CSS 2.1 §17.2.1, and columns generate nothing visible).
+//!    Text pieces become generated text boxes, `url()` images replaced
+//!    boxes (when the image is available in `ImageResources::by_url`).
 //! 3. Block layout places outside markers with [`layout_outside_marker`]:
-//!    the marker's end edge touches the list item's content box start edge
-//!    (its right edge in `rtl`), its baseline the item's first baseline.
-//!    The fragment kind is `BoxFragmentKind::Marker`.
+//!    the marker's end edge touches the start edge of the item's first line
+//!    box (moved by `text-indent` and floats; else the content box start
+//!    edge; the right edge in `rtl`), its baseline the item's first
+//!    baseline. An item without a line of its own gets one empty line box
+//!    for the marker (`inline::layout`). The fragment kind is
+//!    `BoxFragmentKind::Marker`.
 //!
 //! Marker contents (CSS Lists 3 §3.2): `::marker { content }` when not
 //! `normal` (`none`: no marker); otherwise a loaded `list-style-image`
@@ -40,6 +44,10 @@
 //! element) `LAYOUT_DIRTY`, which reruns the pass; the changed pieces then
 //! rebuild the affected boxes.
 //!
+//! List-item `::before`/`::after` get markers too (resolved into
+//! `Generated::before_markers`/`after_markers`, with the UA `::marker`
+//! defaults since `::before::marker` styles are not computed).
+//!
 //! Not supported (reported): `content` on elements (element replacement),
 //! gradients in `content`/`list-style-image`, author `@counter-style`
 //! rules and the predefined styles not in [`counter_style`] (decimal is
@@ -53,8 +61,8 @@ mod counters;
 use std::sync::Arc;
 
 use ferrite_css::values::{
-    Display, DisplayInside, DisplayInternal, ListStylePosition, TextTransform, TextWrapMode,
-    WhiteSpaceCollapse,
+    Display, DisplayInside, DisplayInternal, DisplayOutside, ListStylePosition, TextTransform,
+    TextWrapMode, WhiteSpaceCollapse,
 };
 use ferrite_css::{ComputedStyle, PseudoElement, StyleMap};
 use ferrite_dom::{Document, NodeData, NodeFlags, NodeId};
@@ -85,6 +93,10 @@ pub(crate) struct Generated {
     pub(crate) before: FxHashMap<NodeId, Arc<[Piece]>>,
     /// Elements whose `::after` generates a box, with its contents.
     pub(crate) after: FxHashMap<NodeId, Arc<[Piece]>>,
+    /// Markers of list-item `::before` / `::after` pseudo-elements, by
+    /// originating element.
+    pub(crate) before_markers: FxHashMap<NodeId, Arc<[Piece]>>,
+    pub(crate) after_markers: FxHashMap<NodeId, Arc<[Piece]>>,
     /// Document generation the content was last resolved against.
     seen: Option<u64>,
 }
@@ -115,6 +127,8 @@ impl Generated {
             (&self.markers, &new.markers),
             (&self.before, &new.before),
             (&self.after, &new.after),
+            (&self.before_markers, &new.before_markers),
+            (&self.after_markers, &new.after_markers),
         ] {
             for (k, v) in new {
                 if old.get(k) != Some(v) {
@@ -172,6 +186,12 @@ fn marker_style(
     if let Some(s) = styles.pseudo(element, PseudoElement::Marker) {
         return s.clone();
     }
+    default_marker_style(item)
+}
+
+/// A `::marker` style with the UA sheet's defaults (CSS Lists 3 §3.1),
+/// inheriting from the list item styled `item`.
+fn default_marker_style(item: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
     let mut s = ComputedStyle::anonymous(item, Display::INLINE);
     s.pseudo = Some(PseudoElement::Marker);
     let inh = Arc::make_mut(&mut s.inherited);
@@ -194,16 +214,34 @@ impl Builder<'_> {
     ) -> Option<BoxId> {
         let pieces = self.tree.generated.markers.get(&element).cloned()?;
         let mstyle = marker_style(self.styles, element, style);
+        let m = self.marker_box(element, style, mstyle, &pieces);
+        if let Some(Outer::Inline) = self.tree.get(m).map(|x| x.outer) {
+            self.push_inline(cont, m);
+            return None;
+        }
+        Some(m)
+    }
+
+    /// The `::marker` box with `pieces` for a list item styled `style`: an
+    /// outside marker (`Outer::OutsideMarker`), or an inside one (an
+    /// inline box).
+    fn marker_box(
+        &mut self,
+        element: NodeId,
+        style: &Arc<ComputedStyle>,
+        mstyle: Arc<ComputedStyle>,
+        pieces: &[Piece],
+    ) -> BoxId {
         let marker = Some(PseudoElement::Marker);
         if style.inherited.list_style_position == ListStylePosition::Outside {
-            if let [Piece::Text(t)] = &*pieces {
-                return Some(self.new_box(
+            if let [Piece::Text(t)] = pieces {
+                return self.new_box(
                     Some(element),
                     marker,
                     mstyle,
                     BoxKind::Marker(t.clone()),
                     Outer::OutsideMarker,
-                ));
+                );
             }
             let m = self.new_box(
                 Some(element),
@@ -214,9 +252,9 @@ impl Builder<'_> {
                 },
                 Outer::OutsideMarker,
             );
-            let kids = self.piece_boxes(element, PseudoElement::Marker, &mstyle, &pieces);
+            let kids = self.piece_boxes(element, PseudoElement::Marker, &mstyle, pieces);
             self.set_children(m, kids);
-            return Some(m);
+            return m;
         }
         let m = self.new_box(
             Some(element),
@@ -228,10 +266,9 @@ impl Builder<'_> {
             },
             Outer::Inline,
         );
-        let kids = self.piece_boxes(element, PseudoElement::Marker, &mstyle, &pieces);
+        let kids = self.piece_boxes(element, PseudoElement::Marker, &mstyle, pieces);
         self.set_children(m, kids);
-        self.push_inline(cont, m);
-        None
+        m
     }
 
     /// `::before` / `::after` boxes (CSS Generated Content 3 §2, CSS 2.1
@@ -257,25 +294,35 @@ impl Builder<'_> {
         if !self.depth_ok(depth + 1) {
             return;
         }
+        if matches!(
+            style.display(),
+            Display::Internal(DisplayInternal::TableColumn | DisplayInternal::TableColumnGroup)
+        ) && !style.is_out_of_flow()
+        {
+            // A column (group) gets an anonymous table of its own (CSS 2.1
+            // §17.2.1 rule 3.2); columns render none of their contents
+            // (rules 1.1, 1.2), so the table is empty and nothing shows.
+            return;
+        }
+        if let Display::Internal(internal) = style.display()
+            && !style.is_out_of_flow()
+            && !cont.blockify
+        {
+            self.pseudo_table_part(cont, element, pseudo, &style, internal, &pieces);
+            return;
+        }
         let outer = classify(&style, cont.blockify);
-        match style.display() {
-            Display::Normal {
-                list_item: true, ..
-            } => compat::report(
-                CompatArea::Layout,
-                "display: list-item on ::before/::after",
-                "no marker is generated",
-            ),
-            Display::Normal {
-                inside: DisplayInside::Flex | DisplayInside::Grid,
-                ..
-            }
-            | Display::Internal(_) => compat::report(
+        if let Display::Normal {
+            inside: DisplayInside::Flex | DisplayInside::Grid,
+            ..
+        }
+        | Display::Internal(_) = style.display()
+        {
+            compat::report(
                 CompatArea::Layout,
                 "flex/grid/table-internal display on ::before/::after",
                 "laid out as a block container",
-            ),
-            _ => {}
+            );
         }
         let table = matches!(
             style.display(),
@@ -310,8 +357,32 @@ impl Builder<'_> {
         } else {
             outer
         };
+        let block = matches!(kind, BoxKind::Block { .. });
         let b = self.new_box(Some(element), Some(pseudo), style.clone(), kind, outer);
-        let kids = self.piece_boxes(element, pseudo, &style, &pieces);
+        let mut kids = self.piece_boxes(element, pseudo, &style, &pieces);
+        // A list-item pseudo-element has a marker (CSS Lists 3 §3; its
+        // `::marker` takes the UA defaults): outside, attached to its box;
+        // inside, its first inline child.
+        let markers = match pseudo {
+            PseudoElement::Before => &self.tree.generated.before_markers,
+            _ => &self.tree.generated.after_markers,
+        };
+        if let Some(mpieces) = markers.get(&element).cloned()
+            && block
+        {
+            let ms = default_marker_style(&style);
+            let m = self.marker_box(element, &style, ms, &mpieces);
+            if let Some(x) = self.tree.boxes.get_mut(m.idx()) {
+                if x.outer == Outer::Inline {
+                    kids.insert(0, m);
+                } else {
+                    x.parent = Some(b);
+                    if let Some(bx) = self.tree.boxes.get_mut(b.idx()) {
+                        bx.marker = Some(m);
+                    }
+                }
+            }
+        }
         if table {
             // A table pseudo-element: its content goes into an anonymous
             // row and cell (CSS 2.1 §17.2.1 rules 2.1, 2.3); an empty one
@@ -352,6 +423,119 @@ impl Builder<'_> {
             Outer::Inline => self.push_inline(cont, b),
             Outer::Float | Outer::Abspos => self.push_out_of_flow(cont, b),
             _ => self.push_block(cont, b),
+        }
+    }
+
+    /// A `::before`/`::after` with a table-internal display outside a
+    /// table: its box (with an anonymous row and/or cell around the content
+    /// where needed, CSS 2.1 §17.2.1 rule 2) inside an anonymous table that
+    /// consecutive table parts share (rule 3).
+    fn pseudo_table_part(
+        &mut self,
+        cont: &mut Container,
+        element: NodeId,
+        pseudo: PseudoElement,
+        style: &Arc<ComputedStyle>,
+        internal: DisplayInternal,
+        pieces: &[Piece],
+    ) {
+        let kids = self.piece_boxes(element, pseudo, style, pieces);
+        let tp = Outer::TableInternal;
+        let anon = |b: &mut Self, parent: &Arc<ComputedStyle>, d: DisplayInternal, kind| {
+            let s = Arc::new(ComputedStyle::anonymous(parent, Display::Internal(d)));
+            let id = b.new_box(None, None, s.clone(), kind, tp);
+            (id, s)
+        };
+        let cell_kind = || BoxKind::Block {
+            inline_content: true,
+        };
+        let me = Some(element);
+        let part = match internal {
+            DisplayInternal::TableRowGroup
+            | DisplayInternal::TableHeaderGroup
+            | DisplayInternal::TableFooterGroup => {
+                let g = self.new_box(me, Some(pseudo), style.clone(), BoxKind::TableRowGroup, tp);
+                if !kids.is_empty() {
+                    let (row, rs) = anon(self, style, DisplayInternal::TableRow, BoxKind::TableRow);
+                    let (cell, _) = anon(self, &rs, DisplayInternal::TableCell, cell_kind());
+                    self.set_children(cell, kids);
+                    self.set_children(row, vec![cell]);
+                    self.set_children(g, vec![row]);
+                }
+                g
+            }
+            DisplayInternal::TableRow => {
+                let r = self.new_box(me, Some(pseudo), style.clone(), BoxKind::TableRow, tp);
+                if !kids.is_empty() {
+                    let (cell, _) = anon(self, style, DisplayInternal::TableCell, cell_kind());
+                    self.set_children(cell, kids);
+                    self.set_children(r, vec![cell]);
+                }
+                r
+            }
+            DisplayInternal::TableCell | DisplayInternal::TableCaption => {
+                let c = self.new_box(me, Some(pseudo), style.clone(), cell_kind(), tp);
+                self.set_children(c, kids);
+                c
+            }
+            _ => return,
+        };
+        // The anonymous table (an inline table in an inline context).
+        let table = match cont.anon_table {
+            Some(t) => t,
+            None => {
+                let inline = !cont.open.is_empty();
+                let ts = Arc::new(ComputedStyle::anonymous(
+                    &cont.style,
+                    Display::Normal {
+                        outside: if inline {
+                            DisplayOutside::Inline
+                        } else {
+                            DisplayOutside::Block
+                        },
+                        inside: DisplayInside::Table,
+                        list_item: false,
+                    },
+                ));
+                let outer = if inline { Outer::Inline } else { Outer::Block };
+                let t = self.new_box(None, None, ts, BoxKind::Table, outer);
+                if inline {
+                    self.push_inline(cont, t);
+                } else {
+                    self.push_block(cont, t);
+                }
+                cont.anon_table = Some(t);
+                t
+            }
+        };
+        if internal == DisplayInternal::TableCell {
+            // Consecutive cells share one anonymous row (rule 3.1).
+            let last = self
+                .tree
+                .get(table)
+                .and_then(|t| t.children.last().copied());
+            let row = match last {
+                Some(r)
+                    if self.tree.get(r).is_some_and(|x| {
+                        x.node.is_none() && matches!(x.kind, BoxKind::TableRow)
+                    }) =>
+                {
+                    r
+                }
+                _ => {
+                    let ts = self
+                        .tree
+                        .get(table)
+                        .map(|t| t.style.clone())
+                        .unwrap_or_else(|| cont.style.clone());
+                    let (r, _) = anon(self, &ts, DisplayInternal::TableRow, BoxKind::TableRow);
+                    self.push_child(table, r);
+                    r
+                }
+            };
+            self.push_child(row, part);
+        } else {
+            self.push_child(table, part);
         }
     }
 
@@ -412,7 +596,9 @@ impl Builder<'_> {
 /// Lay out the outside marker `marker` of a list item whose content box
 /// starts at (`content_left`, `content_top`) and is `content_width` wide,
 /// with first baseline `first_baseline` (CSS Lists 3 §3.1, all relative to
-/// the item's border box).
+/// the item's border box). `children` are the item's fragments: when its
+/// first line box is among them, the marker sits against that line's start
+/// (beside floats that shorten it).
 pub(crate) fn layout_outside_marker(
     l: &mut Layouter<'_>,
     marker: BoxId,
@@ -420,16 +606,30 @@ pub(crate) fn layout_outside_marker(
     content_left: f32,
     content_top: f32,
     content_width: f32,
+    children: &[Fragment],
 ) -> Option<Fragment> {
     let mb = l.b(marker);
     let rtl = mb.style.inherited.direction == ferrite_css::values::Direction::Rtl;
+    // The marker sits against the start of the item's first line box,
+    // which floats can shorten and `text-indent` (inherited by the marker)
+    // moves (as in Blink and Gecko; CSS 2.1 §12.5.1 leaves the position to
+    // the UA).
+    let (line_left, line_right) = children
+        .iter()
+        .find_map(|c| match c {
+            Fragment::Line(line) => Some((line.rect.min_x(), line.rect.max_x())),
+            _ => None,
+        })
+        .unwrap_or((content_left, content_left + content_width));
+    let indent = crate::style::lp(&mb.style.inherited.text_indent, content_width);
+    let (start_left, start_right) = (line_left + indent, line_right - indent);
     match mb.kind {
         BoxKind::Marker(_) => {
             let f =
-                crate::inline::layout_marker(l, marker, first_baseline, content_left, content_top)?;
+                crate::inline::layout_marker(l, marker, first_baseline, start_left, content_top)?;
             match f {
                 Fragment::Box(b) if rtl => {
-                    let o = Point::new(content_left + content_width, b.border_box.min_y());
+                    let o = Point::new(start_right, b.border_box.min_y());
                     Some(Fragment::Box(positioned(&b, o)))
                 }
                 other => Some(other),
@@ -449,11 +649,7 @@ pub(crate) fn layout_outside_marker(
             let h = out.frag.border_box.height();
             let bl = out.frag.baseline.unwrap_or(h);
             let target = first_baseline.unwrap_or(content_top + bl);
-            let x = if rtl {
-                content_left + content_width
-            } else {
-                content_left - w
-            };
+            let x = if rtl { start_right } else { start_left - w };
             let mut f = (*out.frag).clone();
             f.kind = BoxFragmentKind::Marker;
             f.border_box.origin = Point::new(

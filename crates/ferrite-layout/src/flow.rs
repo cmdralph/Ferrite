@@ -488,9 +488,24 @@ impl<'a> Layouter<'a> {
             .map(|p| self.b(p).style.inherited.text_align)
     }
 
+    /// The containing block's `direction`, which decides the margin that
+    /// gives way when the horizontal geometry is over-constrained (CSS 2.1
+    /// §10.3.3). (Inline/text agent, Milestone 3: was the box's own.)
+    /// (Items of flex and grid containers, which are laid out as blocks
+    /// until those layouts land, keep their own direction: their margins
+    /// are not resolved by §10.3.3 at all.)
+    fn cb_direction(&self, id: BoxId) -> Direction {
+        let b = self.b(id);
+        match b.parent.map(|p| &self.b(p).style) {
+            Some(ps) if !is_flex_or_grid(ps) => ps.inherited.direction,
+            _ => b.style.inherited.direction,
+        }
+    }
+
     /// Horizontal geometry (CSS 2.1 §10.3) and specified vertical sizes.
     pub(crate) fn geometry(&mut self, id: BoxId, cb: Cb, mode: WidthMode) -> Geometry {
         let parent_align = self.parent_align(id);
+        let cb_direction = self.cb_direction(id);
         let b = self.b(id);
         let st = &b.style;
         let bd = border(st);
@@ -554,14 +569,8 @@ impl<'a> Layouter<'a> {
                 let auto_width = specified.is_none()
                     && (w - non_neg(a - ml.unwrap_or(0.0) - mr.unwrap_or(0.0) - pbh)).abs() < 0.001;
                 if !auto_width {
-                    let (l, r) = resolve_auto_margins(
-                        ml,
-                        mr,
-                        a,
-                        w + pbh,
-                        st.inherited.direction,
-                        parent_align,
-                    );
+                    let (l, r) =
+                        resolve_auto_margins(ml, mr, a, w + pbh, cb_direction, parent_align);
                     ml = Some(l);
                     mr = Some(r);
                 }
@@ -788,7 +797,9 @@ impl<'a> Layouter<'a> {
             inline_content: true,
         } = b.kind
         {
-            if b.children.is_empty() {
+            // (An empty list item with an outside marker still gets a line
+            // box for the marker, see `inline::layout`.)
+            if b.children.is_empty() && b.marker.is_none() {
                 return kids;
             }
             let out = inline::layout(self, id, content_width, content_x, child_cb, seq);
@@ -830,7 +841,18 @@ impl<'a> Layouter<'a> {
                     {
                         kids.first_baseline = Some(p.origin.y + bl);
                     }
-                    if let Some(bl) = p.last_baseline {
+                    // (The block-end margin edge baseline of a clipping
+                    // child, CSS Align 3 §9.1, is for block containers;
+                    // flex and grid containers, laid out as blocks until
+                    // those layouts land, take item baselines by their
+                    // own rules.)
+                    if let Some(bl) = p.last_baseline
+                        && !(is_flex_or_grid(&b.style)
+                            && style::clips(
+                                p.frag.style.box_.overflow_x,
+                                p.frag.style.box_.overflow_y,
+                            ))
+                    {
                         kids.last_baseline = Some(p.origin.y + bl);
                     }
                     kids.placed.push(p);
@@ -931,7 +953,7 @@ impl<'a> Layouter<'a> {
                 m[1],
                 cb.width,
                 w,
-                st.inherited.direction,
+                self.cb_direction(id),
                 self.parent_align(id),
             );
             (out, cb_left + ml, y0)
@@ -939,6 +961,7 @@ impl<'a> Layouter<'a> {
             let ml = m[3].unwrap_or(0.0);
             let mr = m[1].unwrap_or(0.0);
             let parent_align = self.parent_align(id);
+            let cb_direction = self.cb_direction(id);
             let mut y = y0;
             let mut probe_h = 0.0;
             let mut guard = seq.floats.count() + 2;
@@ -964,7 +987,7 @@ impl<'a> Layouter<'a> {
                     m[1].map(|_| 0.0),
                     non_neg(right - left),
                     w,
-                    st.inherited.direction,
+                    cb_direction,
                     parent_align,
                 );
                 let x = left + dx.max(0.0);
@@ -1199,6 +1222,7 @@ impl<'a> Layouter<'a> {
                 content_left,
                 content_top,
                 g.content_width,
+                &children,
             )
         {
             children.push(f);
@@ -1247,8 +1271,15 @@ impl<'a> Layouter<'a> {
             None => BoxFragmentKind::Block,
         };
         // An inline-block's baseline is its last line box's, unless it has
-        // none or clips its overflow (CSS 2.1 §10.8.1).
-        let last = if clip { None } else { last_baseline };
+        // none or clips its overflow (CSS 2.1 §10.8.1). A block container
+        // that clips has a last baseline at its block-end margin edge, also
+        // for the boxes containing it (CSS Align 3 §9.1, legacy scroll
+        // container rule; inline/text agent, Milestone 3: was none).
+        let last = if clip {
+            Some(h + g.margin.bottom)
+        } else {
+            last_baseline
+        };
         let frag = BoxFragment {
             node: b.node,
             pseudo: b.pseudo,
@@ -1412,6 +1443,17 @@ static FALLBACK_BOX: std::sync::LazyLock<LayoutBox> = std::sync::LazyLock::new(|
     as_replaced: None,
     live: false,
 });
+
+/// A flex or grid container (`display: [inline-]flex | [inline-]grid`).
+fn is_flex_or_grid(style: &ComputedStyle) -> bool {
+    matches!(
+        style.display(),
+        Display::Normal {
+            inside: DisplayInside::Flex | DisplayInside::Grid,
+            ..
+        }
+    )
+}
 
 /// Resolve the horizontal margins of a block-level box of border-box width
 /// `w` in a containing block of width `avail` (CSS 2.1 §10.3.3): auto
