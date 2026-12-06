@@ -17,29 +17,44 @@
 //!   `repeat()` and `auto-fill`/`auto-fit`, named lines, lines named by
 //!   `grid-template-areas`, `grid-auto-*` sizes, and line resolution (§8.3).
 //! - [`placement`]: conflict handling and the placement algorithm with
-//!   sparse/dense packing (§8.3.1, §8.5).
+//!   sparse/dense packing and row/column flow (§8.3.1, §8.5).
 //! - [`sizing`]: the track sizing algorithm (§12.3–§12.8).
+//! - [`subgrid`]: subgrids (§9): spans, inherited line names, items sizing
+//!   the parent's tracks with edge spacing and gutter differences, shared
+//!   baseline groups, reversed directions, nesting.
+//! - [`ratio`]: items with a preferred aspect ratio (transferred sizes).
 //! - this module: the grid sizing algorithm (§12.1) tying them together,
 //!   item contributions and the automatic minimum size (§6.6), alignment
-//!   (§11: gutters, auto margins, self and content alignment, baselines),
-//!   absolutely positioned children with grid-area containing blocks
-//!   (§10), the container's intrinsic sizes (§5.2), and subgrids (§9).
+//!   (§11: gutters, auto margins, self and content alignment, baselines and
+//!   the container's baseline, §11.6), absolutely positioned boxes with
+//!   grid-area containing blocks and aligned static positions (§10), and
+//!   the container's intrinsic sizes (§5.2).
 //!
 //! Layout runs columns first (item contributions are min-/max-content
 //! widths, cached per box), then rows (each item is laid out at its column
-//! area width to measure its height), then lays every item out in its
-//! final grid area. Items are emitted in order-modified document order
-//! (§6.3), which paint uses for their painting order (§6.5).
+//! area width to measure its height; baseline shims join the
+//! contributions), then lays every item out in its final grid area. Rows
+//! with percentages or flexible sizes in an auto-height grid are sized
+//! again against the resulting height, as browsers do. Items are emitted
+//! in order-modified document order (§6.3), which paint uses for their
+//! painting order (§6.5).
 //!
 //! Item layouts are cached per item by their inputs ([`ItemCache`], a few
 //! entries): the measuring and final layouts of nested grids then repeat
-//! at most a constant number of times per level instead of doubling.
+//! at most a constant number of times per level instead of doubling
+//! (`tests/grid_perf.rs`: 1000 auto-placed items about 6 ms, 80 nested
+//! grids about 2 ms in release).
 //!
-//! Not supported (reported to `ferrite://compat`): vertical writing modes
-//! (laid out as `horizontal-tb`), masonry / grid-lanes (rejected by the
-//! style system), `safe`/`unsafe` overflow alignment (the style system keeps
-//! no flag; the default is used), baseline alignment in the inline axis
-//! (treated as `start`/`end`).
+//! Limits and unsupported features: vertical writing modes are laid out as
+//! `horizontal-tb` (reported); masonry / `grid-lanes` is rejected by the
+//! style system (reported there); `safe`/`unsafe` overflow alignment is not
+//! kept by the style system (the unsafe default is used); the line name
+//! list after `subgrid` is not kept by the style system (inherited names
+//! work); baseline alignment in the inline axis falls back to
+//! `start`/`end`; a nested grid's last baseline is its first one (the
+//! layout output has one slot for inline alignment); column contributions
+//! do not see block sizes except through aspect ratios (§12.1 step 1);
+//! grid lines are clamped to ±10000 (§5.4).
 
 mod placement;
 mod ratio;
