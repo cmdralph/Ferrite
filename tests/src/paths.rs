@@ -8,6 +8,12 @@
 //!   the leading slash).
 //! - Ferrite's own reftests: `ferrite/` + the path relative to
 //!   `tests/reftests/`, e.g. `ferrite/block/margins-001.html`.
+//! - A *document* id (the test or a reference, [`crate::manifest::Doc`])
+//!   may end in `#fragment`: the document is loaded from its URL with that
+//!   fragment, so the navigation scrolls to the indicated part of the
+//!   document (HTML §7.4.6.4) before it is rendered. Ferrite's own
+//!   manifest uses this for Acid2 (`test.html#top`); WPT ids never carry
+//!   one. The fragment is not part of the file path.
 //!
 //! # URL mapping
 //!
@@ -108,8 +114,10 @@ impl Locations {
     }
 
     /// The file of a test or reference id, if the id is well formed
-    /// (relative, no `..`, no empty components).
+    /// (relative, no `..`, no empty components). A `#fragment` suffix is
+    /// not part of the path.
     pub fn path_for_id(&self, id: &str) -> Option<PathBuf> {
+        let (id, _) = split_fragment(id);
         let (base, rest) = match id.strip_prefix(FERRITE_PREFIX) {
             Some(rest) => (&self.reftests_dir, rest),
             None => (&self.wpt_root, id),
@@ -140,12 +148,17 @@ impl Locations {
         None
     }
 
-    /// The URL a document id is loaded from (`file:`, or `about:blank`).
+    /// The URL a document id is loaded from (`file:`, or `about:blank`),
+    /// with the id's `#fragment` if it has one.
     pub fn url_for_id(&self, id: &str) -> Option<Url> {
         if id == ABOUT_BLANK {
             return Url::parse(ABOUT_BLANK).ok();
         }
-        Url::from_file_path(self.path_for_id(id)?).ok()
+        let mut url = Url::from_file_path(self.path_for_id(id)?).ok()?;
+        if let (_, Some(fragment)) = split_fragment(id) {
+            url.set_fragment(Some(fragment));
+        }
+        Some(url)
     }
 
     /// The id of a `file:` URL inside the WPT root or `tests/reftests`
@@ -190,6 +203,15 @@ impl Locations {
             dir.push(part);
         }
         dir
+    }
+}
+
+/// A document id without its `#fragment`, and the fragment (`None` when
+/// the id has none; `Some("")` for a trailing `#`).
+pub fn split_fragment(id: &str) -> (&str, Option<&str>) {
+    match id.split_once('#') {
+        Some((doc, fragment)) => (doc, Some(fragment)),
+        None => (id, None),
     }
 }
 
@@ -251,6 +273,28 @@ mod tests {
         assert_eq!(
             l.id_for_path(&l.path_for_id(own).unwrap()).as_deref(),
             Some(own)
+        );
+    }
+
+    /// A document id may carry a fragment: it is part of the URL the
+    /// document loads from, not of its path.
+    #[test]
+    fn fragments_are_part_of_the_url_not_the_path() {
+        let l = locations();
+        let id = "acid/acid2/test.html#top";
+        assert_eq!(split_fragment(id), ("acid/acid2/test.html", Some("top")));
+        assert_eq!(split_fragment("a.html"), ("a.html", None));
+        assert_eq!(
+            l.path_for_id(id),
+            l.path_for_id("acid/acid2/test.html"),
+            "the fragment is not a file name"
+        );
+        let url = l.url_for_id(id).unwrap();
+        assert_eq!(url.fragment(), Some("top"));
+        assert_eq!(l.id_for_url(&url).as_deref(), Some("acid/acid2/test.html"));
+        assert_eq!(
+            l.url_for_id("ferrite/a/b.html#x%20y").unwrap().fragment(),
+            Some("x%20y")
         );
     }
 

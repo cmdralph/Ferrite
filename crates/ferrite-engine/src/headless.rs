@@ -233,6 +233,17 @@ impl HeadlessPage {
         self.engine.page.title.clone()
     }
 
+    /// The root scroll position in CSS px (page coordinates of the
+    /// viewport's top-left corner): where loading a URL with a fragment
+    /// scrolled the viewport (HTML §7.4.6.4 "scroll to the fragment"),
+    /// after the last [`HeadlessPage::render`]. The display list covers
+    /// the whole canvas; rendering what a window shows means compositing
+    /// the viewport at this origin (fixed content and fixed backgrounds
+    /// stay put against it).
+    pub fn scroll_position(&self) -> ferrite_gfx::Point {
+        self.engine.scroll_position()
+    }
+
     /// The compatibility log of this page (`ferrite://compat` entries).
     pub fn compat(&self) -> &CompatLog {
         &self.compat
@@ -614,6 +625,45 @@ mod tests {
         assert_eq!(cursor_of(&auto_link), Some(CursorKind::Pointer));
         let page = &p.engine.page;
         assert_eq!(page.cursor_for(None, false, false), CursorKind::Default);
+    }
+
+    /// HTML §4.8.7: an `<object>` shows its fallback content until its
+    /// image has loaded, then becomes a replaced element; the box tree is
+    /// rebuilt incrementally (the object and its subtree are dirty).
+    #[test]
+    fn objects_turn_into_images_when_loaded() {
+        let html = format!(
+            "<style>body {{ margin: 0; font: 10px/10px Ahem }}</style>\
+             <object id=o data='{}'><span id=f>fallback</span></object>\
+             <object id=bad data='data:text/plain,x'><span id=g>g</span></object>",
+            png_url(7, 5)
+        );
+        let mut p = HeadlessPage::new(Arc::new(AhemFont), None, Size::new(800.0, 600.0));
+        let url = Url::parse("https://example.test/").unwrap();
+        p.engine.load_html_document(&html, url);
+        let _ = p.render();
+        let (o, f, bad, g) = (id(&p, "o"), id(&p, "f"), id(&p, "bad"), id(&p, "g"));
+        assert_eq!(
+            p.engine.page.object_state(o),
+            Some(crate::page::ObjectState::Loading)
+        );
+        assert!(!p.layout().border_boxes(f).is_empty(), "fallback first");
+        p.wait_until_loaded();
+        assert_eq!(
+            p.engine.page.object_state(o),
+            Some(crate::page::ObjectState::Image)
+        );
+        assert_eq!(
+            p.engine.page.object_state(bad),
+            Some(crate::page::ObjectState::Fallback)
+        );
+        let _ = p.render();
+        assert_eq!(
+            p.layout().border_boxes(o).first().map(|r| r.size),
+            Some(Size::new(7.0, 5.0))
+        );
+        assert!(p.layout().border_boxes(f).is_empty(), "fallback gone");
+        assert!(!p.layout().border_boxes(g).is_empty());
     }
 
     /// A data: URL for a solid PNG.

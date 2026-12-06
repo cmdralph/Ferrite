@@ -1131,6 +1131,12 @@ impl Engine {
     // Viewport and scrolling
     // ------------------------------------------------------------------
 
+    /// The root scroll position (headless rendering composites the
+    /// viewport at this origin).
+    pub(crate) fn scroll_position(&self) -> Point {
+        self.scroll
+    }
+
     fn apply_device(&mut self) {
         let zoom = self.zoom;
         let viewport = Size::new(

@@ -964,24 +964,31 @@ impl<'a> Builder<'a> {
                     .unwrap_or(150.0);
                 fixed(w, h, ReplacedContent::Canvas { key: None })
             }
-            // HTML §4.8.7 / §15.4.1: an `<object>` that does not represent
-            // an image or a content navigable (no `data`, or a plugin type:
-            // plugins are not supported) represents its children and is an
-            // ordinary element.
-            "object" if object_is_fallback(el) => {
-                if el.get_attr(&atoms::DATA).is_some() {
-                    compat::report(
-                        CompatArea::Layout,
-                        "<object> plugin content (fallback rendered)",
-                        el.get_attr(&atoms::TYPE).unwrap_or(""),
-                    );
-                }
-                None
+            // HTML §4.8.7: an `<object>` represents its image once the
+            // engine has determined that its resource is one and decoded
+            // it (published in `ImageResources::by_node`, as for `<img>`);
+            // it is then a replaced element with the image's natural size
+            // (HTML §15.4.1, "embedded content"). Otherwise (no `data`, a
+            // failed load, a type that needs a content navigable or a
+            // plugin, or while loading) it represents its fallback content:
+            // an ordinary element whose children render. The engine reports
+            // the unsupported cases.
+            "object" => {
+                let img = self.images.by_node.get(&node)?;
+                let (w, h) = (img.width as f32, img.height as f32);
+                fixed(
+                    w,
+                    h,
+                    ReplacedContent::Image {
+                        key: img.key,
+                        dest: ferrite_gfx::Rect::ZERO,
+                    },
+                )
             }
-            "video" | "embed" | "object" => {
+            "video" | "embed" => {
                 compat::report(
                     CompatArea::Layout,
-                    "<video>/<embed>/<object> (placeholder box)",
+                    "<video>/<embed> (placeholder box)",
                     local.as_str(),
                 );
                 let w = el
@@ -1074,26 +1081,6 @@ impl<'a> Builder<'a> {
             _ => None,
         }
     }
-}
-
-/// Does this `<object>` fall back to its children (HTML §4.8.7): no
-/// `data`, or a `type` that is neither an image nor a document type (a
-/// plugin, which Ferrite does not support)?
-fn object_is_fallback(el: &ferrite_dom::ElementData) -> bool {
-    let data = el.get_attr(&atoms::DATA).map(str::trim).unwrap_or("");
-    if data.is_empty() {
-        return true;
-    }
-    let Some(ty) = el.get_attr(&atoms::TYPE) else {
-        return false;
-    };
-    let ty = ty.trim().to_ascii_lowercase();
-    let essence = ty.split(';').next().unwrap_or("").trim();
-    !(essence.is_empty()
-        || essence.starts_with("image/")
-        || essence == "text/html"
-        || essence.ends_with("+xml")
-        || essence.ends_with("/xml"))
 }
 
 enum ReplacedOrAlt {

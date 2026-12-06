@@ -125,3 +125,20 @@ from the last full run (`--run` runs everything first).
 Test ids are `ferrite/<path>`. Write references with simpler features than
 the test (positioned boxes, backgrounds), use `font: 20px/1 Ahem` for text,
 and cite the spec section being tested in a comment.
+
+Two extensions:
+
+- A path starting with `/` names a file of the vendored WPT tree (WPT's
+  root-relative convention), so a vendored document is tested without a
+  copy: `== /css/CSS2/css1/c5526c-display-000.xht acid/acid1-ref.html` is
+  Acid1 against a hand-written reference, with the id
+  `ferrite/css/CSS2/css1/c5526c-display-000.xht` (`ferrite/` + the path).
+- A `#fragment` suffix loads the document from its URL with that fragment:
+  the navigation scrolls the viewport to the indicated part of the document
+  (HTML §7.4.6.4) and the harness composites the 800×600 viewport at that
+  scroll position (`HeadlessPage::scroll_position`), with fixed content and
+  fixed backgrounds pinned to it, as a window shows it. Acid2 runs this way:
+  `== /acid/acid2/test.html#top /acid/acid2/px-reference.html` (WPT's own
+  `acid2/reftest.html` wraps it in an iframe and needs script).
+
+`#` starts a comment only at the start of a line or after whitespace.

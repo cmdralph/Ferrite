@@ -766,12 +766,37 @@ fn object_without_data_or_with_plugin_type_renders_its_children() {
         "<!DOCTYPE html><style>body{margin:0} param{display:block;height:10px}</style>
          <object><param id=a></object>
          <object data=movie.swf type=application/x-shockwave-flash><span id=b>fallback</span></object>
-         <object id=c data=doc.html type=text/html></object>",
+         <object id=c data=doc.html type=text/html><span id=d>fallback</span></object>",
     );
     assert_eq!(p.rect("a").height(), 10.0);
     assert!(p.rect("b").width() > 0.0);
-    // A document type would be a content navigable: a 300×150 placeholder.
-    assert_eq!(p.rect("c").size, Size::new(300.0, 150.0));
+    // A document type needs a content navigable, which Ferrite cannot
+    // render yet: like any object without an image, it shows its fallback.
+    assert!(p.rect("d").width() > 0.0);
+    assert!(p.rect("c").width() > 0.0, "an inline around its fallback");
+}
+
+/// HTML §4.8.7: an `<object>` whose resource the engine decoded as an image
+/// (published in `ImageResources::by_node`) is a replaced element with the
+/// image's natural size, and its fallback content is not rendered; `width`
+/// and `height` apply to it (Acid2's eyes).
+#[test]
+fn object_showing_an_image_is_replaced() {
+    let html = "<!DOCTYPE html><style>body{margin:0;font:20px/1 Ahem}
+         #s{width:7px;height:7px;padding:0 12px 0 11px}</style>
+         <div><object id=o data=a.png><span id=f>fallback</span></object></div>
+         <div><object id=s data=b.png><span id=g>fallback</span></object></div>";
+    let p = page_with_images(html, &[("o", 96, 24), ("s", 30, 10)]);
+    assert_eq!(p.rect("o"), r(0.0, 0.0, 96.0, 24.0));
+    assert!(
+        p.tree.border_boxes(p.id("f")).is_empty(),
+        "fallback content is not rendered"
+    );
+    // Sized by CSS like any replaced element; padding outside.
+    assert_eq!(p.rect("s").size, Size::new(30.0, 7.0));
+    // Without an image the same markup renders its fallback.
+    let p = page(html);
+    assert!(p.rect("f").width() > 0.0);
 }
 
 #[test]

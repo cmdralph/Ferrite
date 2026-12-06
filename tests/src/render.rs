@@ -8,6 +8,10 @@
 //!   as a browser window shows an opaque background behind the page;
 //! - every font is [`AhemFont`] (layout measures with it and the
 //!   compositor rasterizes its box glyphs), so text is deterministic;
+//! - the viewport is composited at the page's root scroll position, which
+//!   is the origin unless the document id carries a `#fragment` (the
+//!   navigation then scrolls to the indicated part, HTML §7.4.6.4, as a
+//!   browser window shows it; fixed content stays put against it);
 //! - documents load from `file:` URLs ([`crate::paths`]) through a
 //!   [`NetService`] with no network access needed; XML documents (XHTML,
 //!   `.xml`, `.svg`) go through the engine's XML parser like any `file:`
@@ -24,7 +28,7 @@ use ferrite_compositor::software::{self, Rgba8Image};
 use ferrite_engine::HeadlessPage;
 use ferrite_gfx::compat;
 use ferrite_gfx::test_font::AhemFont;
-use ferrite_gfx::{Color, CompatLog, Rect, Size};
+use ferrite_gfx::{Color, CompatLog, Point, Rect, Size};
 use ferrite_net::{NetConfig, NetService};
 use ferrite_paint::DisplayList;
 
@@ -82,8 +86,20 @@ pub trait Renderer {
 
 /// The frame parameters for a reftest render of `list`.
 pub fn frame_params(list: &DisplayList) -> FrameParams {
+    frame_params_at(list, Point::ZERO)
+}
+
+/// The frame parameters for a reftest render of `list` with the viewport
+/// scrolled to `scroll` (non-finite coordinates count as 0).
+pub fn frame_params_at(list: &DisplayList, scroll: Point) -> FrameParams {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
     FrameParams {
-        viewport: Rect::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height),
+        viewport: Rect::new(
+            finite(scroll.x),
+            finite(scroll.y),
+            VIEWPORT.width,
+            VIEWPORT.height,
+        ),
         scale: 1.0,
         clear_color: over_white(list.canvas_color),
     }
@@ -102,11 +118,11 @@ pub fn over_white(c: Color) -> Color {
 
 /// Render a display list as a reftest image.
 pub fn rasterize(list: &DisplayList) -> Rgba8Image {
-    rasterize_with(list, Arc::new(AhemFont))
+    rasterize_with(list, Point::ZERO, Arc::new(AhemFont))
 }
 
-fn rasterize_with(list: &DisplayList, glyphs: Arc<AhemFont>) -> Rgba8Image {
-    let params = frame_params(list);
+fn rasterize_with(list: &DisplayList, scroll: Point, glyphs: Arc<AhemFont>) -> Rgba8Image {
+    let params = frame_params_at(list, scroll);
     match software::render_pixmap(list, &params, glyphs) {
         Some(pm) => {
             // Reftest frames are opaque (an opaque clear color is painted
@@ -166,7 +182,7 @@ impl EngineRenderer {
         let mut page = self.page();
         page.load_html(CANARY_HTML, &base);
         let list = page.render();
-        Ok(rasterize_with(&list, self.font.clone()))
+        Ok(rasterize_with(&list, Point::ZERO, self.font.clone()))
     }
 
     fn page(&self) -> HeadlessPage {
@@ -179,6 +195,13 @@ impl EngineRenderer {
         &mut self,
         doc: &Doc,
     ) -> Result<(Arc<DisplayList>, Option<String>), String> {
+        self.load_and_paint(doc).map(|p| (p.list, p.note))
+    }
+
+    /// Load and paint one document: the display list (the whole canvas),
+    /// the root scroll position its navigation left (a `#fragment` in the
+    /// id scrolls), and a note on preprocessing.
+    pub fn load_and_paint(&mut self, doc: &Doc) -> Result<Painted, String> {
         let url = self
             .locations
             .url_for_id(&doc.id)
@@ -213,6 +236,7 @@ impl EngineRenderer {
             }
         }
         let list = page.render();
+        let scroll = page.scroll_position();
         // The engine records its reports in the page's own log (each
         // document processed inside `CompatLog::scope` of that log), so
         // they never reach the harness's scope directly: re-report them
@@ -221,16 +245,27 @@ impl EngineRenderer {
         for entry in page.compat().entries() {
             compat::report(entry.area, &entry.feature, &entry.detail);
         }
-        Ok((list, note))
+        Ok(Painted { list, scroll, note })
     }
+}
+
+/// A document loaded and painted by [`EngineRenderer::load_and_paint`].
+pub struct Painted {
+    pub list: Arc<DisplayList>,
+    /// The root scroll position to composite the viewport at.
+    pub scroll: Point,
+    /// Preprocessing applied by the harness, if any.
+    pub note: Option<String>,
 }
 
 impl Renderer for EngineRenderer {
     fn render(&mut self, doc: &Doc) -> Result<Rendered, String> {
         let log = CompatLog::new();
         let scope_url: Arc<str> = Arc::from(doc.id.as_str());
-        let (list, preprocessed) = log.scope(Some(scope_url), || self.display_list(doc))?;
-        let image = rasterize_with(&list, self.font.clone());
+        let Painted { list, scroll, note } =
+            log.scope(Some(scope_url), || self.load_and_paint(doc))?;
+        let preprocessed = note;
+        let image = rasterize_with(&list, scroll, self.font.clone());
         let mut compat: Vec<String> = log
             .entries()
             .iter()

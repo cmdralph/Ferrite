@@ -34,6 +34,9 @@ use crate::loader::{
 use crate::messages::{CursorKind, EngineEvent, SecurityState};
 use crate::srcset::select_image_source;
 
+mod objects;
+pub(crate) use objects::ObjectState;
+
 /// Linked + inline style sheets per document.
 const MAX_SHEETS: usize = 1024;
 /// `@import`ed sheets per document.
@@ -159,12 +162,19 @@ enum Pending {
     Image {
         url: Arc<str>,
     },
+    /// The resource of an `<object>` ([`objects`]).
+    Object {
+        node: NodeId,
+        url: Arc<str>,
+        type_attr: Option<String>,
+    },
     Favicon,
 }
 
 #[derive(Debug)]
 enum Decoding {
     Image { url: Arc<str> },
+    Object { node: NodeId, url: Arc<str> },
     Favicon,
 }
 
@@ -259,6 +269,8 @@ pub(crate) struct Page {
     key_owner: HashMap<ImageKey, Arc<str>>,
     img_elements: Vec<NodeId>,
     img_bindings: HashMap<NodeId, ImgBinding>,
+    /// What each `<object>` represents (HTML §4.8.7, [`objects`]).
+    objects: HashMap<NodeId, ObjectState>,
     decoded: BTreeMap<ImageKey, Arc<ImageData>>,
     resources: ImageResources,
     decoded_bytes: usize,
@@ -439,6 +451,7 @@ impl Page {
             key_owner: HashMap::new(),
             img_elements: Vec::new(),
             img_bindings: HashMap::new(),
+            objects: HashMap::new(),
             decoded: BTreeMap::new(),
             resources: ImageResources::default(),
             decoded_bytes: 0,
@@ -603,6 +616,7 @@ impl Page {
         let mut icons: Vec<NodeId> = Vec::new();
         let mut base_target = None;
         let mut meta_policy = None;
+        let mut objects: Vec<NodeId> = Vec::new();
         // CSSOM §6.3.2: `xml-stylesheet` processing instructions in the
         // prolog of an XML document come first in tree order.
         if self.doc.kind == ferrite_dom::DocumentKind::Xml {
@@ -676,7 +690,9 @@ impl Page {
                     "script (not executed before Milestone 4)",
                     el.get_attr(&atoms::SRC).unwrap_or("inline"),
                 );
-            } else if matches!(local.as_str(), "iframe" | "frame" | "object" | "embed") {
+            } else if local == atoms::OBJECT {
+                objects.push(n);
+            } else if matches!(local.as_str(), "iframe" | "frame" | "embed") {
                 report(
                     CompatArea::Html,
                     "embedded content (iframe/object/embed) not rendered",
@@ -738,6 +754,7 @@ impl Page {
         for img in imgs {
             self.bind_img(img);
         }
+        self.start_objects(objects);
         self.request_favicon(&icons);
     }
 
@@ -1306,6 +1323,11 @@ impl Page {
                     self.image_failed(&url);
                 }
             },
+            Pending::Object {
+                node,
+                url,
+                type_attr,
+            } => self.object_fetched(node, url, type_attr, result),
             Pending::Favicon => {
                 if let Ok(response) = result
                     && response.head.ok()
@@ -1440,6 +1462,18 @@ impl Page {
             (Decoding::Image { url }, DecodeOutput::Image(result)) => {
                 self.loads_done += 1;
                 self.image_decoded(&url, result);
+            }
+            (Decoding::Object { node, url }, DecodeOutput::Image(result)) => {
+                self.loads_done += 1;
+                self.object_decoded(node, &url, result);
+            }
+            (Decoding::Object { node, url }, DecodeOutput::Favicon(_)) => {
+                self.loads_done += 1;
+                let error = DecodeError {
+                    unsupported: None,
+                    detail: "unexpected decode".into(),
+                };
+                self.object_decoded(node, &url, Err(error));
             }
             (Decoding::Favicon, DecodeOutput::Favicon(Ok(data))) => {
                 self.events.push(EngineEvent::Favicon(Some(Arc::new(data))));
@@ -1592,14 +1626,16 @@ impl Page {
                         cancelled.push(url.to_string());
                     }
                 }
-                Pending::Import { url, .. } | Pending::Image { url } => {
+                Pending::Import { url, .. }
+                | Pending::Image { url }
+                | Pending::Object { url, .. } => {
                     cancelled.push(url.to_string());
                 }
                 Pending::Favicon => {}
             }
         }
         for d in self.decoding.values() {
-            if let Decoding::Image { url } = d {
+            if let Decoding::Image { url } | Decoding::Object { url, .. } = d {
                 cancelled.push(url.to_string());
             }
         }
