@@ -1,0 +1,699 @@
+//! Display-list checks for the Milestone 3 paint properties: `clip`,
+//! `clip-path`, `position: sticky`, isolation, border images, underline
+//! placement, tree order of positioned boxes, and table-track exceptions.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use ferrite_css::values::*;
+use ferrite_gfx::{ImageData, ImageKey, Point, Rect};
+use ferrite_layout::LoadedImage;
+use ferrite_layout::fragment::{BoxFragmentKind, Fragment};
+use ferrite_paint::display_list::{FillRule as DlFillRule, PathVerb};
+use ferrite_paint::{DisplayItem, DisplayList, PaintInput, build_from_fragments};
+
+fn with(st: St, f: impl FnOnce(&mut ferrite_css::ComputedStyle)) -> St {
+    let mut st = st;
+    f(&mut st.0);
+    st
+}
+
+fn boxm(st: St, f: impl FnOnce(&mut ferrite_css::computed::BoxGroup)) -> St {
+    with(st, |s| f(Arc::make_mut(&mut s.box_)))
+}
+
+fn page(children: Vec<Fragment>) -> ferrite_layout::fragment::FragmentTree {
+    tree(
+        block(1, r(0.0, 0.0, 400.0, 400.0), &St::block(), children),
+        400.0,
+        400.0,
+    )
+}
+
+fn push_clips(list: &DisplayList) -> Vec<Rect> {
+    list.items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::PushClip { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect()
+}
+
+fn index_of(list: &DisplayList, f: impl Fn(&DisplayItem) -> bool) -> usize {
+    list.items
+        .iter()
+        .position(f)
+        .unwrap_or_else(|| panic!("item not found in {:#?}", outline(list)))
+}
+
+fn is_color(i: &DisplayItem, c: u32) -> bool {
+    matches!(i, DisplayItem::Rect { color, .. } if *color == rgb(c))
+}
+
+/// `clip` on an absolutely positioned box with `z-index: auto` (a pseudo
+/// stacking context) clips its own background and its descendants,
+/// relative to its border box; `auto` sides are the border edges.
+#[test]
+fn clip_rect_on_absolute_box() {
+    let abs = boxm(St::block().position(Position::Absolute).bg(RED), |b| {
+        b.clip = Some(ClipRect {
+            top: Some(5.0),
+            right: None,
+            bottom: Some(20.0),
+            left: Some(-10.0),
+        });
+    });
+    let t = page(vec![block(
+        2,
+        r(50.0, 60.0, 100.0, 100.0),
+        &abs,
+        vec![block(
+            3,
+            r(0.0, 0.0, 300.0, 300.0),
+            &St::block().bg(GREEN),
+            vec![],
+        )],
+    )]);
+    let list = build(&t);
+    assert_eq!(push_clips(&list), vec![Rect::new(40.0, 65.0, 110.0, 15.0)]);
+    let clip = index_of(&list, |i| matches!(i, DisplayItem::PushClip { .. }));
+    let red = index_of(&list, |i| is_color(i, RED));
+    let green = index_of(&list, |i| is_color(i, GREEN));
+    let pop = index_of(&list, |i| matches!(i, DisplayItem::PopClip));
+    assert!(
+        clip < red && red < green && green < pop,
+        "{:#?}",
+        outline(&list)
+    );
+    // Not absolutely positioned: `clip` does not apply.
+    let rel = boxm(St::block().position(Position::Relative).bg(RED), |b| {
+        b.clip = Some(ClipRect::default());
+    });
+    let t = page(vec![block(2, r(0.0, 0.0, 10.0, 10.0), &rel, vec![])]);
+    assert!(push_clips(&build(&t)).is_empty());
+}
+
+/// On a transformed stacking context the clip is in the element's local
+/// space: it goes inside the context; without a transform it is outside
+/// (applied after the group's effects).
+#[test]
+fn clip_rect_on_stacking_contexts() {
+    let base = boxm(St::block().position(Position::Absolute).bg(RED), |b| {
+        b.clip = Some(ClipRect {
+            top: Some(0.0),
+            right: Some(10.0),
+            bottom: Some(10.0),
+            left: Some(0.0),
+        });
+    });
+    let t = page(vec![block(
+        2,
+        r(20.0, 20.0, 50.0, 50.0),
+        &base.clone().opacity(0.5),
+        vec![],
+    )]);
+    let list = build(&t);
+    let clip = index_of(&list, |i| matches!(i, DisplayItem::PushClip { .. }));
+    let sc = index_of(&list, |i| matches!(i, DisplayItem::PushStackingContext(_)));
+    assert!(clip < sc, "{:#?}", outline(&list));
+    let t = page(vec![block(
+        2,
+        r(20.0, 20.0, 50.0, 50.0),
+        &base.transform(vec![TransformFunction::Scale(2.0, 2.0)]),
+        vec![],
+    )]);
+    let list = build(&t);
+    let clip = index_of(&list, |i| matches!(i, DisplayItem::PushClip { .. }));
+    let sc = index_of(&list, |i| matches!(i, DisplayItem::PushStackingContext(_)));
+    assert!(sc < clip, "{:#?}", outline(&list));
+    assert!(list.validate().is_ok());
+}
+
+fn clip_paths(list: &DisplayList) -> Vec<&ferrite_paint::display_list::ClipPath> {
+    list.items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::PushClipPath(p) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn clip_path_shapes_become_paths() {
+    let shaped = |shape: Option<BasicShape>, reference: GeometryBox| {
+        boxm(
+            St::block().bg(GREEN).border(10.0, LineStyle::Solid, BLACK),
+            |b| {
+                b.clip_path = ClipPathValue::Shape {
+                    shape: shape.map(Arc::new),
+                    reference,
+                };
+            },
+        )
+    };
+    let build_one = |st: &St| {
+        build(&page(vec![block(
+            2,
+            r(100.0, 100.0, 120.0, 80.0),
+            st,
+            vec![],
+        )]))
+    };
+    // circle(closest-side) centered: radius 40 around (160, 140).
+    let circle = shaped(
+        Some(BasicShape::Circle {
+            radius: ShapeRadius::ClosestSide,
+            position: PositionValue::center(),
+        }),
+        GeometryBox::BorderBox,
+    );
+    let list = build_one(&circle);
+    let paths = clip_paths(&list);
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].bounds, Rect::new(120.0, 100.0, 80.0, 80.0));
+    assert!(matches!(paths[0].verbs.first(), Some(PathVerb::MoveTo(_))));
+    assert_eq!(paths[0].verbs.last(), Some(&PathVerb::Close));
+    // The clip encloses the element's own painting and is closed by PopClip.
+    let push = index_of(&list, |i| matches!(i, DisplayItem::PushClipPath(_)));
+    let green = index_of(&list, |i| is_color(i, GREEN));
+    assert!(push < green);
+    assert!(list.validate().is_ok());
+    // inset() against the padding box, with insets reduced proportionally
+    // when they exceed the box.
+    let inset = shaped(
+        Some(BasicShape::Inset {
+            offsets: [
+                LengthPercentage::Px(5.0),
+                LengthPercentage::Percent(75.0),
+                LengthPercentage::Px(5.0),
+                LengthPercentage::Percent(75.0),
+            ],
+            radii: Default::default(),
+        }),
+        GeometryBox::PaddingBox,
+    );
+    let list = build_one(&inset);
+    // Padding box (110, 110) 100x60; 75% + 75% of 100 → 50 + 50.
+    assert_eq!(
+        clip_paths(&list)[0].bounds,
+        Rect::new(160.0, 115.0, 0.0, 50.0)
+    );
+    // polygon() keeps its fill rule; path() is offset to the box.
+    let poly = shaped(
+        Some(BasicShape::Polygon {
+            fill_rule: FillRule::EvenOdd,
+            points: Arc::from(vec![
+                (LengthPercentage::ZERO, LengthPercentage::ZERO),
+                (LengthPercentage::Percent(100.0), LengthPercentage::ZERO),
+                (LengthPercentage::Px(0.0), LengthPercentage::Percent(100.0)),
+            ]),
+        }),
+        GeometryBox::ContentBox,
+    );
+    let list = build_one(&poly);
+    let p = clip_paths(&list)[0];
+    assert_eq!(p.fill_rule, DlFillRule::EvenOdd);
+    assert_eq!(p.bounds, Rect::new(110.0, 110.0, 100.0, 60.0));
+    let path = shaped(
+        Some(BasicShape::Path {
+            fill_rule: FillRule::NonZero,
+            commands: Arc::from(vec![
+                PathCommand::MoveTo(0.0, 0.0),
+                PathCommand::LineTo(10.0, 5.0),
+                PathCommand::Close,
+            ]),
+        }),
+        GeometryBox::BorderBox,
+    );
+    let list = build_one(&path);
+    assert_eq!(
+        clip_paths(&list)[0].verbs[1],
+        PathVerb::LineTo(Point::new(110.0, 105.0))
+    );
+    // A reference box alone is the box itself.
+    let list = build_one(&shaped(None, GeometryBox::ContentBox));
+    assert_eq!(
+        clip_paths(&list)[0].bounds,
+        Rect::new(110.0, 110.0, 100.0, 60.0)
+    );
+    // url() references are reported and paint unclipped.
+    let url = boxm(St::block().bg(GREEN), |b| {
+        b.clip_path = ClipPathValue::Url(Arc::from("#c"));
+    });
+    let log = ferrite_gfx::CompatLog::new();
+    let list = log.scope(None, || build_one(&url));
+    assert!(clip_paths(&list).is_empty());
+    assert!(
+        log.entries()
+            .iter()
+            .any(|e| &*e.feature == "clip-path: url()")
+    );
+}
+
+/// `position: sticky` emits a sticky frame with the nearest scroll
+/// container, its scrollport, the box, its containing block and insets.
+#[test]
+fn sticky_frames() {
+    let sticky = boxm(St::block().position(Position::Sticky).bg(GREEN), |b| {
+        b.inset[0] = LengthPercentageOrAuto::Length(LengthPercentage::Px(10.0));
+        b.inset[2] = LengthPercentageOrAuto::Length(LengthPercentage::Percent(10.0));
+    });
+    let mut scroller = (*bx(
+        BoxFragmentKind::Block,
+        5,
+        r(20.0, 30.0, 200.0, 100.0),
+        &St::block().overflow(Overflow::Auto),
+        vec![block(
+            6,
+            r(0.0, 0.0, 200.0, 500.0),
+            &St::block(),
+            vec![block(7, r(0.0, 50.0, 200.0, 20.0), &sticky, vec![])],
+        )],
+    ))
+    .clone();
+    scroller.scroll_id = Some(77);
+    scroller.scrollable_overflow = r(0.0, 0.0, 200.0, 500.0);
+    let t = page(vec![Fragment::Box(Arc::new(scroller))]);
+    let list = build(&t);
+    let frames: Vec<_> = list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::PushStickyFrame(f) => Some(f.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames.len(), 1, "{:#?}", outline(&list));
+    let f = &frames[0];
+    assert_eq!(f.scroll, Some(ferrite_paint::ScrollId(77)));
+    assert_eq!(f.scrollport, Some(Rect::new(20.0, 30.0, 200.0, 100.0)));
+    assert_eq!(f.sticky_rect, Rect::new(20.0, 80.0, 200.0, 20.0));
+    assert_eq!(f.containing_rect, Rect::new(20.0, 30.0, 200.0, 500.0));
+    assert_eq!(f.insets, [Some(10.0), None, Some(10.0), None]);
+    // The frame is inside the scroll frame and wraps the sticky content.
+    let scroll = index_of(&list, |i| matches!(i, DisplayItem::PushScrollFrame { .. }));
+    let push = index_of(&list, |i| matches!(i, DisplayItem::PushStickyFrame(_)));
+    let green = index_of(&list, |i| is_color(i, GREEN));
+    let pop = index_of(&list, |i| matches!(i, DisplayItem::PopStickyFrame));
+    assert!(scroll < push && push < green && green < pop);
+    // Root scroller: no scroll id; all-auto insets: no frame.
+    let t = page(vec![block(2, r(0.0, 0.0, 10.0, 10.0), &sticky, vec![])]);
+    let list = build(&t);
+    assert!(list.items.iter().any(
+        |i| matches!(i, DisplayItem::PushStickyFrame(f) if f.scroll.is_none() && f.scrollport.is_none())
+    ));
+    let plain = St::block().position(Position::Sticky);
+    let t = page(vec![block(2, r(0.0, 0.0, 10.0, 10.0), &plain, vec![])]);
+    assert!(
+        !build(&t)
+            .items
+            .iter()
+            .any(|i| matches!(i, DisplayItem::PushStickyFrame(_)))
+    );
+}
+
+fn contexts(list: &DisplayList) -> Vec<&ferrite_paint::StackingContext> {
+    list.items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::PushStackingContext(sc) => Some(sc),
+            _ => None,
+        })
+        .collect()
+}
+
+/// CSS Compositing 1 §3.2: a stacking context whose children blend is an
+/// isolated group; `isolation: isolate` alone needs no group.
+#[test]
+fn isolation_groups() {
+    let blend = St::block().bg(RED).blend(BlendModeValue::Multiply);
+    let isolated = boxm(St::block(), |b| b.isolation_isolate = true);
+    let t = page(vec![block(
+        2,
+        r(0.0, 0.0, 100.0, 100.0),
+        &isolated,
+        vec![block(3, r(0.0, 0.0, 50.0, 50.0), &blend, vec![])],
+    )]);
+    let list = build(&t);
+    let sc = contexts(&list);
+    assert_eq!(sc.len(), 2, "{:#?}", outline(&list));
+    assert!(sc[0].isolate && !sc[0].is_passthrough());
+    assert_eq!(sc[1].blend_mode, ferrite_paint::BlendMode::Multiply);
+    assert!(!sc[1].isolate);
+    // Any stacking context isolates its blending children.
+    let positioned = St::block().position(Position::Relative).z(0);
+    let t = page(vec![block(
+        2,
+        r(0.0, 0.0, 100.0, 100.0),
+        &positioned,
+        vec![block(3, r(0.0, 0.0, 50.0, 50.0), &blend, vec![])],
+    )]);
+    assert!(contexts(&build(&t))[0].isolate);
+    // No blending inside: nothing to isolate, no group.
+    let t = page(vec![block(2, r(0.0, 0.0, 100.0, 100.0), &isolated, vec![])]);
+    assert!(contexts(&build(&t)).is_empty());
+}
+
+/// §E.2 step 8: positioned descendants paint in tree order, even when
+/// layout places an absolutely positioned box under a later containing
+/// block.
+#[test]
+fn positioned_boxes_paint_in_tree_order() {
+    let mut doc = ferrite_dom::Document::new();
+    let html = doc.create_html_element("html", &[]);
+    let body = doc.create_html_element("body", &[]);
+    let abs_el = doc.create_html_element("div", &[]);
+    let rel_el = doc.create_html_element("div", &[]);
+    let root = doc.root();
+    doc.append_child(root, html).unwrap();
+    doc.append_child(html, body).unwrap();
+    doc.append_child(body, abs_el).unwrap();
+    doc.append_child(body, rel_el).unwrap();
+    let id = |n: ferrite_dom::NodeId| n.to_u32();
+    let rel = block(
+        id(rel_el),
+        r(0.0, 0.0, 100.0, 100.0),
+        &St::block().position(Position::Relative).bg(GREEN),
+        vec![],
+    );
+    let body_frag = block(id(body), r(0.0, 0.0, 400.0, 100.0), &St::block(), vec![rel]);
+    // The absolutely positioned box (earlier in the DOM) is a fragment
+    // child of the root, after the in-flow content.
+    let abs = block(
+        id(abs_el),
+        r(0.0, 0.0, 100.0, 100.0),
+        &St::block().position(Position::Absolute).bg(RED),
+        vec![],
+    );
+    let t = tree(
+        block(
+            id(html),
+            r(0.0, 0.0, 400.0, 400.0),
+            &St::block(),
+            vec![body_frag, abs],
+        ),
+        400.0,
+        400.0,
+    );
+    let inputs = Inputs::default();
+    let paint = |doc: Option<&ferrite_dom::Document>| {
+        build_from_fragments(&PaintInput {
+            fragments: &t,
+            canvas_size: t.initial_containing_block.size,
+            images: &inputs.images,
+            resources: &inputs.resources,
+            scroll_offsets: &inputs.scroll_offsets,
+            visible: t.initial_containing_block,
+            doc,
+        })
+    };
+    assert_eq!(rect_colors(&paint(Some(&doc))), vec![RED, GREEN]);
+    // Without the document, fragment order is all there is.
+    assert_eq!(rect_colors(&paint(None)), vec![GREEN, RED]);
+}
+
+/// `overflow` does not clip table rows and row groups (CSS 2.1 §11.1.1:
+/// it applies to block containers); columns take no outline (§17.3).
+#[test]
+fn table_tracks_neither_clip_nor_outline() {
+    let group = St::block()
+        .display(Display::Internal(DisplayInternal::TableRowGroup))
+        .overflow(Overflow::Hidden);
+    let column = St::block()
+        .display(Display::Internal(DisplayInternal::TableColumn))
+        .outline(5.0, OutlineStyle::Line(LineStyle::Solid), RED, 0.0);
+    let table = St::block().display(Display::Normal {
+        outside: DisplayOutside::Block,
+        inside: DisplayInside::Table,
+        list_item: false,
+    });
+    let t = page(vec![block(
+        2,
+        r(0.0, 0.0, 100.0, 20.0),
+        &table,
+        vec![
+            block(3, r(0.0, 0.0, 50.0, 20.0), &column, vec![]),
+            block(
+                4,
+                r(0.0, 0.0, 100.0, 20.0),
+                &group,
+                vec![block(
+                    5,
+                    r(0.0, 0.0, 300.0, 20.0),
+                    &St::block().bg(GREEN),
+                    vec![],
+                )],
+            ),
+        ],
+    )]);
+    let list = build(&t);
+    assert!(push_clips(&list).is_empty(), "{:#?}", outline(&list));
+    assert!(
+        !list
+            .items
+            .iter()
+            .any(|i| matches!(i, DisplayItem::Border(_)))
+    );
+}
+
+fn image_inputs(url: &str, w: u32, h: u32) -> Inputs {
+    let mut inputs = Inputs::default();
+    let key = ImageKey(9);
+    let data = ImageData::new(w, h, vec![255; (w * h * 4) as usize])
+        .unwrap_or_else(|| panic!("bad image"));
+    inputs.images.insert(key, Arc::new(data));
+    inputs.resources.by_url.insert(
+        Arc::from(url),
+        LoadedImage {
+            key,
+            width: w,
+            height: h,
+        },
+    );
+    inputs
+}
+
+/// A 30×30 image sliced at 10 into a box with 10px borders: four corners
+/// and four stretched edges, each an image item mapping its slice; the
+/// border styles do not paint.
+#[test]
+fn border_image_nine_patch() {
+    let url = "https://example.org/b.png";
+    let st = with(St::block().border(10.0, LineStyle::Solid, RED), |s| {
+        let bi = &mut Arc::make_mut(&mut s.border).border_image;
+        bi.source = Some(ImageValue::Url(Arc::from(url)));
+        bi.slice = [NumberOrPercentage::Number(10.0); 4];
+    });
+    let t = page(vec![block(2, r(0.0, 0.0, 100.0, 60.0), &st, vec![])]);
+    let list = build_with(&t, &image_inputs(url, 30, 30));
+    let images: Vec<(Rect, Rect)> = list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Image { rect, clip, .. } => Some((*rect, *clip)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 8, "{:#?}", outline(&list));
+    assert!(
+        !list
+            .items
+            .iter()
+            .any(|i| matches!(i, DisplayItem::Border(_)))
+    );
+    // Top-left corner: the image at its natural scale.
+    assert!(images.contains(&(
+        Rect::new(0.0, 0.0, 30.0, 30.0),
+        Rect::new(0.0, 0.0, 10.0, 10.0)
+    )));
+    // Top edge stretched over 80px: the 10px middle slice scales 8×.
+    assert!(
+        images.contains(&(
+            Rect::new(-70.0, 0.0, 240.0, 30.0),
+            Rect::new(10.0, 0.0, 80.0, 10.0)
+        )),
+        "{images:?}"
+    );
+    // `fill` adds the middle; `round` tiles whole repetitions.
+    let st = with(st, |s| {
+        let bi = &mut Arc::make_mut(&mut s.border).border_image;
+        bi.fill = true;
+        bi.repeat = (BorderImageRepeat::Round, BorderImageRepeat::Stretch);
+    });
+    let t = page(vec![block(2, r(0.0, 0.0, 100.0, 60.0), &st, vec![])]);
+    let list = build_with(&t, &image_inputs(url, 30, 30));
+    let count = list
+        .items
+        .iter()
+        .filter(|i| matches!(i, DisplayItem::Image { .. }))
+        .count();
+    // 4 corners + 2 × 8 round tiles on top/bottom + 2 sides + 8 middle tiles.
+    assert_eq!(count, 4 + 16 + 2 + 8);
+    // Not loaded: the border styles paint.
+    let list = build(&t);
+    assert!(
+        list.items
+            .iter()
+            .any(|i| matches!(i, DisplayItem::Border(_)))
+    );
+}
+
+/// Gradient border images have no natural size: the image is the border
+/// image area (grown by the outset).
+#[test]
+fn border_image_gradient_with_outset() {
+    let st = with(St::block().border(4.0, LineStyle::Solid, RED), |s| {
+        let bi = &mut Arc::make_mut(&mut s.border).border_image;
+        bi.source = Some(ImageValue::Gradient(Arc::new(Gradient::Linear {
+            direction: LinearDirection::Angle(std::f32::consts::PI),
+            items: vec![
+                GradientItem::Stop {
+                    color: ColorValue::Rgba(rgb(BLUE)),
+                    position: None,
+                },
+                GradientItem::Stop {
+                    color: ColorValue::Rgba(rgb(GREEN)),
+                    position: None,
+                },
+            ],
+            repeating: false,
+        })));
+        bi.slice = [NumberOrPercentage::Percent(25.0); 4];
+        bi.outset = [BorderImageOutset::Px(2.0); 4];
+    });
+    let t = page(vec![block(2, r(10.0, 10.0, 40.0, 40.0), &st, vec![])]);
+    let list = build(&t);
+    let gradients: Vec<Rect> = list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::LinearGradient(g) => Some(g.rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gradients.len(), 8, "{:#?}", outline(&list));
+    let area = gradients.iter().fold(gradients[0], |a, g| a.union(g));
+    assert_eq!(area, Rect::new(8.0, 8.0, 44.0, 44.0));
+}
+
+/// `text-underline-offset` moves the underline from the alphabetic
+/// baseline; `text-underline-position: under` measures from the
+/// text-under edge.
+#[test]
+fn underline_offset_and_position() {
+    let underline = |f: &dyn Fn(&mut ferrite_css::computed::InheritedGroup)| {
+        let st = with(
+            St::inline().font_size(20.0).decoration(
+                TextDecorationLine::UNDERLINE,
+                TextDecorationStyle::Solid,
+                BLUE,
+            ),
+            |s| {
+                Arc::make_mut(&mut s.text_reset).text_decoration_thickness =
+                    Some(LengthPercentage::Px(2.0));
+                f(Arc::make_mut(&mut s.inherited));
+            },
+        );
+        let t = page(vec![line(
+            r(0.0, 0.0, 400.0, 20.0),
+            16.0,
+            vec![inline(
+                2,
+                r(0.0, 0.0, 40.0, 20.0),
+                &st,
+                vec![text(3, 0.0, 0.0, "XX", 20.0, &st)],
+            )],
+        )]);
+        let list = build(&t);
+        list.items
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Rect { rect, color, .. } if *color == rgb(BLUE) => Some(rect.y()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no underline in {:#?}", outline(&list)))
+    };
+    let baseline = 16.0;
+    assert_eq!(
+        underline(&|i| i.text_underline_offset = Some(LengthPercentage::Px(3.0))),
+        baseline + 3.0
+    );
+    assert_eq!(
+        underline(&|i| i.text_underline_offset = Some(LengthPercentage::Percent(-10.0))),
+        baseline - 2.0
+    );
+    // Ahem descent is 0.2em: the under edge is 4px below the baseline.
+    assert_eq!(
+        underline(&|i| i.text_underline_position.under = true),
+        baseline + 4.0
+    );
+}
+
+/// CSS Flexbox 1 §5.4 / Grid 2 §9: `z-index` on a non-positioned flex or
+/// grid item creates a stacking context ordered by it (the parent
+/// fragment's display decides).
+#[test]
+fn z_index_on_flex_and_grid_items() {
+    for inside in [DisplayInside::Flex, DisplayInside::Grid] {
+        let container = St::block().display(Display::Normal {
+            outside: DisplayOutside::Block,
+            inside,
+            list_item: false,
+        });
+        let t = page(vec![block(
+            2,
+            r(0.0, 0.0, 200.0, 100.0),
+            &container,
+            vec![
+                block(
+                    3,
+                    r(0.0, 0.0, 100.0, 100.0),
+                    &St::block().bg(RED).z(2),
+                    vec![],
+                ),
+                block(
+                    4,
+                    r(50.0, 0.0, 100.0, 100.0),
+                    &St::block().bg(GREEN).z(1),
+                    vec![],
+                ),
+                block(
+                    5,
+                    r(100.0, 0.0, 100.0, 100.0),
+                    &St::block().bg(BLUE).z(-1),
+                    vec![],
+                ),
+            ],
+        )]);
+        assert_eq!(
+            rect_colors(&build(&t)),
+            vec![BLUE, GREEN, RED],
+            "{inside:?}"
+        );
+        // In a block container, `z-index` on static boxes does nothing.
+        let t = page(vec![block(
+            2,
+            r(0.0, 0.0, 200.0, 100.0),
+            &St::block(),
+            vec![
+                block(
+                    3,
+                    r(0.0, 0.0, 100.0, 100.0),
+                    &St::block().bg(RED).z(2),
+                    vec![],
+                ),
+                block(
+                    4,
+                    r(50.0, 0.0, 100.0, 100.0),
+                    &St::block().bg(GREEN).z(1),
+                    vec![],
+                ),
+            ],
+        )]);
+        assert_eq!(rect_colors(&build(&t)), vec![RED, GREEN]);
+    }
+}

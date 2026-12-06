@@ -144,7 +144,11 @@ impl Painter<'_, '_> {
         };
         // §4.3 slices, in image coordinates, clamped to the image.
         let slice = |k: usize| -> f32 {
-            let along = if k.is_multiple_of(2) { img.height } else { img.width };
+            let along = if k.is_multiple_of(2) {
+                img.height
+            } else {
+                img.width
+            };
             let v = match bi.slice.get(k) {
                 Some(NumberOrPercentage::Number(n)) => *n,
                 Some(NumberOrPercentage::Percent(p)) => p / 100.0 * along,
