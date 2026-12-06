@@ -18,7 +18,6 @@ pub(crate) struct ContextParams {
     pub opacity: f32,
     pub blend: BlendMode,
     pub filters: Vec<Filter>,
-    pub isolate: bool,
 }
 
 impl ContextParams {
@@ -173,7 +172,6 @@ pub(crate) fn context_params(
         opacity,
         blend: blend_mode(bx.mix_blend_mode),
         filters: filters(b, rep),
-        isolate: bx.isolation_isolate,
     })
 }
 

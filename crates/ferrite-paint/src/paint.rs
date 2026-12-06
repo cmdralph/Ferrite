@@ -32,6 +32,15 @@ pub(crate) struct Env<'a> {
     pub canvas_style: Option<&'a ferrite_css::ComputedStyle>,
 }
 
+/// What [`Painter::emit_node`] opened around a node, to close in reverse.
+#[derive(Clone, Copy, Debug)]
+enum Opened {
+    Base,
+    Sticky,
+    Clip,
+    Context,
+}
+
 pub(crate) struct Painter<'a, 'f> {
     pub env: &'a Env<'a>,
     pub tree: &'a PaintTree<'f>,
@@ -75,13 +84,23 @@ impl Painter<'_, '_> {
     }
 
     /// Paint one painting node: a (pseudo) stacking context, §E.2 steps 1–10.
+    ///
+    /// A real stacking context is emitted as: the clip chain of its
+    /// fragment ancestors, then a sticky frame (`position: sticky`), then
+    /// its `clip` rectangle and `clip-path` (outside the group, so they
+    /// apply after filters as CSS Masking 1 §1 orders them), then the
+    /// stacking context (transform, opacity, filters, blending, isolation)
+    /// and its content. With a transform, or for fixed content, the clips
+    /// go inside the context instead: they are in the element's local
+    /// coordinate space.
     pub(crate) fn emit_node(&mut self, n: NodeIdx) {
         let tree = self.tree;
         let Some(node) = tree.nodes.get(n as usize) else {
             return;
         };
         self.em.set_clip(node.clip, tree);
-        let mut pushed = false;
+        // Structural items opened here, innermost last.
+        let mut opened: Vec<Opened> = Vec::new();
         if node.real {
             if masked_out(node.frag, self.env.resources, self.rep) {
                 return;
@@ -92,13 +111,27 @@ impl Painter<'_, '_> {
                 return;
             };
             let fixed = node.fixed && self.em.at_top_level();
-            if params.isolate {
-                self.rep.report(
-                    "isolation: isolate",
-                    "emitted as a pass-through stacking context; blend isolation depends on the compositor",
-                );
+            // CSS Compositing 1 §3.2: a stacking context with blending
+            // children is an isolated group (the root blends with the
+            // canvas). Without blending children, `isolation: isolate`
+            // changes nothing visible, so no group is forced.
+            let isolate = node.blends && !node.root;
+            let group = !params.is_passthrough() || fixed || isolate;
+            if group || node.sticky.is_some() || node.css_clip.is_some() || node.clip_path.is_some()
+            {
+                // Clip-chain changes inside must not pop what opens here.
+                self.em.enter_base();
+                opened.push(Opened::Base);
             }
-            if !params.is_passthrough() || fixed || params.isolate {
+            if let Some(sf) = &node.sticky {
+                self.em.push_sticky(sf.clone());
+                opened.push(Opened::Sticky);
+            }
+            let clips_inside = fixed || !params.transform.is_identity();
+            if !clips_inside {
+                self.push_node_clips(n, &mut opened);
+            }
+            if group {
                 let viewport = self.env.viewport;
                 let fixed_view =
                     fixed.then(|| Rect::new(0.0, 0.0, viewport.width(), viewport.height()));
@@ -111,12 +144,14 @@ impl Painter<'_, '_> {
                         filters: params.filters,
                         id: node.id,
                         fixed,
-                        isolate: false,
+                        isolate,
                     },
                     fixed_view,
                 );
-                self.em.enter_base();
-                pushed = true;
+                opened.push(Opened::Context);
+            }
+            if clips_inside {
+                self.push_node_clips(n, &mut opened);
             }
         }
         // Step 1: the canvas background image.
@@ -155,10 +190,31 @@ impl Painter<'_, '_> {
         for &it in &node.outlines {
             self.paint_item(it);
         }
-        if pushed {
+        if !opened.is_empty() {
             self.em.set_clip(node.clip, tree);
-            self.em.exit_base();
-            self.em.pop_context();
+        }
+        while let Some(o) = opened.pop() {
+            match o {
+                Opened::Base => self.em.exit_base(),
+                Opened::Sticky => self.em.pop_sticky(),
+                Opened::Clip => self.em.pop_clip(),
+                Opened::Context => self.em.pop_context(),
+            }
+        }
+    }
+
+    /// Open the `clip` rectangle and `clip-path` of a real node.
+    fn push_node_clips(&mut self, n: NodeIdx, opened: &mut Vec<Opened>) {
+        let Some(node) = self.tree.nodes.get(n as usize) else {
+            return;
+        };
+        if let Some(rect) = node.css_clip {
+            self.em.push_clip(rect, ferrite_gfx::CornerRadii::ZERO);
+            opened.push(Opened::Clip);
+        }
+        if let Some(path) = &node.clip_path {
+            self.em.push_clip_path(path.clone());
+            opened.push(Opened::Clip);
         }
     }
 
@@ -219,7 +275,10 @@ impl Painter<'_, '_> {
             }
             self.shadows(b, &g, true);
         }
+        // CSS Backgrounds 3 §4.1: a displayable border image replaces the
+        // border styles.
         if part != Part::Background
+            && !self.paint_border_image(b, &g)
             && let Some(border) = border_item(b, &g)
         {
             if b.style.inherited.border_collapse == ferrite_css::values::BorderCollapse::Collapse
@@ -302,4 +361,5 @@ fn paints_decorations(b: &BoxFragment) -> bool {
         || border.right > 0.0
         || border.bottom > 0.0
         || border.left > 0.0
+        || style.border.border_image.source.is_some()
 }

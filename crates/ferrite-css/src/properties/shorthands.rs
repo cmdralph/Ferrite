@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ferrite_gfx::compat::{CompatArea, report};
 
 use super::ParseCx;
+use super::border_image::parse_border_image_shorthand;
 use super::color::parse_color;
 use super::font::{parse_font_shorthand, parse_font_variant};
 use super::grid::{
@@ -17,9 +18,8 @@ use super::grid::{
 use super::image::{SpecImage, parse_image, parse_position};
 use super::input::{Input, PResult, ParseError};
 use super::longhands::{
-    BOXES, L, LINE_STYLES, SpecBgSize, Specified, parse_bg_size, parse_border_image_outset,
-    parse_border_image_repeat, parse_border_image_slice, parse_border_image_width,
-    parse_line_width, parse_longhand, parse_repeat_style,
+    BOXES, L, LINE_STYLES, SpecBgSize, Specified, parse_bg_size, parse_line_width, parse_longhand,
+    parse_repeat_style,
 };
 use super::numeric::{
     Range, SpecLength, SpecNumber, parse_integer, parse_length, parse_length_percentage,
@@ -378,11 +378,31 @@ pub(crate) fn parse_shorthand(sh: Sh, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PR
                 .map(|(l, (h, v))| val(*l, Specified::Radius(h, v)))
                 .collect()
         }
-        Sh::BorderImage | Sh::MaskBorder => {
+        Sh::BorderImage => {
+            let p = parse_border_image_shorthand(i, cx)?;
+            vec![
+                (L::BorderImageSource, p.source.map(Specified::Image)),
+                (
+                    L::BorderImageSlice,
+                    p.slice
+                        .map(|(v, fill)| Specified::BorderImageSlice(v, fill)),
+                ),
+                (
+                    L::BorderImageWidth,
+                    p.width.map(Specified::BorderImageWidth),
+                ),
+                (
+                    L::BorderImageOutset,
+                    p.outset.map(Specified::BorderImageOutset),
+                ),
+                (
+                    L::BorderImageRepeat,
+                    p.repeat.map(|(h, v)| Specified::BorderImageRepeat(h, v)),
+                ),
+            ]
+        }
+        Sh::MaskBorder => {
             parse_border_image_shorthand(i, cx)?;
-            if sh == Sh::BorderImage {
-                report(CompatArea::Css, "border-image", "not rendered");
-            }
             ls.iter().map(|l| (*l, Some(Specified::Unstored))).collect()
         }
         Sh::Outline => {
@@ -888,40 +908,6 @@ fn omitted_line(start: &GridLine) -> GridLine {
         GridLine::Line(0, Some(name)) => GridLine::Line(0, Some(Arc::clone(name))),
         _ => GridLine::Auto,
     }
-}
-
-fn parse_border_image_shorthand(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<()> {
-    let mut source = false;
-    let mut slice = false;
-    let mut repeat = false;
-    let mut any = false;
-    for _ in 0..3 {
-        if !source && (i.try_ident("none") || parse_image(i, cx).is_ok()) {
-            source = true;
-            any = true;
-            continue;
-        }
-        if !slice && i.try_parse(|i| parse_border_image_slice(i, cx)).is_ok() {
-            slice = true;
-            any = true;
-            if i.try_delim('/') {
-                let w = i.try_parse(|i| parse_border_image_width(i, cx)).is_ok();
-                if i.try_delim('/') {
-                    parse_border_image_outset(i, cx)?;
-                } else if !w {
-                    return Err(ParseError);
-                }
-            }
-            continue;
-        }
-        if !repeat && i.try_parse(parse_border_image_repeat).is_ok() {
-            repeat = true;
-            any = true;
-            continue;
-        }
-        break;
-    }
-    if any { Ok(()) } else { Err(ParseError) }
 }
 
 /// `background: <bg-layer>#? , <final-bg-layer>` (Backgrounds 3 §2.11).

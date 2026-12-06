@@ -927,6 +927,9 @@ fn style_change(old: &ComputedStyle, new: &ComputedStyle) -> Change {
         o.caret_color = n.caret_color;
         o.accent_color = n.accent_color;
         o.image_rendering = n.image_rendering;
+        o.text_underline_offset = n.text_underline_offset.clone();
+        o.text_underline_position = n.text_underline_position;
+        o.text_decoration_skip_ink = n.text_decoration_skip_ink;
         bump(if o == *n {
             Change::Paint
         } else {
@@ -944,6 +947,9 @@ fn style_change(old: &ComputedStyle, new: &ComputedStyle) -> Change {
         o.filter = n.filter.clone();
         o.z_index = n.z_index.clone();
         o.user_select = n.user_select;
+        o.individual_transforms = n.individual_transforms.clone();
+        o.clip = n.clip;
+        o.clip_path = n.clip_path.clone();
         bump(if o == *n {
             Change::Paint
         } else {

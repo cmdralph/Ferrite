@@ -26,11 +26,12 @@ use smallvec::SmallVec;
 
 use ferrite_gfx::{FamilyName, FontStretch, FontWeight, GenericFamily, TextMeasurer};
 
+use super::border_image::{compute_outset, compute_slice, compute_width};
 use super::content::{compute_counters, compute_reversed};
 use super::custom::{
     CustomDecl, PtrMap, SUBSTITUTION_BUDGET, compute_custom_properties, substitute_in_value,
 };
-use super::effects::{SpecTransform, compute_filters, compute_transform};
+use super::effects::{compute_filters, compute_transform};
 use super::font::{
     MEDIUM, MEDIUM_MONOSPACE, RELATIVE_SIZE_RATIO, SpecFontSize, SpecFontWeight, SpecLineHeight,
     bolder, keyword_size, lighter,
@@ -315,8 +316,6 @@ struct Computer<'a> {
     border_width: [f32; 4],
     outline_width: f32,
     bg: Option<BgLists>,
-    /// `translate`, `rotate`, `scale` when declared.
-    individual: [Option<Option<SpecTransform>>; 3],
     budget: Cell<usize>,
 }
 
@@ -833,9 +832,19 @@ impl<'a> Computer<'a> {
                 let v = (self.length(x), self.length(y));
                 set!(self.style, box_, [transform_origin], v);
             }
-            (L::Translate, S::IndividualTransform(t)) => self.individual[0] = Some(t.clone()),
-            (L::Rotate, S::IndividualTransform(t)) => self.individual[1] = Some(t.clone()),
-            (L::Scale, S::IndividualTransform(t)) => self.individual[2] = Some(t.clone()),
+            (L::Translate | L::Rotate | L::Scale, S::IndividualTransform(t)) => {
+                let k = match l {
+                    L::Translate => 0,
+                    L::Rotate => 1,
+                    _ => 2,
+                };
+                let mut out = Vec::new();
+                if let Some(t) = t {
+                    self.with_cx(|cx| compute_transform(std::slice::from_ref(t), cx, &mut out));
+                }
+                let v: Arc<[TransformFunction]> = Arc::from(out);
+                set!(self.style, box_, [individual_transforms[k]], v);
+            }
             (L::MixBlendMode, S::BlendMode(b)) => set!(self.style, box_, [mix_blend_mode], *b),
             (L::Isolation, S::Isolation(b)) => set!(self.style, box_, [isolation_isolate], *b),
             (L::Filter, S::Filters(f)) => {
@@ -1097,6 +1106,56 @@ impl<'a> Computer<'a> {
                     set!(self.style, spacing, [padding[k]], v);
                 }
             }
+            // --- Milestone 3 paint properties ---
+            (L::Clip, S::ClipRect(v)) => {
+                let c = v.as_ref().map(|[t, r, b, l]| {
+                    let px = |s: &Option<SpecLength>| s.as_ref().map(|l| self.px(l));
+                    ClipRect {
+                        top: px(t),
+                        right: px(r),
+                        bottom: px(b),
+                        left: px(l),
+                    }
+                });
+                set!(self.style, box_, [clip], c);
+            }
+            (L::ClipPath, S::ClipPath(c)) => {
+                let v = self.with_cx(|cx| c.compute(cx));
+                set!(self.style, box_, [clip_path], v);
+            }
+            (L::BoxDecorationBreak, S::BoxDecorationBreak(b)) => {
+                set!(self.style, box_, [box_decoration_break], *b)
+            }
+            (L::BorderImageSource, S::Image(img)) => {
+                let v = img.as_ref().and_then(|i| self.with_cx(|cx| i.compute(cx)));
+                set!(self.style, border, [border_image.source], v);
+            }
+            (L::BorderImageSlice, S::BorderImageSlice(v, fill)) => {
+                let s = self.with_units(|u| compute_slice(v, u));
+                set!(self.style, border, [border_image.slice], s);
+                set!(self.style, border, [border_image.fill], *fill);
+            }
+            (L::BorderImageWidth, S::BorderImageWidth(w)) => {
+                let v = self.with_units(|u| compute_width(w, u));
+                set!(self.style, border, [border_image.width], v);
+            }
+            (L::BorderImageOutset, S::BorderImageOutset(o)) => {
+                let v = self.with_units(|u| compute_outset(o, u));
+                set!(self.style, border, [border_image.outset], v);
+            }
+            (L::BorderImageRepeat, S::BorderImageRepeat(h, v)) => {
+                set!(self.style, border, [border_image.repeat], (*h, *v))
+            }
+            (L::TextUnderlineOffset, S::LengthOrAuto(v)) => {
+                let v = v.as_ref().map(|l| self.length(l));
+                set!(self.style, inherited, [text_underline_offset], v);
+            }
+            (L::TextUnderlinePosition, S::UnderlinePosition(p)) => {
+                set!(self.style, inherited, [text_underline_position], *p)
+            }
+            (L::TextDecorationSkipInk, S::SkipInk(k)) => {
+                set!(self.style, inherited, [text_decoration_skip_ink], *k)
+            }
             // Parse-only properties and value shapes that do not apply.
             _ => {}
         }
@@ -1189,11 +1248,21 @@ impl<'a> Computer<'a> {
             L::OverflowY => cp!(dst, src, box_, [overflow_y]),
             L::VerticalAlign => cp!(dst, src, box_, [vertical_align]),
             L::Opacity => cp!(dst, src, box_, [opacity]),
-            L::Transform => cp!(dst, src, box_, [transform]),
+            L::Transform => {
+                // `transform` holds the composed individual transforms too
+                // (they are composed again in `finish`); inherit only the
+                // parent's `transform` property.
+                if src.box_.transform.len() != src.box_.transform_property().len() {
+                    let v: Arc<[TransformFunction]> = Arc::from(src.box_.transform_property());
+                    set!(dst, box_, [transform], v);
+                } else {
+                    cp!(dst, src, box_, [transform]);
+                }
+            }
             L::TransformOrigin => cp!(dst, src, box_, [transform_origin]),
-            L::Translate => self.individual[0] = Some(None),
-            L::Rotate => self.individual[1] = Some(None),
-            L::Scale => self.individual[2] = Some(None),
+            L::Translate => cp!(dst, src, box_, [individual_transforms[0]]),
+            L::Rotate => cp!(dst, src, box_, [individual_transforms[1]]),
+            L::Scale => cp!(dst, src, box_, [individual_transforms[2]]),
             L::MixBlendMode => cp!(dst, src, box_, [mix_blend_mode]),
             L::Isolation => cp!(dst, src, box_, [isolation_isolate]),
             L::Filter => cp!(dst, src, box_, [filter]),
@@ -1312,6 +1381,21 @@ impl<'a> Computer<'a> {
             L::PaddingRight => cp!(dst, src, spacing, [padding[1]]),
             L::PaddingBottom => cp!(dst, src, spacing, [padding[2]]),
             L::PaddingLeft => cp!(dst, src, spacing, [padding[3]]),
+            // --- Milestone 3 paint properties ---
+            L::Clip => cp!(dst, src, box_, [clip]),
+            L::ClipPath => cp!(dst, src, box_, [clip_path]),
+            L::BoxDecorationBreak => cp!(dst, src, box_, [box_decoration_break]),
+            L::BorderImageSource => cp!(dst, src, border, [border_image.source]),
+            L::BorderImageSlice => {
+                cp!(dst, src, border, [border_image.slice]);
+                cp!(dst, src, border, [border_image.fill]);
+            }
+            L::BorderImageWidth => cp!(dst, src, border, [border_image.width]),
+            L::BorderImageOutset => cp!(dst, src, border, [border_image.outset]),
+            L::BorderImageRepeat => cp!(dst, src, border, [border_image.repeat]),
+            L::TextUnderlineOffset => cp!(dst, src, inherited, [text_underline_offset]),
+            L::TextUnderlinePosition => cp!(dst, src, inherited, [text_underline_position]),
+            L::TextDecorationSkipInk => cp!(dst, src, inherited, [text_decoration_skip_ink]),
             // Parse-only properties have nothing to copy.
             _ => {}
         }
@@ -1351,9 +1435,6 @@ impl<'a> Computer<'a> {
                 | L::BorderRightWidth
                 | L::BorderBottomWidth
                 | L::BorderLeftWidth
-                | L::Translate
-                | L::Rotate
-                | L::Scale
         ) || (self.bg.is_some()
             && matches!(
                 l,
@@ -1580,16 +1661,23 @@ impl<'a> Computer<'a> {
             }
         }
 
-        // Individual transforms apply before `transform` (Transforms 2 §6).
-        if self.individual.iter().any(|t| matches!(t, Some(Some(_)))) {
-            let mut list = Vec::new();
-            let individual = self.individual.clone();
-            self.with_cx(|cx| {
-                for t in individual.iter().flatten().flatten() {
-                    compute_transform(std::slice::from_ref(t), cx, &mut list);
-                }
-            });
-            list.extend(self.style.box_.transform.iter().cloned());
+        // Individual transforms apply before `transform`, in the order
+        // translate, rotate, scale (Transforms 2 §6.4): composed into
+        // `transform` (`BoxGroup::transform_property` recovers the
+        // property's own functions).
+        if self
+            .style
+            .box_
+            .individual_transforms
+            .iter()
+            .any(|t| !t.is_empty())
+        {
+            let b = &self.style.box_;
+            let mut list: Vec<TransformFunction> = Vec::new();
+            for t in &b.individual_transforms {
+                list.extend(t.iter().cloned());
+            }
+            list.extend(b.transform.iter().cloned());
             let v: Arc<[TransformFunction]> = Arc::from(list);
             set!(self.style, box_, [transform], v);
         }
@@ -1819,7 +1907,6 @@ pub(crate) fn compute_style(
         border_width: [MEDIUM_WIDTH; 4],
         outline_width: MEDIUM_WIDTH,
         bg: None,
-        individual: [None, None, None],
         budget: Cell::new(SUBSTITUTION_BUDGET),
     };
 

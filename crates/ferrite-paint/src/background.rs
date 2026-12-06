@@ -453,7 +453,7 @@ impl Painter<'_, '_> {
         }
     }
 
-    fn gradient_tile(
+    pub(crate) fn gradient_tile(
         &mut self,
         g: &ferrite_css::values::Gradient,
         tile: Rect,

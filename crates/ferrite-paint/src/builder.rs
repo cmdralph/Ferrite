@@ -146,19 +146,21 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
         return list;
     };
     let mut rep = Reporter::default();
-    let tree = build_tree(
-        root,
-        &TreeEnv {
-            scroll_offsets: input.scroll_offsets,
-            body: input.doc.and_then(|d| d.body()),
-        },
-        &mut rep,
-    );
     let icb = if frags.initial_containing_block.is_finite() {
         frags.initial_containing_block
     } else {
         Rect::ZERO
     };
+    let tree = build_tree(
+        root,
+        &TreeEnv {
+            scroll_offsets: input.scroll_offsets,
+            viewport: icb.size,
+            body: input.doc.and_then(|d| d.body()),
+            doc: input.doc,
+        },
+        &mut rep,
+    );
     let canvas = Rect::new(0.0, 0.0, canvas_size.width, canvas_size.height);
     let root_box = Rect {
         origin: root.border_box.origin,

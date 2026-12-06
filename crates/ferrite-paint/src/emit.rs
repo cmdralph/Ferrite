@@ -4,7 +4,7 @@
 
 use ferrite_gfx::{CornerRadii, Point, Rect, Size, Transform2D};
 
-use crate::display_list::{DisplayItem, Filter, ScrollId, StackingContext};
+use crate::display_list::{ClipPath, DisplayItem, Filter, ScrollId, StackingContext, StickyFrame};
 use crate::stacking::{ClipId, ClipKind, NO_CLIP, PaintTree};
 
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +18,11 @@ enum FrameKind {
         index: usize,
         transform: Transform2D,
         outset: (f32, f32),
+    },
+    /// A sticky frame: content moves by up to `lo`..`hi` (per axis).
+    Sticky {
+        lo: Point,
+        hi: Point,
     },
 }
 
@@ -138,6 +143,16 @@ impl Emitter {
                     Some(transform.outer_rect(&f.acc.inflate(outset.0, outset.1)))
                 }
             }
+            FrameKind::Sticky { lo, hi } => {
+                if f.acc.is_empty() {
+                    None
+                } else {
+                    Some(Rect::from_points(
+                        Point::new(f.acc.min_x() + lo.x, f.acc.min_y() + lo.y),
+                        Point::new(f.acc.max_x() + hi.x, f.acc.max_y() + hi.y),
+                    ))
+                }
+            }
         };
         if let Some(r) = out {
             self.union_bounds(r);
@@ -153,6 +168,45 @@ impl Emitter {
 
     pub(crate) fn pop_clip(&mut self) {
         self.items.push(DisplayItem::PopClip);
+        self.pop_frame();
+    }
+
+    /// Clip to a path until the matching [`Emitter::pop_clip`].
+    pub(crate) fn push_clip_path(&mut self, path: ClipPath) {
+        let visible = self.visible();
+        let bounds = path.bounds;
+        self.items.push(DisplayItem::PushClipPath(path));
+        self.push_frame(FrameKind::Clip(bounds), visible);
+    }
+
+    /// Open a sticky frame (CSS Position 3 §3.4). Its content can move
+    /// anywhere that keeps the sticky box inside its containing block, so
+    /// bounds and the visible region account for that range.
+    pub(crate) fn push_sticky(&mut self, sf: StickyFrame) {
+        let (c, r) = (sf.containing_rect, sf.sticky_rect);
+        let lo = Point::new(
+            (c.min_x() - r.min_x()).min(0.0),
+            (c.min_y() - r.min_y()).min(0.0),
+        );
+        let hi = Point::new(
+            (c.max_x() - r.max_x()).max(0.0),
+            (c.max_y() - r.max_y()).max(0.0),
+        );
+        let v = self.visible();
+        let visible = if v.is_finite() {
+            Rect::from_points(
+                Point::new(v.min_x() - hi.x, v.min_y() - hi.y),
+                Point::new(v.max_x() - lo.x, v.max_y() - lo.y),
+            )
+        } else {
+            v
+        };
+        self.items.push(DisplayItem::PushStickyFrame(sf));
+        self.push_frame(FrameKind::Sticky { lo, hi }, visible);
+    }
+
+    pub(crate) fn pop_sticky(&mut self) {
+        self.items.push(DisplayItem::PopStickyFrame);
         self.pop_frame();
     }
 
@@ -266,6 +320,7 @@ impl Emitter {
                 FrameKind::Clip(_) => self.pop_clip(),
                 FrameKind::Scroll { .. } => self.pop_scroll(),
                 FrameKind::Context { .. } => self.pop_context(),
+                FrameKind::Sticky { .. } => self.pop_sticky(),
             }
         }
         self.items

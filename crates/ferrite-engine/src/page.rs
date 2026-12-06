@@ -2075,6 +2075,11 @@ fn collect_style_images(
             out.push((u.to_string(), node, false));
         }
     }
+    // `border-image-source` (CSS Backgrounds 3 §4.1; painted by
+    // ferrite-paint, no layout effect).
+    if let Some(ImageValue::Url(u)) = &style.border.border_image.source {
+        out.push((u.to_string(), node, false));
+    }
     let is_list_item = matches!(
         style.display(),
         Display::Normal {

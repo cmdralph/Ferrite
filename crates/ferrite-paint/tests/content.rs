@@ -510,7 +510,6 @@ fn unsupported_features_are_reported() {
         .map(|e| e.feature.to_string())
         .collect();
     for f in [
-        "position: sticky",
         "filter: url()",
         "iframe",
         "transform: perspective()",
