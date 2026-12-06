@@ -475,7 +475,8 @@ pub enum LineStyle {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BorderSide {
-    /// Computed width in px: 0 when style is none/hidden (CSS Backgrounds 3 §3.3).
+    /// Used width in px: 0 when the style is none/hidden (CSS Backgrounds 3
+    /// §3.3); the computed width is `BorderGroup::computed_widths`.
     pub width: f32,
     pub style: LineStyle,
     pub color: ColorValue,

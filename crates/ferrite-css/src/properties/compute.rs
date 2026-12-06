@@ -1304,7 +1304,7 @@ impl<'a> Computer<'a> {
             L::CounterSet => cp!(dst, src, content, [counter_set]),
             L::OutlineWidth => {
                 self.outline_width = if from_parent && self.has_parent {
-                    src.border.outline_width
+                    src.border.outline_width_computed
                 } else {
                     MEDIUM_WIDTH
                 };
@@ -1315,7 +1315,7 @@ impl<'a> Computer<'a> {
             L::BorderTopWidth | L::BorderRightWidth | L::BorderBottomWidth | L::BorderLeftWidth => {
                 if let Some(k) = side_index(l) {
                     self.border_width[k] = if from_parent && self.has_parent {
-                        src.border.sides.get(k).map_or(0.0, |s| s.width)
+                        src.border.computed_widths.get(k).copied().unwrap_or(0.0)
                     } else {
                         MEDIUM_WIDTH
                     };
@@ -1601,7 +1601,7 @@ impl<'a> Computer<'a> {
                     | L::BorderLeftWidth,
                     _,
                 ) => {
-                    self.border_width[d] = p.border.sides[s].width;
+                    self.border_width[d] = p.border.computed_widths[s];
                 }
                 (
                     L::BorderTopStyle
@@ -1636,7 +1636,8 @@ impl<'a> Computer<'a> {
     // ---- fixups ----------------------------------------------------------
 
     fn finish(&mut self, parent_is_flex_or_grid: bool) {
-        // Border and outline widths: zero when the style is none/hidden
+        // Used border and outline widths: zero when the style is none/hidden;
+        // the computed widths are kept apart for `inherit`
         // (Backgrounds 3 §3.3, UI 4 §5.2).
         for k in 0..4 {
             let style = self
@@ -1651,6 +1652,12 @@ impl<'a> Computer<'a> {
                 self.border_width[k]
             };
             set!(self.style, border, [sides[k].width], w);
+            set!(
+                self.style,
+                border,
+                [computed_widths[k]],
+                self.border_width[k]
+            );
         }
         let ow = if self.style.border.outline_style == OutlineStyle::None {
             0.0
@@ -1658,6 +1665,12 @@ impl<'a> Computer<'a> {
             self.outline_width
         };
         set!(self.style, border, [outline_width], ow);
+        set!(
+            self.style,
+            border,
+            [outline_width_computed],
+            self.outline_width
+        );
 
         if let Some(bg) = self.bg.take() {
             let n = bg.layer_count();

@@ -347,3 +347,31 @@ fn individual_transforms_inherit_separately() {
     assert!(c.box_.transform.is_empty());
     assert!(!c.creates_stacking_context());
 }
+
+/// CSS Backgrounds 3 §3.3: `border-style: none` makes the *used* width 0;
+/// the computed width stays, and `inherit` takes it (also for outlines and
+/// logical properties).
+#[test]
+fn border_width_inherits_the_computed_width() {
+    let parent = child("border-width: 2em; outline: none 20px black");
+    assert_eq!(parent.border.sides[0].width, 0.0);
+    assert_eq!(parent.border.computed_widths, [32.0; 4]);
+    assert_eq!(parent.border.outline_width, 0.0);
+    let c = style_with(
+        Some(&parent),
+        "border-width: inherit; border-style: solid; outline-width: inherit; outline-style: solid",
+    );
+    assert_eq!(c.border.sides[1].width, 32.0);
+    assert_eq!(c.border.outline_width, 20.0);
+    let c = style_with(
+        Some(&parent),
+        "border-inline-start-width: inherit; border-left-style: solid",
+    );
+    assert_eq!(c.border.sides[3].width, 32.0);
+    // The initial computed width is `medium`.
+    let c = style_with(
+        Some(&child("")),
+        "border-width: inherit; border-style: solid",
+    );
+    assert_eq!(c.border.sides[0].width, 3.0);
+}

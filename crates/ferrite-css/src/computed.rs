@@ -345,7 +345,7 @@ impl Default for SpacingGroup {
 }
 
 /// Borders, radii, outline and box shadows.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BorderGroup {
     /// `[top, right, bottom, left]`.
     pub sides: [BorderSide; 4],
@@ -358,6 +358,33 @@ pub struct BorderGroup {
     pub box_shadow: Arc<[Shadow]>,
     /// `border-image-*` (CSS Backgrounds 3 §4).
     pub border_image: BorderImage,
+    /// The computed `border-*-width`s (`[top, right, bottom, left]`):
+    /// unlike [`BorderSide::width`], which holds the used width (0 when the
+    /// side's style is `none` or `hidden`), not zeroed by the style (CSS
+    /// Backgrounds 3 §3.3: "the *used* width is 0"). Inherited by
+    /// `border-width: inherit`.
+    pub computed_widths: [f32; 4],
+    /// The computed `outline-width`, likewise not zeroed by `outline-style:
+    /// none` (`outline_width` is the used width).
+    pub outline_width_computed: f32,
+}
+
+impl Default for BorderGroup {
+    fn default() -> Self {
+        Self {
+            sides: Default::default(),
+            radii: Default::default(),
+            outline_width: 0.0,
+            outline_style: OutlineStyle::default(),
+            outline_color: ColorValue::default(),
+            outline_offset: 0.0,
+            box_shadow: Arc::from(Vec::new()),
+            border_image: BorderImage::default(),
+            // `medium` (Backgrounds 3 §3.2).
+            computed_widths: [3.0; 4],
+            outline_width_computed: 3.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
