@@ -123,7 +123,9 @@ fn transferred_width(l: &Layouter<'_>, c: BoxId) -> Option<f32> {
     let h = border_h(&st.box_.height)
         .into_iter()
         .chain(border_h(&st.box_.min_height))
-        .fold(None, |acc: Option<f32>, v| Some(acc.map_or(v, |a| a.max(v))))?;
+        .fold(None, |acc: Option<f32>, v| {
+            Some(acc.map_or(v, |a| a.max(v)))
+        })?;
     Some(to_width(h) + mh)
 }
 

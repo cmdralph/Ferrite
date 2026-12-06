@@ -535,11 +535,20 @@ fn run_with_collapse(l: &mut Layouter<'_>, ctx: &Ctx, items: &mut [FlexItem]) ->
     run(l, ctx, items)
 }
 
+/// Nesting bound for [`content_height`], which recurses into nested flex
+/// containers outside `Layouter::layout_independent`'s depth guard.
+const MAX_CONTENT_HEIGHT_DEPTH: usize = 64;
+
+thread_local! {
+    static CONTENT_HEIGHT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The content height of flex container `id` at border-box width `bw`
 /// with an indefinite height and no min/max height: its max-content
 /// block size (used for the content size suggestion of a flex item that is
-/// itself a flex container with a specified height, §4.5).
-pub(super) fn content_height(l: &mut Layouter<'_>, id: BoxId, cb: Cb, bw: f32) -> f32 {
+/// itself a flex container with a specified height, §4.5). `None` when
+/// nested too deeply (callers fall back to the laid-out content extent).
+pub(super) fn content_height(l: &mut Layouter<'_>, id: BoxId, cb: Cb, bw: f32) -> Option<f32> {
     let k = super::LayoutKey {
         cb_w: crate::style::key(cb.width),
         cb_h: crate::style::key_opt(cb.height),
@@ -549,13 +558,28 @@ pub(super) fn content_height(l: &mut Layouter<'_>, id: BoxId, cb: Cb, bw: f32) -
     if let Some(fc) = l.cache(id).flex.as_deref()
         && let Some((_, h)) = fc.heights.iter().find(|(ck, _)| *ck == k)
     {
-        return *h;
+        return Some(*h);
     }
+    /// Restores the nesting depth when dropped (also on unwinding, so a
+    /// caught panic cannot leave the thread's counter raised).
+    struct DepthGuard(usize);
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            CONTENT_HEIGHT_DEPTH.with(|d| d.set(self.0));
+        }
+    }
+    let depth = CONTENT_HEIGHT_DEPTH.with(|d| d.get());
+    if depth >= MAX_CONTENT_HEIGHT_DEPTH {
+        return None;
+    }
+    CONTENT_HEIGHT_DEPTH.with(|d| d.set(depth + 1));
+    let guard = DepthGuard(depth);
     let st = l.b(id).style.clone();
     let g = l.geometry(id, cb, WidthMode::Exact(bw));
     let ctx = Ctx::new(&st, g.content_width, None, 0.0, None);
     let (mut items, _) = collect_items(l, id, &ctx);
     let pass = run_with_collapse(l, &ctx, &mut items);
+    drop(guard);
     let h = if ctx.row {
         pass.inner_cross
     } else {
@@ -566,7 +590,7 @@ pub(super) fn content_height(l: &mut Layouter<'_>, id: BoxId, cb: Cb, bw: f32) -
         fc.heights.remove(0);
     }
     fc.heights.push((k, h));
-    h
+    Some(h)
 }
 
 /// One pass of §9.2–§9.6 over `items` (already set up).

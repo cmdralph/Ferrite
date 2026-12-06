@@ -687,7 +687,9 @@ impl FlexItem {
                 // A flex container's content height comes from its own
                 // algorithm with an indefinite height (its items flex to
                 // fill a definite one).
-                Some(_) if flex_container => super::algo::content_height(l, self.id, cb, bw),
+                Some(c) if flex_container => {
+                    super::algo::content_height(l, self.id, cb, bw).unwrap_or(c)
+                }
                 Some(c) => c,
                 None => out.frag.border_box.height() - self.main_pb,
             };
