@@ -15,16 +15,16 @@
 
 use std::fmt::Write as _;
 
-use ferrite_compositor::Capabilities;
 use ferrite_compositor::driver::{
-    fold_rounded_clip, is_clip_native, is_leaf_native, is_stacking_context_native,
-    stacking_context_extent,
+    clip_path_as_rounded_rect, fold_rounded_clip, is_clip_native, is_leaf_native, sticky_offset,
 };
 use ferrite_compositor::software::Rgba8Image;
+use ferrite_compositor::{Capabilities, ListIndex};
 use ferrite_gfx::{Color, CornerRadii, Point, Rect, Size, Transform2D};
 use ferrite_paint::demo::{CHECKER_IMAGE, GRADIENT_IMAGE, SPOT_IMAGE};
+use ferrite_paint::display_list::{ClipPath, FillRule, PathVerb, StickyFrame};
 use ferrite_paint::{
-    BlendMode, Border, BorderSide, BorderStyle, DisplayItem, DisplayList, ImageRendering,
+    BlendMode, Border, BorderSide, BorderStyle, DisplayItem, DisplayList, ImageRendering, ScrollId,
     StackingContext,
 };
 
@@ -191,32 +191,6 @@ fn describe(item: &DisplayItem, list: &DisplayList) -> (&'static str, String) {
     }
 }
 
-/// For every push item, the index of its matching pop (`items.len()` when
-/// unclosed). Same pairing as the compositor driver.
-fn match_pops(items: &[DisplayItem]) -> Vec<usize> {
-    let mut out = vec![items.len(); items.len()];
-    let mut stack = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        match item {
-            DisplayItem::PushClip { .. }
-            | DisplayItem::PushClipPath(_)
-            | DisplayItem::PushStackingContext(_)
-            | DisplayItem::PushScrollFrame { .. }
-            | DisplayItem::PushStickyFrame(_) => stack.push(i),
-            DisplayItem::PopClip
-            | DisplayItem::PopStackingContext
-            | DisplayItem::PopScrollFrame
-            | DisplayItem::PopStickyFrame => {
-                if let Some(open) = stack.pop() {
-                    out[open] = i;
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 /// Coordinate space while walking the list: current space → page space, and
 /// the clip in page space.
 #[derive(Clone, Copy)]
@@ -230,200 +204,336 @@ const UNBOUNDED: Rect = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
 
 /// The regions of `list` in paint order, for a GPUI backend with `caps`.
 /// Structural items are followed the way the compositor driver follows them
-/// (stacking-context transforms, scroll-frame offsets, clips); a range the
-/// driver turns into one fallback layer is one region. Fixed-position
-/// contexts are placed for scroll position (0, 0); see [`regions_at`].
+/// (stacking-context transforms, scroll-frame offsets, clips, clip paths); a
+/// range the driver turns into one fallback layer is one region. The page
+/// is seen whole (one viewport the size of the canvas at scroll (0, 0)), so
+/// fixed and sticky content is where it was laid out; see [`regions_at`].
 pub fn regions(list: &DisplayList, caps: &Capabilities) -> Vec<Region> {
-    regions_at(list, caps, &[Point::ZERO])
+    let page = Rect {
+        origin: Point::ZERO,
+        size: list.canvas_size,
+    };
+    regions_at(list, caps, &[page])
 }
 
-/// [`regions`] for a page captured at several root scroll positions (one
-/// viewport per position, stitched into one page image): top-level fixed
-/// contexts (`StackingContext::fixed`) do not move with the scroll, so their
-/// regions are repeated once per position, at the page position each
-/// viewport shows them at.
-pub fn regions_at(list: &DisplayList, caps: &Capabilities, scrolls: &[Point]) -> Vec<Region> {
-    let pops = match_pops(&list.items);
+/// [`regions`] for a page captured one viewport at a time (`viewports`: each
+/// capture's visible part of the page, stitched into one page image):
+/// top-level fixed contexts (`StackingContext::fixed`) do not move with the
+/// scroll, and sticky frames (CSS Position 3 §3.4) move with it, so their
+/// regions are repeated once per viewport, at the page position that viewport
+/// shows them at (sticky ones clipped to it).
+pub fn regions_at(list: &DisplayList, caps: &Capabilities, viewports: &[Rect]) -> Vec<Region> {
+    let index = ListIndex::new(&list.items);
     let mut out = Vec::new();
     let root = Space {
         transform: Transform2D::IDENTITY,
         clip: UNBOUNDED,
     };
-    walk_regions(
+    let walk = Walk {
         list,
-        &pops,
-        0..list.items.len(),
-        root,
+        index: &index,
         caps,
-        Some(scrolls),
-        &mut out,
-    );
+        viewports,
+    };
+    walk.range(0..list.items.len(), root, None, &mut out);
     out
 }
 
-/// Walk `range` of `list` starting in `base`. `scrolls` is `Some` at the top
-/// level, where fixed contexts are expanded once per scroll position.
-fn walk_regions(
-    list: &DisplayList,
-    pops: &[usize],
-    range: std::ops::Range<usize>,
-    base: Space,
-    caps: &Capabilities,
-    scrolls: Option<&[Point]>,
-    out: &mut Vec<Region>,
-) {
-    let items = &list.items;
-    let end_of_range = range.end.min(items.len());
-    let mut stack = vec![base];
-    // Open stacking contexts and scroll frames (fixed contexts are only
-    // honoured outside of them, as in the driver).
-    let mut contexts: Vec<bool> = Vec::new();
-    let mut i = range.start;
-    while i < end_of_range {
-        let space = *stack.last().unwrap_or(&base);
-        let to_page = |r: &Rect| {
-            let mapped = space.transform.outer_rect(r);
-            mapped
-                .is_finite()
-                .then(|| mapped.intersection(&space.clip))
-                .flatten()
-        };
-        let end = pops.get(i).copied().unwrap_or(items.len());
-        let mut fallback_range = |kind: &'static str, detail: String, extent: &Rect| {
-            if let Some(bounds) = to_page(extent) {
-                out.push(Region {
-                    item: i,
-                    kind,
-                    detail,
-                    path: PaintPath::Fallback,
-                    bounds,
-                });
-            }
-            end
-        };
-        match &items[i] {
-            DisplayItem::PushStackingContext(sc)
-                if sc.fixed && !contexts.contains(&true) && scrolls.is_some() =>
-            {
-                for scroll in scrolls.unwrap_or(&[]) {
-                    let fixed = Space {
-                        transform: Transform2D::translation(scroll.x, scroll.y),
-                        ..space
-                    };
-                    walk_regions(list, pops, i..end.saturating_add(1), fixed, caps, None, out);
-                }
-                i = end;
-            }
-            DisplayItem::PushClip { rect, radii } => {
-                // A rounded clip around one image or fill is drawn as that
-                // item with rounded corners (see `fold_rounded_clip`).
-                let folded = (!is_clip_native(radii, caps))
-                    .then(|| items.get(i..=end.min(items.len().saturating_sub(1))))
+/// What every step of a region walk shares.
+struct Walk<'a> {
+    list: &'a DisplayList,
+    index: &'a ListIndex,
+    caps: &'a Capabilities,
+    viewports: &'a [Rect],
+}
+
+impl Walk<'_> {
+    /// Walk `range` starting in `base`. `view` is the viewport the walk
+    /// places scroll-dependent content for; `None` at the top level, where
+    /// fixed contexts and sticky frames are expanded once per viewport.
+    fn range(
+        &self,
+        range: std::ops::Range<usize>,
+        base: Space,
+        view: Option<Rect>,
+        out: &mut Vec<Region>,
+    ) {
+        let (list, caps) = (self.list, self.caps);
+        let items = &list.items;
+        let pops = self.index.pops();
+        let end_of_range = range.end.min(items.len());
+        let mut stack = vec![base];
+        // Per open push: whether it is a stacking context or scroll frame
+        // (fixed contexts are only honoured outside of these, as in the
+        // driver), and the scroll frame it opened (sticky frames measure
+        // against it).
+        let mut contexts: Vec<bool> = Vec::new();
+        let mut scrolls: Vec<OpenScroll> = Vec::new();
+        let mut i = range.start;
+        while i < end_of_range {
+            let space = *stack.last().unwrap_or(&base);
+            let to_page = |r: &Rect| {
+                let mapped = space.transform.outer_rect(r);
+                mapped
+                    .is_finite()
+                    .then(|| mapped.intersection(&space.clip))
                     .flatten()
-                    .and_then(fold_rounded_clip)
-                    .filter(|leaf| is_leaf_native(leaf, caps));
-                if let Some(leaf) = folded {
-                    if let Some(bounds) = leaf.paint_bounds().as_ref().and_then(to_page) {
-                        let (kind, detail) = describe(&leaf, list);
-                        out.push(Region {
-                            item: i,
-                            kind,
-                            detail: format!("{detail} (in a rounded clip)"),
-                            path: PaintPath::Native,
-                            bounds,
-                        });
-                    }
-                    i = end;
-                } else if !is_clip_native(radii, caps) {
-                    i = fallback_range(
-                        "Clip",
-                        format!("rounded clip, radius {}", radii.top_left.width),
-                        rect,
-                    );
-                } else {
-                    let clip = to_page(rect).unwrap_or(Rect::ZERO);
-                    stack.push(Space { clip, ..space });
-                    contexts.push(false);
-                }
-            }
-            DisplayItem::PushStackingContext(sc) => {
-                if !is_stacking_context_native(sc, caps) {
-                    let mut why = Vec::new();
-                    if !sc.transform.is_axis_aligned() {
-                        why.push("rotation/skew".to_owned());
-                    }
-                    if sc.opacity < 1.0 {
-                        why.push(format!("opacity {}", sc.opacity));
-                    }
-                    if sc.blend_mode != ferrite_paint::BlendMode::Normal {
-                        why.push(format!("blend {:?}", sc.blend_mode));
-                    }
-                    if !sc.filters.is_empty() {
-                        why.push(format!("{} filters", sc.filters.len()));
-                    }
-                    i = fallback_range(
-                        "StackingContext",
-                        format!("id {:#x}: {}", sc.id, why.join(", ")),
-                        &stacking_context_extent(sc),
-                    );
-                } else {
-                    stack.push(Space {
-                        transform: sc.transform.then(&space.transform),
-                        ..space
-                    });
-                    contexts.push(true);
-                }
-            }
-            DisplayItem::PushScrollFrame { clip, offset, .. } => {
-                let clip = to_page(clip).unwrap_or(Rect::ZERO);
-                stack.push(Space {
-                    transform: Transform2D::translation(-offset.x, -offset.y)
-                        .then(&space.transform),
-                    clip,
-                });
-                contexts.push(true);
-            }
-            DisplayItem::PushClipPath(path) => {
-                // Regions are attributed by the path's bounds.
-                let clip = to_page(&path.bounds).unwrap_or(Rect::ZERO);
-                stack.push(Space { clip, ..space });
-                contexts.push(false);
-            }
-            DisplayItem::PushStickyFrame(_) => {
-                // Attributed at the laid-out position (no scroll offset).
-                stack.push(space);
-                contexts.push(true);
-            }
-            DisplayItem::PopClip
-            | DisplayItem::PopStackingContext
-            | DisplayItem::PopScrollFrame
-            | DisplayItem::PopStickyFrame => {
-                if stack.len() > 1 {
-                    stack.pop();
-                    contexts.pop();
-                }
-            }
-            leaf => {
-                if let Some(bounds) = leaf.paint_bounds().as_ref().and_then(to_page)
-                    && !bounds.is_empty()
-                {
-                    let (kind, detail) = describe(leaf, list);
+            };
+            let end = pops.get(i).copied().unwrap_or(items.len()).min(items.len());
+            let mut fallback_range = |kind: &'static str, detail: String, extent: &Rect| {
+                if let Some(bounds) = to_page(extent) {
                     out.push(Region {
                         item: i,
                         kind,
                         detail,
-                        path: if is_leaf_native(leaf, caps) {
-                            PaintPath::Native
-                        } else {
-                            PaintPath::Fallback
-                        },
+                        path: PaintPath::Fallback,
                         bounds,
                     });
                 }
+                end
+            };
+            match &items[i] {
+                DisplayItem::PushStackingContext(sc)
+                    if sc.fixed && !contexts.contains(&true) && view.is_none() =>
+                {
+                    for vp in self.viewports {
+                        let fixed = Space {
+                            transform: Transform2D::translation(vp.x(), vp.y()),
+                            ..space
+                        };
+                        // The viewport's own space does not scroll.
+                        let still = Rect {
+                            origin: Point::ZERO,
+                            size: vp.size,
+                        };
+                        self.range(i..end.saturating_add(1), fixed, Some(still), out);
+                    }
+                    i = end;
+                }
+                DisplayItem::PushStickyFrame(sf) if sf.scroll.is_none() && view.is_none() => {
+                    // Sticky to the root viewport: placed for each capture.
+                    for vp in self.viewports {
+                        let shift = root_sticky_offset(sf, vp);
+                        let Some(clip) = space.clip.intersection(vp) else {
+                            continue;
+                        };
+                        let stuck = Space {
+                            transform: Transform2D::translation(shift.x, shift.y)
+                                .then(&space.transform),
+                            clip,
+                        };
+                        self.range(i + 1..end, stuck, Some(*vp), out);
+                    }
+                    i = end;
+                }
+                item @ (DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_)) => {
+                    let clip = match item {
+                        DisplayItem::PushClip { rect, radii } => Some((*rect, *radii)),
+                        DisplayItem::PushClipPath(path) => clip_path_as_rounded_rect(path),
+                        _ => None,
+                    };
+                    let range_end = end.min(items.len().saturating_sub(1));
+                    match clip {
+                        // A rounded clip around one image or fill is drawn
+                        // as that item with rounded corners (see
+                        // `fold_rounded_clip`).
+                        Some((rect, radii)) => {
+                            let folded = (!is_clip_native(&radii, caps))
+                                .then(|| items.get(i..=range_end))
+                                .flatten()
+                                .and_then(fold_rounded_clip)
+                                .filter(|leaf| is_leaf_native(leaf, caps));
+                            if let Some(leaf) = folded {
+                                if let Some(bounds) = leaf.paint_bounds().as_ref().and_then(to_page)
+                                {
+                                    let (kind, detail) = describe(&leaf, list);
+                                    out.push(Region {
+                                        item: i,
+                                        kind,
+                                        detail: format!("{detail} (in a rounded clip)"),
+                                        path: PaintPath::Native,
+                                        bounds,
+                                    });
+                                }
+                                i = end;
+                            } else if !is_clip_native(&radii, caps) {
+                                i = fallback_range(
+                                    "Clip",
+                                    format!("rounded clip, radius {}", radii.top_left.width),
+                                    &rect,
+                                );
+                            } else {
+                                let clip = to_page(&rect).unwrap_or(Rect::ZERO);
+                                open(
+                                    &mut stack,
+                                    &mut contexts,
+                                    &mut scrolls,
+                                    Space { clip, ..space },
+                                    false,
+                                    None,
+                                );
+                            }
+                        }
+                        None => {
+                            let DisplayItem::PushClipPath(path) = item else {
+                                i += 1;
+                                continue;
+                            };
+                            if caps.path_clips {
+                                // Regions are attributed by the path's bounds.
+                                let clip = to_page(&path.bounds).unwrap_or(Rect::ZERO);
+                                open(
+                                    &mut stack,
+                                    &mut contexts,
+                                    &mut scrolls,
+                                    Space { clip, ..space },
+                                    false,
+                                    None,
+                                );
+                            } else {
+                                i = fallback_range(
+                                    "ClipPath",
+                                    format!(
+                                        "clip path, {} segments, {:?}",
+                                        path.verbs.len(),
+                                        path.fill_rule
+                                    ),
+                                    &path.bounds,
+                                );
+                            }
+                        }
+                    }
+                }
+                DisplayItem::PushStackingContext(sc) => {
+                    if !self.index.is_stacking_context_native(i, sc, caps) {
+                        let mut why = Vec::new();
+                        if !sc.transform.is_axis_aligned() {
+                            why.push("rotation/skew".to_owned());
+                        }
+                        if sc.opacity < 1.0 {
+                            why.push(format!("opacity {}", sc.opacity));
+                        }
+                        if sc.blend_mode != ferrite_paint::BlendMode::Normal {
+                            why.push(format!("blend {:?}", sc.blend_mode));
+                        }
+                        if !sc.filters.is_empty() {
+                            why.push(format!("{} filters", sc.filters.len()));
+                        }
+                        if sc.isolate {
+                            why.push("isolated, with blend modes inside".to_owned());
+                        }
+                        i = fallback_range(
+                            "StackingContext",
+                            format!("id {:#x}: {}", sc.id, why.join(", ")),
+                            &self.index.stacking_context_extent(i, sc),
+                        );
+                    } else {
+                        let s = Space {
+                            transform: sc.transform.then(&space.transform),
+                            ..space
+                        };
+                        open(&mut stack, &mut contexts, &mut scrolls, s, true, None);
+                    }
+                }
+                DisplayItem::PushScrollFrame {
+                    id, clip, offset, ..
+                } => {
+                    let s = Space {
+                        transform: Transform2D::translation(-offset.x, -offset.y)
+                            .then(&space.transform),
+                        clip: to_page(clip).unwrap_or(Rect::ZERO),
+                    };
+                    open(
+                        &mut stack,
+                        &mut contexts,
+                        &mut scrolls,
+                        s,
+                        true,
+                        Some((*id, *offset, *clip)),
+                    );
+                }
+                DisplayItem::PushStickyFrame(sf) => {
+                    // Within the viewport being placed, or a nested
+                    // scroller at the list's own offset.
+                    let shift = match sf.scroll {
+                        None => view.map_or(Point::ZERO, |vp| root_sticky_offset(sf, &vp)),
+                        Some(id) => scrolls
+                            .iter()
+                            .rev()
+                            .flatten()
+                            .find(|(open, _, _)| *open == id)
+                            .map_or(Point::ZERO, |&(_, offset, clip)| {
+                                let port = sf.scrollport.unwrap_or(clip);
+                                sticky_offset(sf, &port.translate(offset.x, offset.y))
+                            }),
+                    };
+                    let s = Space {
+                        transform: Transform2D::translation(shift.x, shift.y)
+                            .then(&space.transform),
+                        ..space
+                    };
+                    open(&mut stack, &mut contexts, &mut scrolls, s, true, None);
+                }
+                DisplayItem::PopClip
+                | DisplayItem::PopStackingContext
+                | DisplayItem::PopScrollFrame
+                | DisplayItem::PopStickyFrame => {
+                    if stack.len() > 1 {
+                        stack.pop();
+                        contexts.pop();
+                        scrolls.pop();
+                    }
+                }
+                leaf => {
+                    if let Some(bounds) = leaf.paint_bounds().as_ref().and_then(to_page)
+                        && !bounds.is_empty()
+                    {
+                        let (kind, detail) = describe(leaf, list);
+                        out.push(Region {
+                            item: i,
+                            kind,
+                            detail,
+                            path: if is_leaf_native(leaf, caps) {
+                                PaintPath::Native
+                            } else {
+                                PaintPath::Fallback
+                            },
+                            bounds,
+                        });
+                    }
+                }
             }
+            i += 1;
         }
-        i += 1;
     }
+}
+
+/// An open scroll frame: its id, offset and clip.
+type OpenScroll = Option<(ScrollId, Point, Rect)>;
+
+/// Enter a push: its space, whether it is a stacking context or scroll
+/// frame, and the scroll frame it opens.
+fn open(
+    stack: &mut Vec<Space>,
+    contexts: &mut Vec<bool>,
+    scrolls: &mut Vec<OpenScroll>,
+    space: Space,
+    context: bool,
+    scroll: OpenScroll,
+) {
+    stack.push(space);
+    contexts.push(context);
+    scrolls.push(scroll);
+}
+
+/// The offset of a sticky frame of the root viewport while `viewport` (in
+/// page space) is shown, as the compositor driver computes it.
+fn root_sticky_offset(sf: &StickyFrame, viewport: &Rect) -> Point {
+    let port = sf.scrollport.unwrap_or(Rect {
+        origin: Point::ZERO,
+        size: viewport.size,
+    });
+    sticky_offset(sf, &port.translate(viewport.x(), viewport.y()))
 }
 
 /// Largest per-channel difference between two straight-alpha pixels. Two
@@ -551,7 +661,26 @@ pub fn fixed_badge_probe(width: f32) -> (Point, Color) {
 }
 
 /// Height (CSS px) of the strip [`append_compositor_checks`] adds.
-pub const CHECKS_HEIGHT: f32 = 320.0;
+pub const CHECKS_HEIGHT: f32 = 400.0;
+
+/// The sticky footer of [`append_compositor_checks`] (`bottom: 8px`), in
+/// viewport CSS px, for a viewport `height` CSS px tall.
+fn sticky_footer(height: f32) -> Rect {
+    Rect::new(16.0, (height - 8.0 - 28.0).max(0.0), 200.0, 28.0)
+}
+
+/// Where every viewport capture (`height` CSS px tall) of a page with
+/// [`append_compositor_checks`] must show the sticky footer (viewport CSS
+/// px), and its color: the footer is laid out at the page's bottom with
+/// `bottom: 8px` (CSS Position 3 §3.4), so it sits 8px above the bottom of
+/// every viewport.
+pub fn sticky_footer_probe(height: f32) -> (Point, Color) {
+    let footer = sticky_footer(height);
+    (
+        Point::new(footer.x() + 100.0, footer.y() + 14.0),
+        rgb(0x0090ff),
+    )
+}
 
 fn rgb(hex: u32) -> Color {
     Color::from_rgba8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8, 255)
@@ -573,8 +702,16 @@ fn solid_side(width: f32, color: Color) -> BorderSide {
 /// - `image-rendering: pixelated` at integer and fractional magnifications
 ///   and minified (CSS Images 3 §5.2);
 /// - a rounded clip around a single image (folded into a rounded image);
+/// - clip paths (CSS Masking 1 §5): a triangle (a fallback layer on GPUI),
+///   a circle around an image (a rounded image) and a rectangle (an
+///   ordinary clip);
+/// - an isolated stacking context with a `multiply` child over a colored
+///   backdrop (CSS Compositing 1 §3.4: the child must not darken the
+///   backdrop; a fallback layer on GPUI);
 /// - a fixed-position badge (`StackingContext::fixed`) in the viewport's
-///   top-right corner, which must stay put in every scrolled capture.
+///   top-right corner, which must stay put in every scrolled capture;
+/// - a sticky footer (`PushStickyFrame`, `bottom: 8px`) laid out at the
+///   page's bottom, which every capture must show 8px above its bottom.
 ///
 /// Everything sits on whole CSS px, so both backends see the same edges.
 pub fn append_compositor_checks(list: &mut DisplayList) {
@@ -733,7 +870,106 @@ pub fn append_compositor_checks(list: &mut DisplayList) {
     image(list, avatar, GRADIENT_IMAGE, ImageRendering::Auto);
     list.push(DisplayItem::PopClip);
     y += 96.0 + 24.0;
-    let _ = y;
+
+    // Clip paths.
+    let path_clip = |verbs: Vec<PathVerb>| {
+        let mut min = Point::new(f32::INFINITY, f32::INFINITY);
+        let mut max = Point::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for v in &verbs {
+            let points: &[Point] = match v {
+                PathVerb::MoveTo(a) | PathVerb::LineTo(a) => std::slice::from_ref(a),
+                PathVerb::CubicTo(a, b, c) => &[*a, *b, *c],
+                PathVerb::QuadTo(a, b) => &[*a, *b],
+                PathVerb::Close => &[],
+            };
+            for q in points {
+                min = Point::new(min.x.min(q.x), min.y.min(q.y));
+                max = Point::new(max.x.max(q.x), max.y.max(q.y));
+            }
+        }
+        DisplayItem::PushClipPath(ClipPath {
+            verbs,
+            fill_rule: FillRule::NonZero,
+            bounds: Rect::from_points(min, max),
+        })
+    };
+    let p = Point::new;
+    // `polygon(50% 0, 100% 100%, 0 100%)` over two fills.
+    let (tx, ty) = (col(0.0), y);
+    list.push(path_clip(vec![
+        PathVerb::MoveTo(p(tx + 80.0, ty)),
+        PathVerb::LineTo(p(tx + 160.0, ty + 64.0)),
+        PathVerb::LineTo(p(tx, ty + 64.0)),
+        PathVerb::Close,
+    ]));
+    rect(list, Rect::new(tx, ty, 160.0, 64.0), 0.0, rgb(0x8e4ec6));
+    rect(
+        list,
+        Rect::new(tx, ty + 32.0, 160.0, 32.0),
+        0.0,
+        rgb(0xffc53d),
+    );
+    list.push(DisplayItem::PopClip);
+    // `circle(32px)` around an image: a rounded image on GPUI.
+    let (cx, cy, r) = (col(1.0) + 32.0, y + 32.0, 32.0);
+    let k = r * 0.552_284_8;
+    list.push(path_clip(vec![
+        PathVerb::MoveTo(p(cx + r, cy)),
+        PathVerb::CubicTo(p(cx + r, cy + k), p(cx + k, cy + r), p(cx, cy + r)),
+        PathVerb::CubicTo(p(cx - k, cy + r), p(cx - r, cy + k), p(cx - r, cy)),
+        PathVerb::CubicTo(p(cx - r, cy - k), p(cx - k, cy - r), p(cx, cy - r)),
+        PathVerb::CubicTo(p(cx + k, cy - r), p(cx + r, cy - k), p(cx + r, cy)),
+        PathVerb::Close,
+    ]));
+    image(
+        list,
+        Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r),
+        SPOT_IMAGE,
+        ImageRendering::Auto,
+    );
+    list.push(DisplayItem::PopClip);
+    // `inset(8px 16px)` around a larger fill and text-like bars.
+    let (ix, iy) = (col(1.0) + 80.0, y);
+    list.push(path_clip(vec![
+        PathVerb::MoveTo(p(ix + 16.0, iy + 8.0)),
+        PathVerb::LineTo(p(ix + 64.0, iy + 8.0)),
+        PathVerb::LineTo(p(ix + 64.0, iy + 56.0)),
+        PathVerb::LineTo(p(ix + 16.0, iy + 56.0)),
+        PathVerb::Close,
+    ]));
+    rect(list, Rect::new(ix, iy, 80.0, 64.0), 0.0, rgb(0x46a758));
+    rect(list, Rect::new(ix, iy + 24.0, 80.0, 8.0), 0.0, white);
+    list.push(DisplayItem::PopClip);
+
+    // Isolation: a `multiply` child in an isolated context over a blue
+    // backdrop blends with the context's white square, not the backdrop.
+    let backdrop = Rect::new(col(2.0), y, 160.0, 64.0);
+    rect(list, backdrop, 0.0, rgb(0x0090ff));
+    let iso = Rect::new(col(2.0) + 16.0, y + 8.0, 128.0, 48.0);
+    list.push(DisplayItem::PushStackingContext(StackingContext {
+        bounds: iso,
+        transform: Transform2D::IDENTITY,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        filters: Vec::new(),
+        id: 0x150_1a7e,
+        fixed: false,
+        isolate: true,
+    }));
+    rect(list, Rect::new(iso.x(), iso.y(), 64.0, 48.0), 0.0, white);
+    list.push(DisplayItem::PushStackingContext(StackingContext {
+        bounds: iso,
+        transform: Transform2D::IDENTITY,
+        opacity: 1.0,
+        blend_mode: BlendMode::Multiply,
+        filters: Vec::new(),
+        id: 0x150_b1e0,
+        fixed: false,
+        isolate: false,
+    }));
+    rect(list, iso, 12.0, rgb(0xe5484d));
+    list.push(DisplayItem::PopStackingContext);
+    list.push(DisplayItem::PopStackingContext);
 
     // The fixed badge, painted last (on top), at the viewport's top right.
     let badge = fixed_badge(width);
@@ -757,7 +993,23 @@ pub fn append_compositor_checks(list: &mut DisplayList) {
     );
     list.push(DisplayItem::PopStackingContext);
 
-    list.canvas_size = Size::new(width, top + CHECKS_HEIGHT);
+    // The sticky footer, laid out at the page's bottom (`bottom: 8px`, its
+    // containing block the whole page), on top of everything.
+    let bottom = top + CHECKS_HEIGHT;
+    let footer = Rect::new(16.0, bottom - 8.0 - 28.0, 200.0, 28.0);
+    list.push(DisplayItem::PushStickyFrame(StickyFrame {
+        id: 0x571c_4a11,
+        scroll: None,
+        scrollport: None,
+        sticky_rect: footer,
+        containing_rect: Rect::new(0.0, 0.0, width, bottom),
+        insets: [None, None, Some(8.0), None],
+    }));
+    rect(list, footer, 6.0, rgb(0x0090ff));
+    border(list, footer, 6.0, [solid_side(2.0, ink); 4]);
+    list.push(DisplayItem::PopStickyFrame);
+
+    list.canvas_size = Size::new(width, bottom);
 }
 
 /// Device-pixel span `[lo, hi)` of `lo..hi` CSS px at `scale`, grown by one
@@ -1251,7 +1503,10 @@ mod tests {
         let r = regions_at(
             &list,
             &GPUI_CAPABILITIES,
-            &[Point::ZERO, Point::new(0.0, 400.0)],
+            &[
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Rect::new(0.0, 400.0, 100.0, 100.0),
+            ],
         );
         let bounds: Vec<(usize, Rect)> = r.iter().map(|r| (r.item, r.bounds)).collect();
         assert_eq!(
@@ -1276,7 +1531,11 @@ mod tests {
         }));
         nested.items.extend(list.items[1..].iter().cloned());
         nested.push(DisplayItem::PopStackingContext);
-        let r = regions_at(&nested, &GPUI_CAPABILITIES, &[Point::new(0.0, 400.0)]);
+        let r = regions_at(
+            &nested,
+            &GPUI_CAPABILITIES,
+            &[Rect::new(0.0, 400.0, 100.0, 100.0)],
+        );
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].bounds, Rect::new(80.0, 0.0, 10.0, 10.0));
     }
@@ -1292,11 +1551,33 @@ mod tests {
         assert_eq!(list.validate(), Ok(()));
         assert_eq!(list.canvas_size.height, 100.0 + CHECKS_HEIGHT);
         let r = regions(&list, &GPUI_CAPABILITIES);
-        assert!(r.iter().all(|r| r.path == PaintPath::Native), "{r:#?}");
+        // Everything is native but the triangle clip path and the isolated
+        // context with a blend mode inside.
+        let fallbacks: Vec<&str> = r
+            .iter()
+            .filter(|r| r.path == PaintPath::Fallback)
+            .map(|r| r.kind)
+            .collect();
+        assert_eq!(fallbacks, vec!["ClipPath", "StackingContext"], "{r:#?}");
         assert!(
             r.iter()
                 .any(|r| r.kind == "Image" && r.detail.contains("Pixelated"))
         );
+        assert!(r.iter().any(|r| r.detail.contains("(in a rounded clip)")));
+        // The sticky footer sits 8px above the bottom of every viewport.
+        let viewports = [
+            Rect::new(0.0, 0.0, 800.0, 300.0),
+            Rect::new(0.0, 200.0, 800.0, 300.0),
+        ];
+        let r = regions_at(&list, &GPUI_CAPABILITIES, &viewports);
+        let (probe, _) = sticky_footer_probe(300.0);
+        for vp in viewports {
+            let at = Point::new(probe.x, vp.y() + probe.y);
+            assert!(
+                r.iter().any(|r| r.kind == "Rect" && r.bounds.contains(at)),
+                "no footer at {at:?}: {r:#?}"
+            );
+        }
     }
 
     #[test]

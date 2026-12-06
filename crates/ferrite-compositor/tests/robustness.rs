@@ -448,3 +448,205 @@ fn rendering_is_deterministic() {
     let b = render(&dl, &p, Arc::new(AhemFont));
     assert_eq!(a, b);
 }
+
+/// The software compositor declaring only `caps` (the driver's fallback
+/// path), checking it is never asked for what it lacks.
+struct Caps(SoftwareCompositor, ferrite_compositor::Capabilities);
+
+impl Compositor for Caps {
+    fn capabilities(&self) -> ferrite_compositor::Capabilities {
+        self.1
+    }
+    fn begin_frame(&mut self, p: &FrameParams) {
+        self.0.begin_frame(p)
+    }
+    fn end_frame(&mut self) {
+        self.0.end_frame()
+    }
+    fn fill_rect(&mut self, r: Rect, radii: &CornerRadii, c: Color) {
+        self.0.fill_rect(r, radii, c)
+    }
+    fn draw_border(&mut self, b: &Border) {
+        self.0.draw_border(b)
+    }
+    fn draw_linear_gradient(&mut self, g: &LinearGradient) {
+        self.0.draw_linear_gradient(g)
+    }
+    fn draw_radial_gradient(&mut self, g: &RadialGradient) {
+        self.0.draw_radial_gradient(g)
+    }
+    fn draw_conic_gradient(&mut self, g: &ConicGradient) {
+        self.0.draw_conic_gradient(g)
+    }
+    fn draw_box_shadow(&mut self, s: &BoxShadow) {
+        self.0.draw_box_shadow(s)
+    }
+    fn draw_glyphs(&mut self, r: &GlyphRun) {
+        self.0.draw_glyphs(r)
+    }
+    fn draw_image(
+        &mut self,
+        k: ImageKey,
+        i: &Arc<ImageData>,
+        r: Rect,
+        c: Rect,
+        radii: &CornerRadii,
+        re: ImageRendering,
+    ) {
+        self.0.draw_image(k, i, r, c, radii, re)
+    }
+    fn push_clip(&mut self, r: Rect, radii: &CornerRadii) {
+        assert!(
+            radii.is_zero() || self.1.rounded_clips,
+            "rounded clip on a backend without them"
+        );
+        self.0.push_clip(r, radii)
+    }
+    fn push_clip_path(&mut self, path: &ferrite_paint::display_list::ClipPath) {
+        assert!(self.1.path_clips, "clip path on a backend without them");
+        self.0.push_clip_path(path)
+    }
+    fn pop_clip(&mut self) {
+        self.0.pop_clip()
+    }
+    fn push_transform(&mut self, t: &Transform2D) {
+        self.0.push_transform(t)
+    }
+    fn pop_transform(&mut self) {
+        self.0.pop_transform()
+    }
+    fn push_group(&mut self, b: Rect, o: f32, bl: BlendMode, f: &[Filter]) {
+        self.0.push_group(b, o, bl, f)
+    }
+    fn pop_group(&mut self) {
+        self.0.pop_group()
+    }
+    fn draw_layer(&mut self, id: u64, l: &RasterLayer, d: Rect, o: f32) {
+        self.0.draw_layer(id, l, d, o)
+    }
+}
+
+/// Clip paths and sticky frames with hostile geometry, absurd sizes and
+/// unbalanced or deep nesting: rendered natively and through the driver's
+/// fallback path (a backend without path clips, rounded clips or groups).
+#[test]
+fn hostile_clip_paths_and_sticky_frames() {
+    use ferrite_compositor::software::SoftwareRasterizer;
+    use ferrite_compositor::{Capabilities, Driver};
+    use ferrite_paint::ScrollId;
+    use ferrite_paint::display_list::{ClipPath, FillRule, PathVerb, StickyFrame};
+    use std::collections::HashMap;
+
+    let mut dl = list(64.0, 64.0);
+    let p = Point::new;
+    let mut paths: Vec<Vec<PathVerb>> = vec![
+        vec![],
+        vec![PathVerb::Close, PathVerb::Close],
+        vec![PathVerb::MoveTo(p(1.0, 1.0))],
+        vec![
+            PathVerb::LineTo(p(30.0, 0.0)),
+            PathVerb::LineTo(p(0.0, 30.0)),
+        ],
+        // Spikes far outside the surface (beyond the rasterizer's
+        // fixed-point range).
+        vec![
+            PathVerb::MoveTo(p(-1e30, -1e30)),
+            PathVerb::CubicTo(p(1e30, 0.0), p(0.0, 1e30), p(32.0, 32.0)),
+            PathVerb::QuadTo(p(1e9, -1e9), p(0.0, 64.0)),
+        ],
+    ];
+    for &bad in &BAD {
+        paths.push(vec![
+            PathVerb::MoveTo(p(0.0, 0.0)),
+            PathVerb::LineTo(p(bad, 10.0)),
+            PathVerb::LineTo(p(10.0, bad)),
+        ]);
+    }
+    for (n, verbs) in paths.into_iter().enumerate() {
+        for &bounds in &hostile_rects() {
+            dl.push(DisplayItem::PushClipPath(ClipPath {
+                verbs: verbs.clone(),
+                fill_rule: if n % 2 == 0 {
+                    FillRule::EvenOdd
+                } else {
+                    FillRule::NonZero
+                },
+                bounds,
+            }));
+            dl.push(rect(Rect::new(0.0, 0.0, 64.0, 64.0), RED));
+            dl.push(DisplayItem::PopClip);
+        }
+    }
+    // Far more segments than any shape has (clipped to its bounds instead).
+    dl.push(DisplayItem::PushClipPath(ClipPath {
+        verbs: (0..200_000)
+            .map(|i| PathVerb::LineTo(p((i % 64) as f32, (i % 61) as f32)))
+            .collect(),
+        fill_rule: FillRule::EvenOdd,
+        bounds: Rect::new(0.0, 0.0, 64.0, 64.0),
+    }));
+    dl.push(rect(Rect::new(0.0, 0.0, 64.0, 64.0), RED));
+    dl.push(DisplayItem::PopClip);
+    for &r in &hostile_rects() {
+        for &bad in &BAD {
+            dl.push(DisplayItem::PushStickyFrame(StickyFrame {
+                id: 1,
+                scroll: if bad.is_nan() {
+                    Some(ScrollId(9))
+                } else {
+                    None
+                },
+                scrollport: Some(r),
+                sticky_rect: r,
+                containing_rect: Rect::new(bad, 0.0, 64.0, bad),
+                insets: [Some(bad), Some(0.0), Some(bad), None],
+            }));
+            dl.push(rect(Rect::new(0.0, 0.0, 8.0, 8.0), BLUE));
+        }
+    }
+    // Deeply nested sticky frames and clip paths, never closed.
+    for i in 0..5000u64 {
+        if i % 2 == 0 {
+            dl.push(DisplayItem::PushStickyFrame(StickyFrame {
+                id: i,
+                scroll: None,
+                scrollport: None,
+                sticky_rect: Rect::new(0.0, 10.0, 10.0, 10.0),
+                containing_rect: Rect::new(0.0, 0.0, 64.0, 1e6),
+                insets: [Some(1.0), None, None, None],
+            }));
+        } else {
+            dl.push(DisplayItem::PushClipPath(ClipPath {
+                verbs: vec![
+                    PathVerb::MoveTo(p(0.0, 0.0)),
+                    PathVerb::LineTo(p(64.0, 0.0)),
+                    PathVerb::LineTo(p(0.0, 64.0)),
+                ],
+                fill_rule: FillRule::NonZero,
+                bounds: Rect::new(0.0, 0.0, 64.0, 64.0),
+            }));
+        }
+        dl.push(rect(Rect::new(0.0, 0.0, 4.0, 4.0), GREEN));
+    }
+    dl.push(DisplayItem::PopStickyFrame);
+    dl.push(DisplayItem::PopClip);
+    let start = Instant::now();
+    let img = draw(&dl);
+    assert!(img.pixel(32, 32).is_some());
+    let caps = Capabilities {
+        scale_transforms: true,
+        ..Capabilities::NONE
+    };
+    let mut backend = Caps(SoftwareCompositor::new(Arc::new(AhemFont)), caps);
+    let mut raster = SoftwareRasterizer::new(Arc::new(AhemFont));
+    let mut offsets = HashMap::new();
+    offsets.insert(ScrollId(9), Point::new(f32::NAN, 1e30));
+    for y in [0.0, 500.0, 1e9] {
+        let p = FrameParams {
+            viewport: Rect::new(0.0, y, 64.0, 64.0),
+            ..params(64.0, 64.0)
+        };
+        Driver::new().composite(&dl, &p, &offsets, &mut backend, &mut raster);
+    }
+    assert!(start.elapsed() < Duration::from_secs(60));
+}

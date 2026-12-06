@@ -9,12 +9,14 @@
 //!    `--viewports` viewports are compared. Without one, the demo is laid
 //!    out with it and a strip of compositor checks
 //!    ([`backend_diff::append_compositor_checks`]: per-side borders,
-//!    pixelated images, a fixed-position badge) is appended below it.
+//!    pixelated images, clip paths, isolation, a fixed-position badge, a
+//!    sticky footer) is appended below it.
 //! 2. A window holding only a [`DisplayListElement`] (no chrome) is opened at
 //!    the requested size. The page is captured one viewport at a time with
 //!    `Window::render_to_image` (GPUI test-support API; the scene is rendered
 //!    offscreen at the window's scale factor), scrolling the surface between
-//!    captures until the whole page is covered.
+//!    captures until the whole page is covered. Each capture waits until no
+//!    image is still being converted off the UI thread.
 //! 3. Each viewport is rendered again by the software backend at the same
 //!    scale, with the same `GpuiTextSystem` as glyph source.
 //! 4. The tiles are stitched into page images and compared
@@ -97,7 +99,7 @@ fn source(options: &CompareOptions, text: &Arc<GpuiTextSystem>) -> anyhow::Resul
         backend_diff::append_compositor_checks(&mut list);
         let description = format!(
             "ferrite://demo laid out for {width} CSS px plus the compositor checks (per-side borders, \
-             pixelated images, a fixed badge)"
+             pixelated images, clip paths, isolation, a fixed badge, a sticky footer)"
         );
         return Ok(Source {
             list: Arc::new(list),
@@ -279,8 +281,22 @@ fn begin_tile(window: &mut Window, job: Rc<RefCell<Job>>, index: usize) {
     }
     window.refresh();
     after_frames(window, WARMUP_FRAMES, move |window, _cx| {
-        capture_tile(window, job, index)
+        capture_when_uploaded(window, job, index)
     });
+}
+
+/// Capture once no image is still being converted off the UI thread (the
+/// surface would not show it yet); bounded by [`TIMEOUT`].
+fn capture_when_uploaded(window: &mut Window, job: Rc<RefCell<Job>>, index: usize) {
+    let pending = job.borrow().surface.borrow().pending_uploads();
+    if pending == 0 {
+        capture_tile(window, job, index);
+    } else {
+        window.refresh();
+        after_frames(window, 1, move |window, _cx| {
+            capture_when_uploaded(window, job, index)
+        });
+    }
 }
 
 fn capture_tile(window: &mut Window, job: Rc<RefCell<Job>>, index: usize) {
@@ -368,9 +384,17 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
     let software =
         backend_diff::stitch(width, &software_refs).context("stitching the software tiles")?;
 
-    // Fixed content appears in every capture, at each capture's scroll.
-    let scrolls: Vec<Point> = job.captures.iter().map(|c| c.scroll).collect();
-    let mut regions = backend_diff::regions_at(&job.list, &GPUI_CAPABILITIES, &scrolls);
+    // Fixed and sticky content appears in every capture, placed for each
+    // capture's scroll position.
+    let viewports: Vec<Rect> = job
+        .captures
+        .iter()
+        .map(|c| Rect {
+            origin: c.scroll,
+            size: Size::new(w, h),
+        })
+        .collect();
+    let mut regions = backend_diff::regions_at(&job.list, &GPUI_CAPABILITIES, &viewports);
     annotate_dilation(&mut regions, &job.list, &job.text);
     let report = backend_diff::compare(&gpui, &software, &regions, scale)
         .context("the stitched images differ in size")?;
@@ -421,23 +445,29 @@ fn finish(job: &Job) -> anyhow::Result<u8> {
     let text = report.to_text(&regions, &DEFAULT_THRESHOLDS, &header);
     let mut failures = report.failures(&regions, &DEFAULT_THRESHOLDS);
     // Fixed content must sit at the same viewport position in every GPUI
-    // capture (CSS Position 3 §2.3), whatever the scroll offset.
-    let (probe, expected) = backend_diff::fixed_badge_probe(w);
-    let expected = expected.to_rgba8();
+    // capture (CSS Position 3 §2.3), whatever the scroll offset, and so
+    // must the sticky footer, pulled up to the viewport's bottom (§3.4).
+    let probes = [
+        ("the fixed badge's dot", backend_diff::fixed_badge_probe(w)),
+        ("the sticky footer", backend_diff::sticky_footer_probe(h)),
+    ];
     let probed = if job.demo { &job.captures[..] } else { &[] };
-    for capture in probed {
-        let at = (
-            (probe.x * scale).round().max(0.0) as u32,
-            (probe.y * scale).round().max(0.0) as u32,
-        );
-        let got = capture.image.pixel(at.0, at.1);
-        let close = got.is_some_and(|p| (0..3).all(|c| p[c].abs_diff(expected[c]) <= 8));
-        if !close {
-            failures.push(format!(
-                "the GPUI capture at scroll y = {} shows {got:?} at the fixed badge's dot \
-                 (viewport {probe:?}), not {expected:?}",
-                capture.scroll.y
-            ));
+    for (what, (probe, expected)) in probes {
+        let expected = expected.to_rgba8();
+        for capture in probed {
+            let at = (
+                (probe.x * scale).round().max(0.0) as u32,
+                (probe.y * scale).round().max(0.0) as u32,
+            );
+            let got = capture.image.pixel(at.0, at.1);
+            let close = got.is_some_and(|p| (0..3).all(|c| p[c].abs_diff(expected[c]) <= 8));
+            if !close {
+                failures.push(format!(
+                    "the GPUI capture at scroll y = {} shows {got:?} at {what} (viewport \
+                     {probe:?}), not {expected:?}",
+                    capture.scroll.y
+                ));
+            }
         }
     }
 
