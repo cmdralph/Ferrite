@@ -705,6 +705,7 @@ pub fn demo_display_list(measurer: &dyn TextMeasurer, width: f32) -> DisplayList
             filters: Vec::new(),
             id: 0xdead_0001,
             fixed: false,
+            isolate: false,
         }));
         page.rect(tile, 10.0, rgb(0x46a758));
         page.text_centered("scale(1.25)", &sans_bold(), 14.0, rgb(0xffffff), tile);
@@ -724,6 +725,7 @@ pub fn demo_display_list(measurer: &dyn TextMeasurer, width: f32) -> DisplayList
             filters: Vec::new(),
             id: 0xdead_0003,
             fixed: false,
+            isolate: false,
         }));
         page.rect(tile, 10.0, rgb(0x0090ff));
         page.text_centered("translate(12, 8)", &sans_bold(), 14.0, rgb(0xffffff), tile);
@@ -744,6 +746,7 @@ pub fn demo_display_list(measurer: &dyn TextMeasurer, width: f32) -> DisplayList
             filters: Vec::new(),
             id: 0xdead_0002,
             fixed: false,
+            isolate: false,
         }));
         page.rect(tile, 10.0, rgb(0xe5484d));
         page.text_centered("rotate(8deg)", &sans_bold(), 14.0, rgb(0xffffff), tile);
@@ -761,6 +764,7 @@ pub fn demo_display_list(measurer: &dyn TextMeasurer, width: f32) -> DisplayList
             filters: Vec::new(),
             id: 0xdead_0004,
             fixed: false,
+            isolate: false,
         }));
         page.rect(a, 10.0, rgb(0x8e4ec6));
         page.rect(b, 10.0, rgb(0xf76b15));

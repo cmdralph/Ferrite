@@ -125,6 +125,7 @@ pub fn context(
         filters,
         id: 1,
         fixed: false,
+        isolate: false,
     })
 }
 

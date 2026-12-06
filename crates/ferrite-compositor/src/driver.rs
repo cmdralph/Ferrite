@@ -395,11 +395,14 @@ fn match_pops(items: &[DisplayItem]) -> Vec<usize> {
     for (i, item) in items.iter().enumerate() {
         match item {
             DisplayItem::PushClip { .. }
+            | DisplayItem::PushClipPath(_)
             | DisplayItem::PushStackingContext(_)
-            | DisplayItem::PushScrollFrame { .. } => stack.push(i),
+            | DisplayItem::PushScrollFrame { .. }
+            | DisplayItem::PushStickyFrame(_) => stack.push(i),
             DisplayItem::PopClip
             | DisplayItem::PopStackingContext
-            | DisplayItem::PopScrollFrame => {
+            | DisplayItem::PopScrollFrame
+            | DisplayItem::PopStickyFrame => {
                 if let Some(open) = stack.pop() {
                     out[open] = i;
                 }
@@ -468,8 +471,10 @@ impl ListIndex {
         for (i, item) in items.iter().enumerate() {
             match item {
                 DisplayItem::PushClip { .. }
+                | DisplayItem::PushClipPath(_)
                 | DisplayItem::PushStackingContext(_)
-                | DisplayItem::PushScrollFrame { .. } => {
+                | DisplayItem::PushScrollFrame { .. }
+                | DisplayItem::PushStickyFrame(_) => {
                     let end = pops
                         .get(i)
                         .map_or(items.len(), |&p| p.saturating_add(1))
@@ -482,6 +487,12 @@ impl ListIndex {
                             true,
                         ),
                         DisplayItem::PushScrollFrame { clip, .. } => (Some(*clip), true),
+                        DisplayItem::PushClipPath(path) => (Some(path.bounds), false),
+                        // Sticky content moves with scrolling, but never
+                        // leaves its containing block (CSS Position 3 §3.4).
+                        DisplayItem::PushStickyFrame(sf) => {
+                            (Some(sf.containing_rect.union(&sf.sticky_rect)), true)
+                        }
                         _ => (None, false),
                     };
                     if let Some(level) = levels.last_mut() {
@@ -493,7 +504,8 @@ impl ListIndex {
                 }
                 DisplayItem::PopClip
                 | DisplayItem::PopStackingContext
-                | DisplayItem::PopScrollFrame => {
+                | DisplayItem::PopScrollFrame
+                | DisplayItem::PopStickyFrame => {
                     if levels.len() > 1 {
                         if let Some(Some(open)) = levels.pop() {
                             index.close(open);
@@ -858,6 +870,7 @@ impl Driver {
                         o.spaces += 1;
                     }
                     if sc.opacity < 1.0
+                        || sc.isolate
                         || sc.blend_mode != ferrite_paint::BlendMode::Normal
                         || !sc.filters.is_empty()
                     {
@@ -889,9 +902,30 @@ impl Driver {
                     });
                     contexts_open += 1;
                 }
+                DisplayItem::PushClipPath(path) => {
+                    // PLACEHOLDER (Milestone 3 contract): clip to the path's
+                    // bounds until the backends clip to the path itself.
+                    if path.bounds.intersection(&space.viewport).is_none() {
+                        stats.items_culled += 1;
+                        i = end.saturating_add(1);
+                        continue;
+                    }
+                    backend.push_clip(path.bounds, &CornerRadii::ZERO);
+                    opened.push(Opened {
+                        clip: true,
+                        ..Opened::default()
+                    });
+                }
+                DisplayItem::PushStickyFrame(_) => {
+                    // PLACEHOLDER (Milestone 3 contract): the content stays
+                    // at its laid-out position until the driver applies the
+                    // sticky offset for the current scroll position.
+                    opened.push(Opened::default());
+                }
                 DisplayItem::PopClip
                 | DisplayItem::PopStackingContext
-                | DisplayItem::PopScrollFrame => {
+                | DisplayItem::PopScrollFrame
+                | DisplayItem::PopStickyFrame => {
                     if let Some(o) = opened.pop() {
                         Self::close(o, backend, &mut spaces, &mut contexts_open);
                     }
@@ -1255,6 +1289,7 @@ mod tests {
             filters: vec![],
             id: 7,
             fixed: false,
+            isolate: false,
         }));
         dl.push(rect(0.0));
         dl.push(DisplayItem::PopStackingContext);
@@ -1321,6 +1356,7 @@ mod tests {
             filters,
             id: 3,
             fixed,
+            isolate: false,
         })
     }
 

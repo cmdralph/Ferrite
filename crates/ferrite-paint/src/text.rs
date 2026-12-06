@@ -182,6 +182,7 @@ impl Painter<'_, '_> {
                         filters: vec![Filter::Blur(blur / 2.0)],
                         id,
                         fixed: false,
+                        isolate: false,
                     },
                     None,
                 );

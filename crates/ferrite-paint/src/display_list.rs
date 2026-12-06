@@ -230,6 +230,11 @@ pub struct StackingContext {
     pub filters: Vec<Filter>,
     /// Stable identity for layer caching (e.g. derived from the DOM node id).
     pub id: u64,
+    /// `isolation: isolate` (CSS Compositing 1 §3.4.1): the context is
+    /// composited as a group even when it is otherwise pass-through, so
+    /// blend modes inside it do not reach content behind it.
+    #[serde(default)]
+    pub isolate: bool,
     /// Fixed-position content (CSS Position 3 §2.3): positioned against the
     /// viewport, so the compositor does not move it with the root scroll
     /// offset. Only meaningful on a top-level context (nested inside other
@@ -241,11 +246,66 @@ pub struct StackingContext {
 impl StackingContext {
     /// True when painting the children directly would be equivalent to the group.
     pub fn is_passthrough(&self) -> bool {
-        self.opacity >= 1.0
+        !self.isolate
+            && self.opacity >= 1.0
             && self.blend_mode == BlendMode::Normal
             && self.filters.is_empty()
             && self.transform.is_identity()
     }
+}
+
+/// Fill rule of a clip path (SVG 2 `fill-rule`, CSS Masking 1 §5.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FillRule {
+    #[default]
+    NonZero,
+    EvenOdd,
+}
+
+/// One path segment, in the coordinate space of the item that uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PathVerb {
+    MoveTo(Point),
+    LineTo(Point),
+    QuadTo(Point, Point),
+    CubicTo(Point, Point, Point),
+    Close,
+}
+
+/// A clip region bounded by a path: `clip-path` basic shapes and `path()`
+/// (CSS Masking 1 §5, CSS Shapes 1 §3), already resolved against the
+/// reference box.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipPath {
+    pub verbs: Vec<PathVerb>,
+    pub fill_rule: FillRule,
+    /// Conservative bounds of the path (for culling and layer sizing).
+    pub bounds: Rect,
+}
+
+/// `position: sticky` (CSS Position 3 §3.4). The compositor offsets the
+/// frame's content each frame from the current scroll position, so sticky
+/// boxes stay put while scrolling without a new display list.
+///
+/// All rects are in the coordinate space of the `PushStickyFrame` item at
+/// a scroll offset of zero for the scroll container named by `scroll`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StickyFrame {
+    /// Stable identity (e.g. derived from the DOM node id).
+    pub id: u64,
+    /// The nearest ancestor scroll container whose scroll offset drives
+    /// the frame; `None` for the root viewport.
+    pub scroll: Option<ScrollId>,
+    /// The scrollport the insets are measured from: the scroll container's
+    /// padding box; `None` for the root viewport (`FrameParams::viewport`
+    /// at the origin).
+    pub scrollport: Option<Rect>,
+    /// The sticky box's border box at its laid-out (relative) position.
+    pub sticky_rect: Rect,
+    /// The containing block's content box: the sticky box never leaves it.
+    pub containing_rect: Rect,
+    /// `top`, `right`, `bottom`, `left` insets; `None` for `auto`.
+    pub insets: [Option<f32>; 4],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -276,6 +336,8 @@ pub enum DisplayItem {
         rect: Rect,
         radii: CornerRadii,
     },
+    /// Intersect the clip with a path until the matching `PopClip`.
+    PushClipPath(ClipPath),
     PopClip,
     PushStackingContext(StackingContext),
     PopStackingContext,
@@ -288,6 +350,10 @@ pub enum DisplayItem {
         offset: Point,
     },
     PopScrollFrame,
+    /// Offset the content by the sticky-position offset for the current
+    /// scroll position until the matching `PopStickyFrame`.
+    PushStickyFrame(StickyFrame),
+    PopStickyFrame,
 }
 
 impl DisplayItem {
@@ -311,11 +377,14 @@ impl DisplayItem {
             DisplayItem::Text(run) => run.bounds,
             DisplayItem::Image { rect, clip, .. } => rect.intersection(clip).unwrap_or(Rect::ZERO),
             DisplayItem::PushClip { .. }
+            | DisplayItem::PushClipPath(_)
             | DisplayItem::PopClip
             | DisplayItem::PushStackingContext(_)
             | DisplayItem::PopStackingContext
             | DisplayItem::PushScrollFrame { .. }
-            | DisplayItem::PopScrollFrame => return None,
+            | DisplayItem::PopScrollFrame
+            | DisplayItem::PushStickyFrame(_)
+            | DisplayItem::PopStickyFrame => return None,
         })
     }
 }
@@ -368,6 +437,7 @@ impl DisplayList {
             Clip,
             Stacking,
             Scroll,
+            Sticky,
         }
         let mut stack = Vec::new();
         for (i, item) in self.items.iter().enumerate() {
@@ -377,7 +447,15 @@ impl DisplayList {
                 return Err(ValidationError::NonFinite(i));
             }
             match item {
-                DisplayItem::PushClip { .. } => stack.push(Open::Clip),
+                DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_) => {
+                    stack.push(Open::Clip)
+                }
+                DisplayItem::PushStickyFrame(_) => stack.push(Open::Sticky),
+                DisplayItem::PopStickyFrame => {
+                    if stack.pop() != Some(Open::Sticky) {
+                        return Err(ValidationError::Unbalanced("PopStickyFrame", i));
+                    }
+                }
                 DisplayItem::PushStackingContext(_) => stack.push(Open::Stacking),
                 DisplayItem::PushScrollFrame { .. } => stack.push(Open::Scroll),
                 DisplayItem::PopClip => {

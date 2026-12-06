@@ -217,6 +217,7 @@ fn hostile_list() -> DisplayList {
             ],
             id: i as u64,
             fixed: false,
+            isolate: false,
         }));
         dl.push(rect(Rect::new(0.0, 0.0, 30.0, 30.0), RED));
     }

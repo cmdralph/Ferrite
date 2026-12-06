@@ -664,6 +664,7 @@ fn fixed_scene(opacity: f32) -> DisplayList {
             filters: vec![],
             id: 5,
             fixed: true,
+            isolate: false,
         },
     ));
     dl.push(rect(Rect::new(10.0, 10.0, 20.0, 20.0), BLUE));

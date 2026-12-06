@@ -250,6 +250,7 @@ impl Gen<'_, '_> {
             // ignored when nested). Derived from the id byte so that existing
             // corpora decode to the same lists.
             fixed: id >= 0xf0,
+            isolate: false,
         }
     }
 

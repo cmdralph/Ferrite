@@ -29,6 +29,21 @@ pub struct Document {
     /// against the URL, else the URL), kept up to date by the engine. Used
     /// to resolve URLs in presentational hints and inline styles.
     pub base_url: Option<std::sync::Arc<str>>,
+    /// HTML or XML document (DOM §4.5 "type"). Selectors, attribute-name
+    /// matching and the HTML-only rendering rules apply their HTML-document
+    /// behaviour only to HTML documents.
+    pub kind: DocumentKind,
+}
+
+/// DOM §4.5: a document's type is "xml" or "html".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DocumentKind {
+    /// Created by the HTML parser (or `about:blank`).
+    #[default]
+    Html,
+    /// Created by the XML parser (`application/xhtml+xml`, `image/svg+xml`,
+    /// generic XML).
+    Xml,
 }
 
 impl Default for Document {
@@ -58,6 +73,7 @@ impl Document {
             detach_count: 0,
             url: None,
             base_url: None,
+            kind: DocumentKind::Html,
         };
         d.alloc(NodeData::Document);
         d

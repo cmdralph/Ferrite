@@ -27,6 +27,7 @@ fn list(outer_scale: f32) -> DisplayList {
             filters,
             id: 1,
             fixed: false,
+            isolate: false,
         })
     };
     let big = Rect::new(0.0, 0.0, 64.0 / outer_scale, 64.0 / outer_scale);

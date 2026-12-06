@@ -180,11 +180,14 @@ fn describe(item: &DisplayItem, list: &DisplayList) -> (&'static str, String) {
             )
         }
         DisplayItem::PushClip { .. }
+        | DisplayItem::PushClipPath(_)
         | DisplayItem::PopClip
         | DisplayItem::PushStackingContext(_)
         | DisplayItem::PopStackingContext
         | DisplayItem::PushScrollFrame { .. }
-        | DisplayItem::PopScrollFrame => ("Structure", String::new()),
+        | DisplayItem::PopScrollFrame
+        | DisplayItem::PushStickyFrame(_)
+        | DisplayItem::PopStickyFrame => ("Structure", String::new()),
     }
 }
 
@@ -196,11 +199,14 @@ fn match_pops(items: &[DisplayItem]) -> Vec<usize> {
     for (i, item) in items.iter().enumerate() {
         match item {
             DisplayItem::PushClip { .. }
+            | DisplayItem::PushClipPath(_)
             | DisplayItem::PushStackingContext(_)
-            | DisplayItem::PushScrollFrame { .. } => stack.push(i),
+            | DisplayItem::PushScrollFrame { .. }
+            | DisplayItem::PushStickyFrame(_) => stack.push(i),
             DisplayItem::PopClip
             | DisplayItem::PopStackingContext
-            | DisplayItem::PopScrollFrame => {
+            | DisplayItem::PopScrollFrame
+            | DisplayItem::PopStickyFrame => {
                 if let Some(open) = stack.pop() {
                     out[open] = i;
                 }
@@ -377,9 +383,21 @@ fn walk_regions(
                 });
                 contexts.push(true);
             }
+            DisplayItem::PushClipPath(path) => {
+                // Regions are attributed by the path's bounds.
+                let clip = to_page(&path.bounds).unwrap_or(Rect::ZERO);
+                stack.push(Space { clip, ..space });
+                contexts.push(false);
+            }
+            DisplayItem::PushStickyFrame(_) => {
+                // Attributed at the laid-out position (no scroll offset).
+                stack.push(space);
+                contexts.push(true);
+            }
             DisplayItem::PopClip
             | DisplayItem::PopStackingContext
-            | DisplayItem::PopScrollFrame => {
+            | DisplayItem::PopScrollFrame
+            | DisplayItem::PopStickyFrame => {
                 if stack.len() > 1 {
                     stack.pop();
                     contexts.pop();
@@ -727,6 +745,7 @@ pub fn append_compositor_checks(list: &mut DisplayList) {
         filters: Vec::new(),
         id: 0xf1_0ed,
         fixed: true,
+        isolate: false,
     }));
     rect(list, badge, 8.0, ink);
     border(list, badge, 8.0, [solid_side(2.0, rgb(0xffc53d)); 4]);
@@ -1159,6 +1178,7 @@ mod tests {
             filters: Vec::new(),
             id: 1,
             fixed: false,
+            isolate: false,
         }));
         list.push(rect(0.0, 0.0, 10.0, 10.0));
         list.push(DisplayItem::PopStackingContext);
@@ -1170,6 +1190,7 @@ mod tests {
             filters: Vec::new(),
             id: 2,
             fixed: false,
+            isolate: false,
         }));
         list.push(rect(0.0, 20.0, 10.0, 10.0));
         list.push(rect(0.0, 25.0, 10.0, 10.0));
@@ -1223,6 +1244,7 @@ mod tests {
             filters: Vec::new(),
             id: 9,
             fixed: true,
+            isolate: false,
         }));
         list.push(rect(80.0, 0.0, 10.0, 10.0));
         list.push(DisplayItem::PopStackingContext);
@@ -1250,6 +1272,7 @@ mod tests {
             filters: Vec::new(),
             id: 8,
             fixed: false,
+            isolate: false,
         }));
         nested.items.extend(list.items[1..].iter().cloned());
         nested.push(DisplayItem::PopStackingContext);
@@ -1289,6 +1312,7 @@ mod tests {
             filters: Vec::new(),
             id: 3,
             fixed: false,
+            isolate: false,
         }));
         list.push(rect(0.0, 0.0, 10.0, 10.0));
         let r = regions(&list, &GPUI_CAPABILITIES);

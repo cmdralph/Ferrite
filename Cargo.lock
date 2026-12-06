@@ -1612,6 +1612,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-xml"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "ferrite-dom",
+ "ferrite-html",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"

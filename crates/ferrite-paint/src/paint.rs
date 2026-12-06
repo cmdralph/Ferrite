@@ -111,6 +111,7 @@ impl Painter<'_, '_> {
                         filters: params.filters,
                         id: node.id,
                         fixed,
+                        isolate: false,
                     },
                     fixed_view,
                 );

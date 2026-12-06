@@ -44,6 +44,15 @@ use crate::style::{
 };
 use crate::{LayoutContext, LayoutStats};
 
+/// The inner display type of a box's computed `display` (`None` for
+/// `none`, `contents` and internal display types).
+pub(crate) fn inner_display(style: &ComputedStyle) -> Option<DisplayInside> {
+    match style.display() {
+        Display::Normal { inside, .. } => Some(inside),
+        _ => None,
+    }
+}
+
 /// Containing-block dimensions used to resolve percentages.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Cb {
@@ -663,7 +672,15 @@ impl<'a> Layouter<'a> {
                 crate::replaced::layout_replaced(self, id, r, cb, mode, forced_height)
             }
             BoxKind::Table => crate::table::layout_table(self, id, cb, mode, forced_height),
-            _ => self.layout_block_root(id, cb, mode, forced_height),
+            _ => match inner_display(&b.style) {
+                Some(DisplayInside::Flex) => {
+                    crate::flex::layout_flex_container(self, id, cb, mode, forced_height)
+                }
+                Some(DisplayInside::Grid) => {
+                    crate::grid::layout_grid_container(self, id, cb, mode, forced_height)
+                }
+                _ => self.layout_block_root(id, cb, mode, forced_height),
+            },
         };
         self.depth -= 1;
         self.cache(id).indep = Some(Box::new((k, out.clone())));
@@ -695,7 +712,7 @@ impl<'a> Layouter<'a> {
     }
 
     /// A block container that establishes a new BFC.
-    fn layout_block_root(
+    pub(crate) fn layout_block_root(
         &mut self,
         id: BoxId,
         cb: Cb,
@@ -1272,6 +1289,39 @@ impl<'a> Layouter<'a> {
         i
     }
 
+    /// Content min-/max-content sizes of a block container: its inline
+    /// formatting context, or the largest contribution of its block-level
+    /// children (floats in a row add up at max-content).
+    pub(crate) fn block_intrinsic_content(&mut self, id: BoxId) -> IntrinsicSizes {
+        let b = self.b(id);
+        if let BoxKind::Block {
+            inline_content: true,
+        } = b.kind
+        {
+            return inline::intrinsic(self, id);
+        }
+        let children = b.children.clone();
+        let mut acc = IntrinsicSizes::default();
+        let mut float_row = 0.0f32;
+        for c in children {
+            let outer = self.b(c).outer;
+            if matches!(outer, Outer::Abspos | Outer::OutsideMarker) {
+                continue;
+            }
+            let ci = self.contribution(c);
+            acc.min = acc.min.max(ci.min);
+            if outer == Outer::Float {
+                // Adjacent floats sit side by side at max-content.
+                float_row += ci.max;
+                acc.max = acc.max.max(float_row);
+            } else {
+                float_row = 0.0;
+                acc.max = acc.max.max(ci.max);
+            }
+        }
+        acc
+    }
+
     fn compute_intrinsic(&mut self, id: BoxId) -> IntrinsicSizes {
         let b = self.b(id);
         let st = &b.style;
@@ -1296,30 +1346,21 @@ impl<'a> Layouter<'a> {
                 return crate::table::intrinsic(self, id);
             }
             _ if fixed.is_some() => IntrinsicSizes::default(),
-            BoxKind::Block {
-                inline_content: true,
-            } => inline::intrinsic(self, id),
-            BoxKind::Block { .. } => {
-                let mut acc = IntrinsicSizes::default();
-                let mut float_row = 0.0f32;
-                for &c in &b.children {
-                    let cbx = self.b(c);
-                    if matches!(cbx.outer, Outer::Abspos | Outer::OutsideMarker) {
-                        continue;
-                    }
-                    let ci = self.contribution(c);
-                    acc.min = acc.min.max(ci.min);
-                    if cbx.outer == Outer::Float {
-                        // Adjacent floats sit side by side at max-content.
-                        float_row += ci.max;
-                        acc.max = acc.max.max(float_row);
-                    } else {
-                        float_row = 0.0;
-                        acc.max = acc.max.max(ci.max);
-                    }
+            // Flex and grid containers size their content with their own
+            // algorithms (CSS Flexbox 1 §9.9.1, CSS Grid 2 §12).
+            BoxKind::Block { .. } if inner_display(st) == Some(DisplayInside::Flex) => {
+                match crate::flex::intrinsic_content(self, id) {
+                    Some(c) => c,
+                    None => self.block_intrinsic_content(id),
                 }
-                acc
             }
+            BoxKind::Block { .. } if inner_display(st) == Some(DisplayInside::Grid) => {
+                match crate::grid::intrinsic_content(self, id) {
+                    Some(c) => c,
+                    None => self.block_intrinsic_content(id),
+                }
+            }
+            BoxKind::Block { .. } => self.block_intrinsic_content(id),
             _ => IntrinsicSizes::default(),
         };
         let (mut min, mut max) = match fixed {

@@ -93,11 +93,13 @@
 //!   and `content` alternative text (both need computed-value support).
 
 pub mod box_tree;
+pub mod flex;
 pub mod float;
 pub mod flow;
 pub mod fragment;
 mod fxhash;
 pub mod generated;
+pub mod grid;
 pub mod hit;
 pub mod incremental;
 pub mod inline;

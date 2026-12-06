@@ -179,7 +179,10 @@ pub(crate) fn dump_display_list(list: &DisplayList) -> String {
     for item in list.items.iter().take(MAX_LINES) {
         if matches!(
             item,
-            DisplayItem::PopClip | DisplayItem::PopStackingContext | DisplayItem::PopScrollFrame
+            DisplayItem::PopClip
+                | DisplayItem::PopStackingContext
+                | DisplayItem::PopScrollFrame
+                | DisplayItem::PopStickyFrame
         ) {
             depth = depth.saturating_sub(1);
         }
@@ -196,8 +199,10 @@ pub(crate) fn dump_display_list(list: &DisplayList) -> String {
         if matches!(
             item,
             DisplayItem::PushClip { .. }
+                | DisplayItem::PushClipPath(_)
                 | DisplayItem::PushStackingContext(_)
                 | DisplayItem::PushScrollFrame { .. }
+                | DisplayItem::PushStickyFrame(_)
         ) {
             depth += 1;
         }

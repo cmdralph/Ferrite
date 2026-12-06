@@ -5,6 +5,7 @@ members = [
     "crates/ferrite-gfx",
     "crates/ferrite-net",
     "crates/ferrite-html",
+    "crates/ferrite-xml",
     "crates/ferrite-dom",
     "crates/ferrite-css",
     "crates/ferrite-layout",
@@ -34,6 +35,7 @@ publish = false
 ferrite-gfx = { path = "crates/ferrite-gfx" }
 ferrite-net = { path = "crates/ferrite-net" }
 ferrite-html = { path = "crates/ferrite-html" }
+ferrite-xml = { path = "crates/ferrite-xml" }
 ferrite-dom = { path = "crates/ferrite-dom" }
 ferrite-css = { path = "crates/ferrite-css" }
 ferrite-layout = { path = "crates/ferrite-layout" }

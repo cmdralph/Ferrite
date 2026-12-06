@@ -1,0 +1,18 @@
+[package]
+name = "ferrite-xml"
+description = "XML 1.0 + Namespaces parser building the Ferrite DOM (XHTML, SVG, generic XML)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ferrite-dom.workspace = true
+ferrite-html.workspace = true
+encoding_rs.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
