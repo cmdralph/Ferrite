@@ -18,7 +18,9 @@
 //!    of its content), `Builder::build_pseudo` the `::before`/`::after`
 //!    boxes (inline, block, floated or absolutely positioned per their
 //!    `display`, `float` and `position`; table parts get anonymous table
-//!    wrappers, CSS 2.1 §17.2.1, and columns generate nothing visible).
+//!    wrappers, CSS 2.1 §17.2.1, and columns generate nothing visible;
+//!    flex and grid containers hold their content as items: text runs in
+//!    anonymous blocks, images blockified).
 //!    Text pieces become generated text boxes, `url()` images replaced
 //!    boxes (when the image is available in `ImageResources::by_url`).
 //! 3. Block layout places outside markers with [`layout_outside_marker`]:
@@ -318,18 +320,23 @@ impl Builder<'_> {
             self.misparented_table_pseudo(cont, element, pseudo, &style, depth + 1);
             return;
         }
-        if let Display::Normal {
-            inside: DisplayInside::Flex | DisplayInside::Grid,
-            ..
-        }
-        | Display::Internal(_) = style.display()
-        {
+        if let Display::Internal(_) = style.display() {
             compat::report(
                 CompatArea::Layout,
-                "flex/grid/table-internal display on ::before/::after",
+                "internal display on ::before/::after",
                 "laid out as a block container",
             );
         }
+        // A flex or grid container (`flex`, `grid`, `inline-flex`,
+        // `inline-grid`): laid out by crate::flex / crate::grid, with its
+        // content as items (below).
+        let flex_grid = match style.display() {
+            Display::Normal {
+                inside: inside @ (DisplayInside::Flex | DisplayInside::Grid),
+                ..
+            } => Some(inside),
+            _ => None,
+        };
         let table = matches!(
             style.display(),
             Display::Normal {
@@ -347,6 +354,10 @@ impl Builder<'_> {
             );
         let kind = if table {
             BoxKind::Table
+        } else if flex_grid.is_some() {
+            BoxKind::Block {
+                inline_content: false,
+            }
         } else if inline_flow {
             BoxKind::Inline {
                 first: true,
@@ -363,9 +374,23 @@ impl Builder<'_> {
         } else {
             outer
         };
-        let block = matches!(kind, BoxKind::Block { .. });
+        let block = matches!(kind, BoxKind::Block { .. }) && flex_grid.is_none();
         let b = self.new_box(Some(element), Some(pseudo), style.clone(), kind, outer);
         let mut kids = self.piece_boxes(element, pseudo, &style, &pieces);
+        if let Some(inside) = flex_grid {
+            // The content of a flex/grid pseudo-element forms its items
+            // (CSS Flexbox 1 §4, CSS Grid 2 §6): each run of text is an
+            // anonymous block item and each image (an anonymous replaced
+            // box) an item of its own.
+            let items = self.flex_grid_items(&style, inside, kids);
+            self.set_children(b, items);
+            match outer {
+                Outer::Inline => self.push_inline(cont, b),
+                Outer::Float | Outer::Abspos => self.push_out_of_flow(cont, b),
+                _ => self.push_block(cont, b),
+            }
+            return;
+        }
         // A list-item pseudo-element has a marker (CSS Lists 3 §3; its
         // `::marker` takes the UA defaults): outside, attached to its box;
         // inside, its first inline child.
@@ -430,6 +455,35 @@ impl Builder<'_> {
             Outer::Float | Outer::Abspos => self.push_out_of_flow(cont, b),
             _ => self.push_block(cont, b),
         }
+    }
+
+    /// The items of a flex or grid `::before`/`::after` (`inside`) made of
+    /// its content boxes `kids`: images are blockified (CSS Display 3
+    /// §2.7) and runs of text wrapped in anonymous block items.
+    fn flex_grid_items(
+        &mut self,
+        style: &Arc<ComputedStyle>,
+        inside: DisplayInside,
+        kids: Vec<BoxId>,
+    ) -> Vec<BoxId> {
+        let mut c = Container::new(style.clone(), true);
+        c.grid = inside == DisplayInside::Grid;
+        for k in kids {
+            let image = self
+                .tree
+                .get(k)
+                .is_some_and(|x| matches!(x.kind, BoxKind::Replaced(_)));
+            if image {
+                if let Some(x) = self.tree.boxes.get_mut(k.idx()) {
+                    x.style = Arc::new(ComputedStyle::anonymous(style, Display::BLOCK));
+                    x.outer = Outer::Block;
+                }
+                self.push_block(&mut c, k);
+            } else {
+                self.push_inline(&mut c, k);
+            }
+        }
+        self.finish(&mut c).0
     }
 
     /// A `::before`/`::after` with a table-internal display outside a

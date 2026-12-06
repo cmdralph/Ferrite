@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 use ferrite_css::values::{Content, ContentItem, Display, ImageValue, ListStyleType};
 use ferrite_css::{ComputedStyle, PseudoElement, StyleMap};
-use ferrite_dom::{Document, Namespace, NodeId, atoms};
+use ferrite_dom::{Document, DocumentKind, Namespace, NodeId, atoms};
 use ferrite_gfx::compat::{self, CompatArea};
 
 use super::counter_style::{self, MAX_COUNTER};
@@ -542,12 +542,19 @@ impl<'a> Pass<'a> {
                 ContentItem::String(s) => text.push_str(s),
                 ContentItem::Attr(name) => {
                     if let Some(el) = self.doc.element(element) {
-                        // Matched case-sensitively. (HTML elements in HTML
-                        // documents should match ASCII case-insensitively,
-                        // DOM §4.9 "get an attribute by name"; that waits
-                        // for XHTML reftests to be parsed as XML, which
-                        // expect the case-sensitive match.)
-                        let atom = ferrite_dom::Atom::from(&**name);
+                        // DOM §4.9 "get an attribute by name": for an HTML
+                        // element in an HTML document the name is ASCII
+                        // lowercased (the HTML parser lowercases attribute
+                        // names, so this matches case-insensitively);
+                        // elsewhere (XML documents, foreign elements) the
+                        // match is case-sensitive.
+                        let html =
+                            self.doc.kind == DocumentKind::Html && el.name.ns == Namespace::Html;
+                        let atom = if html && name.bytes().any(|c| c.is_ascii_uppercase()) {
+                            ferrite_dom::Atom::from(name.to_ascii_lowercase().as_str())
+                        } else {
+                            ferrite_dom::Atom::from(&**name)
+                        };
                         if let Some(v) = el.get_attr(&atom) {
                             text.push_str(v);
                         }

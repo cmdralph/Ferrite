@@ -533,6 +533,114 @@ fn attribute_change_updates_generated_content() {
 }
 
 #[test]
+fn flex_and_grid_pseudo_elements_lay_out_their_content_as_items() {
+    let mut images = ImageResources::default();
+    images.by_url.insert(
+        Arc::from("https://x.test/i.png"),
+        LoadedImage {
+            key: ImageKey(3),
+            width: 20,
+            height: 10,
+        },
+    );
+    // A grid ::before with two 50px columns: "A", the image and "B" are
+    // three items (CSS Grid 2 §6); "B" goes to the second row.
+    let l = layout_with(
+        "<body><div id=g>x</div><div id=f>y</div></body>",
+        &[
+            rule("body", |s| margin(s, 0.0, 0.0, 0.0, 0.0)),
+            rule("*", |s| font(s).size = 10.0),
+            pseudo_rule("#g", PseudoElement::Before, |s| {
+                content(s).content = items(vec![
+                    str_("A"),
+                    ContentItem::Image(ImageValue::Url(Arc::from("https://x.test/i.png"))),
+                    str_("B"),
+                ]);
+                b(s).display = Display::Normal {
+                    outside: DisplayOutside::Block,
+                    inside: DisplayInside::Grid,
+                    list_item: false,
+                };
+                Arc::make_mut(&mut s.flex_grid).grid_template_columns = GridTemplate::Tracks(vec![
+                    TrackListItem::Track(TrackSize::Breadth(TrackBreadth::Length(px(50.0)))),
+                    TrackListItem::Track(TrackSize::Breadth(TrackBreadth::Length(px(50.0)))),
+                ]);
+            }),
+            // A flex ::after: its text is one anonymous item, pushed to the
+            // end of a 100px container.
+            pseudo_rule("#f", PseudoElement::After, |s| {
+                content(s).content = items(vec![str_("CD")]);
+                b(s).display = Display::Normal {
+                    outside: DisplayOutside::Block,
+                    inside: DisplayInside::Flex,
+                    list_item: false,
+                };
+                width(s, 100.0);
+                Arc::make_mut(&mut s.flex_grid).justify_content = Align::FlexEnd;
+            }),
+        ],
+        GSize::new(800.0, 600.0),
+        images,
+    );
+    let (g, _) = l.frag("g");
+    let before = g
+        .children
+        .iter()
+        .find_map(|c| match c {
+            Fragment::Box(b) if b.pseudo == Some(PseudoElement::Before) => Some(b.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no ::before fragment"));
+    let items: Vec<ferrite_gfx::Rect> = before
+        .children
+        .iter()
+        .filter_map(|c| match c {
+            Fragment::Box(b) => Some(b.border_box),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert_eq!((items[0].x(), items[0].y()), (0.0, 0.0));
+    assert_eq!((items[1].x(), items[1].y()), (50.0, 0.0));
+    assert_eq!((items[1].width(), items[1].height()), (20.0, 10.0));
+    assert_eq!((items[2].x(), items[2].y()), (0.0, 10.0));
+    let (f, _) = l.frag("f");
+    let after = f
+        .children
+        .iter()
+        .find_map(|c| match c {
+            Fragment::Box(b) if b.pseudo == Some(PseudoElement::After) => Some(b.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no ::after fragment"));
+    assert_eq!(after.children.len(), 1);
+    let Fragment::Box(item) = &after.children[0] else {
+        panic!("not a box");
+    };
+    assert_eq!(item.border_box.x(), 80.0, "flex-end: 100 - 2 × 10px");
+    assert_eq!(item.border_box.width(), 20.0);
+}
+
+#[test]
+fn attr_matches_html_attribute_names_case_insensitively() {
+    // DOM §4.9 "get an attribute by name": HTML elements in HTML documents
+    // lowercase the requested name (WPT content-attr-case-001); XML
+    // documents match case-sensitively (content-attr-case-002.xht).
+    let rules = || {
+        vec![pseudo_rule("a", PseudoElement::After, |s| {
+            content(s).content = items(vec![ContentItem::Attr(Arc::from("TiTle"))]);
+        })]
+    };
+    let mut l = layout("<body><p id=p><a id=a title=one>x</a></p></body>", &rules());
+    assert_eq!(l.line_texts("p"), vec!["xone".to_string()]);
+    l.doc.kind = ferrite_dom::DocumentKind::Xml;
+    let a = l.id("a");
+    l.doc.mark_dirty(a, NodeFlags::LAYOUT_DIRTY);
+    l.relayout();
+    assert_eq!(l.line_texts("p"), vec!["x".to_string()]);
+}
+
+#[test]
 fn images_that_load_later_appear_after_relayout() {
     let rules = || {
         let mut r = list_rules();
