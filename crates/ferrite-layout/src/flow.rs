@@ -1842,9 +1842,17 @@ impl<'a> Layouter<'a> {
                 p.origin.y - origin.y
             };
             let o = Point::new(p.origin.x - origin.x + p.rel.x, y + p.rel.y);
+            let before = children.len();
             children.push(Fragment::Box(positioned(&p.frag, o)));
-            let at = children.len();
-            hoisted.extend(p.hoisted.iter().map(|hh| (hh.shifted(o.x, o.y), at)));
+            let after = children.len();
+            hoisted.extend(p.hoisted.iter().map(|hh| {
+                let at = if self.leads_anonymous_block(hh.id, id) {
+                    before
+                } else {
+                    after
+                };
+                (hh.shifted(o.x, o.y), at)
+            }));
         }
         let first_baseline = kids.first_baseline.map(|v| v - origin.y);
         let last_baseline = kids.last_baseline.map(|v| v - origin.y);
@@ -1957,6 +1965,32 @@ impl<'a> Layouter<'a> {
             scroll_id,
         };
         (frag, remaining, last)
+    }
+
+    /// Is positioned box `abs` a child of an anonymous block child of
+    /// `parent` with no positioned, floating or atomic box before it? Then
+    /// it precedes everything that paints in that block's subtree, and goes
+    /// before it in tree order (anonymous boxes are transparent to tree
+    /// order: WPT csswg-issues anonymous-boxes-001).
+    fn leads_anonymous_block(&self, abs: BoxId, parent: BoxId) -> bool {
+        let Some(anon) = self.b(abs).parent else {
+            return false;
+        };
+        let a = self.b(anon);
+        if a.node.is_some() || a.pseudo.is_some() || a.parent != Some(parent) {
+            return false;
+        }
+        for &c in &a.children {
+            if c == abs {
+                return true;
+            }
+            let cb = self.b(c);
+            let plain_text = matches!(cb.kind, BoxKind::Text { .. });
+            if !plain_text {
+                return false;
+            }
+        }
+        false
     }
 
     /// Positioned boxes hoisted out of the inline formatting context of

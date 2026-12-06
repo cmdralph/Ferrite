@@ -773,3 +773,22 @@ fn object_without_data_or_with_plugin_type_renders_its_children() {
     // A document type would be a content navigable: a 300×150 placeholder.
     assert_eq!(p.rect("c").size, Size::new(300.0, 150.0));
 }
+
+#[test]
+fn abspos_leading_anonymous_block_precedes_it_in_tree_order() {
+    // WPT csswg-issues/submitted/css2.1/anonymous-boxes-001: the abspos box
+    // comes before the relatively positioned float in tree order, so it
+    // paints below it; the float's percentage height resolves against the
+    // non-anonymous parent (CSS 2.1 §9.2.1.1).
+    let p = page(
+        "<!DOCTYPE html><style>body{margin:0} #p{height:200px;position:relative}
+         #c{float:left;height:50%;width:100px;position:relative}
+         #b{position:absolute;top:0;left:0;width:100px;height:100px}</style>
+         <div id=p><div id=b></div><div id=c></div>&nbsp;<div></div></div>",
+    );
+    assert_eq!(p.rect("c"), r(0.0, 0.0, 100.0, 100.0));
+    let order = preorder_ids(&p);
+    let ib = order.iter().position(|x| x == "b").unwrap();
+    let ic = order.iter().position(|x| x == "c").unwrap();
+    assert!(ib < ic, "{order:?}");
+}
