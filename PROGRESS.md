@@ -1,39 +1,26 @@
 # Ferrite progress
 
-**Current milestone:** 3 (Full CSS 2.1 and modern layout), not started; work is **paused** after Milestone 2
-**Last updated:** 2026-12-02
+**Current milestone:** 3 (Full CSS 2.1 and modern layout), in progress
+**Last updated:** 2026-12-06
 
 ## Resume here
 
-**Status (2026-12-02):** Milestone 2 is done, merged, verified and committed
-on `main`. At the owner's request, work paused here (weekly usage limit).
-When the owner returns, start Milestone 3 directly. No re-planning or
-confirmation is needed.
+**Status (2026-12-06):** Milestone 3 in progress. Contracts are committed on
+`main` (`0180d219`): flex/grid layout seams, clip-path, sticky and
+isolation display items, the `ferrite-xml` crate, and `DocumentKind`.
+Eight build agents run in worktrees (`.claude/worktrees/`, branches
+`worktree-wf_7c7058b2-36e-*`): XML, flexbox, grid, CSS 2.1 text, CSS 2.1
+blocks, CSS 2.1 tables, effects (properties and paint), and compositor.
 
-State of the repository:
-- `main` holds everything; `git status` is clean. The agent branches
-  (`worktree-wf_*`) are fully merged; their worktrees were removed on
-  2026-12-02, and the branches remain only as history.
-- Test status: TESTING.md (1185 workspace tests pass; WPT reftests 5890 /
-  9127 with a baseline in `tests/baselines/wpt-reftests.txt`).
-
-Milestone 3 plan (master prompt: "Full CSS 2.1 + flex/grid; Acid1, aim for
-Acid2"):
-1. Contracts first, then parallel worktree agents:
-   - flexbox layout (CSS Flexbox 1);
-   - grid layout (CSS Grid 2, incl. subgrid; the computed values already
-     parse fully);
-   - CSS 2.1 gaps from the WPT failures (`wpt run`, then triage by
-     directory);
-   - XHTML/XML parsing (1153 reftests are `.xht` parsed as HTML);
-   - position: sticky;
-   - the missing computed properties paint asked for (`clip`, `clip-path`,
-     `border-image`, `background-clip: text`, text-underline-offset/position,
-     the individual transform properties, `box-decoration-break`);
-   - Acid1/Acid2 as reftests.
-2. Integration round as in Milestone 2 (merge, fix, live sites, GUI
-   verification), then update TESTING.md (raise the reftest baseline) and
-   this file.
+Next:
+- Merge the eight branches.
+- Run an integration round: Acid1 (`css/CSS2/css1/c5526c-display-000.xht`,
+  which needs a reference made from `support/css1test5526c.png`) and Acid2
+  (`tests/data/wpt/acid/acid2/`, vendored, `reftest.html` ==
+  `px-reference.html`); live sites with real flex/grid; GUI checks.
+- Re-baseline WPT (`wpt run`, `wpt update-baselines --last-run`,
+  `wpt update-testing-md`), then update TESTING.md, PROGRESS.md and
+  ARCHITECTURE.md, and commit.
 
 ## Milestone status
 
@@ -41,7 +28,7 @@ Acid2"):
 |---|---|---|
 | 1 | Foundations | **done** (Windows: type-checked only) |
 | 2 | Static CSS rendering | **done** (Windows: type-checked only) |
-| 3 | Full CSS 2.1 and modern layout | not started |
+| 3 | Full CSS 2.1 and modern layout | in progress |
 | 4 | JavaScript and DOM APIs | not started |
 | 5 | Forms and interaction | not started |
 | 6 | Browser features | not started |
