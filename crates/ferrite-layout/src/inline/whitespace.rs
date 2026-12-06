@@ -50,6 +50,26 @@ fn synthesize_small_caps(out: &mut String, at: usize, small: &mut Vec<(u32, u32)
         return true;
     }
     let old_len = tail.len();
+    // Fast path: one character with a one-character uppercase form.
+    let mut chars = tail.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        let mut up = c.to_uppercase();
+        if let (Some(u), None) = (up.next(), up.next())
+            && u != c
+        {
+            out.truncate(at);
+            out.push(u);
+            let (a, b) = (
+                u32::try_from(at).unwrap_or(u32::MAX),
+                u32::try_from(out.len()).unwrap_or(u32::MAX),
+            );
+            match small.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => small.push((a, b)),
+            }
+            return out.len() - at == old_len;
+        }
+    }
     let mut new = String::with_capacity(old_len + 4);
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for c in tail.chars() {
@@ -388,5 +408,27 @@ mod tests {
         let (out, map) = run("ab   cd", WhiteSpaceCollapse::Collapse);
         assert_eq!(out, "ab cd");
         assert_eq!(map, vec![(0, 0), (3, 5)]);
+    }
+
+    #[test]
+    fn small_caps_synthesis_marks_lowercase_runs() {
+        let mut style = ComputedStyle::initial();
+        Arc::make_mut(&mut style.font).variant_caps = FontVariantCaps::SmallCaps;
+        let mut out = String::from(">");
+        let mut st = WsState::default();
+        let mut extra = WsOut::default();
+        let res = process(
+            "Abc d\u{FB01}!",
+            &style,
+            &mut out,
+            &mut st,
+            &mut Vec::new(),
+            &mut extra,
+        );
+        // Lowercase letters become capitals (the fi ligature as FI, which
+        // changes the length).
+        assert_eq!(out, ">ABC DFI!");
+        assert_eq!(extra.small_caps, vec![(2, 4), (5, 8)]);
+        assert!(res.inexact);
     }
 }
