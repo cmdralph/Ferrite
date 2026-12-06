@@ -518,10 +518,11 @@ impl SoftwareCompositor {
         let Some(dev) = safe_device_path(dev, &clip) else {
             return;
         };
-        let Some(area) = IRect::from_ts_rect(&dev.bounds()) else {
+        let Some(shape) = IRect::from_ts_rect(&dev.bounds()) else {
             return;
         };
-        let area = area.inflate(1).intersect(&clip);
+        let shape = shape.inflate(1);
+        let area = shape.intersect(&clip);
         if area.is_empty() {
             return;
         }
@@ -541,7 +542,11 @@ impl SoftwareCompositor {
             anti_alias: true,
             ..Paint::default()
         };
-        self.surface.draw(area, |pm, mask| {
+        // The fill covers the whole shape, not just `area`: the clip test
+        // must see the shape's extent, or a shape overflowing a rectangular
+        // clip would be drawn unclipped (with the pattern's padded edges)
+        // wherever it leaves the clip.
+        self.surface.draw(shape, |pm, mask| {
             pm.fill_path(&dev, &paint, FillRule::Winding, Transform::identity(), mask)
         });
     }

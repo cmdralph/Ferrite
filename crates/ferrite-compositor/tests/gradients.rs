@@ -349,3 +349,51 @@ fn conic_smooth_midpoint_and_repeat() {
     assert_px(&img, 29, 69, a, 1);
     assert_px(&img, 30, 29, a, 1);
 }
+
+#[test]
+fn gradients_overflowing_a_rect_clip_are_clipped_on_every_side() {
+    // A gradient larger than its clip (a child with negative margins in an
+    // `overflow: hidden` box, css-flexbox/align-content-007) is clipped on
+    // all four sides; the padded pattern edges must not leak outside.
+    let mut dl = list(100.0, 100.0);
+    dl.push(DisplayItem::PushClip {
+        rect: Rect::new(30.0, 30.0, 40.0, 40.0),
+        radii: CornerRadii::ZERO,
+    });
+    dl.push(linear(
+        Rect::new(10.0, 10.0, 80.0, 80.0),
+        Point::new(0.0, 49.995),
+        Point::new(0.0, 50.005),
+        vec![stop(0.0, RED), stop(1.0, GREEN)],
+        ExtendMode::Clamp,
+    ));
+    dl.push(DisplayItem::PopClip);
+    let img = draw(&dl);
+    assert_px(&img, 50, 40, RED, 0);
+    assert_px(&img, 50, 60, GREEN, 0);
+    for (x, y) in [(50, 20), (50, 80), (20, 50), (80, 50), (15, 15), (85, 85)] {
+        assert_px(&img, x, y, WHITE, 0);
+    }
+    // The same inside a scroll frame (its clip is the scrollport).
+    let mut dl = list(100.0, 100.0);
+    dl.push(DisplayItem::PushScrollFrame {
+        id: ferrite_paint::ScrollId(1),
+        clip: Rect::new(30.0, 30.0, 40.0, 40.0),
+        content_size: ferrite_gfx::Size::new(40.0, 40.0),
+        offset: Point::ZERO,
+    });
+    dl.push(linear(
+        Rect::new(10.0, 10.0, 80.0, 80.0),
+        Point::new(0.0, 49.995),
+        Point::new(0.0, 50.005),
+        vec![stop(0.0, RED), stop(1.0, GREEN)],
+        ExtendMode::Clamp,
+    ));
+    dl.push(DisplayItem::PopScrollFrame);
+    let img = draw(&dl);
+    assert_px(&img, 50, 25, WHITE, 0);
+    assert_px(&img, 25, 50, WHITE, 0);
+    assert_px(&img, 75, 50, WHITE, 0);
+    assert_px(&img, 50, 75, WHITE, 0);
+    assert_px(&img, 50, 60, GREEN, 0);
+}
