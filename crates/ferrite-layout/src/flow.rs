@@ -1158,10 +1158,7 @@ impl<'a> Layouter<'a> {
                     // own rules.)
                     if let Some(bl) = p.last_baseline
                         && !(crate::positioned::is_flex_or_grid(&b.style)
-                            && style::clips(
-                                p.frag.style.box_.overflow_x,
-                                p.frag.style.box_.overflow_y,
-                            ))
+                            && p.frag.style.box_.overflow_y.is_scrollable())
                     {
                         kids.last_baseline = Some(p.origin.y + bl);
                     }
@@ -1966,11 +1963,15 @@ impl<'a> Layouter<'a> {
             None => BoxFragmentKind::Block,
         };
         // An inline-block's baseline is its last line box's, unless it has
-        // none or clips its overflow (CSS 2.1 §10.8.1). A block container
-        // that clips has a last baseline at its block-end margin edge, also
-        // for the boxes containing it (CSS Align 3 §9.1, legacy scroll
-        // container rule; inline/text agent, Milestone 3: was none).
-        let last = if clip {
+        // none or is a scroll container (CSS 2.1 §10.8.1). "For legacy
+        // reasons", a block container that is a block-axis scroll container
+        // has a last baseline at its block-end margin edge, also for the
+        // boxes containing it (CSS Align 3 §9.1; inline/text agent,
+        // Milestone 3: was none). `overflow: clip` does not make a scroll
+        // container (CSS Overflow 3 §3.1), so it keeps its content
+        // baselines: inputs and buttons, which the UA sheet clips, line up
+        // with the text around them.
+        let last = if oy.is_scrollable() {
             Some(h + g.margin.bottom)
         } else {
             last_baseline
