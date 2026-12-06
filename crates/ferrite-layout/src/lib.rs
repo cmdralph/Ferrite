@@ -34,8 +34,22 @@
 //!   (`flow::BoxCache`) keyed by their inputs, so clean subtrees return
 //!   their `Arc`'d fragments unchanged. Intrinsic (min/max-content) sizes
 //!   are cached per box too, so nested shrink-to-fit stays linear.
+//!   Margin collapsing (`flow::Seq`) follows CSS 2.1 §8.3.1 with the
+//!   browsers' handling of its loose ends: floats placed while an
+//!   enclosing block's top is unresolved are *adjoining* and move to where
+//!   the margins resolve; a box with `clear` computes its hypothetical
+//!   position with the margins of its first descendants, clears adjoining
+//!   floats by resolving the margins before it, absorbs its children's
+//!   adjoining margins, and keeps collapsed-through margins inside its
+//!   parent; empty boxes collapsing with their parent's top margin take the
+//!   parent's top edge. Boxes establishing a new formatting context are
+//!   placed in layout opportunities beside the floats (as in Blink).
+//!   Floats are children of the block container they are in, in tree
+//!   order (so they paint with positioned ancestors).
 //! - [`float`]: `FloatContext`, the exclusion API the inline code calls to
-//!   shorten line boxes (`available_inline_space`).
+//!   shorten line boxes (`available_inline_space`), and float placement
+//!   (CSS 2.1 §9.5.1 rules 1–9, counting floats outside the containing
+//!   block).
 //! - [`inline`]: inline formatting contexts — white space processing,
 //!   `text-transform`, UAX #14 line breaking with the CSS tailorings, UAX #9
 //!   bidi, shaping through [`TextMeasurer`] with a cross-layout LRU cache,
@@ -52,7 +66,15 @@
 //!   resolved by a tree-order pass before boxes are built.
 //! - `positioned`: absolutely positioned and fixed boxes are hoisted with
 //!   their static position to the containing block, which lays them out
-//!   (CSS 2.1 §10.3.7/§10.6.4).
+//!   (CSS 2.1 §10.3.7/§10.3.8/§10.6.4/§10.6.5 with the §10.4/§10.7 min/max
+//!   re-application; right-edge static positions in right-to-left
+//!   containers). Containing blocks: positioned boxes, transformed/
+//!   filtered/contained boxes (also for fixed boxes), relatively
+//!   positioned inline boxes (their fragments' padding boxes, §10.1), the
+//!   initial containing block. Positioned fragments are inserted among
+//!   their containing block's children in tree order.
+//! - [`hit`]: hit testing in full Appendix E order across stacking
+//!   contexts.
 //! - [`incremental`]: reconciles the box tree with DOM dirty bits and style
 //!   changes before each pass, rebuilding only stale subtrees.
 //!
@@ -390,7 +412,9 @@ fn canvas_background(
     let root = doc.document_element()?;
     let rs = styles.get(root)?;
     if rs.display().is_none() {
-        return None;
+        // The root's background still paints the canvas without a root
+        // box (as browsers do; WPT css/CSS2/box-display/root-box-003).
+        return Some((root, rs.clone()));
     }
     let transparent = |s: &ferrite_css::ComputedStyle| {
         s.background_color().a <= 0.0 && s.background.layers.iter().all(|l| l.image.is_none())

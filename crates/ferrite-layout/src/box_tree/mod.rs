@@ -125,6 +125,11 @@ pub(crate) struct LayoutBox {
     pub as_replaced: Option<ReplacedContent>,
     /// False once the box was replaced by an incremental rebuild.
     pub live: bool,
+    /// For a block-level box inside inline boxes (block-in-inline
+    /// splitting, CSS 2.1 §9.2.1.1): the pieces of those inline boxes
+    /// before the split, outermost first. Their relative positioning
+    /// moves the block too.
+    pub enclosing_inlines: Box<[BoxId]>,
 }
 
 impl LayoutBox {

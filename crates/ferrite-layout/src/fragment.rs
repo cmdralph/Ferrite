@@ -15,10 +15,17 @@
 //! - Inline boxes broken across lines produce one `BoxFragment` per line
 //!   piece, with `inline_edges` telling paint which sides carry
 //!   border/padding/margin.
-//! - Floats are children of the fragment of the block formatting context
-//!   root that placed them. Absolutely positioned boxes are children of
-//!   their containing block's fragment. Fixed-position boxes are children
-//!   of the root fragment, positioned against the initial containing block;
+//! - Floats are children of the fragment of the block container they are
+//!   in (their parent box, or the block container of the inline content
+//!   holding them), so they paint and move with it; a float whose position
+//!   was still unresolved when that container was finished (an adjoining
+//!   float in an empty block) is a child of its block formatting context
+//!   root instead. Absolutely positioned boxes are children of their
+//!   containing block's fragment (a relatively positioned inline's first
+//!   fragment when it is the containing block), in tree order among their
+//!   siblings. Fixed-position boxes are children of the root fragment
+//!   (unless a transformed, filtered or contained ancestor contains them),
+//!   positioned against the initial containing block;
 //!   paint recognizes them by `style.box_.position == Position::Fixed` and
 //!   emits them in a `StackingContext` with `fixed: true` so they do not move
 //!   with the root scroll.

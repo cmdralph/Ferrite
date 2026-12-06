@@ -946,10 +946,10 @@ fn rtl_inline_box_split_across_lines_puts_start_edge_on_the_right() {
         ],
     );
     assert_eq!(l.lines("d").len(), 2);
-    // The over-constrained RTL block keeps its right margin (CSS 2.1
-    // §10.3.3): it sits at the right of the 800px body.
+    // Over-constrained margins follow the containing block's direction
+    // (CSS 2.1 §10.3.3): the RTL block sits at the left of the ltr body.
     let dx = l.rect("d").x();
-    assert_eq!(dx, 740.0);
+    assert_eq!(dx, 0.0);
     let pieces: Vec<_> = l.rects("s").iter().map(|p| p.translate(-dx, 0.0)).collect();
     assert_eq!(pieces.len(), 2);
     // First line, right-aligned: "אא " (30) at the right, then the span's

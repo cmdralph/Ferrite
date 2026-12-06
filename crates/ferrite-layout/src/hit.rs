@@ -1,17 +1,25 @@
 //! Hit testing and box queries over the fragment tree.
 //!
-//! [`hit_test`] approximates the reverse of the CSS 2.1 Appendix E painting
-//! order inside each box: positioned descendants with `z-index >= 0` (or
-//! `auto`) from the highest `z-index` down (later siblings first on ties),
-//! then floats, then in-flow content (blocks and line boxes, last first),
-//! then negative `z-index` descendants, and finally the box itself. It is
-//! not a full stacking-context sort across the tree: a positioned box only
-//! competes with its siblings.
+//! [`hit_test`] returns the topmost box at a point in the painting order
+//! of CSS 2.1 Appendix E, across stacking contexts: one walk of the
+//! fragment tree builds the same stacking structure the paint builder
+//! does (`ferrite-paint`'s stacking module) holding only the boxes and
+//! text that contain the point, then the structure is searched in
+//! reverse painting order. Per stacking context the painting order is: its
+//! own background, child contexts with negative `z-index`, in-flow
+//! block-level descendants, floats, inline content, positioned descendants
+//! with `z-index: auto` or `0` and child contexts with `z-index: 0` (tree
+//! order), then positive `z-index` contexts. Floats, atomic inlines and
+//! positioned boxes with `z-index: auto` are painted as if they created a
+//! stacking context, except that their positioned descendants and real
+//! stacking contexts belong to the enclosing real one (§E.2).
 //!
 //! Boxes with `visibility: hidden`/`collapse` or `pointer-events: none`
 //! are transparent to hits (their descendants can still be hit). Boxes that
 //! clip their overflow (`overflow` other than `visible`) only accept
-//! points inside their border box for their whole subtree.
+//! points inside their padding box for their descendants (fragment
+//! children are containing-block descendants, so this is the clip chain
+//! paint uses).
 //!
 //! Scroll offsets: the fragment tree is laid out at scroll position 0. The
 //! root scroller is handled by the caller (convert viewport points to page
@@ -23,7 +31,7 @@
 use std::collections::HashMap;
 
 use ferrite_css::values::{
-    Display, DisplayInternal, Overflow, PointerEvents, Position, Visibility, ZIndex,
+    Display, DisplayInside, DisplayInternal, Overflow, PointerEvents, Position, Visibility, ZIndex,
 };
 use ferrite_dom::NodeId;
 use ferrite_gfx::{Point, Rect};
@@ -31,10 +39,14 @@ use ferrite_gfx::{Point, Rect};
 use std::sync::Arc;
 
 use crate::HitTestResult;
-use crate::fragment::{BoxFragment, Fragment, FragmentTree, LineFragment, TextFragment};
+use crate::fragment::{BoxFragment, BoxFragmentKind, Fragment, FragmentTree, TextFragment};
 use crate::inline::TextCache;
 
+/// Fragment nesting bound for the walk.
 const MAX_DEPTH: usize = 4096;
+/// Stacking nodes nested deeper than this are flattened into their parent
+/// (as paint does).
+const MAX_NODE_DEPTH: u16 = 128;
 
 pub(crate) fn hit_test(
     tree: &FragmentTree,
@@ -47,19 +59,75 @@ pub(crate) fn hit_test(
     if !(point.x.is_finite() && point.y.is_finite()) {
         return None;
     }
-    let cx = Ctx {
+    let mut w = Walker {
         scroll,
         propagated,
         text,
+        point,
+        nodes: vec![Node::default()],
     };
-    cx.hit_box(root, Point::ZERO, point, None, 0)
+    let ctx = Ctx {
+        origin: Point::ZERO,
+        node: 0,
+        real: 0,
+        owner: None,
+        flex_parent: false,
+        node_depth: 0,
+    };
+    w.visit_box(root, ctx, true, 0);
+    w.search(0, 0)
 }
 
-struct Ctx<'a> {
+/// An entry of a painting layer: a hit candidate or a nested node.
+#[derive(Debug)]
+enum Entry {
+    Hit(HitTestResult),
+    Node(u32),
+}
+
+/// A stacking context (`real`) or an element painted as if it created
+/// one, with the hit candidates of each painting layer in painting order.
+#[derive(Debug, Default)]
+struct Node {
+    own: Option<HitTestResult>,
+    neg: Vec<(i32, u32)>,
+    blocks: Vec<HitTestResult>,
+    floats: Vec<u32>,
+    content: Vec<Entry>,
+    zero: Vec<u32>,
+    pos: Vec<(i32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Ctx {
+    /// Origin the fragment's rect is relative to (page coordinates).
+    origin: Point,
+    /// Nearest node of either kind, and nearest real stacking context.
+    node: u32,
+    real: u32,
+    /// Element reported for anonymous boxes and text.
+    owner: Option<NodeId>,
+    /// The parent is a flex or grid container (its items paint like
+    /// inline blocks and stack with `z-index` without being positioned).
+    flex_parent: bool,
+    node_depth: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewNode {
+    Real(i32),
+    Positioned,
+    Float,
+    Atomic,
+}
+
+struct Walker<'a> {
     scroll: &'a HashMap<u64, Point>,
     propagated: Option<NodeId>,
     /// Glyph clusters of text fragments (inline layout's side table).
     text: &'a TextCache,
+    point: Point,
+    nodes: Vec<Node>,
 }
 
 fn is_table_column(b: &BoxFragment) -> bool {
@@ -69,17 +137,17 @@ fn is_table_column(b: &BoxFragment) -> bool {
     )
 }
 
-fn z(b: &BoxFragment) -> Option<i32> {
-    if b.style.position() == Position::Static {
-        return None;
-    }
-    Some(match b.style.box_.z_index {
-        ZIndex::Auto => 0,
-        ZIndex::Integer(i) => i,
-    })
+fn is_flex_or_grid(b: &BoxFragment) -> bool {
+    matches!(
+        b.style.display(),
+        Display::Normal {
+            inside: DisplayInside::Flex | DisplayInside::Grid,
+            ..
+        }
+    )
 }
 
-impl Ctx<'_> {
+impl Walker<'_> {
     fn clips(&self, b: &BoxFragment) -> bool {
         if b.node.is_some() && b.node == self.propagated && b.pseudo.is_none() {
             return false;
@@ -87,110 +155,233 @@ impl Ctx<'_> {
         b.style.box_.overflow_x != Overflow::Visible || b.style.box_.overflow_y != Overflow::Visible
     }
 
-    fn hit_box(
-        &self,
-        b: &BoxFragment,
-        parent_origin: Point,
-        p: Point,
-        owner: Option<NodeId>,
-        depth: usize,
-    ) -> Option<HitTestResult> {
+    fn node_mut(&mut self, i: u32) -> Option<&mut Node> {
+        self.nodes.get_mut(i as usize)
+    }
+
+    /// Visit a box fragment: record it if it contains the point, then its
+    /// children. `is_root` marks the root fragment (its node exists).
+    fn visit_box(&mut self, b: &BoxFragment, ctx: Ctx, is_root: bool, depth: usize) {
         if depth > MAX_DEPTH || is_table_column(b) {
             // Columns and column groups only carry backgrounds; their area
             // belongs to the rows and cells (crate::table).
-            return None;
+            return;
         }
-        let bb = b.border_box.translate(parent_origin.x, parent_origin.y);
-        if self.clips(b) && !bb.contains(p) {
-            return None;
+        let style = &*b.style;
+        if style.display().is_none() {
+            return;
         }
-        // Quick reject using the scrollable overflow area.
-        if !self.clips(b) {
+        let bb = b.border_box.translate(ctx.origin.x, ctx.origin.y);
+        if !bb.is_finite() {
+            return;
+        }
+        let p = self.point;
+        let clips = self.clips(b);
+        // Quick reject: nothing of this subtree can contain the point.
+        // (Scrollable overflow includes positioned descendants, which are
+        // children of their containing block's fragment.)
+        if !bb.contains(p) {
+            if clips {
+                return;
+            }
             let ov = b
                 .scrollable_overflow
                 .translate(bb.min_x(), bb.min_y())
                 .union(&bb);
-            if !ov.contains(p) && !b.children.iter().any(|c| matches!(c, Fragment::Box(cb) if cb.style.position() == Position::Fixed || cb.style.position() == Position::Absolute)) {
-                return None;
+            if !ov.contains(p) {
+                return;
             }
         }
+        let position = style.position();
+        let positioned = position != Position::Static;
+        let flex_item = ctx.flex_parent && !position.is_absolutely_positioned();
+        let z = match style.box_.z_index {
+            ZIndex::Integer(i) => Some(i),
+            ZIndex::Auto => None,
+        };
+        let kind = if is_root {
+            None
+        } else if style.creates_stacking_context() || (flex_item && z.is_some()) {
+            Some(NewNode::Real(if positioned || flex_item {
+                z.unwrap_or(0)
+            } else {
+                0
+            }))
+        } else if positioned {
+            Some(NewNode::Positioned)
+        } else if !ctx.flex_parent && style.is_floating() {
+            Some(NewNode::Float)
+        } else if matches!(b.kind, BoxFragmentKind::AtomicInline) || flex_item {
+            Some(NewNode::Atomic)
+        } else {
+            None
+        };
+        let kind = kind.filter(|_| ctx.node_depth < MAX_NODE_DEPTH);
+        let node = kind.map(|k| self.new_node(ctx, k));
+        let target = if is_root {
+            ctx.node
+        } else {
+            node.unwrap_or(ctx.node)
+        };
         // Pseudo-element boxes (::before/::after/::marker) carry their
         // originating element, which is what hits inside them report.
-        let owner_here = b.node.or(owner);
+        let owner = b.node.or(ctx.owner);
+        // ---- the box itself ----
+        let visible = style.inherited.visibility == Visibility::Visible
+            && style.inherited.pointer_events != PointerEvents::None;
+        if visible
+            && bb.contains(p)
+            && let Some(n) = owner
+        {
+            let hit = HitTestResult {
+                node: n,
+                local: Point::new(p.x - bb.min_x(), p.y - bb.min_y()),
+                text_offset: None,
+            };
+            let in_line = matches!(
+                b.kind,
+                BoxFragmentKind::Inline { .. } | BoxFragmentKind::Marker
+            );
+            if let Some(nd) = self.node_mut(target) {
+                if is_root || node.is_some() {
+                    nd.own = Some(hit);
+                } else if in_line {
+                    nd.content.push(Entry::Hit(hit));
+                } else {
+                    nd.blocks.push(hit);
+                }
+            }
+        }
+        // ---- the children ----
+        if clips
+            && !b
+                .padding_box()
+                .translate(bb.min_x(), bb.min_y())
+                .contains(p)
+        {
+            return;
+        }
         let mut origin = bb.origin;
         if let Some(id) = b.scroll_id
             && let Some(off) = self.scroll.get(&id)
         {
             origin = origin.translate(-off.x, -off.y);
         }
-        // Children in reverse painting order.
-        let mut pos: Vec<(i32, usize)> = Vec::new();
-        let mut neg: Vec<(i32, usize)> = Vec::new();
-        let mut floats: Vec<usize> = Vec::new();
-        let mut flow: Vec<usize> = Vec::new();
-        for (i, c) in b.children.iter().enumerate() {
+        let mut child = Ctx {
+            origin,
+            node: target,
+            real: ctx.real,
+            owner,
+            flex_parent: is_flex_or_grid(b),
+            node_depth: ctx.node_depth,
+        };
+        if let Some(n) = node {
+            child.node_depth = ctx.node_depth.saturating_add(1);
+            if matches!(kind, Some(NewNode::Real(_))) {
+                child.real = n;
+            }
+        }
+        for c in &b.children {
             match c {
-                Fragment::Box(cb) => match z(cb) {
-                    Some(zv) if zv < 0 => neg.push((zv, i)),
-                    Some(zv) => pos.push((zv, i)),
-                    None if cb.style.is_floating() => floats.push(i),
-                    None => flow.push(i),
-                },
-                _ => flow.push(i),
+                Fragment::Box(cb) => self.visit_box(cb, child, false, depth + 1),
+                Fragment::Line(l) => {
+                    let lo = origin.translate(l.rect.origin.x, l.rect.origin.y);
+                    let line = Ctx {
+                        origin: lo,
+                        flex_parent: false,
+                        ..child
+                    };
+                    for lc in &l.children {
+                        match lc {
+                            Fragment::Box(cb) => self.visit_box(cb, line, false, depth + 1),
+                            Fragment::Text(t) => self.visit_text(t, line),
+                            Fragment::Line(_) => {}
+                        }
+                    }
+                }
+                Fragment::Text(t) => self.visit_text(t, child),
             }
         }
-        pos.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        neg.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        let order = pos
-            .iter()
-            .map(|x| x.1)
-            .chain(floats.iter().rev().copied())
-            .chain(flow.iter().rev().copied())
-            .chain(neg.iter().map(|x| x.1));
-        for i in order {
-            let Some(c) = b.children.get(i) else { continue };
-            let r = match c {
-                Fragment::Box(cb) => self.hit_box(cb, origin, p, owner_here, depth + 1),
-                Fragment::Line(l) => self.hit_line(l, origin, p, owner_here, depth + 1),
-                Fragment::Text(t) => hit_text(self.text, t, origin, p, owner_here),
-            };
-            if r.is_some() {
-                return r;
-            }
-        }
-        let visible = b.style.inherited.visibility == Visibility::Visible
-            && b.style.inherited.pointer_events != PointerEvents::None;
-        if visible && bb.contains(p) {
-            let node = b.node.or(owner)?;
-            return Some(HitTestResult {
-                node,
-                local: Point::new(p.x - bb.min_x(), p.y - bb.min_y()),
-                text_offset: None,
-            });
-        }
-        None
     }
 
-    fn hit_line(
-        &self,
-        l: &LineFragment,
-        parent_origin: Point,
-        p: Point,
-        owner: Option<NodeId>,
-        depth: usize,
-    ) -> Option<HitTestResult> {
-        let r = l.rect.translate(parent_origin.x, parent_origin.y);
-        for c in l.children.iter().rev() {
-            let hit = match c {
-                Fragment::Box(b) => self.hit_box(b, r.origin, p, owner, depth + 1),
-                Fragment::Text(t) => hit_text(self.text, t, r.origin, p, owner),
-                Fragment::Line(nl) => self.hit_line(nl, r.origin, p, owner, depth + 1),
-            };
-            if hit.is_some() {
-                return hit;
+    fn new_node(&mut self, ctx: Ctx, kind: NewNode) -> u32 {
+        let idx = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        self.nodes.push(Node::default());
+        match kind {
+            NewNode::Real(z) => {
+                if let Some(parent) = self.node_mut(ctx.real) {
+                    match z {
+                        z if z < 0 => parent.neg.push((z, idx)),
+                        0 => parent.zero.push(idx),
+                        z => parent.pos.push((z, idx)),
+                    }
+                }
+            }
+            NewNode::Positioned => {
+                if let Some(parent) = self.node_mut(ctx.real) {
+                    parent.zero.push(idx);
+                }
+            }
+            NewNode::Float => {
+                if let Some(parent) = self.node_mut(ctx.node) {
+                    parent.floats.push(idx);
+                }
+            }
+            NewNode::Atomic => {
+                if let Some(parent) = self.node_mut(ctx.node) {
+                    parent.content.push(Entry::Node(idx));
+                }
             }
         }
-        None
+        idx
+    }
+
+    fn visit_text(&mut self, t: &Arc<TextFragment>, ctx: Ctx) {
+        if let Some(hit) = hit_text(self.text, t, ctx.origin, self.point, ctx.owner)
+            && let Some(n) = self.node_mut(ctx.node)
+        {
+            n.content.push(Entry::Hit(hit));
+        }
+    }
+
+    /// The topmost candidate of node `i` (reverse painting order).
+    fn search(&self, i: u32, depth: u16) -> Option<HitTestResult> {
+        let n = self.nodes.get(i as usize)?;
+        if depth > MAX_NODE_DEPTH {
+            return None;
+        }
+        let sub = |j: u32| self.search(j, depth + 1);
+        // Positive z-index, highest first (later first on ties).
+        let mut pos: Vec<&(i32, u32)> = n.pos.iter().collect();
+        pos.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        if let Some(h) = pos.iter().find_map(|&&(_, j)| sub(j)) {
+            return Some(h);
+        }
+        if let Some(h) = n.zero.iter().rev().find_map(|&j| sub(j)) {
+            return Some(h);
+        }
+        for e in n.content.iter().rev() {
+            match e {
+                Entry::Hit(h) => return Some(h.clone()),
+                Entry::Node(j) => {
+                    if let Some(h) = sub(*j) {
+                        return Some(h);
+                    }
+                }
+            }
+        }
+        if let Some(h) = n.floats.iter().rev().find_map(|&j| sub(j)) {
+            return Some(h);
+        }
+        if let Some(h) = n.blocks.last() {
+            return Some(h.clone());
+        }
+        let mut neg: Vec<&(i32, u32)> = n.neg.iter().collect();
+        neg.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        if let Some(h) = neg.iter().find_map(|&&(_, j)| sub(j)) {
+            return Some(h);
+        }
+        n.own.clone()
     }
 }
 

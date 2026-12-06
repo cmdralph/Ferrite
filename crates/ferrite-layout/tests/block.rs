@@ -287,7 +287,9 @@ fn relative_offsets_apply_after_layout() {
 #[test]
 fn percentage_height_needs_definite_containing_block() {
     let l = layout(
-        "<body><div id=p><div id=c></div></div><div id=q><div id=d></div></div></body>",
+        // Standards mode: quirks mode resolves #d against the viewport
+        // (the percentage height calculation quirk).
+        "<!DOCTYPE html><body><div id=p><div id=c></div></div><div id=q><div id=d></div></div></body>",
         &[
             rule("#p", |s| height(s, 200.0)),
             rule("#c", |s| b(s).height = Size::Length(pct(50.0))),

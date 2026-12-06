@@ -87,10 +87,22 @@ pub(crate) fn used_size(
     }
     .unwrap_or(f32::INFINITY)
     .max(min_h);
-    let (w, h) = if spec_w.is_none() && spec_h.is_none() && ratio.is_some() && w > 0.0 && h > 0.0 {
-        constrain_with_ratio(w, h, min_w, max_w, min_h, max_h)
-    } else {
-        (w.clamp(min_w, max_w), h.clamp(min_h, max_h))
+    let (w, h) = match (spec_w, spec_h, ratio) {
+        (None, None, Some(_)) if w > 0.0 && h > 0.0 => {
+            constrain_with_ratio(w, h, min_w, max_w, min_h, max_h)
+        }
+        // One dimension given, the other from the ratio: `min-*`/`max-*`
+        // re-apply the rules with the clamped value as the computed one
+        // (CSS 2.1 §10.4, §10.7), so the derived dimension follows.
+        (Some(_), None, Some(q)) => {
+            let w = w.clamp(min_w, max_w);
+            (w, (w / q).clamp(min_h, max_h))
+        }
+        (None, Some(_), Some(q)) => {
+            let h = h.clamp(min_h, max_h);
+            ((h * q).clamp(min_w, max_w), h)
+        }
+        _ => (w.clamp(min_w, max_w), h.clamp(min_h, max_h)),
     };
     (non_neg(w), non_neg(h))
 }
@@ -143,13 +155,16 @@ pub(crate) fn intrinsic_width(
 ) -> IntrinsicSizes {
     let st = layouter.b(id).style.clone();
     let pbh = pb_h(&padding(&st, 0.0), &border(&st));
+    // A percentage height still resolves against a definite containing
+    // block height, which the intrinsic size then follows through the
+    // ratio (WPT normal-flow/intrinsic-size-with-anonymous-block).
     let (w, _) = used_size(
         layouter,
         id,
         r,
         Cb {
             width: 0.0,
-            height: None,
+            height: definite_cb_height(layouter, id),
         },
     );
     let pct = matches!(&st.box_.width, Size::Length(l) if l.has_percentage())
@@ -164,6 +179,29 @@ pub(crate) fn intrinsic_width(
         min: if pct { pbh } else { w + pbh },
         max: w + pbh,
     }
+}
+
+/// The height of the containing block of `id` when it is definite from
+/// styles alone: the nearest non-anonymous ancestor's fixed `height`
+/// (anonymous block boxes are skipped for percentages, CSS 2.1 §9.2.1.1).
+fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
+    let mut p = layouter.b(id).parent;
+    for _ in 0..64 {
+        let pb = layouter.b(p?);
+        if pb.node.is_none() && pb.pseudo.is_none() {
+            p = pb.parent;
+            continue;
+        }
+        let st = &pb.style;
+        return match &st.box_.height {
+            Size::Length(l) if !l.has_percentage() => {
+                let pbv = pb_v(&padding(st, 0.0), &border(st));
+                Some(to_content(st, l.resolve(0.0), pbv))
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 /// Lay out a replaced element as an independent box.
