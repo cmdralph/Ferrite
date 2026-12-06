@@ -191,6 +191,20 @@ impl FloatContext {
 }
 
 impl FloatContext {
+    /// Forget the last `n` placed floats (not their fragments), so they
+    /// can be placed again (adjoining floats, `flow::Seq`).
+    pub(crate) fn remove_last(&mut self, n: usize) {
+        let keep = self.floats.len().saturating_sub(n);
+        self.floats.truncate(keep);
+        self.prefix_max.truncate(keep);
+        self.max_bottom = self.prefix_max.last().copied().unwrap_or(f32::NEG_INFINITY);
+        self.last_top = self
+            .floats
+            .iter()
+            .map(|f| f.top)
+            .fold(f32::NEG_INFINITY, f32::max);
+    }
+
     /// Floats whose bottom edge is below `y` (the only ones that can
     /// affect content at or below `y`), most recent first.
     fn active(&self, y: f32) -> impl Iterator<Item = &PlacedFloat> {

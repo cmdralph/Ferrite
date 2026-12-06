@@ -122,6 +122,7 @@ impl<'a> Builder<'a> {
             marker: None,
             as_replaced: None,
             live: true,
+            enclosing_inlines: Box::default(),
         });
         self.built = self.built.saturating_add(1);
         let principal = pseudo.is_none()
@@ -525,6 +526,9 @@ impl<'a> Builder<'a> {
                 }
             }
             self.flush_inline(cont);
+            if let Some(x) = self.tree.boxes.get_mut(b.idx()) {
+                x.enclosing_inlines = cont.open.clone().into_boxed_slice();
+            }
             cont.blocks.push(b);
             cont.has_blocks = true;
             let old = std::mem::take(&mut cont.open);
@@ -553,6 +557,12 @@ impl<'a> Builder<'a> {
             }
         } else {
             self.flush_inline(cont);
+            if let Some(x) = self.tree.boxes.get_mut(b.idx())
+                && !x.enclosing_inlines.is_empty()
+            {
+                // A reused box that is no longer inside inline boxes.
+                x.enclosing_inlines = Box::default();
+            }
             cont.blocks.push(b);
             cont.has_blocks = true;
         }

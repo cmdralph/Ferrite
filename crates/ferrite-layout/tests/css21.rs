@@ -1,0 +1,444 @@
+//! CSS 2.1 conformance regressions (block formatting, floats, clearance,
+//! positioning), styled through the real cascade (`ferrite-css`) and laid
+//! out with the Ahem test font, so geometry is exact.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+
+use ferrite_css::properties::Origin;
+use ferrite_css::{Device, StyleMap, Stylesheet, Stylist};
+use ferrite_dom::{Document, NodeId};
+use ferrite_gfx::test_font::AhemFont;
+use ferrite_gfx::{Rect, Size};
+use ferrite_layout::fragment::{BoxFragment, Fragment};
+use ferrite_layout::{ImageResources, LayoutContext, LayoutTree};
+
+struct Page {
+    doc: Document,
+    tree: LayoutTree,
+}
+
+/// Parse `html`, style it with its `<style>` elements over the UA sheet
+/// and lay it out in an 800×600 viewport.
+fn page(html: &str) -> Page {
+    let mut doc = ferrite_html::parse_document(html, &Default::default());
+    let quirks = doc.quirks_mode() == ferrite_dom::QuirksMode::Quirks;
+    let sheets: Vec<Arc<Stylesheet>> = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.is_html_element(n, &ferrite_dom::atoms::STYLE))
+        .map(|n| {
+            Arc::new(Stylesheet::parse(
+                &doc.text_content(n),
+                None,
+                Origin::Author,
+                quirks,
+            ))
+        })
+        .collect();
+    let viewport = Size::new(800.0, 600.0);
+    let mut stylist = Stylist::new(Device {
+        viewport,
+        ..Device::default()
+    });
+    stylist.set_author_sheets(sheets);
+    let mut styles = StyleMap::new();
+    stylist.restyle(&mut doc, &mut styles, &AhemFont);
+    let images = ImageResources::default();
+    let mut tree = LayoutTree::new();
+    let ctx = LayoutContext {
+        styles: &styles,
+        text: &AhemFont,
+        images: &images,
+        viewport,
+    };
+    tree.layout(&mut doc, &ctx);
+    Page { doc, tree }
+}
+
+impl Page {
+    fn id(&self, id: &str) -> NodeId {
+        self.doc
+            .get_element_by_id(self.doc.root(), id)
+            .unwrap_or_else(|| panic!("no element #{id}"))
+    }
+
+    /// Page-coordinate border box of the first box of `#id`.
+    fn rect(&self, id: &str) -> Rect {
+        *self
+            .tree
+            .border_boxes(self.id(id))
+            .first()
+            .unwrap_or_else(|| panic!("no box for #{id}"))
+    }
+
+    /// The fragment of `#id` and its parent fragment's node.
+    fn parent_of(&self, id: &str) -> Option<NodeId> {
+        fn walk(f: &BoxFragment, target: NodeId, parent: Option<NodeId>) -> Option<Option<NodeId>> {
+            if f.node == Some(target) {
+                return Some(parent);
+            }
+            for c in &f.children {
+                let found = match c {
+                    Fragment::Box(b) => walk(b, target, f.node),
+                    Fragment::Line(l) => l.children.iter().find_map(|c| match c {
+                        Fragment::Box(b) => walk(b, target, f.node),
+                        _ => None,
+                    }),
+                    Fragment::Text(_) => None,
+                };
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
+        }
+        let root = self.tree.fragments().root.clone()?;
+        walk(&root, self.id(id), None).flatten()
+    }
+}
+
+fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::new(x, y, w, h)
+}
+
+// ---------------------------------------------------------------------
+// Absolute positioning (CSS 2.1 §10.3.7, §10.6.4)
+// ---------------------------------------------------------------------
+
+#[test]
+fn abspos_static_position_in_rtl_container_is_the_right_edge() {
+    // §10.3.7: with `left`/`right` auto in a right-to-left static-position
+    // containing block, `right` is set to the static position.
+    let p = page(
+        "<style>body{margin:0} #c{position:relative;direction:rtl;width:200px;height:100px}
+         #a{position:absolute;width:30px;height:10px}
+         #b{position:absolute;font:10px/1 Ahem}</style>
+         <div id=c><div id=a></div><div id=b>XX</div></div>",
+    );
+    assert_eq!(p.rect("a"), r(170.0, 0.0, 30.0, 10.0));
+    // Shrink-to-fit width, right-aligned.
+    assert_eq!(p.rect("b"), r(180.0, 0.0, 20.0, 10.0));
+}
+
+#[test]
+fn abspos_overconstrained_uses_containing_block_direction() {
+    let p = page(
+        "<style>body{margin:0} #c{position:relative;direction:rtl;width:200px;height:100px}
+         #a{position:absolute;left:10px;right:10px;width:50px;height:10px;direction:ltr}</style>
+         <div id=c><div id=a></div></div>",
+    );
+    // The containing block is rtl: `left` is ignored.
+    assert_eq!(p.rect("a").x(), 140.0);
+}
+
+#[test]
+fn abspos_max_width_reapplies_the_rules() {
+    // §10.4: `right` is set and `width` auto (rule 1): a max-width clamp
+    // re-solves `left` so the right edge stays put.
+    let p = page(
+        "<style>body{margin:0} #c{position:relative;width:200px;height:100px}
+         #a{position:absolute;right:20px;left:0;max-width:50px;height:10px}
+         #b{position:absolute;right:20px;max-width:50px;font:10px/1 Ahem}</style>
+         <div id=c><div id=a></div><div id=b>XXXXXXXXXX</div></div>",
+    );
+    // left + width + right over-constrained after the clamp: right ignored.
+    assert_eq!(p.rect("a"), r(0.0, 0.0, 50.0, 10.0));
+    assert_eq!(p.rect("b").x(), 130.0);
+    assert_eq!(p.rect("b").width(), 50.0);
+}
+
+#[test]
+fn abspos_vertical_auto_margins_center() {
+    let p = page(
+        "<style>body{margin:0} #c{position:relative;width:200px;height:100px}
+         #a{position:absolute;top:0;bottom:0;height:40px;margin:auto 0;width:10px}</style>
+         <div id=c><div id=a></div></div>",
+    );
+    assert_eq!(p.rect("a"), r(0.0, 30.0, 10.0, 40.0));
+}
+
+#[test]
+fn fixed_inside_abspos_uses_the_viewport() {
+    let p = page(
+        "<style>body{margin:0} #a{position:absolute;left:100px;top:100px;width:50px;height:50px}
+         #f{position:fixed;right:0;bottom:0;width:10px;height:10px}</style>
+         <div id=a><div id=f></div></div>",
+    );
+    assert_eq!(p.rect("f"), r(790.0, 590.0, 10.0, 10.0));
+}
+
+#[test]
+fn fixed_inside_transformed_ancestor_uses_it() {
+    let p = page(
+        "<style>body{margin:0} #t{transform:translate(0,0);margin-left:100px;width:50px;height:50px}
+         #f{position:fixed;left:0;top:0;width:10px;height:10px}</style>
+         <div id=t><div id=f></div></div>",
+    );
+    assert_eq!(p.rect("f"), r(100.0, 0.0, 10.0, 10.0));
+}
+
+#[test]
+fn abspos_in_relpos_inline_uses_the_inline_as_containing_block() {
+    // CSS 2.1 §10.1 item 4: the containing block is formed by the inline's
+    // padding boxes.
+    let p = page(
+        "<style>body{margin:0;font:10px/1 Ahem} #s{position:relative;padding:5px}
+         #a{position:absolute;left:0;top:0;width:3px;height:3px}
+         #b{position:absolute;right:0;bottom:0;width:3px;height:3px}</style>
+         <div>XX<span id=s>XXX<span id=a></span><span id=b></span></span></div>",
+    );
+    let s = p.rect("s");
+    assert_eq!(s, r(20.0, -5.0, 40.0, 20.0));
+    assert_eq!(p.rect("a"), r(20.0, -5.0, 3.0, 3.0));
+    assert_eq!(p.rect("b"), r(57.0, 12.0, 3.0, 3.0));
+    // The abspos boxes are children of the inline's fragment.
+    assert_eq!(p.parent_of("a"), Some(p.id("s")));
+}
+
+#[test]
+fn abspos_static_position_moves_with_relpos_inline() {
+    let p = page(
+        "<style>body{margin:0;font:10px/1 Ahem} #c{position:relative;margin-left:100px}
+         #s{position:relative;left:-100px}
+         #a{position:absolute;width:10px;height:10px;display:inline-block}</style>
+         <div id=c><span id=s><span id=a></span></span></div>",
+    );
+    assert_eq!(p.rect("a").x(), 0.0);
+}
+
+#[test]
+fn positioned_boxes_stay_in_tree_order() {
+    // An abspos box that is a direct child comes before one nested in a
+    // later sibling (paint order of `z-index: auto` follows tree order).
+    let p = page(
+        "<style>body{margin:0} #c{position:relative} .a{position:absolute;width:5px;height:5px}</style>
+         <div id=c><div id=x class=a></div><div><div id=y class=a></div></div></div>",
+    );
+    let root = p.tree.fragments().root.clone().unwrap();
+    let mut order = Vec::new();
+    fn walk(f: &BoxFragment, out: &mut Vec<NodeId>) {
+        if let Some(n) = f.node {
+            out.push(n);
+        }
+        for c in &f.children {
+            if let Fragment::Box(b) = c {
+                walk(b, out);
+            }
+        }
+    }
+    walk(&root, &mut order);
+    let ix = order.iter().position(|&n| n == p.id("x")).unwrap();
+    let iy = order.iter().position(|&n| n == p.id("y")).unwrap();
+    assert!(ix < iy, "x must precede y in the fragment tree");
+}
+
+#[test]
+fn abspos_precedes_later_positioned_sibling() {
+    // WPT positioning/top-019: an abspos box is painted before a later
+    // relatively positioned sibling (tree order, Appendix E step 8).
+    let p = page(
+        "<style>body{margin:0} div{position:relative}
+         #a{position:absolute;width:5px;height:5px}</style>
+         <div id=c><div id=a></div><div id=b>x</div></div>",
+    );
+    let (c, _) = {
+        let root = p.tree.fragments().root.clone().unwrap();
+        fn find(f: &std::sync::Arc<BoxFragment>, n: NodeId) -> Option<std::sync::Arc<BoxFragment>> {
+            if f.node == Some(n) {
+                return Some(f.clone());
+            }
+            f.children.iter().find_map(|c| match c {
+                Fragment::Box(b) => find(b, n),
+                _ => None,
+            })
+        }
+        (find(&root, p.id("c")).unwrap(), ())
+    };
+    let kids: Vec<Option<NodeId>> = c
+        .children
+        .iter()
+        .filter_map(|f| match f {
+            Fragment::Box(b) => Some(b.node),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kids, vec![Some(p.id("a")), Some(p.id("b"))]);
+}
+
+// ---------------------------------------------------------------------
+// Block formatting: margins, clearance, floats (CSS 2.1 §8.3.1, §9.5)
+// ---------------------------------------------------------------------
+
+#[test]
+fn overconstrained_margins_follow_the_containing_block_direction() {
+    // §10.3.3: an rtl block in an ltr containing block ignores its
+    // margin-right, not its margin-left.
+    let p = page(
+        "<style>body{margin:0} #a{direction:rtl;width:100px;height:10px}</style>
+         <div id=a></div>",
+    );
+    assert_eq!(p.rect("a").x(), 0.0);
+}
+
+#[test]
+fn block_in_relpos_inline_moves_with_it() {
+    // §9.2.1.1: the relative offset of the inline also moves the block
+    // that splits it.
+    let p = page(
+        "<style>body{margin:0;font:10px/1 Ahem} #s{position:relative;left:20px;top:5px}
+         #b{height:10px}</style>
+         <div>A<span id=s>B<div id=b></div>B</span></div>",
+    );
+    assert_eq!(p.rect("b"), r(20.0, 15.0, 800.0, 10.0));
+}
+
+#[test]
+fn clearance_past_adjoining_float() {
+    // WPT floats-clear/adjoining-float-before-clearance: the float and the
+    // cleared box cannot both collapse with the 400px margin.
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div id=o style='width:100px'><div>
+           <div id=f style='float:left;width:100px;height:50px'></div></div>
+         <div id=c style='margin-top:400px;clear:left;height:50px'></div></div>",
+    );
+    assert_eq!(p.rect("f"), r(0.0, 0.0, 100.0, 50.0));
+    assert_eq!(p.rect("c"), r(0.0, 50.0, 100.0, 50.0));
+    assert_eq!(p.rect("o").height(), 100.0);
+}
+
+#[test]
+fn cleared_box_absorbs_child_margins() {
+    // WPT floats-clear/clear-on-parent-with-margins.
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='width:200px;height:200px'>
+           <div id=f style='float:left;width:200px;height:100px'></div>
+           <div style='clear:left;margin-top:100px'>
+             <div id=c style='height:100px;margin-top:-1000px'></div></div></div>",
+    );
+    assert_eq!(p.rect("f").y(), 0.0);
+    assert_eq!(p.rect("c").y(), 100.0);
+}
+
+#[test]
+fn collapsed_through_margins_of_cleared_box_stay_in_parent() {
+    // WPT floats-clear/margin-collapse-clear-012: 100px float + (140 - 40).
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div id=p style='border-top:1px solid;width:400px'>
+           <div style='float:left;width:100px;height:100px'></div>
+           <div style='clear:left;margin:40px 0 80px'></div>
+           <div style='margin-bottom:140px'></div></div>
+         <div id=n style='height:10px'></div>",
+    );
+    assert_eq!(p.rect("p").height(), 201.0);
+    assert_eq!(p.rect("n").y(), 201.0);
+}
+
+#[test]
+fn new_formatting_context_pulls_adjoining_float_down() {
+    // WPT floats/new-fc-beside-adjoining-float.
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='overflow:hidden;width:200px'>
+           <div style='width:300px;margin-top:50px'>
+             <div><div id=f style='float:left;width:200px;height:10px'></div></div>
+             <div id=n style='margin-top:190px;overflow:hidden;width:100px;height:10px'></div>
+           </div></div>",
+    );
+    assert_eq!(p.rect("f"), r(0.0, 190.0, 200.0, 10.0));
+    assert_eq!(p.rect("n"), r(200.0, 190.0, 100.0, 10.0));
+}
+
+#[test]
+fn new_formatting_context_that_does_not_fit_separates_from_float() {
+    // WPT floats/new-fc-separates-from-float-2.
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='overflow:hidden;width:200px;height:200px'>
+           <div style='margin-top:-50px'>
+             <div><div id=f style='float:left;width:200px;height:150px'></div></div>
+             <div id=n style='margin-top:12345px;overflow:hidden;width:200px;height:100px'></div>
+           </div></div>",
+    );
+    assert_eq!(p.rect("f"), r(0.0, -50.0, 200.0, 150.0));
+    assert_eq!(p.rect("n"), r(0.0, 100.0, 200.0, 100.0));
+}
+
+#[test]
+fn new_formatting_context_takes_a_narrower_opportunity() {
+    // WPT floats/new-fc-relayout: at the top, the 50px-wide opportunity is
+    // too short for the box; the 25px one beside both floats is not.
+    let p = page(
+        "<style>body{margin:0} .i{display:inline-block;width:25px}</style>
+         <div style='width:100px;line-height:0'>
+           <div style='float:right;width:50px;height:50px'></div>
+           <div style='float:right;width:75px;height:50px'></div>
+           <div id=n style='overflow:hidden'><div class=i style='height:75px'></div><div class=i style='height:25px'></div></div>
+         </div>",
+    );
+    assert_eq!(p.rect("n"), r(0.0, 0.0, 25.0, 100.0));
+}
+
+// ---------------------------------------------------------------------
+// Hit testing in painting order (CSS 2.1 Appendix E)
+// ---------------------------------------------------------------------
+
+#[test]
+fn hit_test_sorts_positioned_boxes_across_the_stacking_context() {
+    // #a (z-index 5) sits in a non-positioned block; #b (z-index 1) is a
+    // later sibling of that block. Both stack in the root context: #a wins.
+    let p = page(
+        "<style>body{margin:0} div{height:50px}
+         #a{position:relative;z-index:5}
+         #b{position:relative;z-index:1;margin-top:-50px}</style>
+         <div><div id=a></div></div><div id=b></div>",
+    );
+    let hit = p
+        .tree
+        .hit_test(ferrite_gfx::Point::new(10.0, 10.0))
+        .unwrap();
+    assert_eq!(hit.node, p.id("a"));
+}
+
+#[test]
+fn hit_test_respects_nested_stacking_contexts() {
+    // #a has z-index 100 inside a z-index 1 context; #b (z-index 2) is
+    // above the whole context.
+    let p = page(
+        "<style>body{margin:0} div{height:50px}
+         #c{position:relative;z-index:1}
+         #a{position:absolute;z-index:100;top:0;left:0;width:50px}
+         #b{position:relative;z-index:2;margin-top:-50px}</style>
+         <div id=c><div id=a></div></div><div id=b></div>",
+    );
+    let hit = p
+        .tree
+        .hit_test(ferrite_gfx::Point::new(10.0, 10.0))
+        .unwrap();
+    assert_eq!(hit.node, p.id("b"));
+}
+
+#[test]
+fn hit_test_float_above_block_below_inline() {
+    // A float paints above in-flow block backgrounds but below inline
+    // content (Appendix E steps 4, 5, 7).
+    let p = page(
+        "<style>body{margin:0;font:10px/1 Ahem}
+         #f{float:left;width:100px;height:30px}
+         #n{height:30px}</style>
+         <div id=f></div><div id=n><span id=s>X</span></div>",
+    );
+    let on_text = p
+        .tree
+        .hit_test(ferrite_gfx::Point::new(105.0, 5.0))
+        .unwrap();
+    assert_eq!(on_text.node, p.id("s"));
+    let on_float = p
+        .tree
+        .hit_test(ferrite_gfx::Point::new(50.0, 20.0))
+        .unwrap();
+    assert_eq!(on_float.node, p.id("f"));
+}
