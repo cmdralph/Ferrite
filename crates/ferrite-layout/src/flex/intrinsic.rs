@@ -1,0 +1,333 @@
+//! Intrinsic sizes of flex containers (CSS Flexbox 1 §9.9) and the
+//! unclamped content sizes of flex items.
+//!
+//! The container's inline sizes use the specification's Web-compatible
+//! algorithm (§9.9.1): for row containers the max-content size is the sum
+//! of the items' max-content contributions and the min-content size the
+//! sum (single-line) or the largest (multi-line) of their min-content
+//! contributions; contributions follow §9.9.3 (capped by the flex base size
+//! when the item cannot grow, floored by it when it cannot shrink, clamped
+//! by the min/max main sizes). Column containers (§9.9.2) use the largest
+//! contribution, except multi-line column containers with a definite
+//! height, whose max-content width is the sum of their columns' widths.
+
+use ferrite_css::values::{
+    DisplayInside, FlexDirection, FlexWrap, Gap, LengthPercentage, MaxSize, Size, Visibility,
+    WritingMode,
+};
+
+use super::layout_item;
+use crate::box_tree::{BoxId, BoxKind, Outer};
+use crate::flow::{Cb, IntrinsicSizes, Layouter, WidthMode, inner_display, is_table_cell};
+use crate::style::{
+    self, border, clamp_min_max, margins, non_neg, padding, pb_h, pb_v, to_content,
+};
+
+/// A length that does not depend on a percentage basis (percentages of
+/// an indefinite size behave as `auto` for intrinsic sizing).
+fn fixed(l: &LengthPercentage) -> Option<f32> {
+    (!l.has_percentage()).then(|| l.resolve(0.0))
+}
+
+fn fixed_gap(g: &Gap) -> f32 {
+    match g {
+        Gap::Normal => 0.0,
+        Gap::Length(l) => fixed(l).map(non_neg).unwrap_or(0.0),
+    }
+}
+
+/// Content-box min-/max-content widths of `id`'s contents, ignoring its own
+/// `width`, `min-width` and `max-width` (cached per box).
+pub(super) fn item_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
+    if let Some(c) = l.cache(id).flex.as_deref().and_then(|f| f.content) {
+        return c;
+    }
+    let b = l.b(id);
+    let st = &b.style;
+    let pbh = pb_h(&padding(st, 0.0), &border(st));
+    let plain = matches!(st.box_.width, Size::Auto)
+        && matches!(st.box_.min_width, Size::Auto)
+        && matches!(st.box_.max_width, MaxSize::None);
+    let c = if plain || !matches!(b.kind, BoxKind::Block { .. }) || is_table_cell(st) {
+        let i = l.intrinsic(id);
+        IntrinsicSizes {
+            min: non_neg(i.min - pbh),
+            max: non_neg(i.max - pbh),
+        }
+    } else {
+        let c = match inner_display(st) {
+            Some(DisplayInside::Flex) => container_content_sizes(l, id),
+            Some(DisplayInside::Grid) => match crate::grid::intrinsic_content(l, id) {
+                Some(c) => c,
+                None => l.block_intrinsic_content(id),
+            },
+            _ => l.block_intrinsic_content(id),
+        };
+        IntrinsicSizes {
+            min: non_neg(c.min),
+            max: non_neg(c.max.max(c.min)),
+        }
+    };
+    l.cache(id)
+        .flex
+        .get_or_insert_with(Default::default)
+        .content = Some(c);
+    c
+}
+
+/// In-flow children of a flex container (its flex items), skipping
+/// collapsed ones (§9.9.1 "non-collapsed").
+fn item_children(l: &Layouter<'_>, id: BoxId) -> Vec<BoxId> {
+    l.b(id)
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| {
+            let b = l.b(c);
+            !matches!(b.outer, Outer::Abspos | Outer::OutsideMarker)
+                && b.style.inherited.visibility != Visibility::Collapse
+        })
+        .collect()
+}
+
+/// Content-box min-/max-content inline sizes of flex container `id`.
+pub(super) fn container_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
+    let b = l.b(id);
+    // Containers laid out as block containers (see `algo::layout`).
+    if matches!(
+        b.kind,
+        BoxKind::Block {
+            inline_content: true
+        }
+    ) || b.style.inherited.writing_mode != WritingMode::HorizontalTb
+    {
+        return l.block_intrinsic_content(id);
+    }
+    let st = b.style.clone();
+    // CSS Sizing 4 §5.1: with a preferred aspect ratio and a definite
+    // height, the intrinsic widths are the height transferred through the
+    // ratio.
+    if matches!(st.box_.width, Size::Auto)
+        && let Some((rw, rh)) = st.box_.aspect_ratio
+        && rw.is_finite()
+        && rh.is_finite()
+        && rw > 0.0
+        && rh > 0.0
+        && let Size::Length(lv) = &st.box_.height
+        && let Some(h) = fixed(lv)
+    {
+        let pbv = pb_v(&padding(&st, 0.0), &border(&st));
+        let w = non_neg(to_content(&st, h, pbv) * rw / rh);
+        return IntrinsicSizes { min: w, max: w };
+    }
+    let fg = &st.flex_grid;
+    let row = matches!(
+        fg.flex_direction,
+        FlexDirection::Row | FlexDirection::RowReverse
+    );
+    let wrap = fg.flex_wrap != FlexWrap::NoWrap;
+    let children = item_children(l, id);
+    let n = children.len();
+    if n == 0 {
+        return IntrinsicSizes::default();
+    }
+    let column_gap = fixed_gap(&fg.column_gap);
+    if row {
+        let gaps = column_gap * (n - 1) as f32;
+        let (mut sum_min, mut sum_max, mut max_min) = (0.0f32, 0.0f32, 0.0f32);
+        for c in children {
+            let (mn, mx) = row_contribution(l, c);
+            sum_min += mn;
+            sum_max += mx;
+            max_min = max_min.max(mn);
+        }
+        let min = if wrap { max_min } else { sum_min + gaps };
+        return IntrinsicSizes {
+            min: non_neg(min),
+            max: non_neg((sum_max + gaps).max(min)),
+        };
+    }
+    let mut min = 0.0f32;
+    let mut max = 0.0f32;
+    for &c in &children {
+        let ci = l.contribution(c);
+        min = min.max(ci.min);
+        max = max.max(ci.max);
+    }
+    if wrap && let Some(limit) = column_limit(&st) {
+        max = max.max(column_wrap_width(
+            l,
+            &children,
+            limit,
+            column_gap,
+            fixed_gap(&fg.row_gap),
+        ));
+    }
+    IntrinsicSizes {
+        min: non_neg(min),
+        max: non_neg(max.max(min)),
+    }
+}
+
+/// §9.9.3: min-/max-content contributions (margin box) of a row item.
+fn row_contribution(l: &mut Layouter<'_>, c: BoxId) -> (f32, f32) {
+    let ci = l.contribution(c);
+    let st = l.b(c).style.clone();
+    let pbh = pb_h(&padding(&st, 0.0), &border(&st));
+    let m = margins(&st, 0.0);
+    let mh = m[1].unwrap_or(0.0) + m[3].unwrap_or(0.0);
+    let fg = &st.flex_grid;
+    let width = match &st.box_.width {
+        Size::Length(lv) => fixed(lv).map(|v| to_content(&st, v, pbh)),
+        _ => None,
+    };
+    // The flex base size against an indefinite container (§9.2 step 3).
+    let basis = match &fg.flex_basis {
+        Size::Auto => width,
+        Size::Length(lv) => fixed(lv).map(|v| to_content(&st, v, pbh)),
+        _ => None,
+    };
+    // The flex base size caps / floors the contributions of items that
+    // cannot grow / shrink. A content-based flex base size does not (it
+    // is the max-content size, so flooring would turn the min-content
+    // contribution into the max-content one, which browsers do not do;
+    // WPT css-flexbox/intrinsic-size/row-001).
+    let (mut mn, mut mx) = (ci.min, ci.max);
+    if let Some(v) = basis {
+        let base = v + pbh + mh;
+        if fg.flex_grow <= 0.0 {
+            mn = mn.min(base);
+            mx = mx.min(base);
+        }
+        if fg.flex_shrink <= 0.0 {
+            mn = mn.max(base);
+            mx = mx.max(base);
+        }
+    }
+    // Clamp by the min/max main sizes (outer), including the automatic
+    // minimum size (§4.5).
+    let max_main = match &st.box_.max_width {
+        MaxSize::Length(lv) => fixed(lv).map(|v| to_content(&st, v, pbh) + pbh + mh),
+        _ => None,
+    };
+    let min_main = match &st.box_.min_width {
+        Size::Length(lv) => fixed(lv).map_or(0.0, |v| to_content(&st, v, pbh)) + pbh + mh,
+        Size::Auto => {
+            let (ox, oy) = l.used_overflow(l.b(c));
+            if style::is_scroll_container(ox, oy) {
+                0.0
+            } else {
+                let content = if matches!(l.b(c).kind, BoxKind::Block { .. }) {
+                    item_content_sizes(l, c).min
+                } else {
+                    non_neg(l.intrinsic(c).min - pbh)
+                };
+                let s = match width {
+                    Some(w) => content.min(w),
+                    None => content,
+                };
+                let s = match max_main {
+                    Some(mx) => s.min(mx - pbh - mh),
+                    None => s,
+                };
+                non_neg(s) + pbh + mh
+            }
+        }
+        _ => 0.0,
+    };
+    (
+        clamp_min_max(mn, min_main, max_main),
+        clamp_min_max(mx, min_main, max_main),
+    )
+}
+
+/// The height at which a multi-line column container breaks its lines
+/// for intrinsic sizing: a fixed `height`, else a fixed `max-height`.
+fn column_limit(st: &ferrite_css::ComputedStyle) -> Option<f32> {
+    let pbv = pb_v(&padding(st, 0.0), &border(st));
+    match &st.box_.height {
+        Size::Length(lv) => fixed(lv).map(|v| to_content(st, v, pbv)),
+        _ => match &st.box_.max_height {
+            MaxSize::Length(lv) => fixed(lv).map(|v| to_content(st, v, pbv)),
+            _ => None,
+        },
+    }
+}
+
+/// §9.9.2: the max-content width of a multi-line column container: its
+/// items, each at its max-content contribution width, broken into columns
+/// at `limit`; the sum of the columns' widths.
+fn column_wrap_width(
+    l: &mut Layouter<'_>,
+    children: &[BoxId],
+    limit: f32,
+    column_gap: f32,
+    row_gap: f32,
+) -> f32 {
+    let mut total = 0.0f32;
+    let mut lines = 0usize;
+    let mut line_w = 0.0f32;
+    let mut line_h = 0.0f32;
+    let mut count = 0usize;
+    for &c in children {
+        let ci = l.contribution(c);
+        let st = l.b(c).style.clone();
+        let m = margins(&st, 0.0);
+        let mh = m[1].unwrap_or(0.0) + m[3].unwrap_or(0.0);
+        let mv = m[0].unwrap_or(0.0) + m[2].unwrap_or(0.0);
+        let pbv = pb_v(&padding(&st, 0.0), &border(&st));
+        let fixed_h = |s: &Size| match s {
+            Size::Length(lv) => fixed(lv).map(|v| to_content(&st, v, pbv)),
+            _ => None,
+        };
+        let basis = match &st.flex_grid.flex_basis {
+            Size::Auto => fixed_h(&st.box_.height),
+            s => fixed_h(s),
+        };
+        let content_h = match basis {
+            Some(v) => v,
+            None => {
+                let bw = non_neg(ci.max - mh);
+                let out = layout_item(
+                    l,
+                    c,
+                    Cb {
+                        width: bw,
+                        height: None,
+                    },
+                    WidthMode::Exact(bw),
+                    None,
+                );
+                non_neg(out.frag.border_box.height() - pbv)
+            }
+        };
+        let min_h = fixed_h(&st.box_.min_height).unwrap_or(0.0);
+        let max_h = match &st.box_.max_height {
+            MaxSize::Length(lv) => fixed(lv).map(|v| to_content(&st, v, pbv)),
+            _ => None,
+        };
+        let outer_h = clamp_min_max(content_h, min_h, max_h) + pbv + mv;
+        let add = if count == 0 {
+            outer_h
+        } else {
+            outer_h + row_gap
+        };
+        if count > 0 && line_h + add > limit + 0.001 {
+            total += line_w;
+            lines += 1;
+            line_w = 0.0;
+            line_h = outer_h;
+            count = 1;
+            line_w = line_w.max(ci.max);
+            continue;
+        }
+        line_h += add;
+        count += 1;
+        line_w = line_w.max(ci.max);
+    }
+    if count > 0 {
+        total += line_w;
+        lines += 1;
+    }
+    total + column_gap * lines.saturating_sub(1) as f32
+}

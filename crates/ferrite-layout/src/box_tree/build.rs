@@ -407,11 +407,6 @@ impl<'a> Builder<'a> {
             display => {
                 if let Display::Normal { inside, .. } = display {
                     match inside {
-                        DisplayInside::Flex => compat::report(
-                            CompatArea::Layout,
-                            "display: flex (laid out as block)",
-                            "flex containers are laid out as block containers until M3",
-                        ),
                         DisplayInside::Grid => compat::report(
                             CompatArea::Layout,
                             "display: grid (laid out as block)",
@@ -600,7 +595,16 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn finish(&mut self, cont: &mut Container) -> (Vec<BoxId>, bool) {
-        if !cont.has_blocks {
+        // A flex container's contiguous inline content is an anonymous
+        // flex item (CSS Flexbox 1 §4), even when it is all its content.
+        let flex = matches!(
+            cont.style.display(),
+            Display::Normal {
+                inside: DisplayInside::Flex,
+                ..
+            }
+        );
+        if !cont.has_blocks && !flex {
             return (std::mem::take(&mut cont.inline_run), true);
         }
         self.flush_inline(cont);

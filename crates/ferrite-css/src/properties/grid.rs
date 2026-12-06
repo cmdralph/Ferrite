@@ -577,6 +577,12 @@ pub(crate) fn parse_align(i: &mut Input<'_>, prop: AlignProp) -> PResult<Align> 
         ("end", Align::End),
         ("flex-start", Align::FlexStart),
         ("flex-end", Align::FlexEnd),
+        // Box Alignment 3 §4.1: the start/end of placement; in flex
+        // layout the main-/cross-start and -end sides (as `flex-start` /
+        // `flex-end`), elsewhere `start` / `end` (as `flex-start` /
+        // `flex-end` behave outside flex layout).
+        ("flow-start", Align::FlexStart),
+        ("flow-end", Align::FlexEnd),
     ];
     if !is_content {
         table.push(("self-start", Align::SelfStart));

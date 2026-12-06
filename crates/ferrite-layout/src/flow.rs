@@ -252,6 +252,9 @@ pub(crate) struct BoxCache {
     /// A table cell's placed fragment (crate::table), reused while its
     /// layout and placement are unchanged.
     pub table_cell: Option<Box<crate::table::PlacedCell>>,
+    /// Flex item measurements and recent layouts keyed by their inputs
+    /// (crate::flex), so nested flex containers stay linear.
+    pub flex: Option<Box<crate::flex::FlexCache>>,
 }
 
 /// Used horizontal and specified vertical sizes of a box.
