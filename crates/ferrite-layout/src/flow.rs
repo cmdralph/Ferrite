@@ -2036,16 +2036,10 @@ impl<'a> Layouter<'a> {
         hoisted: Vec<Hoisted>,
     ) -> Vec<Hoisted> {
         let mut rest = Vec::with_capacity(hoisted.len());
-        let rtl_container = self.b(container).style.inherited.direction == Direction::Rtl
-            && !crate::positioned::is_flex_or_grid(&self.b(container).style);
         for hh in hoisted {
             // Walk the box-tree ancestors inside this container.
             let mut shift = Point::ZERO;
             let mut cb_inline: Option<BoxId> = None;
-            // Only inline boxes between the box and this container: its
-            // static position was produced by this inline formatting
-            // context.
-            let mut direct = true;
             let mut p = self.b(hh.id).parent;
             let mut guard = 0usize;
             while let Some(pid) = p {
@@ -2054,9 +2048,6 @@ impl<'a> Layouter<'a> {
                 }
                 guard += 1;
                 let pb = self.b(pid);
-                if !matches!(pb.kind, BoxKind::Inline { .. }) {
-                    direct = false;
-                }
                 if matches!(pb.kind, BoxKind::Inline { .. }) {
                     let r = relative_offset(
                         &pb.style,
@@ -2074,16 +2065,10 @@ impl<'a> Layouter<'a> {
                 }
                 p = pb.parent;
             }
-            if direct
-                && rtl_container
-                && crate::positioned::is_block_level_hypothetical(self.b(hh.id))
-            {
-                // Inline layout reports the start (left) edge of a
-                // block-level hypothetical box; in a right-to-left
-                // container the static position is its right edge
-                // (crate::positioned::static_end_edge).
-                shift.x += content_width;
-            }
+            // (Inline layout reports the static position of a block-level
+            // hypothetical box at the container's start edge, its right
+            // edge in a right-to-left container: `inline::layout`,
+            // crate::positioned::static_end_edge.)
             let hh = hh.shifted(shift.x, shift.y);
             let Some(ib) = cb_inline else {
                 rest.push(hh);

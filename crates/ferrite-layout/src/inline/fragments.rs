@@ -240,6 +240,11 @@ pub(super) struct LineGeo<'a> {
     pub vb: f32,
     /// Containing block width (percentages of relative offsets).
     pub cb_w: f32,
+    /// BFC x of the inline-start content edge of the block container: the
+    /// static position of a block-level hypothetical box (its left margin
+    /// edge, or its right one in a right-to-left container,
+    /// `crate::positioned` conventions).
+    pub block_start_x: f32,
 }
 
 const NONE: u32 = u32::MAX;
@@ -1185,17 +1190,20 @@ fn leaf_fragment(
             id,
             fixed,
             block,
-            pen,
+            after_content,
         } => {
             let (x, y) = if *block {
-                // A block-level box would start below the current line
-                // unless nothing precedes it on the line.
-                let y = if *pen > 0.0 {
+                // A block-level box would split the inline boxes around it
+                // and start below the line holding the content before it
+                // (approximated by the whole line), or at its top when
+                // nothing precedes it on the line (CSS 2.1 §9.2.1.1,
+                // §10.3.7, §10.6.4).
+                let y = if *after_content {
                     geo.line_y + line_h
                 } else {
                     geo.line_y
                 };
-                (geo.content_x, geo.base_y + y)
+                (geo.block_start_x, geo.base_y + y)
             } else {
                 (geo.content_x + geo.line_x + n.x, geo.base_y + geo.line_y)
             };
@@ -1428,28 +1436,22 @@ fn apply_ellipsis(
 }
 
 /// Static positions of abspos boxes on a line without content (CSS 2.1
-/// §9.4.2: a zero-height line box).
+/// §9.4.2: a zero-height line box at `line_top`): `inline_x` is the line's
+/// inline-start edge (an inline-level hypothetical box), `block_start_x`
+/// the container's (a block-level one, see [`LineGeo::block_start_x`]).
 pub(super) fn emit_empty(
     line: &Line,
-    line_x: f32,
+    inline_x: f32,
+    block_start_x: f32,
     line_top: f32,
-    content_x: f32,
     hoisted: &mut Vec<Hoisted>,
-    rtl: bool,
-    width: f32,
 ) {
     for lf in &line.leaves {
         if let LeafKind::Abspos {
             id, fixed, block, ..
         } = &lf.kind
         {
-            let x = if *block {
-                content_x
-            } else if rtl {
-                content_x + width
-            } else {
-                content_x + line_x
-            };
+            let x = if *block { block_start_x } else { inline_x };
             hoisted.push(Hoisted {
                 id: *id,
                 static_pos: Point::new(x, line_top),

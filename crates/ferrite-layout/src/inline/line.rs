@@ -3,6 +3,13 @@
 //! (§4.1.2: trimming, hanging, tab stops), CSS 2.1 §9.4.2 (line boxes,
 //! empty lines) and §9.5 (line boxes beside floats, moving below them).
 //!
+//! Floats met in a line ([`place_line_floats`]) go beside it when they fit
+//! next to the content before them (up to the next soft wrap opportunity),
+//! which breaks the line again in the narrower space, or below it; floats
+//! after a forced break belong to the next line. A line box avoids every
+//! float over its whole height: a line taller than the probed band is laid
+//! out again in the band over its height.
+//!
 //! Widths are prefix sums over the prepared text plus sparse "extras" (the
 //! inline box edges and atomic inline widths, which depend on the
 //! containing block width). Tabs are measured sequentially from the line
@@ -12,7 +19,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ferrite_css::ComputedStyle;
-use ferrite_css::values::{Direction, Display, DisplayOutside, Position, TextAlign, TextOverflow};
+use ferrite_css::values::{Direction, Position, TextAlign, TextOverflow};
 use ferrite_gfx::compat::{self, CompatArea};
 use ferrite_gfx::{FontMetrics, Rect, ShapedText, SideOffsets};
 
@@ -43,6 +50,12 @@ pub(super) struct Edges {
     pub bd: SideOffsets,
     pub pd: SideOffsets,
     pub m: SideOffsets,
+    /// The inline-start / inline-end edge is on this box piece and has a
+    /// non-zero margin, border or padding: it makes its line box non-empty
+    /// (CSS 2.1 §9.4.2) even when they add up to no width (a negative
+    /// margin cancelling a border, WPT margin-right-114).
+    pub start_content: bool,
+    pub end_content: bool,
 }
 
 impl Edges {
@@ -54,6 +67,8 @@ impl Edges {
         bd: SideOffsets::ZERO,
         pd: SideOffsets::ZERO,
         m: SideOffsets::ZERO,
+        start_content: false,
+        end_content: false,
     };
 }
 
@@ -65,6 +80,13 @@ pub(super) fn ibox_edges(b: &IBox, cb_w: f32) -> Edges {
     let right = m.right + bd.right + pd.right;
     let rtl = b.style.inherited.direction == Direction::Rtl;
     let (start, end) = if rtl { (right, left) } else { (left, right) };
+    let any_left = m.left != 0.0 || bd.left != 0.0 || pd.left != 0.0;
+    let any_right = m.right != 0.0 || bd.right != 0.0 || pd.right != 0.0;
+    let (any_start, any_end) = if rtl {
+        (any_right, any_left)
+    } else {
+        (any_left, any_right)
+    };
     Edges {
         start: if b.first { start } else { 0.0 },
         end: if b.last { end } else { 0.0 },
@@ -73,6 +95,8 @@ pub(super) fn ibox_edges(b: &IBox, cb_w: f32) -> Edges {
         bd,
         pd,
         m,
+        start_content: b.first && any_start,
+        end_content: b.last && any_end,
     }
 }
 
@@ -502,8 +526,11 @@ pub(super) enum LeafKind {
         id: BoxId,
         fixed: bool,
         block: bool,
-        /// Logical pen position (content before it on the line).
-        pen: f32,
+        /// Content precedes it on the line (CSS 2.1 §9.4.2: text, preserved
+        /// white space, atomic inlines, inline box edges with non-zero
+        /// margins, borders or padding), so a block-level hypothetical box
+        /// would start below the line.
+        after_content: bool,
     },
     Ellipsis,
 }
@@ -756,7 +783,7 @@ pub(super) fn build_line(
                 }
                 let b = p.boxes.get(*ibox as usize);
                 let ed = m.edge(*ibox);
-                if ed.start != 0.0 {
+                if ed.start_content {
                     line.has_content = true;
                 }
                 pen += ed.start;
@@ -778,7 +805,7 @@ pub(super) fn build_line(
                     break;
                 }
                 let ed = m.edge(*ibox);
-                if ed.end != 0.0 {
+                if ed.end_content {
                     line.has_content = true;
                 }
                 pen += ed.end;
@@ -830,21 +857,15 @@ pub(super) fn build_line(
                 if ip > e || (ip == e && !is_last) {
                     break;
                 }
-                let st = &l.b(*id).style;
-                let fixed = st.position() == Position::Fixed;
-                let block = matches!(
-                    st.box_.original_display,
-                    Display::Normal {
-                        outside: DisplayOutside::Block,
-                        ..
-                    }
-                );
+                let ab = l.b(*id);
+                let fixed = ab.style.position() == Position::Fixed;
+                let block = crate::positioned::is_block_level_hypothetical(ab);
                 line.leaves.push(leaf(
                     LeafKind::Abspos {
                         id: *id,
                         fixed,
                         block,
-                        pen,
+                        after_content: line.has_content,
                     },
                     top,
                     0.0,
@@ -1040,6 +1061,13 @@ pub(crate) fn layout(
         resolve_align(l, id, &cstyle, true),
     ];
     let ellipsis = ellipsis_info(l, id, &cstyle);
+    // The static position of block-level abspos boxes: the start edge of
+    // the content box (`crate::positioned::Layouter::static_end_edge`).
+    let block_start_x = if rtl && !crate::positioned::is_flex_or_grid(&cstyle) {
+        content_x + width
+    } else {
+        content_x
+    };
     let n = p0.text.len();
     let mut s = 0usize;
     let mut y = 0.0f32;
@@ -1094,7 +1122,6 @@ pub(crate) fn layout(
         let mut attempt = 0;
         let mut moved = false;
         let result = loop {
-            attempt += 1;
             let (left, right) =
                 seq.floats
                     .available_inline_space(line_top, probe_h, content_x, content_x + width);
@@ -1118,52 +1145,39 @@ pub(crate) fn layout(
                 }
             }
             let e = found.end.max(sc);
-            let is_last = e >= p.text.len();
-            // Floats in this line: beside it if they fit, else below it.
-            if attempt == 1 {
-                let fit_w = {
-                    let s2 = skip_leading(p, sc, e);
-                    let fe = trim_end(p, s2, e, true);
-                    m.fit_width(&mut Cursor::new(m, s2, x0 + ind), sc, s2, fe, e) + ind
-                };
-                let mut used = fit_w;
-                let mut scan = item_idx;
-                while let Some(it) = p.items.get(scan) {
-                    let ip = it.pos() as usize;
-                    if (ip > e || (ip == e && !is_last))
-                        && !matches!(it, Item::End { .. } | Item::Wbr { .. })
-                    {
-                        break;
-                    }
-                    if let Item::Float { id: f, .. } = it
-                        && placed.get(scan) == Some(&false)
-                    {
-                        if let Some(slot) = placed.get_mut(scan) {
-                            *slot = true;
-                        }
-                        let o = l.layout_independent(*f, cb, WidthMode::Shrink(width), None);
-                        let fw = o.frag.border_box.width() + o.margin.left + o.margin.right;
-                        let (l2, r2) = seq.floats.available_inline_space(
-                            line_top,
-                            probe_h,
-                            content_x,
-                            content_x + width,
-                        );
-                        if used + fw <= non_neg(r2 - l2) + EPS {
-                            used += fw;
-                            let h = l.layout_float(*f, cb, content_x, width, line_top, seq);
-                            out.hoisted.extend(h);
-                        } else {
-                            deferred.push(*f);
-                        }
-                    }
-                    scan += 1;
-                }
+            // Items at the end of the line belong to it at the end of the
+            // content or a soft wrap opportunity; after a forced break they
+            // start the next line (a float or abspos box after `<br>`).
+            let items_at_end = !found.forced;
+            let is_last = e >= p.text.len() && items_at_end;
+            // Floats in this line: beside it when they fit in what the
+            // content before them leaves (trailing collapsible white space
+            // does not count), else below it (CSS 2.1 §9.5, §9.5.1). Once
+            // one goes below, so do the later ones (rule 5: no float above
+            // an earlier one). Placing one shortens the line: break it again.
+            if place_line_floats(
+                l,
+                &LineFloats {
+                    m,
+                    sc,
+                    e,
+                    items_at_end,
+                    item_idx,
+                    x0,
+                    ind,
+                    line_top,
+                    probe_h,
+                    content_x,
+                    width,
+                    cb,
+                },
+                placed,
+                deferred,
+                seq,
+                &mut out.hoisted,
+            ) {
+                continue;
             }
-            let (left, right) =
-                seq.floats
-                    .available_inline_space(line_top, probe_h, content_x, content_x + width);
-            let avail2 = non_neg(right - left);
             let next_item = build_line(
                 l,
                 m,
@@ -1178,7 +1192,7 @@ pub(crate) fn layout(
                     atomics,
                     indent: ind,
                     x0,
-                    avail: avail2,
+                    avail,
                 },
                 line,
                 next_open,
@@ -1190,8 +1204,11 @@ pub(crate) fn layout(
                 (0.0, 0.0)
             };
             let h = non_neg(vb - vt);
-            // The line is taller than the probe: re-check the floats over
-            // its real height (bounded retries).
+            // The line is taller than the probe: it must avoid every float
+            // over its whole height (CSS 2.1 §9.5: line boxes next to a
+            // float are shortened), so lay it out again in the band left
+            // over that height (bounded retries).
+            attempt += 1;
             if line.has_content
                 && h > probe_h + EPS
                 && !seq.floats.clear_below(line_top)
@@ -1200,14 +1217,12 @@ pub(crate) fn layout(
                 let (l3, r3) =
                     seq.floats
                         .available_inline_space(line_top, h, content_x, content_x + width);
-                if non_neg(r3 - l3) + EPS < line.width - line.hang + ind
-                    && non_neg(r3 - l3) < avail2
-                {
+                if (l3 - left).abs() > EPS || (r3 - right).abs() > EPS {
                     probe_h = h;
                     continue;
                 }
             }
-            break Some((next_item, e, left, avail2, vt, vb, found));
+            break Some((next_item, e, left, avail, vt, vb, found));
         };
         let Some((next_item, e, left, avail, vt, vb, found)) = result else {
             debug_assert!(moved);
@@ -1235,6 +1250,7 @@ pub(crate) fn layout(
                 ellipsis: ellipsis.as_ref(),
                 vt,
                 vb,
+                block_start_x,
             };
             let lf = fragments::emit(l, m, line, &geo, &mut out.hoisted, scratch);
             if out.first_baseline.is_none() {
@@ -1245,16 +1261,14 @@ pub(crate) fn layout(
             out.lines.push(lf);
             first_line = false;
         } else {
-            // An empty line: only abspos static positions.
-            fragments::emit_empty(
-                line,
-                line_x,
-                line_top,
-                content_x,
-                &mut out.hoisted,
-                rtl,
-                width,
-            );
+            // An empty line: only abspos static positions, at its start
+            // edge.
+            let inline_x = if rtl {
+                content_x + line_x + avail
+            } else {
+                content_x + line_x
+            };
+            fragments::emit_empty(line, inline_x, block_start_x, line_top, &mut out.hoisted);
         }
         for f in deferred.drain(..) {
             let h = l.layout_float(f, cb, content_x, width, base_y + y, seq);
@@ -1301,6 +1315,114 @@ pub(crate) fn layout(
     }
     l.inline_bufs = Some(bufs);
     out
+}
+
+/// What [`place_line_floats`] needs to know about the line being laid out.
+struct LineFloats<'m, 'a> {
+    m: &'m Meas<'a>,
+    /// Line start and (break) end in `m.p`.
+    sc: usize,
+    e: usize,
+    /// Items at `e` belong to this line (no forced break at `e`).
+    items_at_end: bool,
+    item_idx: usize,
+    /// Tab origin and `text-indent` of the line.
+    x0: f32,
+    ind: f32,
+    line_top: f32,
+    probe_h: f32,
+    content_x: f32,
+    width: f32,
+    cb: Cb,
+}
+
+/// Place the floats of the line `[sc, e)` not placed yet (CSS 2.1 §9.5.1):
+/// a float goes beside the line when it fits in the space left by the
+/// content before it on the line, up to the next soft wrap opportunity
+/// (trailing collapsible white space excluded, as it would be trimmed at a
+/// break there; as in Blink and Gecko), otherwise below the line
+/// (`deferred`); after one goes below the line, all later ones do too
+/// (rule 5: a float's top is not above an earlier float's). Returns
+/// whether a float was placed beside the line, which shortens it.
+fn place_line_floats(
+    l: &mut Layouter<'_>,
+    lf: &LineFloats<'_, '_>,
+    placed: &mut [bool],
+    deferred: &mut Vec<BoxId>,
+    seq: &mut Seq,
+    hoisted: &mut Vec<crate::flow::Hoisted>,
+) -> bool {
+    let (m, p) = (lf.m, lf.m.p);
+    let mut any = false;
+    let mut scan = lf.item_idx;
+    while let Some(it) = p.items.get(scan) {
+        let ip = it.pos() as usize;
+        if ip > lf.e || (ip == lf.e && !lf.items_at_end) {
+            break;
+        }
+        if let Item::Float { id: f, .. } = it
+            && placed.get(scan) == Some(&false)
+        {
+            if let Some(slot) = placed.get_mut(scan) {
+                *slot = true;
+            }
+            if !deferred.is_empty() {
+                deferred.push(*f);
+                scan += 1;
+                continue;
+            }
+            // A float that rule 5 or its clearance would move below the
+            // line's top is not beside the line (as in Blink).
+            let st = &l.b(*f).style;
+            let below = seq.floats.last_top() > lf.line_top + EPS
+                || seq
+                    .floats
+                    .clear_position(st.box_.clear, st.inherited.direction)
+                    .is_some_and(|c| c > lf.line_top + EPS);
+            if below {
+                deferred.push(*f);
+                scan += 1;
+                continue;
+            }
+            let o = l.layout_independent(*f, lf.cb, WidthMode::Shrink(lf.width), None);
+            let fw = o.frag.border_box.width() + o.margin.left + o.margin.right;
+            // The content before it up to where the line could end: the
+            // next soft wrap opportunity (a float inside a word or in
+            // `nowrap` text cannot be separated from the text around it;
+            // WPT float-nowrap-*).
+            let stop = p
+                .breaks
+                .get(p.breaks.partition_point(|b| (b.pos as usize) < ip))
+                .map_or(lf.e, |b| (b.pos as usize).min(lf.e))
+                .max(ip);
+            let used = {
+                let s2 = skip_leading(p, lf.sc, stop);
+                let fe = trim_end(p, s2, stop, true).max(s2);
+                m.fit_width(
+                    &mut Cursor::new(m, s2, lf.x0 + lf.ind),
+                    lf.sc,
+                    s2,
+                    fe,
+                    stop.max(s2),
+                ) + lf.ind
+            };
+            let (l2, r2) = seq.floats.available_inline_space(
+                lf.line_top,
+                lf.probe_h,
+                lf.content_x,
+                lf.content_x + lf.width,
+            );
+            if used + fw <= non_neg(r2 - l2) + EPS {
+                let h = l.layout_float(*f, lf.cb, lf.content_x, lf.width, lf.line_top, seq);
+                hoisted.extend(h);
+                any = true;
+            } else {
+                deferred.push(*f);
+            }
+        }
+        scan += 1;
+    }
+    any
 }
 
 /// Does `text-indent` apply to the first line of block container `id`?

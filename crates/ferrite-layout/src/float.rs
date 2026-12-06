@@ -86,6 +86,12 @@ impl FloatContext {
         self.max_bottom
     }
 
+    /// Highest top edge of the placed floats (`-inf` without floats): a
+    /// float placed later is not above it (CSS 2.1 §9.5.1 rule 5).
+    pub(crate) fn last_top(&self) -> f32 {
+        self.last_top
+    }
+
     /// True if no float can intrude at or below `y`.
     pub(crate) fn clear_below(&self, y: f32) -> bool {
         self.max_bottom <= y
