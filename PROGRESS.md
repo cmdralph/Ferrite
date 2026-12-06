@@ -5,22 +5,27 @@
 
 ## Resume here
 
-**Status (2026-12-06):** Milestone 3 in progress. Contracts are committed on
-`main` (`0180d219`): flex/grid layout seams, clip-path, sticky and
-isolation display items, the `ferrite-xml` crate, and `DocumentKind`.
-Eight build agents run in worktrees (`.claude/worktrees/`, branches
-`worktree-wf_7c7058b2-36e-*`): XML, flexbox, grid, CSS 2.1 text, CSS 2.1
-blocks, CSS 2.1 tables, effects (properties and paint), and compositor.
+**Status (2026-12-06):** Milestone 3 in progress. The eight build branches
+(XML parser, flexbox, grid, CSS 2.1 text/blocks/tables, effects, compositor)
+are merged on `main` (merge commits up to `946fca03`); all 1,433 workspace
+tests pass, clippy and fmt are clean. WPT reftests: 7,201 / 9,128 (interim
+baseline `d262cb38`; the 258 dropped passes are listed in that commit).
+
+An integration round runs as six worktree agents (branches
+`worktree-wf_2aef1ec6-177-*`): Acid1/Acid2 (fragment scrolling, `<object>`,
+`background-attachment: fixed`), live sites, paint order and clipping
+(+ `background-clip: text`), CSS/layout leftovers (subgrid names, safe
+alignment, form-control widths, tables as flex items), inline/float
+interactions, hardening (fuzzing, hostile input, performance, GPUI parity).
 
 Next:
-- Merge the eight branches.
-- Run an integration round: Acid1 (`css/CSS2/css1/c5526c-display-000.xht`,
-  which needs a reference made from `support/css1test5526c.png`) and Acid2
-  (`tests/data/wpt/acid/acid2/`, vendored, `reftest.html` ==
-  `px-reference.html`); live sites with real flex/grid; GUI checks.
+- Merge the six integration branches, fix cross-branch issues.
+- Re-check Acid1/Acid2 (`wpt run ferrite`) and live sites.
 - Re-baseline WPT (`wpt run`, `wpt update-baselines --last-run`,
   `wpt update-testing-md`), then update TESTING.md, PROGRESS.md and
-  ARCHITECTURE.md, and commit.
+  ARCHITECTURE.md (§5 rows from the compositor agent, §8a for XML, flex,
+  grid, collapsed borders, `CollapsedBorders` fragments), and commit.
+- Ask the user before removing the merged agent worktrees (about 30 GB).
 
 ## Milestone status
 
