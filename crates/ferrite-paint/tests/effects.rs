@@ -358,6 +358,99 @@ fn isolation_groups() {
     assert!(contexts(&build(&t)).is_empty());
 }
 
+/// A block inside an inline box with `opacity` (block-in-inline, CSS 2.1
+/// §9.2.1.1) is painted as part of the inline's stacking context, which
+/// has no box around it: it gets the inline's opacity. A positioned inline
+/// with `z-index` orders the block by it.
+#[test]
+fn block_in_inline_takes_the_inline_effects() {
+    let mut doc = ferrite_dom::Document::new();
+    let html = doc.create_html_element("html", &[]);
+    let body = doc.create_html_element("body", &[]);
+    let span = doc.create_html_element("span", &[]);
+    let div = doc.create_html_element("div", &[]);
+    let after = doc.create_html_element("div", &[]);
+    let root = doc.root();
+    doc.append_child(root, html).unwrap();
+    doc.append_child(html, body).unwrap();
+    doc.append_child(body, span).unwrap();
+    doc.append_child(span, div).unwrap();
+    doc.append_child(body, after).unwrap();
+    let paint = |span_style: St| {
+        let mut styles = ferrite_css::StyleMap::new();
+        styles.set(span, span_style.arc());
+        styles.set(body, St::block().arc());
+        let id = |n: ferrite_dom::NodeId| n.to_u32();
+        // The anonymous block wrapping the div, then a later sibling block
+        // that overlaps it.
+        let anon = Fragment::Box(Arc::new(ferrite_layout::fragment::BoxFragment {
+            node: None,
+            ..(*bx(
+                BoxFragmentKind::Block,
+                1,
+                r(0.0, 0.0, 400.0, 100.0),
+                &St::block(),
+                vec![block(
+                    id(div),
+                    r(0.0, 0.0, 100.0, 100.0),
+                    &St::block().bg(GREEN),
+                    vec![],
+                )],
+            ))
+            .clone()
+        }));
+        let later = block(
+            id(after),
+            r(0.0, 0.0, 100.0, 100.0),
+            &St::block().bg(RED),
+            vec![],
+        );
+        let body_frag = block(
+            id(body),
+            r(0.0, 0.0, 400.0, 200.0),
+            &St::block(),
+            vec![anon, later],
+        );
+        let t = tree(
+            block(
+                id(html),
+                r(0.0, 0.0, 400.0, 400.0),
+                &St::block(),
+                vec![body_frag],
+            ),
+            400.0,
+            400.0,
+        );
+        let inputs = Inputs::default();
+        build_from_fragments(&PaintInput {
+            fragments: &t,
+            canvas_size: t.initial_containing_block.size,
+            images: &inputs.images,
+            resources: &inputs.resources,
+            scroll_offsets: &inputs.scroll_offsets,
+            visible: t.initial_containing_block,
+            doc: Some(&doc),
+            styles: Some(&styles),
+        })
+    };
+    let list = paint(St::inline().opacity(0.5));
+    let sc = contexts(&list);
+    assert_eq!(sc.len(), 1, "{:#?}", outline(&list));
+    assert_eq!(sc[0].opacity, 0.5);
+    // A stacking context paints after the block backgrounds (step 8).
+    assert_eq!(rect_colors(&list), vec![RED, GREEN]);
+    let list = paint(St::inline().position(Position::Relative).z(-1));
+    assert_eq!(
+        rect_colors(&list),
+        vec![GREEN, RED],
+        "z-index -1: below the blocks"
+    );
+    // A plain inline changes nothing.
+    let list = paint(St::inline());
+    assert!(contexts(&list).is_empty());
+    assert_eq!(rect_colors(&list), vec![GREEN, RED]);
+}
+
 /// §E.2 step 8: positioned descendants paint in tree order, even when
 /// layout places an absolutely positioned box under a later containing
 /// block.
@@ -409,6 +502,7 @@ fn positioned_boxes_paint_in_tree_order() {
             scroll_offsets: &inputs.scroll_offsets,
             visible: t.initial_containing_block,
             doc,
+            styles: None,
         })
     };
     assert_eq!(rect_colors(&paint(Some(&doc))), vec![RED, GREEN]);
@@ -578,6 +672,64 @@ fn border_image_gradient_with_outset() {
     assert_eq!(gradients.len(), 8, "{:#?}", outline(&list));
     let area = gradients.iter().fold(gradients[0], |a, g| a.union(g));
     assert_eq!(area, Rect::new(8.0, 8.0, 44.0, 44.0));
+}
+
+/// `box-decoration-break: slice`: the pieces of an inline box split across
+/// lines position background images as one unbroken box; `clone` keeps
+/// each piece's own positioning area.
+#[test]
+fn sliced_inline_backgrounds() {
+    let gradient = ImageValue::Gradient(Arc::new(Gradient::Linear {
+        direction: LinearDirection::Angle(std::f32::consts::FRAC_PI_2),
+        items: vec![
+            GradientItem::Stop {
+                color: ColorValue::Rgba(rgb(BLUE)),
+                position: None,
+            },
+            GradientItem::Stop {
+                color: ColorValue::Rgba(rgb(GREEN)),
+                position: None,
+            },
+        ],
+        repeating: false,
+    }));
+    let starts = |bdb: BoxDecorationBreak| {
+        let st = boxm(
+            St::inline().layers(vec![BackgroundLayer {
+                image: Some(gradient.clone()),
+                ..BackgroundLayer::default()
+            }]),
+            |b| b.box_decoration_break = bdb,
+        );
+        let t = page(vec![
+            line(
+                r(0.0, 0.0, 400.0, 20.0),
+                16.0,
+                vec![inline(2, r(300.0, 0.0, 100.0, 20.0), &st, vec![])],
+            ),
+            line(
+                r(0.0, 20.0, 400.0, 20.0),
+                16.0,
+                vec![inline(2, r(0.0, 0.0, 50.0, 20.0), &st, vec![])],
+            ),
+        ]);
+        let list = build(&t);
+        list.items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::LinearGradient(g) => Some((g.start.x, g.end.x)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        starts(BoxDecorationBreak::Slice),
+        vec![(300.0, 450.0), (-100.0, 50.0)]
+    );
+    assert_eq!(
+        starts(BoxDecorationBreak::Clone),
+        vec![(300.0, 400.0), (0.0, 50.0)]
+    );
 }
 
 /// `text-underline-offset` moves the underline from the alphabetic

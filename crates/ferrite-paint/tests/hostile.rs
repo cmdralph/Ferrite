@@ -223,6 +223,7 @@ fn empty_and_rootless_trees() {
         scroll_offsets: &Default::default(),
         visible: r(0.0, 0.0, 0.0, 0.0),
         doc: None,
+        styles: None,
     });
     assert!(list.items.is_empty());
     assert_eq!(list.canvas_size, size(0.0, 0.0));

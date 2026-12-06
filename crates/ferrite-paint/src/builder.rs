@@ -105,6 +105,7 @@ pub fn build_display_list(ctx: &PaintContext<'_>) -> DisplayList {
         scroll_offsets: ctx.scroll_offsets,
         visible: ctx.visible,
         doc: Some(ctx.doc),
+        styles: Some(ctx.styles),
     })
 }
 
@@ -120,6 +121,10 @@ pub struct PaintInput<'a> {
     pub scroll_offsets: &'a HashMap<u64, Point>,
     pub visible: Rect,
     pub doc: Option<&'a Document>,
+    /// Computed styles of elements, for elements without boxes of their
+    /// own whose effects reach blocks inside them (an inline box with
+    /// `opacity` around a block, CSS 2.1 §9.2.1.1). Optional, like `doc`.
+    pub styles: Option<&'a StyleMap>,
 }
 
 fn sanitize_size(s: Size) -> Size {
@@ -158,6 +163,7 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
             viewport: icb.size,
             body: input.doc.and_then(|d| d.body()),
             doc: input.doc,
+            styles: input.styles,
         },
         &mut rep,
     );

@@ -36,6 +36,7 @@
 //! parents are containing blocks for out-of-flow boxes, CSS 2.1 §11.1.1).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ferrite_css::ComputedStyle;
 use ferrite_css::values::{
@@ -140,6 +141,10 @@ pub(crate) struct Node<'f> {
     pub fixed: bool,
     /// Stable identity for `StackingContext::id`.
     pub id: u64,
+    /// The style whose effects (opacity, filters, blending) the node
+    /// applies instead of its fragment's: the inline ancestor of a block
+    /// in an inline box (block-in-inline, CSS 2.1 §9.2.1.1).
+    pub effects: Option<Arc<ComputedStyle>>,
     /// Real nodes: the `clip` rectangle (CSS 2.1 §11.1.2), applied to
     /// everything the context paints. (Pseudo nodes put theirs in the clip
     /// chain instead.)
@@ -230,6 +235,11 @@ pub(crate) struct PaintTree<'f> {
     pub clips: Vec<ClipNode>,
     pub decos: Vec<Deco>,
     pub tables: Vec<TableLayers<'f>>,
+    /// `box-decoration-break: slice` for inline boxes split into several
+    /// pieces (CSS Fragmentation 3 §5.4): per piece (by fragment address),
+    /// the inline offset of the piece within the unbroken box and the
+    /// unbroken box's width, for positioning background images.
+    pub inline_slices: HashMap<usize, (f32, f32)>,
 }
 
 impl PaintTree<'_> {
@@ -272,6 +282,8 @@ pub(crate) struct TreeEnv<'a> {
     /// 8 and 9 paint in tree order, while layout places out-of-flow
     /// fragments under their containing block).
     pub doc: Option<&'a ferrite_dom::Document>,
+    /// Computed styles, for inline ancestors of blocks in inline boxes.
+    pub styles: Option<&'a ferrite_css::StyleMap>,
 }
 
 /// Traversal state handed from a fragment to its children.
@@ -314,6 +326,9 @@ struct TreeBuilder<'f, 'a, 'r> {
     rep: &'r mut Reporter,
     /// Number of stacking contexts created per node (split inline pieces).
     ordinals: HashMap<u64, u32>,
+    /// Pieces of inline boxes with background images, in visit order:
+    /// (fragment address, element and pseudo-element key, width).
+    inline_pieces: Vec<(usize, u64, f32)>,
     anon_ids: u64,
     root_overflow_visible: bool,
 }
@@ -329,6 +344,7 @@ pub(crate) fn build_tree<'f>(
         env,
         rep,
         ordinals: HashMap::new(),
+        inline_pieces: Vec::new(),
         anon_ids: 0,
         root_overflow_visible: root.style.box_.overflow_x == Overflow::Visible
             && root.style.box_.overflow_y == Overflow::Visible,
@@ -356,6 +372,7 @@ pub(crate) fn build_tree<'f>(
         skip_ink: false,
     });
     b.run(root);
+    b.slice_inline_pieces();
     let order = env.doc.and_then(|doc| TreeOrder::if_needed(&b.tree, doc));
     let mut tree = b.tree;
     let key = |tree: &PaintTree<'_>, idx: NodeIdx, prev: u64| -> u64 {
@@ -565,6 +582,7 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             root: true,
             fixed: false,
             id,
+            effects: None,
             css_clip: None,
             clip_path: root_clip_path,
             sticky: None,
@@ -718,6 +736,23 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             } else {
                 None
             };
+            // A block inside an inline box that creates a stacking context
+            // or is positioned paints as part of that inline (CSS 2.1
+            // §9.2.1.1 block-in-inline; the inline has no box around it).
+            let owner = match (&want, &b.kind) {
+                (None, BoxFragmentKind::Block) if !ctx.in_line => self.inline_owner(b),
+                _ => None,
+            };
+            let want = match &owner {
+                Some(o) if o.creates_stacking_context() => Some(NewNode::Real(
+                    match (o.box_.position != Position::Static, &o.box_.z_index) {
+                        (true, ZIndex::Integer(z)) => *z,
+                        _ => 0,
+                    },
+                )),
+                Some(_) => Some(NewNode::Positioned),
+                None => want,
+            };
             match want {
                 Some(_) if ctx.depth >= MAX_NODE_DEPTH => {
                     self.rep.report(
@@ -726,7 +761,15 @@ impl<'f> TreeBuilder<'f, '_, '_> {
                     );
                     None
                 }
-                Some(kind) => Some(self.new_node(b, abs, ctx, kind, position)),
+                Some(kind) => {
+                    let idx = self.new_node(b, abs, ctx, kind, position);
+                    if let Some(o) = owner
+                        && let Some(n) = self.node_mut(idx)
+                    {
+                        n.effects = Some(o);
+                    }
+                    Some(idx)
+                }
                 None => None,
             }
         };
@@ -778,7 +821,22 @@ impl<'f> TreeBuilder<'f, '_, '_> {
         };
         let mut child_table = NO_TABLE;
         match &b.kind {
-            BoxFragmentKind::Inline { .. } => self.push_content(target, deco_item),
+            BoxFragmentKind::Inline { .. } => {
+                if style.box_.box_decoration_break == ferrite_css::values::BoxDecorationBreak::Slice
+                    && style.background.layers.iter().any(|l| l.image.is_some())
+                    && let Some(n) = b.node
+                {
+                    let key =
+                        (u64::from(n.to_u32()) << 8) | b.pseudo.map_or(0u64, |p| p as u64 + 1);
+                    let addr = std::ptr::from_ref::<BoxFragment>(b) as usize;
+                    self.inline_pieces.push((
+                        addr,
+                        key,
+                        finite_or(b.border_box.width(), 0.0).max(0.0),
+                    ));
+                }
+                self.push_content(target, deco_item)
+            }
             BoxFragmentKind::Marker => {
                 self.push_content(target, deco_item);
                 if !marker_has_content(b) {
@@ -919,6 +977,57 @@ impl<'f> TreeBuilder<'f, '_, '_> {
         }
     }
 
+    /// Offsets and widths of the unbroken boxes of sliced inline pieces
+    /// (pieces are visited in line order, left to right on each line).
+    fn slice_inline_pieces(&mut self) {
+        if self.inline_pieces.is_empty() {
+            return;
+        }
+        let mut totals: HashMap<u64, (f32, u32)> = HashMap::new();
+        for &(_, key, w) in &self.inline_pieces {
+            let e = totals.entry(key).or_insert((0.0, 0));
+            e.0 += w;
+            e.1 += 1;
+        }
+        let mut offsets: HashMap<u64, f32> = HashMap::new();
+        for &(addr, key, w) in &self.inline_pieces {
+            let Some(&(total, count)) = totals.get(&key) else {
+                continue;
+            };
+            if count < 2 {
+                continue;
+            }
+            let off = offsets.entry(key).or_insert(0.0);
+            self.tree.inline_slices.insert(addr, (*off, total));
+            *off += w;
+        }
+    }
+
+    /// For an in-flow block whose DOM parent is an inline box (the block
+    /// split the inline, CSS 2.1 §9.2.1.1): the style of the nearest
+    /// inline ancestor (up to the block container) that creates a stacking
+    /// context or is positioned. Needs the document and the styles.
+    fn inline_owner(&mut self, b: &BoxFragment) -> Option<Arc<ComputedStyle>> {
+        let (doc, styles) = (self.env.doc?, self.env.styles?);
+        let n = b.node?;
+        if b.pseudo.is_some() || b.style.is_out_of_flow() {
+            return None;
+        }
+        let mut cur = doc.parent_element(n);
+        for _ in 0..MAX_DECO_DEPTH {
+            let p = cur?;
+            let s = styles.get(p)?;
+            if s.display() != Display::INLINE {
+                return None;
+            }
+            if s.creates_stacking_context() || s.position() != Position::Static {
+                return Some(Arc::clone(s));
+            }
+            cur = doc.parent_element(p);
+        }
+        None
+    }
+
     fn push_content(&mut self, node: NodeIdx, item: Item<'f>) {
         if let Some(n) = self.node_mut(node) {
             n.content.push(item);
@@ -1006,6 +1115,7 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             root: false,
             fixed: real && position == Position::Fixed,
             id,
+            effects: None,
             css_clip: None,
             clip_path,
             sticky,

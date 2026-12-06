@@ -115,8 +115,7 @@ pub(crate) fn blend_mode(v: BlendModeValue) -> BlendMode {
 
 /// Map the `filter` list (Filter Effects 1 §5.1). `url()` references to SVG
 /// filters are not supported and skipped.
-pub(crate) fn filters(b: &BoxFragment, rep: &mut Reporter) -> Vec<Filter> {
-    let style = &*b.style;
+pub(crate) fn filters(style: &ferrite_css::ComputedStyle, rep: &mut Reporter) -> Vec<Filter> {
     let mut out = Vec::with_capacity(style.box_.filter.len());
     let amount = |v: f32| finite_or(v, 0.0).clamp(0.0, 1.0e4);
     for f in style.box_.filter.iter() {
@@ -152,12 +151,18 @@ pub(crate) fn filters(b: &BoxFragment, rep: &mut Reporter) -> Vec<Filter> {
 }
 
 /// Effects of a real stacking context, or `None` when it renders nothing.
+/// `effects` replaces the box's own style for the effects of an inline
+/// ancestor applied to a block inside it (block-in-inline): its opacity,
+/// filters and blending apply, its transform (relative to the inline's
+/// own boxes) does not and is reported.
 pub(crate) fn context_params(
     b: &BoxFragment,
     origin: Point,
+    effects: Option<&ferrite_css::ComputedStyle>,
     rep: &mut Reporter,
 ) -> Option<ContextParams> {
-    let bx = &b.style.box_;
+    let style = effects.unwrap_or(&b.style);
+    let bx = &style.box_;
     let opacity = if bx.opacity.is_nan() {
         1.0
     } else {
@@ -166,12 +171,23 @@ pub(crate) fn context_params(
     if opacity <= 0.0 {
         return None;
     }
-    let transform = transform_matrix(b, origin, rep)?;
+    let transform = match effects {
+        None => transform_matrix(b, origin, rep)?,
+        Some(s) => {
+            if !s.box_.transform.is_empty() {
+                rep.report(
+                    "transform on an inline box containing blocks",
+                    "the blocks inside are painted untransformed",
+                );
+            }
+            Transform2D::IDENTITY
+        }
+    };
     Some(ContextParams {
         transform,
         opacity,
         blend: blend_mode(bx.mix_blend_mode),
-        filters: filters(b, rep),
+        filters: filters(style, rep),
     })
 }
 

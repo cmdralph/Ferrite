@@ -105,7 +105,9 @@ impl Painter<'_, '_> {
             if masked_out(node.frag, self.env.resources, self.rep) {
                 return;
             }
-            let Some(params) = context_params(node.frag, node.origin, self.rep) else {
+            let Some(params) =
+                context_params(node.frag, node.origin, node.effects.as_deref(), self.rep)
+            else {
                 // Not rendered: opacity 0 or a non-invertible transform
                 // (CSS Transforms 1 §6).
                 return;

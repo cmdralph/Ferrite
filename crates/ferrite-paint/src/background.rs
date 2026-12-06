@@ -245,7 +245,23 @@ impl Painter<'_, '_> {
                     );
                     g.area(layer.origin).0
                 }
-                _ => g.area(layer.origin).0,
+                _ => {
+                    let own = g.area(layer.origin).0;
+                    // `box-decoration-break: slice` (CSS Fragmentation 3
+                    // §5.4): a piece of an inline box split across lines
+                    // positions its images as part of the unbroken box,
+                    // its pieces laid end to end.
+                    let addr = std::ptr::from_ref::<BoxFragment>(b) as usize;
+                    match self.tree.inline_slices.get(&addr) {
+                        Some(&(offset, total)) => Rect::new(
+                            own.x() - offset,
+                            own.y(),
+                            own.width() + (total - b.border_box.width()).max(0.0),
+                            own.height(),
+                        ),
+                        None => own,
+                    }
+                }
             };
             self.paint_layer(layer, style, area, radii, positioning);
         }
