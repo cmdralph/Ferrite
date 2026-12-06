@@ -22,7 +22,25 @@ struct Page {
 /// Parse `html`, style it with its `<style>` elements over the UA sheet
 /// and lay it out in an 800×600 viewport.
 fn page(html: &str) -> Page {
+    page_with_images(html, &[])
+}
+
+/// [`page`] where the `<img>` elements with the given ids have loaded
+/// images of the given natural sizes.
+fn page_with_images(html: &str, imgs: &[(&str, u32, u32)]) -> Page {
     let mut doc = ferrite_html::parse_document(html, &Default::default());
+    let mut images = ImageResources::default();
+    for (i, &(id, w, h)) in imgs.iter().enumerate() {
+        let n = doc.get_element_by_id(doc.root(), id).unwrap();
+        images.by_node.insert(
+            n,
+            ferrite_layout::LoadedImage {
+                key: ferrite_gfx::ImageKey(i as u64 + 1),
+                width: w,
+                height: h,
+            },
+        );
+    }
     let quirks = doc.quirks_mode() == ferrite_dom::QuirksMode::Quirks;
     let sheets: Vec<Arc<Stylesheet>> = doc
         .descendants(doc.root())
@@ -44,7 +62,6 @@ fn page(html: &str) -> Page {
     stylist.set_author_sheets(sheets);
     let mut styles = StyleMap::new();
     stylist.restyle(&mut doc, &mut styles, &AhemFont);
-    let images = ImageResources::default();
     let mut tree = LayoutTree::new();
     let ctx = LayoutContext {
         styles: &styles,
@@ -100,6 +117,77 @@ impl Page {
 
 fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::new(x, y, w, h)
+}
+
+/// Debugging aid: `FERRITE_DUMP=file.html cargo test -p ferrite-layout
+/// --test css21 dump -- --ignored --nocapture` prints the fragment tree
+/// (page coordinates) of a document styled like the reftests (`wpt show`
+/// writes preprocessed XHTML tests as `test.preprocessed.html`).
+#[test]
+#[ignore = "debugging aid; needs FERRITE_DUMP"]
+fn dump() {
+    let Ok(path) = std::env::var("FERRITE_DUMP") else {
+        return;
+    };
+    let html = std::fs::read_to_string(path).unwrap();
+    let p = page(&html);
+    fn walk(f: &Fragment, o: ferrite_gfx::Point, depth: usize, doc: &Document) {
+        let pad = "  ".repeat(depth);
+        match f {
+            Fragment::Box(b) => {
+                let r = b.border_box.translate(o.x, o.y);
+                let name = b
+                    .node
+                    .and_then(|n| doc.element(n).map(|e| e.local_name().to_string()))
+                    .unwrap_or_else(|| "anon".into());
+                let id = b
+                    .node
+                    .and_then(|n| doc.element(n))
+                    .and_then(|e| e.get_attr(&ferrite_dom::atoms::ID).map(str::to_owned))
+                    .map(|i| format!("#{i}"))
+                    .unwrap_or_default();
+                println!(
+                    "{pad}{name}{id} {:?} {:?} ({}, {}) {}x{}",
+                    b.kind,
+                    b.style.position(),
+                    r.x(),
+                    r.y(),
+                    r.width(),
+                    r.height()
+                );
+                for c in &b.children {
+                    walk(c, r.origin, depth + 1, doc);
+                }
+            }
+            Fragment::Line(l) => {
+                let r = l.rect.translate(o.x, o.y);
+                println!(
+                    "{pad}line ({}, {}) {}x{}",
+                    r.x(),
+                    r.y(),
+                    r.width(),
+                    r.height()
+                );
+                for c in &l.children {
+                    walk(c, r.origin, depth + 1, doc);
+                }
+            }
+            Fragment::Text(t) => {
+                let r = t.rect.translate(o.x, o.y);
+                println!(
+                    "{pad}text {:?} ({}, {}) {}x{}",
+                    t.text,
+                    r.x(),
+                    r.y(),
+                    r.width(),
+                    r.height()
+                );
+            }
+        }
+    }
+    if let Some(root) = p.tree.fragments().root.clone() {
+        walk(&Fragment::Box(root), ferrite_gfx::Point::ZERO, 0, &p.doc);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -441,4 +529,155 @@ fn hit_test_float_above_block_below_inline() {
         .hit_test(ferrite_gfx::Point::new(50.0, 20.0))
         .unwrap();
     assert_eq!(on_float.node, p.id("f"));
+}
+
+#[test]
+fn floats_are_children_of_their_block_and_move_with_it() {
+    // WPT floats/floats-placement-001: a float inside a relatively
+    // positioned box paints above its background, so it must be in that
+    // box's fragment subtree; relative positioning moves it too.
+    let p = page(
+        "<style>body{margin:0} #c{position:relative;left:10px;top:5px;width:100px;height:100px}
+         #f{float:right;width:30px;height:50px}</style>
+         <div id=c><div id=f></div></div>",
+    );
+    assert_eq!(p.parent_of("f"), Some(p.id("c")));
+    assert_eq!(p.rect("f"), r(80.0, 5.0, 30.0, 50.0));
+}
+
+#[test]
+fn empty_box_collapsing_with_parent_top_takes_parents_top_edge() {
+    // CSS 2.1 §8.3.1 (WPT margin-collapse-137): the empty relpos box's
+    // margins collapse with its parent's top margin, so its top border
+    // edge is the parent's, after the whole collapsed margin.
+    let p = page(
+        "<style>body{margin:8px} #r{position:relative;margin:0 0 100px}
+         #a{position:absolute;top:0;left:0;width:10px;height:10px} #s{height:10px}</style>
+         <div id=r><div id=a></div></div><div id=s></div>",
+    );
+    assert_eq!(p.rect("s").y(), 100.0);
+    assert_eq!(p.rect("r").y(), 100.0);
+    assert_eq!(p.rect("a").y(), 100.0);
+}
+
+#[test]
+fn new_formatting_context_margins_apply_against_the_containing_block() {
+    // WPT floats/floats-wrap-bfc-with-margin-006 and -009: a negative
+    // margin reaches past the containing block's edge, but never over a
+    // float.
+    let p = page(
+        "<style>body{margin:0} .w{width:50px;margin-left:50px}
+         .f{float:right;width:25px;height:50px}
+         .b{overflow:hidden;height:50px;margin-left:-50px}</style>
+         <div class=w><div class=f></div><div id=b class=b></div></div>",
+    );
+    assert_eq!(p.rect("b"), r(0.0, 0.0, 75.0, 50.0));
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='width:100px'><div style='float:left;width:50px;height:50px'></div>
+         <div style='margin-left:50px'><div id=b style='overflow:hidden;width:100px;height:50px;margin-left:-50px'></div></div></div>",
+    );
+    assert_eq!(p.rect("b"), r(0.0, 50.0, 100.0, 50.0));
+}
+
+#[test]
+fn zero_width_floats_do_not_narrow_new_formatting_contexts() {
+    // WPT floats/zero-width-floats.
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='margin-left:50px;width:100px'>
+           <div style='float:left;width:0;height:50px'></div>
+           <div style='float:right;clear:left;width:0;height:150px'></div>
+           <div id=b style='overflow:hidden;margin:0 -50px;height:100px'></div></div>",
+    );
+    assert_eq!(p.rect("b"), r(0.0, 0.0, 200.0, 100.0));
+}
+
+#[test]
+fn float_rules_count_floats_outside_the_containing_block() {
+    // WPT floats/floats-rule3-outside-left-002 and
+    // floats-rule7-outside-left-001.
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='float:left;width:500px;height:500px'>
+           <div style='float:right;width:50px;height:300px'></div>
+           <div style='margin-right:100px'><div id=f style='float:left;width:475px;height:10px'></div></div></div>",
+    );
+    assert_eq!(p.rect("f"), r(0.0, 300.0, 475.0, 10.0));
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='float:left;width:500px;height:500px'>
+           <div style='float:left;width:50px;height:300px'></div>
+           <div style='margin-left:100px'><div id=f style='float:left;width:425px;height:10px'></div></div></div>",
+    );
+    assert_eq!(p.rect("f"), r(100.0, 300.0, 425.0, 10.0));
+}
+
+// ---------------------------------------------------------------------
+// Replaced elements (CSS 2.1 §10.3.2, §10.4, §10.6.2, §10.7)
+// ---------------------------------------------------------------------
+
+#[test]
+fn replaced_min_max_reapply_through_the_ratio() {
+    // WPT normal-flow/inline-replaced-width-016 and -height-010: the
+    // clamped dimension becomes the computed one and the other follows the
+    // natural ratio.
+    let p = page_with_images(
+        "<style>body{margin:0} #a{height:200px;max-height:100px} #b{width:200px;max-width:100px}</style>
+         <div><img id=a></div><div><img id=b></div>",
+        &[("a", 15, 15), ("b", 30, 15)],
+    );
+    assert_eq!(p.rect("a").size, Size::new(100.0, 100.0));
+    assert_eq!(p.rect("b").size, Size::new(100.0, 50.0));
+}
+
+/// Element ids of the box fragments in fragment-tree pre-order (the order
+/// paint visits them).
+fn preorder_ids(p: &Page) -> Vec<String> {
+    fn walk(f: &Fragment, doc: &Document, out: &mut Vec<String>) {
+        match f {
+            Fragment::Box(b) => {
+                if let Some(id) = b
+                    .node
+                    .and_then(|n| doc.element(n))
+                    .and_then(|e| e.get_attr(&ferrite_dom::atoms::ID))
+                {
+                    out.push(id.to_owned());
+                }
+                for c in &b.children {
+                    walk(c, doc, out);
+                }
+            }
+            Fragment::Line(l) => {
+                for c in &l.children {
+                    walk(c, doc, out);
+                }
+            }
+            Fragment::Text(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(root) = p.tree.fragments().root.clone() {
+        walk(&Fragment::Box(root), &p.doc, &mut out);
+    }
+    out
+}
+
+#[test]
+fn floats_keep_tree_order_across_their_blocks() {
+    // WPT floats/non-overhanging-float-paint-order and
+    // float-in-block-inside-inline-paint-order: the later float paints
+    // over the earlier one.
+    for html in [
+        "<div id=c style='width:200px'><div id=a style='float:left;width:100px;height:100px'></div>
+         <div id=b style='height:100px'><div id=g style='float:left;width:150px;height:100px;margin-left:-100px'></div></div></div>",
+        "<div id=c style='width:200px'><span><div id=a style='float:left;width:100px;height:100px'></div>
+         <div id=b style='height:100px'><div id=g style='float:left;width:150px;height:100px;margin-left:-100px'></div></div></span></div>",
+    ] {
+        let p = page(html);
+        let order = preorder_ids(&p);
+        let ia = order.iter().position(|x| x == "a").unwrap();
+        let ig = order.iter().position(|x| x == "g").unwrap();
+        assert!(ia < ig, "{order:?}");
+    }
 }

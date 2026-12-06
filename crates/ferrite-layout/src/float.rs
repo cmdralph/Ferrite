@@ -8,6 +8,7 @@
 
 use ferrite_css::values::{Clear, Direction};
 
+use crate::box_tree::BoxId;
 use crate::fragment::Fragment;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +39,32 @@ pub(crate) struct FloatContext {
     max_bottom: f32,
     /// Rule 5: a float's top may not be above an earlier float's top.
     last_top: f32,
-    /// Fragments of the placed floats, in BFC-root border-box coordinates,
-    /// collected by the BFC root (fragment.rs: floats are children of the
-    /// BFC root's fragment).
-    pub fragments: Vec<Fragment>,
+    /// Fragments of the placed floats, in BFC-root border-box coordinates
+    /// (`None` once taken). The block container each belongs to takes it
+    /// as a child once its position is final (`flow::Seq::take_floats_of`);
+    /// the BFC root takes the rest.
+    pub fragments: Vec<Option<FloatFragment>>,
 }
+
+/// A placed float's fragment waiting for the block container that holds
+/// it.
+#[derive(Clone, Debug)]
+pub(crate) struct FloatFragment {
+    pub frag: Fragment,
+    /// The block container it belongs to: its parent box, the block
+    /// container of the inline content it sits in, or (when it was not
+    /// settled when that box finished) an ancestor.
+    pub owner: BoxId,
+    /// Tree order among the owner's children: it goes before the owner's
+    /// in-flow child with this index ([`AT_END`]: after them all;
+    /// [`AT_AFTER_CURRENT`]: after the child being laid out).
+    pub at: usize,
+}
+
+/// See [`FloatFragment::at`].
+pub(crate) const AT_END: usize = usize::MAX;
+/// See [`FloatFragment::at`].
+pub(crate) const AT_AFTER_CURRENT: usize = usize::MAX - 1;
 
 impl FloatContext {
     pub(crate) fn new() -> Self {
@@ -98,6 +120,34 @@ impl FloatContext {
         (left, right)
     }
 
+    /// The right edge of the left floats and the left edge of the right
+    /// floats that overlap `[y, y + height)` (`None` where there are none),
+    /// wherever they are horizontally.
+    /// With `skip_empty`, floats whose margin box has no width are left
+    /// out.
+    pub(crate) fn edges(
+        &self,
+        y: f32,
+        height: f32,
+        skip_empty: bool,
+    ) -> (Option<f32>, Option<f32>) {
+        if self.max_bottom <= y {
+            return (None, None);
+        }
+        let h = height.max(0.0);
+        let (mut left, mut right): (Option<f32>, Option<f32>) = (None, None);
+        for f in self.active(y) {
+            if !overlaps(f, y, h) || (skip_empty && f.right <= f.left) {
+                continue;
+            }
+            match f.side {
+                FloatSide::Left => left = Some(left.map_or(f.right, |l| l.max(f.right))),
+                FloatSide::Right => right = Some(right.map_or(f.left, |r| r.min(f.left))),
+            }
+        }
+        (left, right)
+    }
+
     /// Smallest float bottom edge below `y` among floats overlapping
     /// `[y, y + height)`; where to retry when content does not fit.
     pub(crate) fn next_bottom(&self, y: f32, height: f32) -> Option<f32> {
@@ -143,30 +193,43 @@ impl FloatContext {
         let mut y = min_y.max(self.last_top);
         let w = width.max(0.0);
         let h = height.max(0.0);
-        // Rules 2, 3, 7, 8, 9: highest position where it fits beside the
-        // floats already there; a float wider than the containing block is
-        // placed where no other float is beside it.
+        // Rules 2, 3, 7, 8, 9: the highest position where it fits beside
+        // the floats already there. Floats outside the containing block
+        // count too (rules 3 and 7 speak of any float to its side); a float
+        // with no float on its own side may stick out of the containing
+        // block when it is wider than it.
         let mut guard = self.floats.len() + 2;
         let (x, y) = loop {
-            let (left, right) = self.available_inline_space(y, h.max(0.0), left_limit, right_limit);
-            let fits = left + w <= right + 0.001 || (left <= left_limit && right >= right_limit);
+            let (lf, rf) = self.edges(y, h, false);
+            let (x, fits) = match side {
+                FloatSide::Left => {
+                    let x = lf.map_or(left_limit, |l| l.max(left_limit));
+                    // Rule 3: not past a right float's left edge.
+                    let mut fits = rf.is_none_or(|r| x + w <= r + 0.001);
+                    // Rule 7: with a left float to its left, not past the
+                    // containing block's right edge.
+                    if lf.is_some() {
+                        fits &= x + w <= right_limit + 0.001;
+                    }
+                    (x, fits)
+                }
+                FloatSide::Right => {
+                    let r = rf.map_or(right_limit, |r| r.min(right_limit));
+                    let x = r - w;
+                    let mut fits = lf.is_none_or(|l| x >= l - 0.001);
+                    if rf.is_some() {
+                        fits &= x >= left_limit - 0.001;
+                    }
+                    (x, fits)
+                }
+            };
             if fits || guard == 0 {
-                let x = match side {
-                    FloatSide::Left => left,
-                    FloatSide::Right => right - w,
-                };
                 break (x, y);
             }
             guard -= 1;
-            match self.next_bottom(y, h.max(0.0)) {
+            match self.next_bottom(y, h) {
                 Some(b) if b > y => y = b,
-                _ => {
-                    let x = match side {
-                        FloatSide::Left => left,
-                        FloatSide::Right => right - w,
-                    };
-                    break (x, y);
-                }
+                _ => break (x, y),
             }
         };
         let pf = PlacedFloat {

@@ -87,10 +87,22 @@ pub(crate) fn used_size(
     }
     .unwrap_or(f32::INFINITY)
     .max(min_h);
-    let (w, h) = if spec_w.is_none() && spec_h.is_none() && ratio.is_some() && w > 0.0 && h > 0.0 {
-        constrain_with_ratio(w, h, min_w, max_w, min_h, max_h)
-    } else {
-        (w.clamp(min_w, max_w), h.clamp(min_h, max_h))
+    let (w, h) = match (spec_w, spec_h, ratio) {
+        (None, None, Some(_)) if w > 0.0 && h > 0.0 => {
+            constrain_with_ratio(w, h, min_w, max_w, min_h, max_h)
+        }
+        // One dimension given, the other from the ratio: `min-*`/`max-*`
+        // re-apply the rules with the clamped value as the computed one
+        // (CSS 2.1 §10.4, §10.7), so the derived dimension follows.
+        (Some(_), None, Some(q)) => {
+            let w = w.clamp(min_w, max_w);
+            (w, (w / q).clamp(min_h, max_h))
+        }
+        (None, Some(_), Some(q)) => {
+            let h = h.clamp(min_h, max_h);
+            ((h * q).clamp(min_w, max_w), h)
+        }
+        _ => (w.clamp(min_w, max_w), h.clamp(min_h, max_h)),
     };
     (non_neg(w), non_neg(h))
 }

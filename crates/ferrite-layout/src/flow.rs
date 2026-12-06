@@ -34,7 +34,7 @@ use ferrite_dom::{Document, NodeId};
 use ferrite_gfx::{FontId, FontMetrics, Point, Rect, SideOffsets};
 
 use crate::box_tree::{BoxId, BoxKind, BoxTree, LayoutBox, Outer};
-use crate::float::{FloatContext, FloatSide};
+use crate::float::{AT_AFTER_CURRENT, AT_END, FloatContext, FloatFragment, FloatSide};
 use crate::fragment::{BoxFragment, BoxFragmentKind, Fragment, LineFragment};
 use crate::inline::{self, PreparedIfc, TextCache};
 use crate::style::{
@@ -105,6 +105,8 @@ pub(crate) struct Seq {
     pub(crate) clearance_through: bool,
     /// Number of margin resolutions so far (content detection).
     resolutions: u64,
+    /// Float fragments passed to an ancestor and not yet ordered.
+    reowned: usize,
 }
 
 /// What it takes to place an adjoining float again.
@@ -137,6 +139,7 @@ impl Seq {
             adjoining: Vec::new(),
             clearance_through: false,
             resolutions: 0,
+            reowned: 0,
         }
     }
 
@@ -222,8 +225,70 @@ impl Seq {
                 .floats
                 .place(a.side, a.w, a.h, min_y, a.left_limit, a.right_limit);
             a.at = y;
-            if let Some(Fragment::Box(f)) = self.floats.fragments.get_mut(a.frag) {
+            if let Some(Some(FloatFragment {
+                frag: Fragment::Box(f),
+                ..
+            })) = self.floats.fragments.get_mut(a.frag)
+            {
                 *f = positioned(f, Point::new(x + a.offset.x, fy + a.offset.y));
+            }
+        }
+    }
+
+    /// Take the settled float fragments that belong to block container
+    /// `owner`, relative to its border-box origin `origin` (BFC
+    /// coordinates), with their tree-order index among its in-flow
+    /// children. Floats are children of the box they are in, so they paint
+    /// with it (CSS 2.1 Appendix E: a float inside a positioned box paints
+    /// above that box's background). Floats still adjoining (their
+    /// position not final) pass to `parent`, after this box in tree order.
+    /// With `all`, every float is taken (the BFC root).
+    fn take_floats_of(
+        &mut self,
+        owner: BoxId,
+        parent: Option<BoxId>,
+        origin: Point,
+        all: bool,
+    ) -> Vec<(Fragment, usize)> {
+        let mut out = Vec::new();
+        for (i, slot) in self.floats.fragments.iter_mut().enumerate() {
+            let Some(entry) = slot else { continue };
+            if !all && entry.owner != owner {
+                continue;
+            }
+            if !all && self.adjoining.iter().any(|a| a.frag == i) {
+                if let Some(p) = parent {
+                    entry.owner = p;
+                    entry.at = AT_AFTER_CURRENT;
+                    self.reowned += 1;
+                }
+                continue;
+            }
+            if let Some(e) = slot.take() {
+                let at = if e.owner == owner { e.at } else { AT_END };
+                let f = match e.frag {
+                    Fragment::Box(b) => {
+                        let o = b.border_box.origin;
+                        Fragment::Box(positioned(&b, Point::new(o.x - origin.x, o.y - origin.y)))
+                    }
+                    other => other,
+                };
+                out.push((f, at));
+            }
+        }
+        out
+    }
+
+    /// Floats passed up to block container `owner` by its in-flow child
+    /// just laid out go after that child, the `index`-th.
+    fn place_reowned(&mut self, owner: BoxId, index: usize) {
+        if self.reowned == 0 {
+            return;
+        }
+        for e in self.floats.fragments.iter_mut().flatten() {
+            if e.owner == owner && e.at == AT_AFTER_CURRENT {
+                e.at = index;
+                self.reowned = self.reowned.saturating_sub(1);
             }
         }
     }
@@ -329,6 +394,7 @@ pub(crate) struct InFlowCached {
     pending_end: CollapsedMargin,
     first_res_off: Option<f32>,
     last_baseline: Option<f32>,
+    pinned: bool,
 }
 
 /// Min-content and max-content inline sizes (CSS Sizing 3 §2).
@@ -373,6 +439,10 @@ pub(crate) struct Placed {
     pub last_baseline: Option<f32>,
     /// Hoisted boxes relative to this child's border box.
     pub hoisted: Vec<Hoisted>,
+    /// An empty box whose margins collapse through it together with its
+    /// parent's top margin: its top border edge is the parent's (CSS 2.1
+    /// §8.3.1), known only once the parent's position resolves.
+    pub pinned: bool,
 }
 
 /// Laid-out children of a block container, in BFC coordinates.
@@ -915,10 +985,11 @@ impl<'a> Layouter<'a> {
             Some(f) => non_neg(f - pb_v(&g.padding, &g.border)),
             None => clamp_min_max(g.height.unwrap_or(auto_h), g.min_height, g.max_height),
         };
-        let floats = std::mem::take(&mut seq.floats.fragments);
+        let floats = seq.take_floats_of(id, None, Point::ZERO, true);
         let b = self.b(id);
         let rel = relative_offset_in(&b.style, cb, self.cb_direction(id));
-        let (frag, hoisted, last_baseline) = self.finish(id, &g, h, Point::ZERO, kids, floats);
+        let (frag, hoisted, last_baseline) =
+            self.finish_ordered(id, &g, h, Point::ZERO, kids, floats);
         BoxOutput {
             frag: Arc::new(frag),
             margin: g.margin,
@@ -970,6 +1041,10 @@ impl<'a> Layouter<'a> {
                     let min_y = seq.position();
                     let hoisted =
                         self.layout_float(c, child_cb, content_x, content_width, min_y, seq);
+                    // Tree order: before the next in-flow child.
+                    if let Some(Some(e)) = seq.floats.fragments.last_mut() {
+                        e.at = kids.placed.len();
+                    }
                     kids.hoisted_at
                         .extend(std::iter::repeat_n(kids.placed.len(), hoisted.len()));
                     kids.hoisted.extend(hoisted);
@@ -1006,6 +1081,7 @@ impl<'a> Layouter<'a> {
                         kids.last_baseline = Some(p.origin.y + bl);
                     }
                     kids.placed.push(p);
+                    seq.place_reowned(id, kids.placed.len());
                 }
             }
         }
@@ -1073,7 +1149,22 @@ impl<'a> Layouter<'a> {
                 at,
             });
         }
-        seq.floats.fragments.push(Fragment::Box(frag));
+        // The float belongs to the block container it is in (through any
+        // inline boxes).
+        let mut owner = self.b(id).parent;
+        for _ in 0..MAX_LAYOUT_DEPTH {
+            match owner {
+                Some(o) if matches!(self.b(o).kind, BoxKind::Inline { .. }) => {
+                    owner = self.b(o).parent;
+                }
+                _ => break,
+            }
+        }
+        seq.floats.fragments.push(Some(FloatFragment {
+            frag: Fragment::Box(frag),
+            owner: owner.unwrap_or(id),
+            at: AT_END,
+        }));
         out.hoisted
             .iter()
             .map(|hh| hh.shifted(origin.x, origin.y))
@@ -1149,10 +1240,9 @@ impl<'a> Layouter<'a> {
             else {
                 break;
             };
+            // A descendant with `clear` is assumed not to have clearance
+            // itself (WPT no-clearance-due-to-large-margin-after-left-right).
             let cs = &self.b(c).style;
-            if cs.box_.clear != ferrite_css::values::Clear::None {
-                break;
-            }
             acc = acc.adjoin(CollapsedMargin::new(
                 margins(cs, cb_width)[0].unwrap_or(0.0),
             ));
@@ -1233,6 +1323,7 @@ impl<'a> Layouter<'a> {
             rel: out.rel.translate(inl.x, inl.y),
             last_baseline: out.last_baseline,
             hoisted: out.hoisted,
+            pinned: false,
         }
     }
 
@@ -1263,14 +1354,24 @@ impl<'a> Layouter<'a> {
         let mut y = y0;
         let mut probe_h = 0.0f32;
         let mut guard = 2 * seq.floats.count() + 4;
+        // The band a box may occupy beside the floats over `[y, y + h)`:
+        // its margins apply against the containing block's edges, but its
+        // border box must not overlap a float's margin box (floats of zero
+        // width exclude nothing, as in Blink). `None` when no float is
+        // there.
+        let band = |y: f32, h: f32| -> Option<(f32, f32)> {
+            let (lf, rf) = seq.floats.edges(y, h, true);
+            if lf.is_none() && rf.is_none() {
+                return None;
+            }
+            let left = lf.map_or(cb_left + ml, |l| (cb_left + ml).max(l));
+            let right = rf.map_or(cb_right - mr, |r| (cb_right - mr).min(r));
+            Some((left, right))
+        };
         loop {
-            let (l, r) = seq
-                .floats
-                .available_inline_space(y, probe_h, cb_left, cb_right);
-            let left = (cb_left + ml).max(l);
-            let right = (cb_right - mr).min(r);
-            let band = non_neg(right - left);
-            let out = self.layout_independent(id, cb, WidthMode::Stretch(band), None);
+            let (left, right) = band(y, probe_h).unwrap_or((cb_left + ml, cb_right - mr));
+            let avail = non_neg(right - left);
+            let out = self.layout_independent(id, cb, WidthMode::Stretch(avail), None);
             let w = out.frag.border_box.width();
             let h = out.frag.border_box.height();
             // Auto margins (and legacy alignment) share out the space left
@@ -1279,22 +1380,25 @@ impl<'a> Layouter<'a> {
             let (dx, _) = resolve_auto_margins(
                 m[3].map(|_| 0.0),
                 m[1].map(|_| 0.0),
-                band,
+                avail,
                 w,
                 dir,
                 parent_align,
             );
             let x = left + dx.max(0.0);
-            let (l2, r2) = seq.floats.available_inline_space(y, h, cb_left, cb_right);
-            let fits = l2 <= x + 0.01 && r2 + 0.01 >= x + w;
+            let full = band(y, h);
+            let fits = match full {
+                None => true,
+                Some((l2, r2)) => l2 <= x + 0.01 && r2 + 0.01 >= x + w,
+            };
             guard = guard.saturating_sub(1);
             if fits || guard == 0 {
                 return (out, x, y, fits && y == y0);
             }
             // A narrower opportunity at the same position, over the box's
             // full height.
-            let narrower = non_neg((cb_right - mr).min(r2) - (cb_left + ml).max(l2));
-            if h > probe_h && narrower + 0.01 < band {
+            let narrower = full.map_or(avail, |(l2, r2)| non_neg(r2 - l2));
+            if h > probe_h && narrower + 0.01 < avail {
                 probe_h = h;
                 continue;
             }
@@ -1336,12 +1440,20 @@ impl<'a> Layouter<'a> {
             }
             seq.cursor = c0 + c.cursor_end_off;
             seq.pending = c.pending_end;
+            // Enclosing inline boxes are not part of the cache key.
+            let rel = if self.b(id).enclosing_inlines.is_empty() {
+                c.rel
+            } else {
+                let st = self.b(id).style.clone();
+                self.block_relative_offset(id, &st, cb)
+            };
             return Placed {
                 origin: Point::new(content_x + c.margin_left, c0 + c.border_top_off),
                 frag: c.frag,
-                rel: c.rel,
+                rel,
                 last_baseline: c.last_baseline,
                 hoisted: c.hoisted,
+                pinned: c.pinned,
             };
         }
         if self.depth > MAX_LAYOUT_DEPTH {
@@ -1352,6 +1464,7 @@ impl<'a> Layouter<'a> {
                 rel: Point::ZERO,
                 last_baseline: None,
                 hoisted: Vec::new(),
+                pinned: false,
             };
         }
         self.depth += 1;
@@ -1401,9 +1514,15 @@ impl<'a> Layouter<'a> {
         let spec_h = g
             .height
             .map(|h| clamp_min_max(h, g.min_height, g.max_height));
+        // Percentages ignore anonymous block boxes: they refer to the
+        // closest non-anonymous ancestor (CSS 2.1 §9.2.1.1).
+        let anonymous = {
+            let b = self.b(id);
+            b.node.is_none() && b.pseudo.is_none()
+        };
         let child_cb = Cb {
             width: g.content_width,
-            height: spec_h,
+            height: if anonymous { cb.height } else { spec_h },
         };
         let content_x_in = bfc_x + g.border.left + g.padding.left;
         let kids = self.layout_block_children(id, content_x_in, g.content_width, child_cb, seq);
@@ -1414,6 +1533,7 @@ impl<'a> Layouter<'a> {
         // The collapsed-through margins of a last child with clearance stay
         // inside this box (CSS 2.1 §8.3.1).
         let collapse_bottom = g.height.is_none() && no_bottom_edge && !seq.clearance_through;
+        let mut pinned = false;
         let (top, used_h) = match resolved_top {
             Some(t) => {
                 let content_top = t + g.border.top + g.padding.top;
@@ -1442,8 +1562,11 @@ impl<'a> Layouter<'a> {
                     seq.pending = seq.pending.adjoin(CollapsedMargin::new(mb));
                     seq.clearance_through = true;
                     let rel = self.block_relative_offset(id, &st, cb);
-                    let (frag, hoisted, last_baseline) =
-                        self.finish(id, &g, 0.0, Point::new(bfc_x, t), kids, Vec::new());
+                    let (frag, hoisted, last_baseline) = {
+                        let parent = self.b(id).parent;
+                        let floats = seq.take_floats_of(id, parent, Point::new(bfc_x, t), false);
+                        self.finish_ordered(id, &g, 0.0, Point::new(bfc_x, t), kids, floats)
+                    };
                     self.depth -= 1;
                     self.cache(id).in_flow = None;
                     return Placed {
@@ -1452,10 +1575,15 @@ impl<'a> Layouter<'a> {
                         rel,
                         last_baseline,
                         hoisted,
+                        pinned: false,
                     };
                 }
                 seq.clearance_through = false;
-                if collapse_bottom && (used - auto_h).abs() < 0.001 {
+                // The last child's bottom margin collapses with this box's
+                // when its computed height is `auto` (CSS 2.1 §8.3.1), even
+                // if `max-height` cut it shorter (WPT margin-collapse-038);
+                // a taller `min-height` separates them.
+                if collapse_bottom && used <= auto_h + 0.001 {
                     seq.pending = seq.pending.adjoin(CollapsedMargin::new(mb));
                 } else {
                     seq.pending = CollapsedMargin::new(mb);
@@ -1468,7 +1596,11 @@ impl<'a> Layouter<'a> {
                 if used <= 0.0 && pbv <= 0.0 {
                     // Margins collapse through this box (CSS 2.1 §8.3.1).
                     let t = seq.position();
-                    if !seq.unresolved() {
+                    if seq.unresolved() {
+                        // Collapsing with the parent's top margin: the top
+                        // border edge is the parent's (CSS 2.1 §8.3.1).
+                        pinned = true;
+                    } else {
                         // Floats inside an empty box whose parent's
                         // position is known start where the box does.
                         seq.settle_adjoining(t);
@@ -1484,8 +1616,11 @@ impl<'a> Layouter<'a> {
             }
         };
         let rel = self.block_relative_offset(id, &st, cb);
-        let (frag, hoisted, last_baseline) =
-            self.finish(id, &g, used_h, Point::new(bfc_x, top), kids, Vec::new());
+        let (frag, hoisted, last_baseline) = {
+            let parent = self.b(id).parent;
+            let floats = seq.take_floats_of(id, parent, Point::new(bfc_x, top), false);
+            self.finish_ordered(id, &g, used_h, Point::new(bfc_x, top), kids, floats)
+        };
         let frag = Arc::new(frag);
         self.depth -= 1;
         // Boxes with clearance resolve the margins before them at another
@@ -1505,6 +1640,7 @@ impl<'a> Layouter<'a> {
                 pending_end: seq.pending,
                 first_res_off: first_res.map(|r| r - c0),
                 last_baseline,
+                pinned,
             };
             self.cache(id).in_flow = Some(Box::new((ik, cached)));
         } else {
@@ -1516,6 +1652,7 @@ impl<'a> Layouter<'a> {
             rel,
             last_baseline,
             hoisted,
+            pinned,
         }
     }
 
@@ -1523,6 +1660,9 @@ impl<'a> Layouter<'a> {
     /// `origin` is the border-box origin in the coordinates `kids` use.
     /// Returns the fragment, the hoisted boxes it does not contain
     /// (relative to its border box) and its last baseline.
+    // Kept for the other formatting contexts (flex, grid, tables), which
+    // build block-like fragments from laid-out children.
+    #[allow(dead_code)]
     pub(crate) fn finish(
         &mut self,
         id: BoxId,
@@ -1531,6 +1671,21 @@ impl<'a> Layouter<'a> {
         origin: Point,
         kids: Children,
         floats: Vec<Fragment>,
+    ) -> (BoxFragment, Vec<Hoisted>, Option<f32>) {
+        let floats = floats.into_iter().map(|f| (f, AT_END)).collect();
+        self.finish_ordered(id, g, content_h, origin, kids, floats)
+    }
+
+    /// [`Layouter::finish`] with floats that go before the in-flow child
+    /// of the given index (tree order; [`AT_END`] after all children).
+    fn finish_ordered(
+        &mut self,
+        id: BoxId,
+        g: &Geometry,
+        content_h: f32,
+        origin: Point,
+        kids: Children,
+        mut floats: Vec<(Fragment, usize)>,
     ) -> (BoxFragment, Vec<Hoisted>, Option<f32>) {
         let b = self.b(id);
         let w = g.content_width + pb_h(&g.padding, &g.border);
@@ -1554,14 +1709,24 @@ impl<'a> Layouter<'a> {
                     .chain(std::iter::repeat(usize::MAX)),
             )
             .peekable();
+        // Stable: floats with equal indices keep their placement order.
+        floats.sort_by_key(|f| f.1);
+        let mut floats = floats.into_iter().peekable();
         for (i, p) in kids.placed.into_iter().enumerate() {
+            while let Some((f, _)) = floats.next_if(|(_, at)| *at <= i) {
+                children.push(f);
+            }
             while let Some((hh, _)) = direct.next_if(|(_, at)| *at <= i) {
                 hoisted.push((hh.shifted(-origin.x, -origin.y), children.len()));
             }
-            let o = Point::new(
-                p.origin.x - origin.x + p.rel.x,
-                p.origin.y - origin.y + p.rel.y,
-            );
+            // A pinned child's top border edge is this box's content top
+            // (which is its border top: the margins collapsed through).
+            let y = if p.pinned {
+                content_top
+            } else {
+                p.origin.y - origin.y
+            };
+            let o = Point::new(p.origin.x - origin.x + p.rel.x, y + p.rel.y);
             children.push(Fragment::Box(positioned(&p.frag, o)));
             let at = children.len();
             hoisted.extend(p.hoisted.iter().map(|hh| (hh.shifted(o.x, o.y), at)));
@@ -1597,7 +1762,7 @@ impl<'a> Layouter<'a> {
         children.extend(lines.into_iter().map(|l| Fragment::Line(Arc::new(l))));
         let at = children.len();
         hoisted.extend(line_hoisted.into_iter().map(|hh| (hh, at)));
-        children.extend(floats);
+        children.extend(floats.map(|(f, _)| f));
         // Outside list marker (CSS Lists 3 §3.1, crate::generated).
         if let Some(m) = b.marker
             && let Some(f) = crate::generated::layout_outside_marker(

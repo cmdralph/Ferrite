@@ -390,7 +390,9 @@ fn canvas_background(
     let root = doc.document_element()?;
     let rs = styles.get(root)?;
     if rs.display().is_none() {
-        return None;
+        // The root's background still paints the canvas without a root
+        // box (as browsers do; WPT css/CSS2/box-display/root-box-003).
+        return Some((root, rs.clone()));
     }
     let transparent = |s: &ferrite_css::ComputedStyle| {
         s.background_color().a <= 0.0 && s.background.layers.iter().all(|l| l.image.is_none())
