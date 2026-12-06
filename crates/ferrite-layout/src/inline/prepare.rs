@@ -280,6 +280,17 @@ fn originating_pseudo(
         if !matches!(pb.kind, BoxKind::Block { .. }) {
             return None;
         }
+        // Flex and grid containers have no first formatted line: their
+        // ::first-line/::first-letter do not reach their items (CSS Grid 2
+        // §5.1, CSS Flexbox 1 §3).
+        if matches!(
+            crate::flow::inner_display(&pb.style),
+            Some(
+                ferrite_css::values::DisplayInside::Grid | ferrite_css::values::DisplayInside::Flex
+            )
+        ) {
+            return None;
+        }
         let first_in_flow = pb.children.iter().copied().find(|&c| {
             !matches!(
                 l.b(c).outer,

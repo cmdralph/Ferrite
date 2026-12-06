@@ -13,6 +13,7 @@
 //!                                                     ├─ float      FloatContext (exclusions, rules 1–9)
 //!                                                     ├─ inline/    inline formatting contexts (lines, text)
 //!                                                     ├─ table/     table layout
+//!                                                     ├─ grid/      grid layout (CSS Grid 2, subgrids)
 //!                                                     ├─ generated/ list markers, ::before/::after text
 //!                                                     ├─ positioned absolute/fixed (hoisting)
 //!                                                     └─ replaced   replaced sizing, object-fit
@@ -68,6 +69,12 @@
 //! - [`generated`]: counters, quotes, list markers (`::marker`, predefined
 //!   counter styles, `list-style-image`) and `::before`/`::after` content,
 //!   resolved by a tree-order pass before boxes are built.
+//! - [`grid`]: grid containers (CSS Grid Layout 2): explicit/implicit
+//!   grids, placement with auto-placement, the track sizing algorithm,
+//!   alignment and baselines, abspos grid areas, intrinsic sizes and
+//!   subgrids; items are laid out through `Layouter::layout_independent`
+//!   with a small per-item cache (`BoxCache::grid_item`) so nested grids
+//!   stay linear (see its docs).
 //! - `positioned`: absolutely positioned and fixed boxes are hoisted with
 //!   their static position to the containing block, which lays them out
 //!   (CSS 2.1 §10.3.7/§10.3.8/§10.6.4/§10.6.5 with the §10.4/§10.7 min/max

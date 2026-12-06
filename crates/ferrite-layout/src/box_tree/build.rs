@@ -58,6 +58,8 @@ pub(crate) struct Container {
     anon_style: Option<Arc<ComputedStyle>>,
     /// Flex/grid containers (laid out as blocks in M2) blockify children.
     pub(crate) blockify: bool,
+    /// Grid containers (crate::grid): every child is block-level.
+    pub(crate) grid: bool,
     inline_run: Vec<BoxId>,
     blocks: Vec<BoxId>,
     has_blocks: bool,
@@ -73,6 +75,7 @@ impl Container {
             style,
             anon_style: None,
             blockify,
+            grid: false,
             inline_run: Vec::new(),
             blocks: Vec::new(),
             has_blocks: false,
@@ -413,11 +416,6 @@ impl<'a> Builder<'a> {
                             "display: flex (laid out as block)",
                             "flex containers are laid out as block containers until M3",
                         ),
-                        DisplayInside::Grid => compat::report(
-                            CompatArea::Layout,
-                            "display: grid (laid out as block)",
-                            "grid containers are laid out as block containers until M3",
-                        ),
                         DisplayInside::Ruby => compat::report(
                             CompatArea::Layout,
                             "display: ruby (laid out as inline)",
@@ -467,6 +465,13 @@ impl<'a> Builder<'a> {
             }
         );
         let mut cont = Container::new(style.clone(), blockify);
+        cont.grid = matches!(
+            style.display(),
+            Display::Normal {
+                inside: DisplayInside::Grid,
+                ..
+            }
+        );
         // List marker and ::before/::after: contents resolved by the
         // generated-content pass (crate::generated).
         let marker = if let Display::Normal {
@@ -504,6 +509,15 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn push_out_of_flow(&mut self, cont: &mut Container, b: BoxId) {
+        if cont.grid && cont.open.is_empty() {
+            // Children of a grid container: floats are grid items (`float`
+            // does not apply, CSS Grid 2 §6.1) and absolutely positioned
+            // children stay children (§10.2); both end a run of text.
+            self.flush_inline(cont);
+            cont.blocks.push(b);
+            cont.has_blocks = true;
+            return;
+        }
         if let Some(&top) = cont.open.last() {
             self.push_child(top, b);
         } else if cont.inline_run.is_empty() && cont.has_blocks {
@@ -610,6 +624,12 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn finish(&mut self, cont: &mut Container) -> (Vec<BoxId>, bool) {
+        // Grid containers hold only grid items: inline content becomes
+        // anonymous grid items even with no block-level siblings (CSS Grid
+        // 2 §6).
+        if cont.grid && !cont.inline_run.is_empty() {
+            cont.has_blocks = true;
+        }
         if !cont.has_blocks {
             return (std::mem::take(&mut cont.inline_run), true);
         }
