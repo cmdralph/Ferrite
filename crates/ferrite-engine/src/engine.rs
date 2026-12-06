@@ -10,8 +10,8 @@ use ferrite_dom::ElementState;
 use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_gfx::{CompatLog, Point, Rect, Size, TextMeasurer};
 use ferrite_net::{
-    CacheMode, Canceller, Destination, NetError, NetService, Origin, Referrer, ReferrerPolicy,
-    Request, Response, ResponseHead, SecurityInfo,
+    CacheMode, Canceller, Destination, HeaderMap, HeaderName, HeaderValue, NetError, NetService,
+    Origin, Referrer, ReferrerPolicy, Request, Response, ResponseHead, SecurityInfo, StatusCode,
 };
 use ferrite_paint::DisplayList;
 use url::Url;
@@ -19,7 +19,7 @@ use url::Url;
 use crate::EventSink;
 use crate::documents::{
     ContentKind, classify, file_name_title, html_document, image_document, internal_document,
-    text_document,
+    svg_document, text_document, xml_document,
 };
 use crate::fixup::fixup_input;
 use crate::history::{History, HistoryEntry};
@@ -490,6 +490,29 @@ impl Engine {
         self.commit_page(req, doc, url, DocKind::Html, security, DocExtras::default());
     }
 
+    /// Build and commit the document for a synthetic `200 OK` response at
+    /// `url` with `content_type` and `body`, exactly as a navigation
+    /// response (headless `load_bytes`: XML documents in reftests).
+    pub(crate) fn commit_response(&mut self, body: Vec<u8>, content_type: &str, url: Url) {
+        self.cancel_navigation();
+        let req = NavRequest {
+            url: url.clone(),
+            fallback: None,
+            kind: NavKind::Push,
+            initiator: Initiator::Browser,
+            cache_mode: CacheMode::Default,
+            user_activated: false,
+            restore_scroll: None,
+        };
+        let mut headers = HeaderMap::new();
+        if let Ok(value) = HeaderValue::from_str(content_type) {
+            headers.insert(HeaderName::from_static("content-type"), value);
+        }
+        let response = Response::new(url, StatusCode::OK, headers, body);
+        self.load_finished_sent = false;
+        self.finish_navigation(req, response, Duration::ZERO);
+    }
+
     fn begin_navigation(&mut self, mut req: NavRequest) {
         let url = req.url.clone();
         if url.scheme() == "javascript" {
@@ -737,14 +760,31 @@ impl Engine {
         let log = self.setup.compat.clone();
         let scope_url: Arc<str> = Arc::from(url.as_str());
         log.scope(Some(scope_url), || match kind {
-            ContentKind::Html | ContentKind::Xhtml => {
-                if kind == ContentKind::Xhtml {
-                    report(
-                        CompatArea::Html,
-                        "XHTML (parsed as HTML)",
-                        &ellipsize(url.as_str(), 200),
-                    );
+            ContentKind::Xml | ContentKind::Svg => {
+                // HTML §7.5.2 "loading XML documents" (crate::documents).
+                let start = Instant::now();
+                let loaded = if kind == ContentKind::Svg {
+                    svg_document(&response.body, charset.as_deref(), &url)
+                } else {
+                    xml_document(&response.body, charset.as_deref(), &url)
+                };
+                let parse = start.elapsed();
+                if let Some(e) = &loaded.error {
+                    tracing::info!(url = %url, "{e}");
                 }
+                let extras = DocExtras {
+                    title: loaded.title,
+                    policy,
+                    encoding: Some(loaded.encoding),
+                    ..DocExtras::default()
+                };
+                // XML documents are web documents like HTML ones (the
+                // Document's own `kind` says XML).
+                self.commit_page(req, loaded.doc, url, DocKind::Html, security, extras);
+                self.page.timings.parse = parse;
+                self.page.timings.network = network;
+            }
+            ContentKind::Html => {
                 let start = Instant::now();
                 let (doc, encoding) = html_document(&response.body, charset.as_deref());
                 let parse = start.elapsed();

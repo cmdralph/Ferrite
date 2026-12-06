@@ -1,46 +1,23 @@
-//! Document source preprocessing: XHTML as HTML, and the root-relative URL
-//! mapping (see [`crate::paths`]).
+//! Document source preprocessing: the root-relative URL mapping (see
+//! [`crate::paths`]) for HTML and XML documents.
 //!
-//! Ferrite has no XML parser yet, so XHTML reftests (`.xht`, `.xhtml`;
-//! most of `css/CSS2`) are parsed with the HTML parser. Parsed naively,
-//! XHTML differs from its XML parse in ways that change renderings, so the
-//! harness first converts the source to the HTML serialization of the same
-//! tree:
+//! XML documents (XHTML `.xht`/`.xhtml`, `.xml`, `.svg`; most of
+//! `css/CSS2`) go through the engine's XML parser (`ferrite-xml`), as a
+//! browser would load them: by URL when they need no mapping, else as
+//! bytes with their XML content type
+//! (`ferrite_engine::HeadlessPage::load_bytes`). Only the URL mapping below
+//! touches their source; nothing is converted.
 //!
-//! - **Decoding** (XML 1.0 §4.3.3 and Appendix F): a BOM, else the XML
-//!   declaration's `encoding`, else UTF-8.
-//! - **No quirks mode**: an XML document is never in quirks mode (HTML
-//!   "Document › quirks mode" is only set by the HTML parser), but the HTML
-//!   parser puts documents without a DOCTYPE in quirks mode and the XHTML 1.0
-//!   Transitional/Frameset DOCTYPEs in limited-quirks mode. Any DOCTYPE
-//!   (including an internal subset) is replaced by `<!DOCTYPE html>`, and
-//!   one is inserted when missing.
-//! - **Self-closing tags** (XML 1.0 §3.1 empty-element tags): `<div/>` is an
-//!   empty element in XML but an unclosed start tag in HTML; non-void
-//!   elements become `<div></div>` (`<script/>`, `<textarea/>` and
-//!   `<iframe/>` would otherwise swallow the rest of the document).
-//! - **CDATA sections** (XML 1.0 §2.7): their content is character data.
-//!   In `<style>`/`<script>` the markers are removed; elsewhere the content
-//!   is escaped. (Left alone, `<style><![CDATA[ … ]]></style>` hides every
-//!   rule inside a CSS simple block.)
-//! - **`<style>` / `<script>` content** is parsed markup in XML: character
-//!   references are decoded and comments are removed (`<style><!-- … -->`
-//!   is an empty style sheet in XHTML).
-//! - **`<?xml-stylesheet?>`** processing instructions (Associating Style
-//!   Sheets with XML documents 1.0) become `<link rel=stylesheet>`; other
-//!   processing instructions and the XML declaration are dropped (HTML would
-//!   turn them into comments, which render nothing either).
-//!
-//! Not converted (recorded as an XHTML-as-HTML limitation): element names
-//! are case-folded by the HTML parser; `tbody` is implied for `tr` in HTML
-//! but not in XML; prefixed elements (`svg:rect`) stay in the HTML
-//! namespace; attribute-value normalization; undefined entities.
-//!
-//! Root-relative URL mapping (both XHTML and HTML documents): the values of
-//! `href`, `src`, `data`, `poster` and `xlink:href` attributes, and
-//! `url(…)` / `@import "…"` references in `<style>` elements and `style`
-//! attributes, that start with a single `/` are rewritten to `file:` URLs
-//! under the WPT root ([`Locations::map_root_relative`]).
+//! Root-relative URL mapping (both kinds): the values of `href`, `src`,
+//! `data`, `poster` and `xlink:href` attributes, the `href` pseudo-attribute
+//! of `<?xml-stylesheet?>` (XML), and `url(…)` / `@import "…"` references
+//! in `<style>` elements and `style` attributes, that start with a single
+//! `/` are rewritten to `file:` URLs under the WPT root
+//! ([`Locations::map_root_relative`]). In XML sources the rewritten
+//! attribute values are escaped for XML, and only `style` elements have
+//! text content that is scanned as CSS (XML has no raw text elements; a
+//! CDATA section or comment inside `<style>` is scanned as part of the
+//! style sheet text, which only affects `url(…)` and `@import` values).
 //!
 //! The scanner is linear in the input and never panics on malformed
 //! markup: unterminated constructs are copied through unchanged.
@@ -49,13 +26,6 @@ use encoding_rs::{Encoding, UTF_8};
 use url::Url;
 
 use crate::paths::Locations;
-
-/// Elements whose start tag is never closed (HTML §13.1.2 "void elements",
-/// plus the legacy ones the parser treats the same way).
-const VOID_ELEMENTS: &[&str] = &[
-    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
-    "keygen", "link", "meta", "param", "source", "track", "wbr",
-];
 
 /// HTML raw text / RCDATA elements (HTML §13.1.2.1) whose content the
 /// scanner must not interpret as markup.
@@ -79,22 +49,22 @@ const URL_ATTRIBUTES: &[&str] = &["href", "src", "data", "poster", "xlink:href"]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     Html,
+    /// An XML document (XHTML, generic XML, SVG).
     Xhtml,
 }
 
 /// The result of [`preprocess`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preprocessed {
+    /// The rewritten source (HTML or XML, as given).
     pub html: String,
     /// Number of root-relative references rewritten.
     pub mapped_urls: usize,
-    /// Number of XHTML constructs converted (self-closing tags, CDATA
-    /// sections, DOCTYPE, processing instructions).
-    pub xhtml_conversions: usize,
 }
 
-/// Decode an XHTML document's bytes: BOM, then the XML declaration's
-/// encoding, then UTF-8 (XML 1.0 §4.3.3).
+/// Decode an XML document's bytes: BOM, then the XML declaration's
+/// encoding, then UTF-8 (XML 1.0 §4.3.3). Used before URL mapping; the
+/// mapped text is handed to the engine as UTF-8.
 pub fn decode_xml(bytes: &[u8]) -> String {
     let encoding = ferrite_html::encoding::bom_sniff(bytes)
         .or_else(|| ferrite_html::encoding::xml_encoding(bytes))
@@ -111,26 +81,36 @@ pub fn decode_html(bytes: &[u8]) -> (String, &'static Encoding) {
     (text.into_owned(), used)
 }
 
-/// Whether an HTML source has root-relative references the engine could
-/// not resolve from a `file:` URL, other than `/fonts/…` (see
+/// The `Content-Type` an XML document is served with, by extension (as
+/// `file:` URLs are).
+pub fn xml_content_type(id: &str) -> &'static str {
+    let lower = id.to_ascii_lowercase();
+    if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".xml") {
+        "application/xml"
+    } else {
+        "application/xhtml+xml"
+    }
+}
+
+/// Whether a source has root-relative references the engine could not
+/// resolve from a `file:` URL, other than `/fonts/…` (see
 /// [`crate::paths`]). Cheap: a scan with the same tokenizer as
 /// [`preprocess`], without building output.
-pub fn needs_root_mapping(source: &str, locations: &Locations) -> bool {
-    let mut probe = Scanner::new(source, SourceKind::Html, Some(locations), true);
+pub fn needs_root_mapping(source: &str, kind: SourceKind, locations: &Locations) -> bool {
+    let mut probe = Scanner::new(source, kind, Some(locations), true);
     probe.run();
     probe.mapped_non_font > 0
 }
 
-/// Convert `source` for loading with `HeadlessPage::load_html`: XHTML
-/// conversion for [`SourceKind::Xhtml`], root-relative URL mapping for
-/// both kinds (when `locations` is given).
+/// Map root-relative URLs in `source` (when `locations` is given).
 pub fn preprocess(source: &str, kind: SourceKind, locations: Option<&Locations>) -> Preprocessed {
     let mut s = Scanner::new(source, kind, locations, false);
     s.run();
     Preprocessed {
         html: s.out,
         mapped_urls: s.mapped,
-        xhtml_conversions: s.conversions,
     }
 }
 
@@ -144,12 +124,6 @@ struct Scanner<'a> {
     dry: bool,
     mapped: usize,
     mapped_non_font: usize,
-    conversions: usize,
-    saw_doctype: bool,
-    /// `<link>`s converted from `<?xml-stylesheet?>`; emitted after the
-    /// DOCTYPE (anything before it would put the HTML parser in quirks
-    /// mode).
-    pending_links: String,
 }
 
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
@@ -177,18 +151,6 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     None
 }
 
-/// Escape character data for HTML text content.
-fn escape_text(s: &str, out: &mut String) {
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            c => out.push(c),
-        }
-    }
-}
-
 /// Decode XML character references and the predefined entities (XML 1.0
 /// §4.1, §4.6); anything else is kept verbatim.
 fn decode_xml_references(s: &str) -> String {
@@ -212,7 +174,7 @@ fn decode_xml_references(s: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             _ => {
-                let num = if let Some(hex) = name.strip_prefix("#x").or(name.strip_prefix("#X")) {
+                let num = if let Some(hex) = name.strip_prefix("#x") {
                     u32::from_str_radix(hex, 16).ok()
                 } else if let Some(dec) = name.strip_prefix('#') {
                     dec.parse::<u32>().ok()
@@ -234,6 +196,21 @@ fn decode_xml_references(s: &str) -> String {
         }
     }
     out.push_str(rest);
+    out
+}
+
+/// Escape a value for an XML attribute delimited by `quote`.
+fn xml_attr_escape(s: &str, quote: char) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '"' if quote == '"' => out.push_str("&quot;"),
+            '\'' if quote == '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
     out
 }
 
@@ -362,9 +339,6 @@ impl<'a> Scanner<'a> {
             dry,
             mapped: 0,
             mapped_non_font: 0,
-            conversions: 0,
-            saw_doctype: false,
-            pending_links: String::new(),
         }
     }
 
@@ -374,7 +348,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn xhtml(&self) -> bool {
+    fn xml(&self) -> bool {
         self.kind == SourceKind::Xhtml
     }
 
@@ -451,57 +425,42 @@ impl<'a> Scanner<'a> {
             self.pos += lt;
             self.markup();
         }
-        if self.xhtml() {
-            if !self.saw_doctype {
-                self.conversions += 1;
-            }
-            if !self.dry {
-                let head = format!("<!DOCTYPE html>{}", self.pending_links);
-                self.out.insert_str(0, &head);
-            }
-        }
+    }
+
+    /// Copy the construct at `self.pos` through `close` (or to the end).
+    fn copy_through(&mut self, open_len: usize, close: &str) {
+        let rest = &self.src[self.pos..];
+        let end = rest[open_len.min(rest.len())..]
+            .find(close)
+            .map_or(rest.len(), |e| open_len + e + close.len());
+        self.emit(&rest[..end]);
+        self.pos += end;
     }
 
     /// Handle the markup construct at `self.pos` (which is at a `<`).
     fn markup(&mut self) {
         let rest = &self.src[self.pos..];
-        if let Some(body) = rest.strip_prefix("<!--") {
-            let end = body.find("-->").map_or(rest.len(), |e| e + 7);
-            self.emit(&rest[..end]);
-            self.pos += end;
-        } else if rest.starts_with("<![CDATA[") && self.xhtml() {
-            let (content, end) = match rest[9..].find("]]>") {
-                Some(e) => (&rest[9..9 + e], 9 + e + 3),
-                None => (&rest[9..], rest.len()),
-            };
-            if !self.dry {
-                escape_text(content, &mut self.out);
-            }
-            self.conversions += 1;
-            self.pos += end;
-        } else if rest.starts_with("<?") && self.xhtml() {
+        if rest.starts_with("<!--") {
+            self.copy_through(4, "-->");
+        } else if rest.starts_with("<![CDATA[") && self.xml() {
+            self.copy_through(9, "]]>");
+        } else if rest.starts_with("<?") && self.xml() {
             let end = rest.find("?>").map_or(rest.len(), |e| e + 2);
             let pi = &rest[..end];
             self.processing_instruction(pi);
             self.pos += end;
         } else if starts_with_ci(rest, "<!doctype") {
             let end = doctype_end(rest);
-            if self.xhtml() {
-                // Re-emitted as `<!DOCTYPE html>` at the start (see `run`).
-                self.conversions += 1;
-            } else {
-                self.emit(&rest[..end]);
-            }
-            self.saw_doctype = true;
+            self.emit(&rest[..end]);
             self.pos += end;
         } else if rest.starts_with("</") {
             let end = rest.find('>').map_or(rest.len(), |e| e + 1);
             self.emit(&rest[..end]);
             self.pos += end;
-        } else if rest
-            .as_bytes()
-            .get(1)
-            .is_some_and(|c| c.is_ascii_alphabetic())
+        } else if rest[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || (self.xml() && (c == '_' || !c.is_ascii())))
         {
             self.start_tag();
         } else {
@@ -510,39 +469,40 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// `<?xml-stylesheet href="/…"?>` gets its `href` mapped; every other
+    /// processing instruction is copied.
     fn processing_instruction(&mut self, pi: &str) {
-        self.conversions += 1;
-        let Some(body) = pi.strip_prefix("<?xml-stylesheet") else {
-            // The XML declaration and other processing instructions.
+        let body = pi
+            .strip_prefix("<?xml-stylesheet")
+            .filter(|b| b.starts_with(|c: char| c.is_ascii_whitespace()));
+        let Some(body) = body else {
+            self.emit(pi);
             return;
         };
         let body = body.strip_suffix("?>").unwrap_or(body);
         let (attrs, _) = parse_attrs(body);
-        let get = |n: &str| {
-            attrs
-                .iter()
-                .find(|a| a.name == n)
-                .and_then(|a| a.value)
-                .map(decode_xml_references)
-        };
-        let Some(href) = get("href") else { return };
-        if get("type").is_some_and(|t| !t.trim().eq_ignore_ascii_case("text/css")) {
-            return;
-        }
-        let href = self.map_url(&href).unwrap_or(href);
-        let rel = if get("alternate").is_some_and(|a| a.trim() == "yes") {
-            "alternate stylesheet"
-        } else {
-            "stylesheet"
-        };
-        let mut tag = format!("<link rel=\"{rel}\" href=\"{}\"", attr_escape(&href));
-        for extra in ["media", "title"] {
-            if let Some(v) = get(extra) {
-                tag.push_str(&format!(" {extra}=\"{}\"", attr_escape(&v)));
+        let mut changed = false;
+        let mut rebuilt = String::from("<?xml-stylesheet");
+        for a in &attrs {
+            let mut value = a.value.map(decode_xml_references).unwrap_or_default();
+            if a.name == "href"
+                && let Some(mapped) = self.map_url(&value)
+            {
+                value = mapped;
+                changed = true;
             }
+            rebuilt.push(' ');
+            rebuilt.push_str(a.name);
+            rebuilt.push_str("=\"");
+            rebuilt.push_str(&xml_attr_escape(&value, '"'));
+            rebuilt.push('"');
         }
-        tag.push('>');
-        self.pending_links.push_str(&tag);
+        rebuilt.push_str("?>");
+        if changed {
+            self.emit(&rebuilt);
+        } else {
+            self.emit(pi);
+        }
     }
 
     fn start_tag(&mut self) {
@@ -558,20 +518,21 @@ impl<'a> Scanner<'a> {
             .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
             .unwrap_or(inner.len());
         let name = &inner[..name_len];
-        let lname = name.to_ascii_lowercase();
         let (attrs, self_closing) = parse_attrs(&inner[name_len..]);
-        let is_void = VOID_ELEMENTS.contains(&lname.as_str());
-        let expand = self.xhtml() && self_closing && !is_void;
 
-        // Rebuild the tag only when something changes.
-        let mut changed = expand;
+        // Rebuild the tag only when a value changes.
+        let mut changed = false;
         let mut rebuilt: Vec<(String, Option<String>, Option<char>)> = Vec::new();
         for a in &attrs {
-            let lower = a.name.to_ascii_lowercase();
+            let attr_name = if self.xml() {
+                a.name.to_string()
+            } else {
+                a.name.to_ascii_lowercase()
+            };
             let mut value = a.value.map(str::to_string);
             if let Some(v) = a.value {
-                if URL_ATTRIBUTES.contains(&lower.as_str()) {
-                    let decoded = if self.xhtml() {
+                if URL_ATTRIBUTES.contains(&attr_name.as_str()) {
+                    let decoded = if self.xml() {
                         decode_xml_references(v)
                     } else {
                         v.to_string()
@@ -580,7 +541,7 @@ impl<'a> Scanner<'a> {
                         value = Some(mapped);
                         changed = true;
                     }
-                } else if lower == "style" {
+                } else if attr_name == "style" {
                     let mapped = self.map_css(v);
                     if mapped != v {
                         value = Some(mapped);
@@ -591,6 +552,7 @@ impl<'a> Scanner<'a> {
             rebuilt.push((a.name.to_string(), value, a.quote));
         }
         if changed && !self.dry {
+            let xml = self.xml();
             let mut t = String::with_capacity(tag.len() + 32);
             t.push('<');
             t.push_str(name);
@@ -598,90 +560,64 @@ impl<'a> Scanner<'a> {
                 t.push(' ');
                 t.push_str(n);
                 if let Some(v) = v {
-                    match q {
-                        Some('\'') => {
-                            t.push_str("='");
-                            t.push_str(v);
-                            t.push('\'');
-                        }
-                        _ => {
-                            t.push_str("=\"");
-                            t.push_str(&v.replace('"', "&quot;"));
-                            t.push('"');
-                        }
+                    // Unchanged XML values are re-escaped too: they were
+                    // decoded only for URL attributes, so escape exactly
+                    // those (a changed or decoded value).
+                    let quote = if *q == Some('\'') { '\'' } else { '"' };
+                    t.push('=');
+                    t.push(quote);
+                    if xml && URL_ATTRIBUTES.contains(&n.as_str()) {
+                        t.push_str(&xml_attr_escape(v, quote));
+                    } else if quote == '"' {
+                        t.push_str(&v.replace('"', "&quot;"));
+                    } else {
+                        t.push_str(v);
                     }
+                    t.push(quote);
                 }
             }
-            if self_closing && !expand {
+            if self_closing {
                 t.push_str(" /");
             }
             t.push('>');
-            if expand {
-                t.push_str("</");
-                t.push_str(name);
-                t.push('>');
-            }
             self.out.push_str(&t);
         } else {
             self.emit(tag);
         }
-        if expand {
-            self.conversions += 1;
-        }
         self.pos += end + 1;
-        if expand || (self_closing && self.xhtml()) {
+        if self_closing && self.xml() {
             return;
         }
-        if HTML_RAW_ELEMENTS.contains(&lname.as_str()) {
-            self.raw_content(&lname);
+        if self.xml() {
+            // XML has no raw text elements; only style sheets are scanned.
+            if name == "style" {
+                self.raw_content("style");
+            }
+        } else {
+            let lname = name.to_ascii_lowercase();
+            if HTML_RAW_ELEMENTS.contains(&lname.as_str()) {
+                self.raw_content(&lname);
+            }
         }
     }
 
-    /// Content of a raw text / RCDATA element, up to its end tag.
+    /// Content of a raw text / RCDATA element (HTML) or `style` element
+    /// (XML), up to its end tag; `style` content is mapped as CSS.
     fn raw_content(&mut self, lname: &str) {
         let rest = &self.src[self.pos..];
         let close = format!("</{lname}");
-        let end = if self.xhtml() {
+        let end = if self.xml() {
             rest.find(&close)
         } else {
             find_ci(rest, &close)
         }
         .unwrap_or(rest.len());
         let content = &rest[..end];
-        let is_css = lname == "style";
-        let xml_text = self.xhtml() && (is_css || lname == "script");
-        let text = if xml_text {
-            // XML: CDATA sections are character data, comments are
-            // removed, references are decoded.
-            let mut text = String::with_capacity(content.len());
-            let mut r = content;
-            // One forward scan from `<` to `<` (linear).
-            let mut search = 0usize;
-            while let Some(lt) = r[search..].find('<').map(|p| search + p) {
-                let (marker, close) = if r[lt..].starts_with("<![CDATA[") {
-                    ("<![CDATA[", "]]>")
-                } else if r[lt..].starts_with("<!--") {
-                    ("<!--", "-->")
-                } else {
-                    search = lt + 1;
-                    continue;
-                };
-                text.push_str(&decode_xml_references(&r[..lt]));
-                let body = &r[lt + marker.len()..];
-                let e = body.find(close).unwrap_or(body.len());
-                if marker == "<![CDATA[" {
-                    text.push_str(&body[..e]);
-                }
-                r = body.get(e + close.len()..).unwrap_or("");
-                search = 0;
-                self.conversions += 1;
-            }
-            text.push_str(&decode_xml_references(r));
-            text
+        let text = if lname == "style" {
+            self.map_css(content)
         } else {
             content.to_string()
         };
-        let text = if is_css { self.map_css(&text) } else { text };
         self.emit(&text);
         self.pos += end;
     }
@@ -709,78 +645,53 @@ fn doctype_end(s: &str) -> usize {
     s.len()
 }
 
-fn attr_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('"', "&quot;")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn xhtml(s: &str) -> String {
-        preprocess(s, SourceKind::Xhtml, None).html
+    fn xml(s: &str, l: &Locations) -> String {
+        preprocess(s, SourceKind::Xhtml, Some(l)).html
     }
 
     #[test]
-    fn xhtml_doctypes_become_no_quirks() {
-        let src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n<html><body/></html>";
-        let out = xhtml(src);
-        assert!(out.starts_with("<!DOCTYPE html>\n\n<html>"), "{out}");
-        assert!(!out.contains("<?xml"));
-        assert!(xhtml("<html><p>x</p></html>").starts_with("<!DOCTYPE html><html>"));
-        let subset = xhtml("<!DOCTYPE html [<!ENTITY x \"]>\">]><html/>");
-        assert_eq!(subset, "<!DOCTYPE html><html></html>");
+    fn xml_sources_are_not_converted() {
+        let src = "<?xml version=\"1.0\"?>\n<!DOCTYPE html [<!ENTITY x \"]>\">]><html xmlns=\"http://www.w3.org/1999/xhtml\"><div/><script/><![CDATA[<b>]]><style><![CDATA[p{}]]></style></html>";
+        let p = preprocess(src, SourceKind::Xhtml, None);
+        assert_eq!(p.html, src);
+        assert_eq!(p.mapped_urls, 0);
     }
 
     #[test]
-    fn self_closing_non_void_elements_are_closed() {
-        let out =
-            xhtml("<!DOCTYPE html><div id=\"a\"/><br/><span class='x' /><img src=\"a.png\"/>");
-        assert_eq!(
-            out,
-            "<!DOCTYPE html><div id=\"a\"></div><br/><span class='x'></span><img src=\"a.png\"/>"
+    fn xml_root_relative_urls_are_mapped_and_escaped() {
+        let l = Locations::from_env().unwrap();
+        let root = l.wpt_root_url().to_string();
+        let src = "<?xml-stylesheet href=\"/css/a.css\" type=\"text/css\"?><r xmlns:x=\"http://www.w3.org/1999/xlink\"><img src='/images/a&amp;b.png'/><x:use x:href=\"/s.svg\"/><style>p { background: url(/b.png) }</style><p style=\"background: url(/c.png)\">/d</p></r>";
+        let p = preprocess(src, SourceKind::Xhtml, Some(&l));
+        assert_eq!(p.mapped_urls, 4);
+        assert!(p.html.starts_with(&format!(
+            "<?xml-stylesheet href=\"{root}css/a.css\" type=\"text/css\"?>"
+        )));
+        assert!(
+            p.html
+                .contains(&format!("src='{root}images/a&amp;b.png' />")),
+            "{}",
+            p.html
         );
-        // Raw text elements must not swallow the document.
-        let out = xhtml("<!DOCTYPE html><script src=\"a.js\"/><p>after</p>");
-        assert_eq!(
-            out,
-            "<!DOCTYPE html><script src=\"a.js\"></script><p>after</p>"
+        assert!(p.html.contains(&format!("url({root}b.png)")));
+        assert!(p.html.contains(&format!("url({root}c.png)")));
+        assert!(p.html.contains("<x:use x:href=\"/s.svg\"/>"));
+        assert!(needs_root_mapping(src, SourceKind::Xhtml, &l));
+        assert!(!needs_root_mapping(
+            "<link href=\"/fonts/ahem.css\"/>",
+            SourceKind::Xhtml,
+            &l
+        ));
+        // The mapped document is still well-formed XML.
+        let parsed = ferrite_xml::parse_xml_document(
+            xml(src, &l).as_bytes(),
+            &ferrite_xml::XmlParseOptions::default(),
         );
-        // A `/` inside a quoted value is not a self-closing marker.
-        let out = xhtml("<!DOCTYPE html><a href=\"x/\">t</a>");
-        assert_eq!(out, "<!DOCTYPE html><a href=\"x/\">t</a>");
-        // A `>` inside a quoted value does not end the tag.
-        let out = xhtml("<!DOCTYPE html><div title=\">\"/>");
-        assert_eq!(out, "<!DOCTYPE html><div title=\">\"></div>");
-        // Unquoted values are taken whole (`x/` is not self-closing).
-        let out = xhtml("<!DOCTYPE html><a href=x/>t</a>");
-        assert_eq!(out, "<!DOCTYPE html><a href=x/>t</a>");
-    }
-
-    #[test]
-    fn cdata_and_comments_in_style_follow_xml() {
-        let out = xhtml(
-            "<!DOCTYPE html><style type=\"text/css\"><![CDATA[ p > b { color: green } ]]></style>",
-        );
-        assert_eq!(
-            out,
-            "<!DOCTYPE html><style type=\"text/css\"> p > b { color: green } </style>"
-        );
-        let out = xhtml("<!DOCTYPE html><style><!-- p { color: red } -->div &gt; p {}</style>");
-        assert_eq!(out, "<!DOCTYPE html><style>div > p {}</style>");
-        let out = xhtml("<!DOCTYPE html><p><![CDATA[<b>&]]></p>");
-        assert_eq!(out, "<!DOCTYPE html><p>&lt;b&gt;&amp;</p>");
-    }
-
-    #[test]
-    fn xml_stylesheet_pis_become_links() {
-        let out = xhtml(
-            "<?xml-stylesheet href=\"a.css\" type=\"text/css\"?><?xml-stylesheet href=\"b.xsl\" type=\"text/xsl\"?><!DOCTYPE html><html/>",
-        );
-        assert_eq!(
-            out,
-            "<!DOCTYPE html><link rel=\"stylesheet\" href=\"a.css\"><html></html>"
-        );
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
     }
 
     #[test]
@@ -789,7 +700,6 @@ mod tests {
         let p = preprocess(src, SourceKind::Html, None);
         assert_eq!(p.html, src);
         assert_eq!(p.mapped_urls, 0);
-        assert_eq!(p.xhtml_conversions, 0);
     }
 
     #[test]
@@ -812,9 +722,17 @@ mod tests {
         assert!(p.html.contains(&format!("url('{root}x.png')")));
         assert!(p.html.contains("url(rel.png)"));
         assert!(p.html.contains("href=\"//host/x\""));
-        assert!(needs_root_mapping(src, &l));
-        assert!(!needs_root_mapping("<link href=\"/fonts/ahem.css\">", &l));
-        assert!(!needs_root_mapping("<p>/css/support/x</p>", &l));
+        assert!(needs_root_mapping(src, SourceKind::Html, &l));
+        assert!(!needs_root_mapping(
+            "<link href=\"/fonts/ahem.css\">",
+            SourceKind::Html,
+            &l
+        ));
+        assert!(!needs_root_mapping(
+            "<p>/css/support/x</p>",
+            SourceKind::Html,
+            &l
+        ));
     }
 
     #[test]
@@ -826,6 +744,8 @@ mod tests {
             "<!--",
             "<![CDATA[",
             "<?",
+            "<?xml-stylesheet",
+            "<?xml-stylesheet href='/a",
             "<!DOCTYPE [[[",
             "</",
             "<style>",
@@ -901,5 +821,8 @@ mod tests {
         let (text, enc) = decode_html(b"<meta charset=\"windows-1252\"><p>\xe9</p>");
         assert!(text.contains('é'));
         assert_eq!(enc.name(), "windows-1252");
+        assert_eq!(xml_content_type("css/a.xht"), "application/xhtml+xml");
+        assert_eq!(xml_content_type("css/a.SVG"), "image/svg+xml");
+        assert_eq!(xml_content_type("css/a.xml"), "application/xml");
     }
 }

@@ -9,7 +9,10 @@
 //! - every font is [`AhemFont`] (layout measures with it and the
 //!   compositor rasterizes its box glyphs), so text is deterministic;
 //! - documents load from `file:` URLs ([`crate::paths`]) through a
-//!   [`NetService`] with no network access needed.
+//!   [`NetService`] with no network access needed; XML documents (XHTML,
+//!   `.xml`, `.svg`) go through the engine's XML parser like any `file:`
+//!   load, or, when their root-relative URLs need mapping, as bytes with
+//!   their XML content type ([`HeadlessPage::load_bytes`]).
 //!
 //! Compatibility reports made while a document is processed on this
 //! thread (`ferrite_gfx::compat::report`) are collected per document.
@@ -19,7 +22,7 @@ use std::sync::Arc;
 use ferrite_compositor::FrameParams;
 use ferrite_compositor::software::{self, Rgba8Image};
 use ferrite_engine::HeadlessPage;
-use ferrite_gfx::compat::{self, CompatArea};
+use ferrite_gfx::compat;
 use ferrite_gfx::test_font::AhemFont;
 use ferrite_gfx::{Color, CompatLog, Rect, Size};
 use ferrite_net::{NetConfig, NetService};
@@ -191,23 +194,22 @@ impl EngineRenderer {
                     .path_for_id(&doc.id)
                     .ok_or_else(|| format!("bad document id {}", doc.id))?;
                 let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let (text, kind) = if doc.load == Load::PreprocessXhtml {
-                    compat::report(CompatArea::Html, "XHTML parsed as HTML", &doc.id);
-                    (source::decode_xml(&bytes), SourceKind::Xhtml)
+                if doc.load == Load::PreprocessXhtml {
+                    // An XML document with root-relative URLs: mapped, then
+                    // parsed by the engine's XML parser as UTF-8 text (the
+                    // transport charset overrides the XML declaration).
+                    let text = source::decode_xml(&bytes);
+                    let p = source::preprocess(&text, SourceKind::Xhtml, Some(&self.locations));
+                    note = Some(format!("XML: {} root-relative URLs mapped", p.mapped_urls));
+                    let content_type =
+                        format!("{}; charset=utf-8", source::xml_content_type(&doc.id));
+                    page.load_bytes(p.html.as_bytes(), &content_type, url.as_str());
                 } else {
-                    (source::decode_html(&bytes).0, SourceKind::Html)
-                };
-                let p = source::preprocess(&text, kind, Some(&self.locations));
-                note = Some(format!(
-                    "{}: {} XHTML conversions, {} root-relative URLs mapped",
-                    match kind {
-                        SourceKind::Xhtml => "XHTML as HTML",
-                        SourceKind::Html => "HTML",
-                    },
-                    p.xhtml_conversions,
-                    p.mapped_urls
-                ));
-                page.load_html(&p.html, url.as_str());
+                    let text = source::decode_html(&bytes).0;
+                    let p = source::preprocess(&text, SourceKind::Html, Some(&self.locations));
+                    note = Some(format!("HTML: {} root-relative URLs mapped", p.mapped_urls));
+                    page.load_html(&p.html, url.as_str());
+                }
             }
         }
         let list = page.render();
@@ -284,6 +286,41 @@ mod tests {
                     rendered.compat
                 );
             }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// XHTML goes through the engine's XML parser on both load paths: `<div/>`
+    /// is an empty element, type selectors are case-sensitive, and CDATA in
+    /// a style sheet is character data.
+    #[test]
+    fn xhtml_documents_use_the_xml_parser() {
+        let dir = std::env::temp_dir().join(format!("ferrite-render-xhtml-{}", std::process::id()));
+        let reftests = dir.join("reftests");
+        std::fs::create_dir_all(&reftests).unwrap();
+        std::fs::create_dir_all(dir.join("data").join("wpt")).unwrap();
+        let xhtml = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\
+            <html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>caf\u{e9}</title><style><![CDATA[\
+            html, body { margin: 0 } div { width: 100px; height: 100px; background: #008000 } DIV { background: red }\
+            ]]></style></head><body><div/><div style=\"background: url(/missing.png) #008000\"/></body></html>";
+        let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(xhtml);
+        std::fs::write(reftests.join("x.xht"), &bytes).unwrap();
+        let locations = Locations::new(&dir).unwrap();
+        let mut renderer = EngineRenderer::new(locations).unwrap();
+        for load in [Load::Url, Load::PreprocessXhtml] {
+            let doc = Doc {
+                id: "ferrite/x.xht".into(),
+                load,
+            };
+            let rendered = renderer.render(&doc).unwrap();
+            let green = Some([0, 128, 0, 255]);
+            assert_eq!(rendered.image.pixel(50, 50), green, "{load:?}");
+            assert_eq!(rendered.image.pixel(50, 150), green, "{load:?}");
+            assert!(
+                !rendered.compat.iter().any(|c| c.contains("XML")),
+                "{load:?}: {:?}",
+                rendered.compat
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -603,6 +603,19 @@ impl Page {
         let mut icons: Vec<NodeId> = Vec::new();
         let mut base_target = None;
         let mut meta_policy = None;
+        // CSSOM §6.3.2: `xml-stylesheet` processing instructions in the
+        // prolog of an XML document come first in tree order.
+        if self.doc.kind == ferrite_dom::DocumentKind::Xml {
+            let root = self.doc.root();
+            for n in self.doc.children(root) {
+                if self.doc.is_element(n) {
+                    break;
+                }
+                if crate::documents::xml_stylesheet(&self.doc, n).is_some() {
+                    style_nodes.push((n, true));
+                }
+            }
+        }
         let ids: Vec<NodeId> = self.doc.descendants(self.doc.root()).collect();
         for &n in &ids {
             if Some(n) == body {
@@ -691,6 +704,13 @@ impl Page {
         if preferred_set.is_none() {
             for &(n, _) in &style_nodes {
                 let Some(el) = self.doc.element(n) else {
+                    if let Some(pi) = crate::documents::xml_stylesheet(&self.doc, n)
+                        && !pi.title.trim().is_empty()
+                        && !pi.alternate
+                    {
+                        preferred_set = Some(pi.title.trim().to_string());
+                        break;
+                    }
                     continue;
                 };
                 let title = el.get_attr(&atoms::TITLE).unwrap_or("").trim();
@@ -725,6 +745,7 @@ impl Page {
     /// a linked sheet.
     fn add_sheet(&mut self, node: NodeId, before_body: bool, preferred_set: Option<&str>) {
         let Some(el) = self.doc.element(node) else {
+            self.add_xml_stylesheet(node, before_body, preferred_set);
             return;
         };
         let is_link = el.local_name() == &atoms::LINK;
@@ -773,6 +794,44 @@ impl Page {
             }
             SheetSource::Inline
         };
+        self.register_sheet(node, source, media, enabled, before_body);
+    }
+
+    /// CSSOM §6.3.2 "The xml-stylesheet processing instruction": a linked
+    /// sheet like `<link rel=stylesheet>`.
+    fn add_xml_stylesheet(&mut self, node: NodeId, before_body: bool, preferred_set: Option<&str>) {
+        let Some(pi) = crate::documents::xml_stylesheet(&self.doc, node) else {
+            return;
+        };
+        if pi.alternate {
+            report(
+                CompatArea::Css,
+                "alternate style sheet (not selectable yet)",
+                &pi.href,
+            );
+            return;
+        }
+        let enabled = pi.title.is_empty() || preferred_set.is_none_or(|p| p == pi.title);
+        let Some(url) = self.resolve(&pi.href) else {
+            return;
+        };
+        let media = pi.media.as_deref().map(MediaList::parse);
+        let source = SheetSource::Linked {
+            url: Arc::from(url.as_str()),
+        };
+        self.register_sheet(node, source, media, enabled, before_body);
+    }
+
+    /// Add a style sheet slot: parse an inline sheet, or start fetching a
+    /// linked one.
+    fn register_sheet(
+        &mut self,
+        node: NodeId,
+        source: SheetSource,
+        media: Option<MediaList>,
+        enabled: bool,
+        before_body: bool,
+    ) {
         let media_matches = media.as_ref().is_none_or(|m| m.evaluate(&self.device));
         let slot_index = self.sheets.len();
         match &source {
