@@ -252,6 +252,10 @@ pub(crate) struct BoxCache {
     /// A table cell's placed fragment (crate::table), reused while its
     /// layout and placement are unchanged.
     pub table_cell: Option<Box<crate::table::PlacedCell>>,
+    /// A grid item's recent layouts by input (crate::grid): grid sizing
+    /// lays items out more than once (measuring, then placing), and the
+    /// extra entries keep nested grids linear.
+    pub grid_item: Option<Box<crate::grid::ItemCache>>,
 }
 
 /// Used horizontal and specified vertical sizes of a box.
