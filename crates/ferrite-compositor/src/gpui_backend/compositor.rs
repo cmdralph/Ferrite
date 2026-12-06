@@ -67,6 +67,9 @@ pub const GPUI_CAPABILITIES: Capabilities = Capabilities {
     // upscaled by their integer factors with nearest neighbour, which is
     // CSS Images 3 §5.2's algorithm (see `crate::pixelated`).
     pixelated_images: true,
+    // Content masks are rectangles. Rectangle and rounded-rectangle paths
+    // become ordinary clips (the driver maps them); others fall back.
+    path_clips: false,
 };
 
 /// Paints display items into a GPUI window. Created for one composite (one
@@ -328,6 +331,8 @@ impl Compositor for GpuiCompositor<'_> {
         self.clips.clear();
         self.clips.push(Some(self.element));
         self.opacities.clear();
+        // Images converted off the UI thread since the last frame.
+        self.resources.begin_frame();
         if !params.clear_color.is_transparent() {
             let element = self.element;
             self.paint_background(
@@ -882,6 +887,7 @@ mod tests {
         assert!(!caps.multi_stop_linear_gradients && !caps.radial_gradients);
         assert!(!caps.conic_gradients && !caps.complex_borders && !caps.elliptical_radii);
         assert!(caps.per_side_solid_borders && caps.pixelated_images);
+        assert!(!caps.path_clips);
     }
 
     #[test]

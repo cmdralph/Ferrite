@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use ferrite_gfx::{Color, CornerRadii, Point, Rect, Transform2D};
+use ferrite_paint::display_list::ClipPath;
 use ferrite_paint::{
     BlendMode, Border, BoxShadow, ConicGradient, Filter, GlyphRun, ImageData, ImageKey,
     ImageRendering, LinearGradient, RadialGradient,
@@ -48,6 +49,12 @@ pub struct Capabilities {
     /// nearest integer multiple of the natural size with nearest-neighbour
     /// sampling, then scale smoothly to the target size.
     pub pixelated_images: bool,
+    /// Clips to arbitrary paths ([`Compositor::push_clip_path`]: `clip-path`
+    /// basic shapes and `path()`, CSS Masking 1 §5), anti-aliased, with
+    /// either fill rule. Without it the driver maps rectangle and
+    /// rounded-rectangle paths to [`Compositor::push_clip`] and rasterizes
+    /// every other clipped range into a fallback layer.
+    pub path_clips: bool,
 }
 
 impl Capabilities {
@@ -65,6 +72,7 @@ impl Capabilities {
         elliptical_radii: true,
         per_side_solid_borders: true,
         pixelated_images: true,
+        path_clips: true,
     };
 
     /// Nothing beyond the always-native primitives (solid rects with
@@ -85,6 +93,7 @@ impl Capabilities {
         elliptical_radii: false,
         per_side_solid_borders: false,
         pixelated_images: false,
+        path_clips: false,
     };
 }
 
@@ -141,6 +150,14 @@ pub trait Compositor {
 
     /// Intersect the clip. Radii are only non-zero if `rounded_clips` is supported.
     fn push_clip(&mut self, rect: Rect, radii: &CornerRadii);
+    /// Intersect the clip with the region `path` encloses under its fill
+    /// rule (CSS Masking 1 §5), anti-aliased; closed by
+    /// [`pop_clip`](Self::pop_clip). Only called when `path_clips` is
+    /// supported. The default (a backend outside its capabilities) clips to
+    /// the path's bounds.
+    fn push_clip_path(&mut self, path: &ClipPath) {
+        self.push_clip(path.bounds, &CornerRadii::ZERO);
+    }
     fn pop_clip(&mut self);
 
     /// Concatenate a transform (local → parent). Only called with transforms

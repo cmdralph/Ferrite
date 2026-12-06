@@ -103,7 +103,10 @@ impl SurfaceState {
     pub fn with_fallback(text: Arc<GpuiTextSystem>, fallback: Box<dyn FallbackRasterizer>) -> Self {
         Self {
             driver: Driver::new(),
-            resources: ImageResources::default(),
+            // Large new images are converted on GPUI's background executor
+            // (see `DisplayListElement::paint`), so frames never wait for
+            // them.
+            resources: ImageResources::with_async_uploads(),
             text,
             fallback,
             scroll: Point::ZERO,
@@ -178,6 +181,13 @@ impl SurfaceState {
     /// Statistics of the most recent composite.
     pub fn last_stats(&self) -> CompositeStats {
         self.last_stats
+    }
+
+    /// Images being converted off the UI thread: the surface does not show
+    /// them yet (it repaints when each is ready). Captures that must show
+    /// every image wait until this is zero.
+    pub fn pending_uploads(&self) -> usize {
+        self.resources.pending_uploads()
     }
 
     /// Drop every GPU upload this surface owns (call before discarding a
@@ -351,7 +361,7 @@ impl Element for DisplayListElement {
         _request_layout: &mut Self::RequestLayoutState,
         hitbox: &mut Self::PrepaintState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) {
         let element = element_rect(bounds);
         let Ok(mut surface) = self.surface.try_borrow_mut() else {
@@ -362,7 +372,21 @@ impl Element for DisplayListElement {
             return;
         };
         surface.composite(&self.list, element, window);
+        let jobs = surface.resources.take_upload_jobs();
         drop(surface);
+        // Convert large new images on the background executor; the window
+        // paints again when each one is ready (its result is installed at
+        // the start of the next composite).
+        for job in jobs {
+            let task = cx.background_executor().spawn(async move { job.run() });
+            window
+                .spawn(cx, async move |cx| {
+                    task.await;
+                    // The window may be gone by now: nothing to repaint.
+                    let _ = cx.update(|window, _| window.refresh());
+                })
+                .detach();
+        }
 
         // Wheel / trackpad scrolling of the root scroller (UI-side, so it
         // never waits for the engine; ARCHITECTURE.md §6.6).
