@@ -430,8 +430,10 @@ fn discovery_on_a_synthetic_tree() {
     );
     assert_eq!(per_ref.refs[1].fuzzy.total_pixels, Range { min: 7, max: 7 });
     let chain = by_id["css/a/chain.xht"];
-    assert_eq!(chain.doc.load, Load::PreprocessXhtml);
-    assert!(chain.notes.contains(&"XHTML parsed as HTML".to_string()));
+    // XHTML without root-relative URLs loads by URL through the engine's
+    // XML parser; nothing is noted about it any more.
+    assert_eq!(chain.doc.load, Load::Url);
+    assert!(!chain.notes.iter().any(|n| n.contains("XHTML")));
     assert_eq!(chain.refs.len(), 1);
     let mid = &chain.refs[0];
     assert_eq!(mid.doc.id, "css/a/mid-ref.xht");
