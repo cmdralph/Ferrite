@@ -753,6 +753,17 @@ fn grid_and_flex() {
     assert_eq!(s.flex_grid.flex_basis, Size::Length(LengthPercentage::ZERO));
     assert_eq!(s.flex_grid.order, -2);
     assert_eq!(s.flex_grid.justify_content, Align::SpaceBetween);
+    // The place-* shorthands keep `safe` (Box Alignment 3 §4.4, §5.3,
+    // §6.3), and a single value sets both longhands, flag included.
+    let s = child("place-content: safe center unsafe end");
+    assert!(s.flex_grid.align_content_safe);
+    assert!(!s.flex_grid.justify_content_safe);
+    assert_eq!(s.flex_grid.justify_content, Align::End);
+    let s = child("place-items: safe end");
+    assert!(s.flex_grid.align_items_safe && s.flex_grid.justify_items_safe);
+    let s = child("place-self: center safe start");
+    assert!(!s.flex_grid.align_self_safe && s.flex_grid.justify_self_safe);
+    assert_eq!(s.flex_grid.justify_self, Align::Start);
     let s = child("grid-area: 1 / 2 / span 3 / foo");
     assert_eq!(s.flex_grid.grid_row_end, GridLine::Span(3, None));
     assert_eq!(

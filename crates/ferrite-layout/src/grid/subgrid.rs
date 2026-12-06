@@ -13,13 +13,15 @@
 //!
 //! The parent hands each subgrid a [`SubgridInput`] through the subgrid's
 //! [`super::ItemCache`]: the span and line names after placement, then the
-//! final track positions once it has sized them. Line name lists after the
-//! `subgrid` keyword are not kept by the style system and are ignored.
+//! final track positions once it has sized them. The subgrid's own
+//! `<line-name-list>` names its lines in addition to the inherited names
+//! ([`own_line_names`], §7.2), and gives an automatically spanned subgrid
+//! its span ([`auto_span`]).
 
 use std::sync::Arc;
 
 use ferrite_css::ComputedStyle;
-use ferrite_css::values::{Direction, DisplayInside, Gap, GridTemplate};
+use ferrite_css::values::{Direction, DisplayInside, Gap, GridTemplate, SubgridLineNames};
 
 use super::sizing::{Contribution, Track};
 use super::{AxisLayout, Item, RepeatSpace};
@@ -88,9 +90,70 @@ pub(super) fn flags(l: &Layouter<'_>, id: BoxId) -> (bool, bool) {
     }
     let fg = &b.style.flex_grid;
     (
-        fg.grid_template_columns == GridTemplate::Subgrid,
-        fg.grid_template_rows == GridTemplate::Subgrid,
+        matches!(fg.grid_template_columns, GridTemplate::Subgrid(_)),
+        matches!(fg.grid_template_rows, GridTemplate::Subgrid(_)),
     )
+}
+
+/// The span of a subgrid whose placement in a subgridded axis has an
+/// automatic span (Grid 2 §9: "the number of explicit tracks specified
+/// for that axis by its grid-template-* properties, floored at one"): the
+/// lines its `<line-name-list>` names, less one (an `auto-fill`
+/// repetition repeats zero times against an automatic span).
+pub(super) fn auto_span(t: &GridTemplate) -> i32 {
+    let GridTemplate::Subgrid(list) = t else {
+        return 1;
+    };
+    let named = list
+        .iter()
+        .filter(|e| matches!(e, SubgridLineNames::Names(_)))
+        .count();
+    i32::try_from(named.saturating_sub(1))
+        .unwrap_or(super::template::MAX_LINE)
+        .clamp(1, super::template::MAX_LINE)
+}
+
+/// The names a subgrid's own `<line-name-list>` gives the `count + 1`
+/// lines of a subgridded axis spanning `count` tracks (Grid 2 §7.2): one
+/// `<line-names>` per line from its first line, the `auto-fill`
+/// repetition (§7.2.3.2) repeated as often as fits beside the other
+/// entries (zero times if they already name every line), excess names
+/// ignored. Lines are numbered from 0 in the subgrid's own direction.
+pub(super) fn own_line_names(t: &GridTemplate, count: usize) -> Vec<(Arc<str>, i32)> {
+    let GridTemplate::Subgrid(list) = t else {
+        return Vec::new();
+    };
+    let lines = count.saturating_add(1);
+    let fixed = list
+        .iter()
+        .filter(|e| matches!(e, SubgridLineNames::Names(_)))
+        .count();
+    let mut out = Vec::new();
+    let mut line = 0usize;
+    let name_line = |names: &[Arc<str>], line: &mut usize, out: &mut Vec<(Arc<str>, i32)>| {
+        if *line < lines {
+            let l = i32::try_from(*line).unwrap_or(super::template::MAX_LINE);
+            out.extend(names.iter().map(|n| (n.clone(), l)));
+        }
+        *line += 1;
+    };
+    for e in list {
+        if line >= lines {
+            break;
+        }
+        match e {
+            SubgridLineNames::Names(names) => name_line(names, &mut line, &mut out),
+            SubgridLineNames::AutoFill(group) => {
+                let reps = lines.saturating_sub(fixed) / group.len().max(1);
+                for _ in 0..reps {
+                    for names in group {
+                        name_line(names, &mut line, &mut out);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The input the parent stored for subgrid `id`.

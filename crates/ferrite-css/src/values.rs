@@ -1034,7 +1034,23 @@ pub enum GridTemplate {
     #[default]
     None,
     Tracks(Vec<TrackListItem>),
-    Subgrid,
+    /// `subgrid <line-name-list>?` (CSS Grid 2 §7.2, §9): the line names
+    /// given to the subgrid's lines, one entry per line from its first
+    /// line (empty without a `<line-name-list>`). Integer `repeat()`s are
+    /// expanded; excess names are ignored by layout.
+    Subgrid(Vec<SubgridLineNames>),
+}
+
+/// One entry of a subgrid's `<line-name-list>` (CSS Grid 2 §7.2:
+/// `[ <line-names> | <name-repeat> ]+`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubgridLineNames {
+    /// `[ <custom-ident>* ]`: the names of the next line.
+    Names(Vec<Arc<str>>),
+    /// `repeat(auto-fill, <line-names>+)` (§7.2.3.2, at most once per
+    /// list): repeated enough times for the list to name every line of
+    /// the subgrid's span (zero times if the rest already does).
+    AutoFill(Vec<Vec<Arc<str>>>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

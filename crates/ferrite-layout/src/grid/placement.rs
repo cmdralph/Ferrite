@@ -20,10 +20,18 @@ pub(super) enum AxisPlacement {
 }
 
 /// Resolve the placement properties of one axis (§8.3, conflict handling
-/// §8.3.1).
-pub(super) fn resolve_axis(t: &AxisTemplate, start: &GridLine, end: &GridLine) -> AxisPlacement {
+/// §8.3.1). `auto_span` is the span of an item with no `span` and at most
+/// one line: 1, or for a subgrid with a `<line-name-list>` the number of
+/// tracks the list names (Grid 2 §9).
+pub(super) fn resolve_axis(
+    t: &AxisTemplate,
+    start: &GridLine,
+    end: &GridLine,
+    auto_span: i32,
+) -> AxisPlacement {
     let (s, sname) = t.edge(start, true);
     let (e, ename) = t.edge(end, false);
+    let d = auto_span.clamp(1, MAX_LINE);
     match (s, e) {
         (Edge::Line(a), Edge::Line(b)) => {
             let (a, b) = if a > b { (b, a) } else { (a, b) };
@@ -33,8 +41,8 @@ pub(super) fn resolve_axis(t: &AxisTemplate, start: &GridLine, end: &GridLine) -
                 AxisPlacement::Definite(a, b)
             }
         }
-        (Edge::Line(a), Edge::Auto) => AxisPlacement::Definite(a, a + 1),
-        (Edge::Auto, Edge::Line(b)) => AxisPlacement::Definite(b - 1, b),
+        (Edge::Line(a), Edge::Auto) => AxisPlacement::Definite(a, a.saturating_add(d)),
+        (Edge::Auto, Edge::Line(b)) => AxisPlacement::Definite(b.saturating_sub(d), b),
         (Edge::Line(a), Edge::Span(n)) => {
             AxisPlacement::Definite(a, t.span_from(a, n, ename.as_deref(), true).max(a + 1))
         }
@@ -47,7 +55,7 @@ pub(super) fn resolve_axis(t: &AxisTemplate, start: &GridLine, end: &GridLine) -
         (Edge::Auto, Edge::Span(n)) => {
             AxisPlacement::Auto(if ename.is_some() { 1 } else { span(n) })
         }
-        (Edge::Auto, Edge::Auto) => AxisPlacement::Auto(1),
+        (Edge::Auto, Edge::Auto) => AxisPlacement::Auto(d),
     }
 }
 
