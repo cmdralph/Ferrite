@@ -409,20 +409,16 @@ impl<'a> Builder<'a> {
                 b
             }
             display => {
-                if let Display::Normal { inside, .. } = display {
-                    match inside {
-                        DisplayInside::Flex => compat::report(
-                            CompatArea::Layout,
-                            "display: flex (laid out as block)",
-                            "flex containers are laid out as block containers until M3",
-                        ),
-                        DisplayInside::Ruby => compat::report(
-                            CompatArea::Layout,
-                            "display: ruby (laid out as inline)",
-                            "ruby layout is not implemented",
-                        ),
-                        _ => {}
-                    }
+                if let Display::Normal {
+                    inside: DisplayInside::Ruby,
+                    ..
+                } = display
+                {
+                    compat::report(
+                        CompatArea::Layout,
+                        "display: ruby (laid out as inline)",
+                        "ruby layout is not implemented",
+                    );
                 }
                 let b = self.new_box(
                     Some(node),
@@ -522,6 +518,13 @@ impl<'a> Builder<'a> {
             self.push_child(top, b);
         } else if cont.inline_run.is_empty() && cont.has_blocks {
             cont.blocks.push(b);
+        } else if is_flex(&cont.style) {
+            // A flex container's out-of-flow children are not part of an
+            // anonymous item: they end the current text run (CSS Flexbox 1
+            // §4, §4.1).
+            self.flush_inline(cont);
+            cont.blocks.push(b);
+            cont.has_blocks = true;
         } else {
             cont.inline_run.push(b);
         }
@@ -587,8 +590,14 @@ impl<'a> Builder<'a> {
             return;
         }
         let run = std::mem::take(&mut cont.inline_run);
+        // In a flex container a run of only document white space is not
+        // rendered, whatever `white-space` says (CSS Flexbox 1 §4).
+        let flex = is_flex(&cont.style);
         let only_ws_and_oof = run.iter().all(|&b| match self.tree.get(b) {
             Some(x) => match &x.kind {
+                BoxKind::Text { text, .. } if flex => text
+                    .bytes()
+                    .all(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')),
                 BoxKind::Text { text, .. } => is_collapsible_ws(text, &x.style),
                 _ => matches!(x.outer, Outer::Float | Outer::Abspos),
             },
@@ -626,11 +635,13 @@ impl<'a> Builder<'a> {
     pub(crate) fn finish(&mut self, cont: &mut Container) -> (Vec<BoxId>, bool) {
         // Grid containers hold only grid items: inline content becomes
         // anonymous grid items even with no block-level siblings (CSS Grid
-        // 2 §6).
+        // 2 §6). A flex container's contiguous inline content is an
+        // anonymous flex item (CSS Flexbox 1 §4), even when it is all its
+        // content.
         if cont.grid && !cont.inline_run.is_empty() {
             cont.has_blocks = true;
         }
-        if !cont.has_blocks {
+        if !cont.has_blocks && !is_flex(&cont.style) {
             return (std::mem::take(&mut cont.inline_run), true);
         }
         self.flush_inline(cont);
@@ -1099,6 +1110,18 @@ enum ReplacedOrAlt {
 }
 
 /// Outer display classification (CSS Display 3 §2.1, CSS 2.1 §9.7).
+/// A flex container (`flex` / `inline-flex`), whose inline content forms
+/// anonymous flex items.
+fn is_flex(style: &ComputedStyle) -> bool {
+    matches!(
+        style.display(),
+        Display::Normal {
+            inside: DisplayInside::Flex,
+            ..
+        }
+    )
+}
+
 pub(crate) fn classify(style: &ComputedStyle, blockify: bool) -> Outer {
     if style.box_.position.is_absolutely_positioned() {
         return Outer::Abspos;

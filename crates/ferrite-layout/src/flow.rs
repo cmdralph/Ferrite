@@ -423,6 +423,9 @@ pub(crate) struct BoxCache {
     /// lays items out more than once (measuring, then placing), and the
     /// extra entries keep nested grids linear.
     pub grid_item: Option<Box<crate::grid::ItemCache>>,
+    /// Flex item measurements and recent layouts keyed by their inputs
+    /// (crate::flex), so nested flex containers stay linear.
+    pub flex: Option<Box<crate::flex::FlexCache>>,
 }
 
 /// Used horizontal and specified vertical sizes of a box.
@@ -1789,7 +1792,6 @@ impl<'a> Layouter<'a> {
     /// (relative to its border box) and its last baseline.
     // Kept for the other formatting contexts (flex, grid, tables), which
     // build block-like fragments from laid-out children.
-    #[allow(dead_code)]
     pub(crate) fn finish(
         &mut self,
         id: BoxId,
@@ -2222,6 +2224,10 @@ impl<'a> Layouter<'a> {
         };
         let min_w = match &st.box_.min_width {
             Size::Length(l) if !l.has_percentage() && !cell => to_content(st, l.resolve(0.0), pbh),
+            // CSS Sizing 3 §3.1: intrinsic keywords as minimums (the
+            // content sizes are known when the width is not fixed).
+            Size::MinContent if fixed.is_none() && !cell => content.min,
+            Size::MaxContent if fixed.is_none() && !cell => content.max,
             _ => 0.0,
         };
         let max_w = match &st.box_.max_width {

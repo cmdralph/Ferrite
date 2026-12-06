@@ -31,7 +31,7 @@ use super::font::{
     parse_font_variation_settings, parse_font_weight, parse_keyword_groups, parse_line_height,
 };
 use super::grid::{
-    AlignProp, SpecGridTemplate, SpecTrackSize, parse_align, parse_custom_ident,
+    AlignProp, SpecGridTemplate, SpecTrackSize, parse_align, parse_align_safe, parse_custom_ident,
     parse_grid_auto_flow, parse_grid_line, parse_grid_template, parse_grid_template_areas,
     parse_track_sizes,
 };
@@ -464,6 +464,9 @@ pub(crate) enum Specified {
     /// `auto | from-font | <length-percentage>` (`None` = auto).
     DecorationThickness(Option<SpecLength>),
     Align(Align),
+    /// An alignment with the `safe` overflow position (Box Alignment 3
+    /// §4.4).
+    SafeAlign(Align),
     GridTemplate(SpecGridTemplate),
     TrackSizes(Arc<[SpecTrackSize]>),
     GridLine(GridLine),
@@ -2430,10 +2433,18 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
             }
         }
         L::Order => S::Integer(parse_integer(i, cx, None)?),
-        L::JustifyContent => S::Align(parse_align(i, AlignProp::JustifyContent)?),
-        L::AlignContent => S::Align(parse_align(i, AlignProp::AlignContent)?),
-        L::AlignItems => S::Align(parse_align(i, AlignProp::AlignItems)?),
-        L::AlignSelf => S::Align(parse_align(i, AlignProp::AlignSelf)?),
+        L::JustifyContent | L::AlignContent | L::AlignItems | L::AlignSelf => {
+            let prop = match l {
+                L::JustifyContent => AlignProp::JustifyContent,
+                L::AlignContent => AlignProp::AlignContent,
+                L::AlignItems => AlignProp::AlignItems,
+                _ => AlignProp::AlignSelf,
+            };
+            match parse_align_safe(i, prop)? {
+                (a, true) => S::SafeAlign(a),
+                (a, false) => S::Align(a),
+            }
+        }
         L::JustifyItems => S::Align(parse_align(i, AlignProp::JustifyItems)?),
         L::JustifySelf => S::Align(parse_align(i, AlignProp::JustifySelf)?),
         L::RowGap | L::ColumnGap => {

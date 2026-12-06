@@ -14,6 +14,7 @@
 //!                                                     ├─ inline/    inline formatting contexts (lines, text)
 //!                                                     ├─ table/     table layout
 //!                                                     ├─ grid/      grid layout (CSS Grid 2, subgrids)
+//!                                                     ├─ flex/      flex layout (CSS Flexbox 1)
 //!                                                     ├─ generated/ list markers, ::before/::after text
 //!                                                     ├─ positioned absolute/fixed (hoisting)
 //!                                                     └─ replaced   replaced sizing, object-fit
@@ -61,6 +62,9 @@
 //! - `unicode`: the Unicode General_Category of every code point (Unicode
 //!   18.0.0, generated from the vendored `data/UnicodeData.txt`), for
 //!   `::first-letter` punctuation and case-related classes.
+//! - [`flex`]: CSS Flexbox 1 flex containers (§9 algorithm, alignment,
+//!   baselines, intrinsic sizes, abspos static positions), with per-item
+//!   layout caches so nested flex containers stay linear (see its docs).
 //! - [`table`]: CSS 2.1 §17 / CSS Tables 3 tables: anonymous table objects,
 //!   the HTML table model (`colspan`/`rowspan`/`span`), automatic and
 //!   fixed layout, separated and collapsing borders, captions, row and

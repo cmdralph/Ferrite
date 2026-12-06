@@ -490,31 +490,41 @@ pub(crate) enum AlignProp {
     AlignItems,
 }
 
-fn overflow_position(i: &mut Input<'_>) -> bool {
+/// `<overflow-position>`: `Some(true)` for `safe`, `Some(false)` for
+/// `unsafe`.
+fn overflow_position(i: &mut Input<'_>) -> Option<bool> {
     if i.try_ident("safe") {
         report(
             CompatArea::Css,
             "safe alignment",
-            "treated as the plain alignment",
+            "honoured by flex layout; treated as the plain alignment elsewhere",
         );
-        true
+        Some(true)
+    } else if i.try_ident("unsafe") {
+        Some(false)
     } else {
-        i.try_ident("unsafe")
+        None
     }
 }
 
 /// Parse one of the alignment properties (Box Alignment 3 §5.1, §6.1,
 /// §6.2, plus the `legacy` form of `justify-items`).
 pub(crate) fn parse_align(i: &mut Input<'_>, prop: AlignProp) -> PResult<Align> {
+    parse_align_safe(i, prop).map(|(a, _)| a)
+}
+
+/// [`parse_align`], also returning whether the `safe` overflow position
+/// was given.
+pub(crate) fn parse_align_safe(i: &mut Input<'_>, prop: AlignProp) -> PResult<(Align, bool)> {
     use AlignProp::*;
     let is_content = matches!(prop, JustifyContent | AlignContent);
     let is_self = matches!(prop, JustifySelf | AlignSelf);
     let justify = matches!(prop, JustifyContent | JustifySelf | JustifyItems);
     if is_self && i.try_ident("auto") {
-        return Ok(Align::Auto);
+        return Ok((Align::Auto, false));
     }
     if i.try_ident("normal") {
-        return Ok(Align::Normal);
+        return Ok((Align::Normal, false));
     }
     if prop == JustifyItems
         && let Ok(a) = i.try_parse(|i| {
@@ -538,7 +548,7 @@ pub(crate) fn parse_align(i: &mut Input<'_>, prop: AlignProp) -> PResult<Align> 
             Ok(dir.unwrap_or(Align::Normal))
         })
     {
-        return Ok(a);
+        return Ok((a, false));
     }
     if !is_content || prop == AlignContent {
         // <baseline-position> (justify-content does not take it).
@@ -554,11 +564,11 @@ pub(crate) fn parse_align(i: &mut Input<'_>, prop: AlignProp) -> PResult<Align> 
             i.expect_ident_matching("baseline")?;
             Ok(Align::Baseline)
         }) {
-            return Ok(a);
+            return Ok((a, false));
         }
     }
     if i.try_ident("stretch") {
-        return Ok(Align::Stretch);
+        return Ok((Align::Stretch, false));
     }
     if is_content
         && let Some(a) = i.try_keyword(&[
@@ -567,16 +577,21 @@ pub(crate) fn parse_align(i: &mut Input<'_>, prop: AlignProp) -> PResult<Align> 
             ("space-evenly", Align::SpaceEvenly),
         ])
     {
-        return Ok(a);
+        return Ok((a, false));
     }
-    let had_overflow = overflow_position(i);
-    let _ = had_overflow;
+    let safe = overflow_position(i) == Some(true);
     let mut table: Vec<(&str, Align)> = vec![
         ("center", Align::Center),
         ("start", Align::Start),
         ("end", Align::End),
         ("flex-start", Align::FlexStart),
         ("flex-end", Align::FlexEnd),
+        // Box Alignment 3 §4.1: the start/end of placement; in flex
+        // layout the main-/cross-start and -end sides (as `flex-start` /
+        // `flex-end`), elsewhere `start` / `end` (as `flex-start` /
+        // `flex-end` behave outside flex layout).
+        ("flow-start", Align::FlexStart),
+        ("flow-end", Align::FlexEnd),
     ];
     if !is_content {
         table.push(("self-start", Align::SelfStart));
@@ -592,9 +607,9 @@ pub(crate) fn parse_align(i: &mut Input<'_>, prop: AlignProp) -> PResult<Align> 
             "anchor-center alignment",
             "treated as center",
         );
-        return Ok(Align::Center);
+        return Ok((Align::Center, safe));
     }
-    i.try_keyword(&table).ok_or(ParseError)
+    i.try_keyword(&table).map(|a| (a, safe)).ok_or(ParseError)
 }
 
 #[cfg(test)]

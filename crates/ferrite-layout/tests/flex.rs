@@ -1,0 +1,457 @@
+//! Flex layout (CSS Flexbox 1) geometry with the Ahem font: documents
+//! styled by the real CSS cascade (UA sheet plus the `<style>` elements).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use ferrite_css::properties::Origin;
+use ferrite_css::{Device, StyleMap, Stylesheet, Stylist};
+use ferrite_gfx::test_font::AhemFont;
+use ferrite_layout::fragment::Fragment;
+use ferrite_layout::{ImageResources, LayoutContext, LayoutTree};
+
+/// Lay out `html` (its `<style>` sheets cascade) in an 800×600 viewport.
+fn css(html: &str) -> Laid {
+    css_images(html, ImageResources::default())
+}
+
+fn css_images(html: &str, images: ImageResources) -> Laid {
+    let mut doc = parse(html);
+    let viewport = GSize::new(800.0, 600.0);
+    let sheets: Vec<_> = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.is_html_element(n, &ferrite_dom::atoms::STYLE))
+        .map(|n| {
+            Arc::new(Stylesheet::parse(
+                &doc.text_content(n),
+                None,
+                Origin::Author,
+                false,
+            ))
+        })
+        .collect();
+    let mut stylist = Stylist::new(Device {
+        viewport,
+        ..Device::default()
+    });
+    stylist.set_author_sheets(sheets);
+    let mut styles = StyleMap::new();
+    stylist.restyle(&mut doc, &mut styles, &AhemFont);
+    let mut tree = LayoutTree::new();
+    let stats = {
+        let ctx = LayoutContext {
+            styles: &styles,
+            text: &AhemFont,
+            images: &images,
+            viewport,
+        };
+        tree.layout(&mut doc, &ctx)
+    };
+    Laid {
+        doc,
+        styles,
+        tree,
+        images,
+        viewport,
+        stats,
+    }
+}
+
+const BASE: &str = "<!DOCTYPE html><style>body { margin: 0; font: 10px/1 Ahem; } \
+                    .f { display: flex; } .c { display: flex; flex-direction: column; }</style>";
+
+fn doc(body: &str, style: &str) -> String {
+    format!("{BASE}<style>{style}</style><body>{body}</body>")
+}
+
+/// Ids of the box children of `#id`'s fragment, in fragment order.
+fn child_ids(l: &Laid, id: &str) -> Vec<String> {
+    let (f, _) = l.frag(id);
+    f.children
+        .iter()
+        .filter_map(|c| match c {
+            Fragment::Box(b) => b.node.and_then(|n| {
+                l.doc
+                    .element(n)
+                    .and_then(|e| e.get_attr(&ferrite_dom::atoms::ID).map(str::to_owned))
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+// ----------------------------------------------------------------------
+// Basics: base sizes, growing, shrinking, wrapping
+// ----------------------------------------------------------------------
+
+#[test]
+fn row_items_sit_side_by_side_and_stretch() {
+    let l = css(&doc(
+        "<div class=f id=f><div id=a style='width:50px'></div>\
+         <div id=b style='width:30px;height:40px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("f"), r(0.0, 0.0, 800.0, 40.0));
+    // `a` stretches to the line's cross size.
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 50.0, 40.0));
+    assert_eq!(l.rect("b"), r(50.0, 0.0, 30.0, 40.0));
+}
+
+#[test]
+fn flex_grow_distributes_free_space() {
+    let l = css(&doc(
+        "<div class=f style='width:300px'><div id=a style='flex:1'></div>\
+         <div id=b style='flex:2'></div><div id=c style='width:60px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("a").width(), 80.0);
+    assert_eq!(l.rect("b").width(), 160.0);
+    assert_eq!(l.rect("c").x(), 240.0);
+}
+
+#[test]
+fn flex_shrink_is_weighted_by_base_size_and_respects_min_content() {
+    let l = css(&doc(
+        "<div class=f style='width:200px'><div id=a style='width:200px'></div>\
+         <div id=b style='width:100px'></div><div id=c style='width:100px'>XXXXXXXXX</div></div>",
+        "",
+    ));
+    // c cannot shrink below its min-content width (90px, §4.5): 110px of
+    // overflow goes to a and b in proportion 2:1 first, then refreezes.
+    assert_eq!(l.rect("c").width(), 90.0);
+    let a = l.rect("a").width();
+    let b = l.rect("b").width();
+    assert!((a + b - 110.0).abs() < 0.01, "{a} {b}");
+    assert!((a - 2.0 * b).abs() < 0.01, "{a} {b}");
+}
+
+#[test]
+fn wrap_creates_lines_and_wrap_reverse_flips_them() {
+    let body = "<div class=f id=f style='width:100px;flex-wrap:WRAP'>\
+                <div id=a style='width:60px;height:10px'></div>\
+                <div id=b style='width:60px;height:20px'></div></div>";
+    let l = css(&doc(&body.replace("WRAP", "wrap"), ""));
+    assert_eq!(l.rect("f").height(), 30.0);
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 60.0, 10.0));
+    assert_eq!(l.rect("b"), r(0.0, 10.0, 60.0, 20.0));
+    let l = css(&doc(&body.replace("WRAP", "wrap-reverse"), ""));
+    assert_eq!(l.rect("a"), r(0.0, 20.0, 60.0, 10.0));
+    assert_eq!(l.rect("b"), r(0.0, 0.0, 60.0, 20.0));
+}
+
+#[test]
+fn column_container_sums_hypothetical_heights() {
+    let l = css(&doc(
+        "<div class=c id=f style='width:100px'><div id=a>X</div>\
+         <div id=b style='height:30px;margin-top:5px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("f").height(), 45.0);
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 100.0, 10.0));
+    assert_eq!(l.rect("b"), r(0.0, 15.0, 100.0, 30.0));
+}
+
+#[test]
+fn order_reorders_fragments_and_positions() {
+    let l = css(&doc(
+        "<div class=f id=f><div id=a style='order:2;width:10px'></div>\
+         <div id=b style='order:-1;width:20px'></div><div id=c style='width:30px'></div></div>",
+        "",
+    ));
+    assert_eq!(child_ids(&l, "f"), ["b", "c", "a"]);
+    assert_eq!(l.rect("b").x(), 0.0);
+    assert_eq!(l.rect("c").x(), 20.0);
+    assert_eq!(l.rect("a").x(), 50.0);
+}
+
+// ----------------------------------------------------------------------
+// Form controls and replaced items
+// ----------------------------------------------------------------------
+
+#[test]
+fn replaced_and_atomic_items_stretch_in_column_containers() {
+    let l = css(&doc(
+        "<div class=c style='width:300px'><input id=i type=button value=X></div>\
+         <div class=c style='width:300px'><canvas id=k width=20 height=10></canvas></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i").width(), 300.0);
+    // A canvas has an aspect ratio: its height follows the stretched width
+    // (§9.2 step 3 case B).
+    assert_eq!(l.rect("k"), r(0.0, l.rect("k").y(), 300.0, 150.0));
+}
+
+#[test]
+fn replaced_item_content_size_ignores_its_own_min_main_size() {
+    // WPT flex-aspect-ratio-img-row-007: the flex base size of an image is
+    // its natural width (1px), not its min-width (100px), so growing
+    // shares the free space from 1px and the min-width then freezes it.
+    let l = css(&doc(
+        "<div class=f style='width:200px'><canvas id=i width=1 height=1 \
+         style='min-width:100px;flex:1 0 auto'></canvas>\
+         <div id=d style='flex:1 0 1px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i"), r(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(l.rect("d"), r(100.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn replaced_item_min_size_is_transferred_from_a_definite_cross_size() {
+    // WPT flex-minimum-width-flex-items-007: min-width: auto of an image
+    // with a definite height is its height through the aspect ratio.
+    let l = css(&doc(
+        "<div class=f style='width:10px'><canvas id=i width=60 height=60 \
+         style='height:100px'></canvas></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i").width(), 100.0);
+}
+
+#[test]
+fn space_around_overflowing_falls_back_to_start() {
+    // Box Alignment 3: the fallback of space-around is `safe center`.
+    let l = css(&doc(
+        "<div class=f style='width:100px;justify-content:space-around'>\
+         <div id=a style='flex:none;width:60px'></div>\
+         <div id=b style='flex:none;width:60px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("a").x(), 0.0);
+    assert_eq!(l.rect("b").x(), 60.0);
+}
+
+#[test]
+fn over_constrained_margins_follow_the_containing_block_direction() {
+    // CSS 2.1 §10.3.3: an rtl box in an ltr containing block keeps its
+    // left margin; the right one gives way (and the other way round).
+    let l = css(&doc(
+        "<div id=a style='direction:rtl;width:100px;height:10px'></div>\
+         <div style='direction:rtl'><div id=b style='direction:ltr;width:100px;height:10px'>\
+         </div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("a").x(), 0.0);
+    assert_eq!(l.rect("b").x(), 700.0);
+}
+
+#[test]
+fn column_wrap_fit_content_item_is_resized_against_its_line() {
+    // WPT align-self-016: after the line grows to 200px, the
+    // `align-self: start` item is shrink-to-fit against the line.
+    let l = css(&doc(
+        "<div class=c style='flex-wrap:wrap;width:100px'>\
+         <div id=i style='align-self:start'>\
+         <div style='float:left;width:100px;height:100px'></div>\
+         <div style='float:left;width:100px;height:100px'></div></div>\
+         <div style='width:200px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i"), r(0.0, 0.0, 200.0, 200.0));
+}
+
+#[test]
+fn nested_flex_container_content_height_ignores_its_definite_height() {
+    // WPT flex-minimum-height-flex-items-029: the automatic minimum height
+    // of a column flex container with height 500px is its content height
+    // (100px), not 500px.
+    let l = css(&doc(
+        "<div class=c><div class=c id=inner \
+         style='flex-wrap:wrap;flex:1 0 0px;height:500px'>\
+         <div style='flex:1 0 0px;width:100px'><div style='height:50px'></div></div>\
+         <div style='flex:1 0 0px;width:100px'><div style='height:50px'></div></div>\
+         </div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("inner").height(), 100.0);
+}
+
+#[test]
+fn safe_alignment_puts_overflowing_items_at_the_start() {
+    // Box Alignment 3 §4.4: `safe` aligns an overflowing subject to the
+    // start (the writing-mode start, even for row-reverse).
+    let l = css(&doc(
+        "<div class=f style='width:90px;height:90px;flex-direction:row-reverse;\
+         justify-content:safe flex-start;align-items:safe center'>\
+         <div id=a style='flex:0 0 100px;height:100px'></div></div>\
+         <div class=f style='width:90px;height:90px;align-items:center'>\
+         <div id=b style='flex:0 0 50px;height:100px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 100.0, 100.0));
+    // Unsafe (the default) centers and overflows on both sides.
+    assert_eq!(l.rect("b").y(), 90.0 - 5.0);
+}
+
+#[test]
+fn baseline_alignment_with_a_baseline_outside_the_item() {
+    // WPT baseline-outside-flex-item: the descent below the shared
+    // baseline may be negative; the line is as tall as the item.
+    let l = css(&doc(
+        "<div class=f id=f style='width:100px;align-items:baseline'>\
+         <div style='height:100px;min-width:100px'><div style='margin-top:200px'>X</div>\
+         </div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("f").height(), 100.0);
+}
+
+#[test]
+fn baseline_alignment_in_a_column_container_aligns_line_left_edges() {
+    // WPT align-baseline: with wrap-reverse the widest item is flush with
+    // cross-start (the right), the others share its left edge.
+    let l = css(&doc(
+        "<div class=c style='align-items:baseline;flex-wrap:wrap-reverse'>\
+         <div id=a style='width:100px;height:10px'></div>\
+         <div id=b style='width:300px;height:10px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("b").x(), 500.0);
+    assert_eq!(l.rect("a").x(), 500.0);
+}
+
+#[test]
+fn out_of_flow_children_split_anonymous_items() {
+    // WPT anonymous-flex-item-004: "Two" and "lines" are separate items.
+    let l = css(&doc(
+        "<div class=c id=f style='width:100px'>Two <span style='position:absolute'></span>lines</div>",
+        "",
+    ));
+    let (f, _) = l.frag("f");
+    let boxes = f
+        .children
+        .iter()
+        .filter(|c| matches!(c, Fragment::Box(b) if b.node.is_none()))
+        .count();
+    assert_eq!(boxes, 2);
+    assert_eq!(l.rect("f").height(), 20.0);
+}
+
+#[test]
+fn relatively_positioned_items_contain_their_abspos_descendants() {
+    // WPT flex-item-position-relative-001.
+    let l = css(&doc(
+        "<div class=f style='width:100px;height:100px'>\
+         <div id=i style='width:50px;height:50px;position:relative;top:50px;left:50px'>\
+         <div id=a style='position:absolute;width:50px;height:50px;left:100%;top:100%'>\
+         </div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i"), r(50.0, 50.0, 50.0, 50.0));
+    assert_eq!(l.rect("a"), r(100.0, 100.0, 50.0, 50.0));
+}
+
+#[test]
+fn intrinsic_width_with_negative_margins_and_stretched_ratio_items() {
+    // WPT negative-margins-001: contributions may be negative.
+    let l = css(&doc(
+        "<div style='width:40px'><div class=f id=a style='display:inline-flex'>\
+         <div style='width:40px;height:10px'></div>\
+         <div style='width:20px;height:10px;margin-left:-40px'></div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("a").width(), 20.0);
+    // WPT aspect-ratio-intrinsic-size-003: an item with an aspect ratio
+    // stretched to a fixed-height container contributes its transferred
+    // width.
+    let l = css(&doc(
+        "<div class=f id=b style='display:inline-flex;height:100px'>\
+         <div style='aspect-ratio:1/1'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("b").width(), 100.0);
+}
+
+#[test]
+fn container_aspect_ratio_gives_a_definite_height() {
+    // WPT flex-aspect-ratio-cross-size-001.
+    let l = css(&doc(
+        "<div class=f id=f style='width:400px;aspect-ratio:2/1'>\
+         <canvas id=i width=1 height=1></canvas></div>",
+        "",
+    ));
+    assert_eq!(l.rect("f").height(), 200.0);
+    assert_eq!(l.rect("i"), r(0.0, 0.0, 200.0, 200.0));
+}
+
+#[test]
+fn table_items_never_shrink_below_their_min_content() {
+    // WPT table-as-item-fixed-min-width-3.
+    let l = css(&doc(
+        "<div class=f style='width:100px'>\
+         <div id=t style='display:table;min-width:50px'><div style='display:table-cell'>\
+         <div style='width:100px;height:100px'></div></div></div>\
+         <div id=s style='height:100px;flex-basis:100px;min-width:0'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("t").width(), 100.0);
+    assert_eq!(l.rect("s").width(), 0.0);
+}
+
+#[test]
+fn white_space_only_runs_are_not_items_even_when_preserved() {
+    // WPT whitespace-in-flexitem-001 (§4).
+    let l = css(&doc(
+        "<div class=f id=f style='white-space:pre;justify-content:space-around;width:100px'>\
+         <div id=a style='flex:none;width:30px;height:10px'></div> &#9;\n</div>",
+        "",
+    ));
+    assert_eq!(l.rect("a").x(), 35.0);
+}
+
+#[test]
+fn wrap_reverse_container_baseline_comes_from_the_top_line() {
+    // WPT flexbox-baseline-multi-line-horiz-002: the first baseline set is
+    // the block-start-most line's.
+    let l = css(&doc(
+        "<div>a<div class=f id=f style='display:inline-flex;flex-wrap:wrap-reverse;width:40px'>\
+         <div style='width:40px;font-size:20px;line-height:20px'>x</div>\
+         <div id=t style='width:40px'>y</div></div></div>",
+        "",
+    ));
+    // The top line holds `t`, whose baseline is 8px below its top.
+    assert_eq!(l.rect("t").y(), l.rect("f").y());
+    assert_eq!(l.frag("f").0.baseline, Some(8.0));
+}
+
+#[test]
+fn incremental_relayout_updates_flexed_siblings() {
+    let mut l = css(&doc(
+        "<div class=f style='width:200px'><div id=a style='flex:none'>XX</div>\
+         <div id=b style='flex:1'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("b"), r(20.0, 0.0, 180.0, 10.0));
+    let text = l.doc.first_child(l.id("a")).unwrap();
+    l.doc.set_character_data(text, "XXXXX".to_owned());
+    l.relayout();
+    assert_eq!(l.rect("a").width(), 50.0);
+    assert_eq!(l.rect("b"), r(50.0, 0.0, 150.0, 10.0));
+}
+
+#[test]
+fn min_width_max_content_counts_in_min_content_contributions() {
+    // WPT flex-item-content-is-min-width-max-content (CSS Sizing 3 §3.1).
+    let l = css(&doc(
+        "<div class=f style='width:0'><div id=i>\
+         <div style='min-width:max-content'>X X X</div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("i").width(), 50.0);
+}
+
+#[test]
+fn indefinite_column_item_keeps_percentages_indefinite() {
+    // WPT percentage-heights-008 (§9.8): the inner column container's
+    // height is not definite, so its 50% item has an auto height.
+    let l = css(&doc(
+        "<div class=c><div class=c><div style='height:100px;width:100px'></div>\
+         <div id=p style='height:50%'></div></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("p").height(), 0.0);
+}

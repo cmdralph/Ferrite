@@ -1055,10 +1055,26 @@ impl<'a> Computer<'a> {
                 let v = to_i32(self.number(n));
                 set!(self.style, flex_grid, [order], v);
             }
-            (L::JustifyContent, S::Align(a)) => set!(self.style, flex_grid, [justify_content], *a),
-            (L::AlignContent, S::Align(a)) => set!(self.style, flex_grid, [align_content], *a),
-            (L::AlignItems, S::Align(a)) => set!(self.style, flex_grid, [align_items], *a),
-            (L::AlignSelf, S::Align(a)) => set!(self.style, flex_grid, [align_self], *a),
+            (L::JustifyContent, S::Align(a) | S::SafeAlign(a)) => {
+                set!(self.style, flex_grid, [justify_content], *a);
+                let safe = matches!(v, S::SafeAlign(_));
+                set!(self.style, flex_grid, [justify_content_safe], safe);
+            }
+            (L::AlignContent, S::Align(a) | S::SafeAlign(a)) => {
+                set!(self.style, flex_grid, [align_content], *a);
+                let safe = matches!(v, S::SafeAlign(_));
+                set!(self.style, flex_grid, [align_content_safe], safe);
+            }
+            (L::AlignItems, S::Align(a) | S::SafeAlign(a)) => {
+                set!(self.style, flex_grid, [align_items], *a);
+                let safe = matches!(v, S::SafeAlign(_));
+                set!(self.style, flex_grid, [align_items_safe], safe);
+            }
+            (L::AlignSelf, S::Align(a) | S::SafeAlign(a)) => {
+                set!(self.style, flex_grid, [align_self], *a);
+                let safe = matches!(v, S::SafeAlign(_));
+                set!(self.style, flex_grid, [align_self_safe], safe);
+            }
             (L::JustifyItems, S::Align(a)) => set!(self.style, flex_grid, [justify_items], *a),
             (L::JustifySelf, S::Align(a)) => set!(self.style, flex_grid, [justify_self], *a),
             (L::RowGap | L::ColumnGap, S::LengthOrNormal(g)) => {
@@ -1374,10 +1390,22 @@ impl<'a> Computer<'a> {
             L::FlexShrink => cp!(dst, src, flex_grid, [flex_shrink]),
             L::FlexBasis => cp!(dst, src, flex_grid, [flex_basis]),
             L::Order => cp!(dst, src, flex_grid, [order]),
-            L::JustifyContent => cp!(dst, src, flex_grid, [justify_content]),
-            L::AlignContent => cp!(dst, src, flex_grid, [align_content]),
-            L::AlignItems => cp!(dst, src, flex_grid, [align_items]),
-            L::AlignSelf => cp!(dst, src, flex_grid, [align_self]),
+            L::JustifyContent => {
+                cp!(dst, src, flex_grid, [justify_content]);
+                cp!(dst, src, flex_grid, [justify_content_safe]);
+            }
+            L::AlignContent => {
+                cp!(dst, src, flex_grid, [align_content]);
+                cp!(dst, src, flex_grid, [align_content_safe]);
+            }
+            L::AlignItems => {
+                cp!(dst, src, flex_grid, [align_items]);
+                cp!(dst, src, flex_grid, [align_items_safe]);
+            }
+            L::AlignSelf => {
+                cp!(dst, src, flex_grid, [align_self]);
+                cp!(dst, src, flex_grid, [align_self_safe]);
+            }
             L::JustifyItems => cp!(dst, src, flex_grid, [justify_items]),
             L::JustifySelf => cp!(dst, src, flex_grid, [justify_self]),
             L::RowGap => cp!(dst, src, flex_grid, [row_gap]),
@@ -1761,6 +1789,8 @@ impl<'a> Computer<'a> {
             let items = self.parent.flex_grid.align_items;
             if self.style.flex_grid.align_self == Align::Auto && items != Align::Normal {
                 set!(self.style, flex_grid, [align_self], items);
+                let safe = self.parent.flex_grid.align_items_safe;
+                set!(self.style, flex_grid, [align_self_safe], safe);
             }
             let items = self.parent.flex_grid.justify_items;
             if self.style.flex_grid.justify_self == Align::Auto && items != Align::Normal {
