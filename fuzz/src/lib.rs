@@ -18,6 +18,7 @@ pub mod html;
 pub mod known;
 pub mod net;
 pub mod reader;
+pub mod xml;
 
 /// A harness entry point.
 pub type Harness = fn(&[u8]);
@@ -34,6 +35,7 @@ pub const TARGETS: &[(&str, Harness)] = &[
     ("css_parser", css::parser),
     ("css_properties", css_properties::properties),
     ("css_cascade", css_cascade::cascade),
+    ("xml_parser", xml::parser),
 ];
 
 /// The harness for a cargo-fuzz target name.
