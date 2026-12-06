@@ -12,7 +12,7 @@
 //!   root-relative URL mapping onto the vendored WPT root.
 //! - [`manifest`]: discovery of reftests, references (including chains),
 //!   fuzzy annotations, and the reasons a test cannot run (NOTRUN).
-//! - [`source`]: XHTML-as-HTML conversion and URL rewriting of documents
+//! - [`source`]: root-relative URL rewriting (HTML and XML) of documents
 //!   the harness preprocesses.
 //! - [`render`]: documents → images ([`render::EngineRenderer`]) and the
 //!   blank-engine canary.

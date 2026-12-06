@@ -25,12 +25,12 @@
 //! applied
 //! - to `rel=match` / `rel=mismatch` reference links (discovery), and
 //! - to URL-bearing attributes and `url(…)` / `@import` references of every
-//!   document the harness preprocesses (see [`crate::source`]): all XHTML
-//!   documents, and HTML documents that contain root-relative references
-//!   other than `/fonts/…`. Those are loaded with
-//!   `HeadlessPage::load_html`; every other document goes through
-//!   `HeadlessPage::load_url`, so the engine's own byte decoding and
-//!   encoding sniffing are exercised.
+//!   document the harness preprocesses (see [`crate::source`]): HTML and
+//!   XML documents that contain root-relative references other than
+//!   `/fonts/…`. Those are loaded with `HeadlessPage::load_html` (HTML) or
+//!   `HeadlessPage::load_bytes` with their XML content type; every other
+//!   document goes through `HeadlessPage::load_url`, so the engine's own
+//!   byte decoding, encoding sniffing and parser choice are exercised.
 //!
 //! `/fonts/…` references alone do not trigger preprocessing: every font is
 //! the Ahem test font in reftests ([`ferrite_gfx::test_font::AhemFont`]), so
