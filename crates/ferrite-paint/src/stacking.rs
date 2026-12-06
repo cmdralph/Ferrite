@@ -821,7 +821,17 @@ impl<'f> TreeBuilder<'f, '_, '_> {
         };
         let mut child_table = NO_TABLE;
         match &b.kind {
-            BoxFragmentKind::Inline { .. } => {
+            BoxFragmentKind::Inline { edges } => {
+                // `clone` repeats borders, padding and radii on every
+                // piece; paint follows the edges layout gives each piece.
+                if style.box_.box_decoration_break == ferrite_css::values::BoxDecorationBreak::Clone
+                    && !(edges.start && edges.end)
+                {
+                    self.rep.report(
+                        "box-decoration-break: clone",
+                        "split inline boxes keep sliced edges (layout does not repeat borders and padding); backgrounds are positioned per piece",
+                    );
+                }
                 if style.box_.box_decoration_break == ferrite_css::values::BoxDecorationBreak::Slice
                     && style.background.layers.iter().any(|l| l.image.is_some())
                     && let Some(n) = b.node
