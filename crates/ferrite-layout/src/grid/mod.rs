@@ -550,10 +550,13 @@ fn has_percent_tracks(t: &AxisTemplate, origin: i32, count: usize) -> bool {
     })
 }
 
+/// A gutter size (§11.1, Box Alignment 3 §8.1): `normal` is 0 for grids;
+/// percentages of an indefinite basis resolve against 0 (the fixed part of
+/// a `calc()` remains) until the size is known.
 fn gap(g: &Gap, basis: Option<f32>) -> f32 {
     match g {
         Gap::Normal => 0.0,
-        Gap::Length(l) => non_neg(lp_opt(l, basis).unwrap_or(0.0)),
+        Gap::Length(l) => non_neg(lp_opt(l, basis).unwrap_or_else(|| style::lp(l, 0.0))),
     }
 }
 
@@ -1354,14 +1357,14 @@ pub(crate) fn layout_grid_container(
                 content_w,
                 rtl,
             );
-            let sp = abspos_static_position(l, a, area, &st, rtl);
+            let sp = abspos_static_position(l, a, area, &st, rtl, true);
             let f = l.layout_abspos(a, area, sp);
             children.push(Fragment::Box(f));
         } else {
             // §10.2: the static position is that of the sole item in an
             // area covering the content box.
             let content = Rect::new(content_left, content_top, content_w, content_h);
-            let sp = abspos_static_position(l, a, content, &st, rtl);
+            let sp = abspos_static_position(l, a, content, &st, rtl, false);
             remaining.push(Hoisted {
                 id: a,
                 static_pos: sp,
@@ -1459,7 +1462,12 @@ fn item_inputs(
     if let Some((w, h)) = ratio::ratio_sizes(l, it, aw, ah) {
         return (WidthMode::Exact(w), Some(h));
     }
-    let mode = item_inline_mode(it, aw).0;
+    let mut mode = item_inline_mode(it, aw).0;
+    // A table stretched over its area takes that width (table layout
+    // otherwise shrinks to fit within a `Stretch` width).
+    if let (WidthMode::Stretch(bw), BoxKind::Table) = (mode, &l.b(it.id).kind) {
+        mode = WidthMode::Exact(bw);
+    }
     (mode, ah.and_then(|ah| item_block_stretch(it, aw, ah)))
 }
 
@@ -1718,7 +1726,13 @@ fn abspos_static_position(
     rect: Rect,
     container: &ComputedStyle,
     rtl: bool,
+    is_cb: bool,
 ) -> Point {
+    // Vertical writing modes are laid out as horizontal-tb: their
+    // alignment axes cannot be mapped, so the start corner is used.
+    if container.inherited.writing_mode != WritingMode::HorizontalTb {
+        return rect.origin;
+    }
     let st = l.b(a).style.clone();
     let item_rtl = st.inherited.direction == Direction::Rtl;
     let fg = &container.flex_grid;
@@ -1764,8 +1778,15 @@ fn abspos_static_position(
         SelfAlign::Stretch | SelfAlign::Baseline => SelfAlign::Start,
         a => a,
     };
-    let off_x = self_offset(align_of(j), rect.width(), outer_w);
-    let off_y = self_offset(align_of(al), rect.height(), outer_h);
+    let mut off_x = self_offset(align_of(j), rect.width(), outer_w);
+    let mut off_y = self_offset(align_of(al), rect.height(), outer_h);
+    // A box overflowing its containing block (the grid area) does not
+    // overflow its start edge (CSS Position 3 §4.4 default overflow
+    // alignment for absolutely positioned boxes).
+    if is_cb {
+        off_x = off_x.max(0.0);
+        off_y = off_y.max(0.0);
+    }
     let x = if rtl {
         rect.max_x() - off_x - outer_w
     } else {
