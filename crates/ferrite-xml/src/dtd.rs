@@ -19,7 +19,7 @@
 //! markup declarations are a well-formedness error in the internal subset
 //! (WFC: PEs in Internal Subset), including inside entity values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::chars::{first_invalid_char, split_qname};
@@ -58,6 +58,8 @@ pub(crate) struct Dtd {
     pub parameter: HashMap<Box<str>, EntityValue>,
     /// Attribute declarations per element name (as written).
     pub attlists: HashMap<Box<str>, Vec<AttDecl>>,
+    /// `(element, attribute)` pairs declared so far (the first binds).
+    declared_attributes: HashSet<(Box<str>, Box<str>)>,
     declarations: usize,
     /// The internal subset referenced a parameter entity.
     pub has_pe_refs: bool,
@@ -390,9 +392,13 @@ impl Parser {
                 continue;
             }
             self.count_declaration(at)?;
-            let list = self.dtd.attlists.entry(element.into()).or_default();
             // §3.3: the first declaration of an attribute is binding.
-            if !list.iter().any(|d| *d.name == *attr) {
+            if self
+                .dtd
+                .declared_attributes
+                .insert((element.into(), attr.into()))
+            {
+                let list = self.dtd.attlists.entry(element.into()).or_default();
                 let default = default.map(|v| {
                     if cdata {
                         v.into_boxed_str()

@@ -918,16 +918,44 @@ impl Parser {
         if let Some(dup) = first_duplicate(&attrs, |a| a.0.as_str()) {
             return Err(self.fail(at, format!("duplicate attribute {dup} in <{raw_name}>")));
         }
-        // §3.3: declared types (normalization) and defaults.
+        // §3.3: declared types (normalization) and defaults. Linear in
+        // the declarations plus the attributes (an index for long lists),
+        // and the declarations are charged to the expansion budget so many
+        // elements of a type with many declarations cannot multiply.
         let mut defaults: Vec<(String, String)> = Vec::new();
+        let declared = self.dtd.attlists.get(raw_name).map_or(0, Vec::len);
+        if declared > 0 {
+            self.charge(declared, at)?;
+        }
         if let Some(decls) = self.dtd.attlists.get(raw_name) {
+            let index: Option<HashMap<&str, usize>> =
+                (attrs.len() > PAIRWISE_UNIQUE_LIMIT).then(|| {
+                    attrs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| (a.0.as_str(), i))
+                        .collect()
+                });
+            let mut collapse: Vec<usize> = Vec::new();
             for d in decls {
-                if let Some(a) = attrs.iter_mut().find(|a| *a.0 == *d.name) {
-                    if !d.cdata {
-                        a.1 = collapse_spaces(&a.1);
+                let found = match &index {
+                    Some(index) => index.get(&*d.name).copied(),
+                    None => attrs.iter().position(|a| *a.0 == *d.name),
+                };
+                match found {
+                    Some(i) if !d.cdata => collapse.push(i),
+                    Some(_) => {}
+                    None => {
+                        if let Some(v) = &d.default {
+                            defaults.push((d.name.to_string(), v.to_string()));
+                        }
                     }
-                } else if let Some(v) = &d.default {
-                    defaults.push((d.name.to_string(), v.to_string()));
+                }
+            }
+            drop(index);
+            for i in collapse {
+                if let Some(a) = attrs.get_mut(i) {
+                    a.1 = collapse_spaces(&a.1);
                 }
             }
         }
