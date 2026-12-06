@@ -419,6 +419,21 @@ fn wrap_reverse_container_baseline_comes_from_the_top_line() {
 }
 
 #[test]
+fn incremental_relayout_updates_flexed_siblings() {
+    let mut l = css(&doc(
+        "<div class=f style='width:200px'><div id=a style='flex:none'>XX</div>\
+         <div id=b style='flex:1'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("b"), r(20.0, 0.0, 180.0, 10.0));
+    let text = l.doc.first_child(l.id("a")).unwrap();
+    l.doc.set_character_data(text, "XXXXX".to_owned());
+    l.relayout();
+    assert_eq!(l.rect("a").width(), 50.0);
+    assert_eq!(l.rect("b"), r(50.0, 0.0, 150.0, 10.0));
+}
+
+#[test]
 fn indefinite_column_item_keeps_percentages_indefinite() {
     // WPT percentage-heights-008 (§9.8): the inner column container's
     // height is not definite, so its 50% item has an auto height.

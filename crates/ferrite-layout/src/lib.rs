@@ -13,6 +13,7 @@
 //!                                                     ├─ float      FloatContext (exclusions, rules 1–9)
 //!                                                     ├─ inline/    inline formatting contexts (lines, text)
 //!                                                     ├─ table/     table layout
+//!                                                     ├─ flex/      flex layout (CSS Flexbox 1)
 //!                                                     ├─ generated/ list markers, ::before/::after text
 //!                                                     ├─ positioned absolute/fixed (hoisting)
 //!                                                     └─ replaced   replaced sizing, object-fit
@@ -42,6 +43,9 @@
 //!   inline boxes with `InlineEdges`, atomic inlines, `vertical-align` with
 //!   the strut, alignment and justification, `::first-line` /
 //!   `::first-letter`, `text-overflow`, and text hit testing (see its docs).
+//! - [`flex`]: CSS Flexbox 1 flex containers (§9 algorithm, alignment,
+//!   baselines, intrinsic sizes, abspos static positions), with per-item
+//!   layout caches so nested flex containers stay linear (see its docs).
 //! - [`table`]: CSS 2.1 §17 / CSS Tables 3 tables: anonymous table objects,
 //!   the HTML table model (`colspan`/`rowspan`/`span`), automatic and
 //!   fixed layout, separated and collapsing borders, captions, row and
