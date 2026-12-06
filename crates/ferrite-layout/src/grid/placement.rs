@@ -51,6 +51,18 @@ pub(super) fn resolve_axis(t: &AxisTemplate, start: &GridLine, end: &GridLine) -
     }
 }
 
+/// Clamp a placement into the first `n` tracks (a subgrid's explicit grid).
+pub(super) fn clamp_to(p: AxisPlacement, n: usize) -> AxisPlacement {
+    let n = i32::try_from(n.max(1)).unwrap_or(MAX_LINE);
+    match p {
+        AxisPlacement::Definite(a, b) => {
+            let a = a.clamp(0, n - 1);
+            AxisPlacement::Definite(a, b.clamp(a + 1, n))
+        }
+        AxisPlacement::Auto(s) => AxisPlacement::Auto(s.clamp(1, n)),
+    }
+}
+
 fn span(n: u32) -> i32 {
     i32::try_from(n).unwrap_or(MAX_LINE).clamp(1, 2 * MAX_LINE)
 }

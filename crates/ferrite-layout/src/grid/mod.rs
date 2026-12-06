@@ -42,6 +42,7 @@
 //! (treated as `start`/`end`).
 
 mod placement;
+mod ratio;
 mod sizing;
 mod subgrid;
 mod template;
@@ -300,8 +301,18 @@ fn build_grid(
         .as_ref()
         .and_then(|i| i.rows.as_ref())
         .filter(|_| sub_r);
+    // A subgrid's own template areas still name its lines (§7.3.2).
+    let own_names = |a: &subgrid::SubgridAxis, areas: &[(Arc<str>, i32, i32)]| {
+        let n = i32::try_from(a.count).unwrap_or(template::MAX_LINE);
+        let mut names = a.names.clone();
+        for (name, s, e) in areas {
+            names.push((Arc::from(format!("{name}-start")), (*s).min(n)));
+            names.push((Arc::from(format!("{name}-end")), (*e).min(n)));
+        }
+        names
+    };
     let cols = match sub_cols {
-        Some(a) => AxisTemplate::subgrid(a.count, &a.names),
+        Some(a) => AxisTemplate::subgrid(a.count, &own_names(a, &col_areas)),
         None => AxisTemplate::new(
             own_template(&fg.grid_template_columns),
             n_area_cols,
@@ -311,7 +322,7 @@ fn build_grid(
         ),
     };
     let rows = match sub_rows {
-        Some(a) => AxisTemplate::subgrid(a.count, &a.names),
+        Some(a) => AxisTemplate::subgrid(a.count, &own_names(a, &row_areas)),
         None => AxisTemplate::new(
             own_template(&fg.grid_template_rows),
             n_area_rows,
@@ -336,9 +347,13 @@ fn build_grid(
         .iter()
         .map(|&(_, _, c)| {
             let s = &l.b(c).style.flex_grid;
+            let col = placement::resolve_axis(&cols, &s.grid_column_start, &s.grid_column_end);
+            let row = placement::resolve_axis(&rows, &s.grid_row_start, &s.grid_row_end);
+            // Subgridded axes have no implicit tracks: lines past the
+            // explicit grid are clamped into it before auto-placement (§9).
             PlaceInput {
-                col: placement::resolve_axis(&cols, &s.grid_column_start, &s.grid_column_end),
-                row: placement::resolve_axis(&rows, &s.grid_row_start, &s.grid_row_end),
+                col: sub_cols.map_or(col, |a| placement::clamp_to(col, a.count)),
+                row: sub_rows.map_or(row, |a| placement::clamp_to(row, a.count)),
             }
         })
         .collect();
@@ -398,7 +413,16 @@ fn build_grid(
                 layout: None,
             }
         };
-        let ci = c.then(|| axis(&cols, it.area.col, placement.col_origin, col_space.gap));
+        let mut ci = c.then(|| axis(&cols, it.area.col, placement.col_origin, col_space.gap));
+        // A subgrid of the opposite direction numbers the lines backwards.
+        if (it.style.inherited.direction == Direction::Rtl) != rtl
+            && let Some(a) = &mut ci
+        {
+            let n = i32::try_from(a.count).unwrap_or(template::MAX_LINE);
+            for (_, line) in &mut a.names {
+                *line = n - *line;
+            }
+        }
         let ri = r.then(|| axis(&rows, it.area.row, placement.row_origin, row_space.gap));
         subgrid::update_input(l, it.id, |i| {
             i.cols = ci;
@@ -773,14 +797,32 @@ fn column_contributions(
     tracks: &[Track],
     col_gap: f32,
     available: Option<f32>,
+    rtl: bool,
+    rows: Option<(&[Track], f32)>,
 ) -> Vec<Contribution> {
     let mut out = Vec::with_capacity(grid.items.len());
     for it in &grid.items {
         if subgrid::flags(l, it.id).0 {
-            subgrid::collect_cols(l, it, tracks, col_gap, col_gap, (0.0, 0.0), &mut out, 0);
+            let x = (0.0, 0.0);
+            subgrid::collect_cols(l, it, tracks, col_gap, col_gap, rtl, x, &mut out, 0);
             continue;
         }
         let mut c = column_contribution(l, it, tracks, col_gap);
+        // A definite height transfers through a preferred aspect ratio.
+        if let Some((rt, rg)) = rows
+            && let Some(w) = ratio::transferred_width(
+                l,
+                it,
+                rt.get(it.area.row.0..it.area.row.1).unwrap_or(&[]),
+                rg,
+            )
+        {
+            let m = margins(&it.style, 0.0);
+            let v = non_neg(w + m[1].unwrap_or(0.0) + m[3].unwrap_or(0.0));
+            c.min_content = v;
+            c.max_content = v;
+            c.minimum = c.minimum.min(v);
+        }
         // An "infinite" max-content width (a table with 100% columns; CSS
         // Tables 3 leaves it undefined) behaves as the available space, as
         // in shrink-to-fit sizing.
@@ -803,6 +845,7 @@ fn size_columns(
     available: Option<f32>,
     col_gap: f32,
     constraint: Constraint,
+    rows: Option<(&[Track], f32)>,
 ) -> (Vec<Track>, AxisLayout) {
     let fg = &st.flex_grid;
     let used = used_tracks(&grid.items, grid.placement.cols, true);
@@ -813,7 +856,8 @@ fn size_columns(
         available,
         &used,
     );
-    let contribs = column_contributions(l, grid, &cols, col_gap, available);
+    let rtl = st.inherited.direction == Direction::Rtl;
+    let contribs = column_contributions(l, grid, &cols, col_gap, available, rtl, rows);
     sizing::size_tracks(
         &mut cols,
         &contribs,
@@ -830,7 +874,6 @@ fn size_columns(
         Some(w) => {
             let n = cols.iter().filter(|t| !t.collapsed).count();
             let free = w - sizing::grid_size(&cols, col_gap);
-            let rtl = st.inherited.direction == Direction::Rtl;
             content_distribution(fg.justify_content, free, n, true, rtl)
         }
         None => (0.0, 0.0),
@@ -887,8 +930,17 @@ pub(crate) fn intrinsic_content(l: &mut Layouter<'_>, id: BoxId) -> Option<Intri
             ..RepeatSpace::default()
         },
     );
-    let (min_t, _) = size_columns(l, &st, &grid, None, col_gap, Constraint::MinContent);
-    let (max_t, _) = size_columns(l, &st, &grid, None, col_gap, Constraint::MaxContent);
+    let used_r = used_tracks(&grid.items, grid.placement.rows, false);
+    let rows = make_tracks(
+        &grid.rows,
+        grid.placement.row_origin,
+        grid.placement.rows,
+        None,
+        &used_r,
+    );
+    let hint = Some((rows.as_slice(), gap(&fg.row_gap, None)));
+    let (min_t, _) = size_columns(l, &st, &grid, None, col_gap, Constraint::MinContent, hint);
+    let (max_t, _) = size_columns(l, &st, &grid, None, col_gap, Constraint::MaxContent, hint);
     let min = sizing::grid_size(&min_t, col_gap);
     let max = sizing::grid_size(&max_t, col_gap);
     Some(IntrinsicSizes {
@@ -986,12 +1038,32 @@ pub(crate) fn layout_grid_container(
     // §12.1 step 1: columns.
     let col_layout = match sub_cols.and_then(|a| a.layout) {
         Some(lay) => lay,
-        None => size_columns(l, &st, &grid, Some(content_w), col_gap, Constraint::None).1,
+        None => {
+            let used_r = used_tracks(&grid.items, grid.placement.rows, false);
+            let rows0 = make_tracks(
+                &grid.rows,
+                grid.placement.row_origin,
+                grid.placement.rows,
+                def_h,
+                &used_r,
+            );
+            let hint = Some((rows0.as_slice(), row_gap));
+            size_columns(
+                l,
+                &st,
+                &grid,
+                Some(content_w),
+                col_gap,
+                Constraint::None,
+                hint,
+            )
+            .1
+        }
     };
     // Column subgrids among the items see these tracks.
     for it in &grid.items {
         if subgrid::flags(l, it.id).0 {
-            subgrid::item_columns(l, it, &col_layout, col_gap);
+            subgrid::item_columns(l, it, &col_layout, col_gap, rtl);
         }
     }
     let Grid {
@@ -1014,7 +1086,7 @@ pub(crate) fn layout_grid_container(
     if given_rows.is_none() {
         for it in &items {
             if subgrid::flags(l, it.id).1 {
-                let sub_cols = subgrid::item_columns(l, it, &col_layout, col_gap);
+                let sub_cols = subgrid::item_columns(l, it, &col_layout, col_gap, rtl);
                 subgrid::collect_rows(
                     l,
                     it,
@@ -1030,7 +1102,7 @@ pub(crate) fn layout_grid_container(
                 continue;
             }
             let (_, area_w) = col_layout.span(it.area.col);
-            let mode = item_mode(l, it, area_w);
+            let (mode, forced) = item_inputs(l, it, area_w, None);
             let out = layout_item(
                 l,
                 it.id,
@@ -1039,7 +1111,7 @@ pub(crate) fn layout_grid_container(
                     height: None,
                 },
                 mode,
-                None,
+                forced,
             );
             measured.push(Some(out));
         }
@@ -1083,10 +1155,14 @@ pub(crate) fn layout_grid_container(
         let mut row_gap = row_gap;
         if def_h.is_none()
             && (has_percent_tracks(&row_t, pl.row_origin, pl.rows)
+                || rows.iter().any(Track::is_flex)
                 || matches!(&fg.row_gap, Gap::Length(lv) if lv.has_percentage()))
         {
             // §7.2.1: percentages of the auto height were sized as `auto`;
             // they now resolve against the resulting height for layout.
+            // Flexible rows are likewise sized again against the definite
+            // height (as Blink, Gecko and WebKit do: css/css-grid/
+            // layout-algorithm/flex-sizing-rows-indefinite-height*).
             row_gap = gap(&fg.row_gap, Some(content_h));
             rows = make_tracks(&row_t, pl.row_origin, pl.rows, Some(content_h), &used_r);
             let contribs = row_contribs_for(&rows, row_gap);
@@ -1117,7 +1193,7 @@ pub(crate) fn layout_grid_container(
     // Row subgrids among the items see these tracks.
     for it in &items {
         if subgrid::flags(l, it.id).1 {
-            let (ay, _) = row_layout.span(it.area.row);
+            let (ay, ah) = row_layout.span(it.area.row);
             let (_, aw) = col_layout.span(it.area.col);
             let (es, ee) = subgrid::edge_spacing(&it.style, false, false, aw);
             let parent_gap = row_gap;
@@ -1125,9 +1201,10 @@ pub(crate) fn layout_grid_container(
             let lay = subgrid::sub_layout(
                 &row_layout,
                 it.area.row,
-                ay + es,
+                (ay + es, ay + ah - ee),
                 (sub_gap - parent_gap) / 2.0,
                 (es, ee),
+                false,
             );
             subgrid::update_input(l, it.id, |i| {
                 if let Some(r) = &mut i.rows {
@@ -1151,14 +1228,7 @@ pub(crate) fn layout_grid_container(
     for it in &items {
         let (ax, aw) = col_layout.span(it.area.col);
         let (ay, ah) = row_layout.span(it.area.row);
-        let mode = item_mode(l, it, aw);
-        let forced = if subgrid::flags(l, it.id).1 {
-            // Subgrids stretch over their area in subgridded axes (§9).
-            let m = margins(&it.style, aw);
-            Some(non_neg(ah - m[0].unwrap_or(0.0) - m[2].unwrap_or(0.0)))
-        } else {
-            item_block_stretch(it, aw, ah)
-        };
+        let (mode, forced) = item_inputs(l, it, aw, Some(ah));
         let out = layout_item(
             l,
             it.id,
@@ -1239,7 +1309,24 @@ pub(crate) fn layout_grid_container(
             for hh in &f.out.hoisted {
                 let hh = hh.shifted(o.x, o.y);
                 if positioned_cb && (!hh.fixed || keeps_fixed) {
-                    let f = l.layout_abspos(hh.id, pad, hh.static_pos);
+                    // A grid container that is the containing block of an
+                    // absolutely positioned box (child or not) gives it the
+                    // grid area of its placement properties (§10.1).
+                    let s = l.b(hh.id).style.flex_grid.clone();
+                    let area = abspos_area(
+                        &col_t,
+                        &row_t,
+                        &pl,
+                        (&s.grid_column_start, &s.grid_column_end),
+                        (&s.grid_row_start, &s.grid_row_end),
+                        &col_layout,
+                        &row_layout,
+                        pad,
+                        Point::new(content_left, content_top),
+                        content_w,
+                        rtl,
+                    );
+                    let f = l.layout_abspos(hh.id, area, hh.static_pos);
                     children.push(Fragment::Box(f));
                 } else {
                     remaining.push(hh);
@@ -1342,14 +1429,38 @@ pub(crate) fn layout_grid_container(
     }
 }
 
-/// The width mode of an item in an area of width `aw`: column subgrids
-/// fill their area exactly (§9), other items per [`item_inline_mode`].
-fn item_mode(l: &Layouter<'_>, it: &Item, aw: f32) -> WidthMode {
-    if subgrid::flags(l, it.id).0 {
+/// The layout inputs of an item in an area of width `aw` and, once rows
+/// are sized, height `ah`: its width mode and forced border-box height.
+/// Subgrids fill their area in subgridded axes (§9); a preferred aspect
+/// ratio transfers a definite size to the other axis ([`ratio`]); other
+/// items follow self-alignment ([`item_inline_mode`],
+/// [`item_block_stretch`]).
+fn item_inputs(
+    l: &mut Layouter<'_>,
+    it: &Item,
+    aw: f32,
+    ah: Option<f32>,
+) -> (WidthMode, Option<f32>) {
+    let (sc, sr) = subgrid::flags(l, it.id);
+    if sc || sr {
         let m = margins(&it.style, aw);
-        return WidthMode::Exact(non_neg(aw - m[1].unwrap_or(0.0) - m[3].unwrap_or(0.0)));
+        let mode = if sc {
+            WidthMode::Exact(non_neg(aw - m[1].unwrap_or(0.0) - m[3].unwrap_or(0.0)))
+        } else {
+            item_inline_mode(it, aw).0
+        };
+        let forced = match ah {
+            Some(ah) if sr => Some(non_neg(ah - m[0].unwrap_or(0.0) - m[2].unwrap_or(0.0))),
+            Some(ah) => item_block_stretch(it, aw, ah),
+            None => None,
+        };
+        return (mode, forced);
     }
-    item_inline_mode(it, aw).0
+    if let Some((w, h)) = ratio::ratio_sizes(l, it, aw, ah) {
+        return (WidthMode::Exact(w), Some(h));
+    }
+    let mode = item_inline_mode(it, aw).0;
+    (mode, ah.and_then(|ah| item_block_stretch(it, aw, ah)))
 }
 
 /// The width mode of an item in an area of width `aw` (§11.3): stretched

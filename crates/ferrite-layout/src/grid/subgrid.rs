@@ -125,27 +125,35 @@ pub(super) fn edge_spacing(st: &ComputedStyle, cols: bool, rtl: bool, basis: f32
 }
 
 /// The tracks a subgrid sees: the parent's tracks `span`, relative to the
-/// subgrid's content-box start `offset` (parent coordinates), with half the
-/// gutter difference taken off the edges next to inner gutters and the
-/// subgrid's edge spacing `edges` off its first and last tracks (the
-/// extra margins of §9).
+/// subgrid's content box `content` (start and end, in the parent's logical
+/// coordinates), with half the gutter difference taken off the edges next
+/// to inner gutters and the subgrid's edge spacing `edges` off its first
+/// and last tracks (the extra margins of §9). `reversed`: the subgrid's
+/// inline direction is opposite to its parent's, so its first track is the
+/// parent's last (§9 "numbering follows the subgrid's writing mode").
 pub(super) fn sub_layout(
     parent: &AxisLayout,
     span: (usize, usize),
-    offset: f32,
+    content: (f32, f32),
     half_diff: f32,
     edges: (f32, f32),
+    reversed: bool,
 ) -> AxisLayout {
     let n = span.1.saturating_sub(span.0);
     let mut out = AxisLayout::default();
     for k in 0..n {
-        let i = span.0 + k;
+        let i = if reversed { span.1 - 1 - k } else { span.0 + k };
         let (Some(&p), Some(&s)) = (parent.pos.get(i), parent.size.get(i)) else {
             break;
         };
         let a = if k > 0 { half_diff } else { edges.0 };
         let b = if k + 1 < n { half_diff } else { edges.1 };
-        out.pos.push(p - offset + a);
+        let start = if reversed {
+            content.1 - (p + s)
+        } else {
+            p - content.0
+        };
+        out.pos.push(start + a);
         out.size.push(s - a - b);
     }
     out
@@ -155,10 +163,74 @@ fn is_rtl(st: &ComputedStyle) -> bool {
     st.inherited.direction == Direction::Rtl
 }
 
+/// Map a subgrid track range to its parent's tracks.
+fn to_parent(base: usize, n: usize, (s, e): (usize, usize), reversed: bool) -> (usize, usize) {
+    if reversed {
+        (base + n.saturating_sub(e), base + n.saturating_sub(s))
+    } else {
+        (base + s, base + e)
+    }
+}
+
+/// Hypothetical items standing for a subgrid's edge spacing at edges no
+/// item touches (§9): spanning from the edge to the nearest occupied track
+/// with the largest contribution found there, or across the whole subgrid
+/// when it has no items. `local` holds the subgrid's own items as
+/// (subgrid track range, contribution).
+fn edge_items(
+    local: &[((usize, usize), Contribution)],
+    any_items: bool,
+    n: usize,
+    lead: f32,
+    trail: f32,
+) -> Vec<((usize, usize), f32, f32, f32)> {
+    let mut out = Vec::new();
+    if n == 0 {
+        return out;
+    }
+    if !any_items {
+        if lead + trail > 0.0 {
+            out.push(((0, n), lead + trail, lead + trail, lead + trail));
+        }
+        return out;
+    }
+    let touched_start = local.iter().any(|(r, _)| r.0 == 0);
+    let touched_end = local.iter().any(|(r, _)| r.1 >= n);
+    let best = |pick: &dyn Fn(&(usize, usize)) -> bool| {
+        local
+            .iter()
+            .filter(|(r, _)| pick(r))
+            .fold((0.0f32, 0.0f32, 0.0f32), |acc, (_, c)| {
+                (
+                    acc.0.max(c.min_content),
+                    acc.1.max(c.max_content),
+                    acc.2.max(c.minimum),
+                )
+            })
+    };
+    if !touched_start
+        && lead > 0.0
+        && let Some(first) = local.iter().map(|(r, _)| r.0).min()
+    {
+        let (a, b, c) = best(&|r| r.0 == first);
+        out.push(((0, first + 1), a + lead, b + lead, c + lead));
+    }
+    if !touched_end
+        && trail > 0.0
+        && let Some(last) = local.iter().map(|(r, _)| r.1).max()
+    {
+        let (a, b, c) = best(&|r| r.1 == last);
+        out.push(((last.saturating_sub(1), n), a + trail, b + trail, c + trail));
+    }
+    out
+}
+
 /// Column contributions of a column subgrid's items to the tracks of the
 /// grid being sized (§9), recursing into nested column subgrids. `sub`'s
 /// area is in that grid's track indices; `parent_gap` is the gutter of the
-/// subgrid's parent and `extra` the edge spacing accumulated so far.
+/// subgrid's parent, `root_rtl` the direction of the grid being sized, and
+/// `extra` the edge spacing accumulated so far (in the subgrid's own
+/// direction).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_cols(
     l: &mut Layouter<'_>,
@@ -166,6 +238,7 @@ pub(super) fn collect_cols(
     tracks: &[Track],
     root_gap: f32,
     parent_gap: f32,
+    root_rtl: bool,
     extra: (f32, f32),
     out: &mut Vec<Contribution>,
     depth: usize,
@@ -175,6 +248,8 @@ pub(super) fn collect_cols(
     }
     let st = sub.style.clone();
     let rtl = is_rtl(&st);
+    // `sub.area` is in the sized grid's tracks: map against its direction.
+    let reversed = rtl != root_rtl;
     let sub_gap = effective_gap(&st.flex_grid.column_gap, parent_gap, None);
     let half = (sub_gap - parent_gap) / 2.0;
     let (es, ee) = edge_spacing(&st, true, rtl, 0.0);
@@ -187,15 +262,30 @@ pub(super) fn collect_cols(
         },
         RepeatSpace::default(),
     );
-    let n = sub.area.col.1.saturating_sub(sub.area.col.0);
+    let base = sub.area.col.0;
+    let n = sub.area.col.1.saturating_sub(base);
+    let mut local: Vec<((usize, usize), Contribution)> = Vec::new();
     for si in &grid.items {
         let (s, e) = si.area.col;
         let xs = if s == 0 { extra.0 + es } else { half };
         let xe = if e >= n { extra.1 + ee } else { half };
         let mut t = si.clone();
-        t.area.col = (sub.area.col.0 + s, sub.area.col.0 + e);
+        t.area.col = to_parent(base, n, (s, e), reversed);
         if flags(l, si.id).0 {
-            collect_cols(l, &t, tracks, root_gap, sub_gap, (xs, xe), out, depth + 1);
+            let nested_rev = is_rtl(&si.style) != rtl;
+            let x = if nested_rev { (xe, xs) } else { (xs, xe) };
+            collect_cols(
+                l,
+                &t,
+                tracks,
+                root_gap,
+                sub_gap,
+                root_rtl,
+                x,
+                out,
+                depth + 1,
+            );
+            local.push(((s, e), Contribution::default()));
             continue;
         }
         let mut c = super::column_contribution(l, &t, tracks, root_gap);
@@ -203,30 +293,56 @@ pub(super) fn collect_cols(
         c.max_content += xs + xe;
         c.minimum += xs + xe;
         out.push(c);
+        local.push(((s, e), c));
+    }
+    for (r, a, b, c) in edge_items(
+        &local,
+        !grid.items.is_empty(),
+        n,
+        extra.0 + es,
+        extra.1 + ee,
+    ) {
+        let (ps, pe) = to_parent(base, n, r, reversed);
+        out.push(Contribution {
+            start: ps,
+            end: pe,
+            min_content: a,
+            max_content: b,
+            minimum: c,
+        });
     }
 }
 
-/// The column tracks an item of a grid with column layout `cols` (and
-/// column gutter `gap`) sees inside itself: the parent's tracks when it is
-/// a column subgrid, else its own columns sized for its area width.
+/// The column tracks an item of a grid with column layout `cols` (column
+/// gutter `gap`, direction `container_rtl`) sees inside itself: the
+/// parent's tracks when it is a column subgrid (also stored as its input),
+/// else its own columns sized for its area width.
 pub(super) fn item_columns(
     l: &mut Layouter<'_>,
     it: &Item,
     cols: &AxisLayout,
     gap: f32,
+    container_rtl: bool,
 ) -> AxisLayout {
     let (start, w) = cols.span(it.area.col);
     let st = it.style.clone();
     let rtl = is_rtl(&st);
     let (es, ee) = edge_spacing(&st, true, rtl, w);
     if flags(l, it.id).0 {
+        let reversed = rtl != container_rtl;
+        let content = if reversed {
+            (start + ee, start + w - es)
+        } else {
+            (start + es, start + w - ee)
+        };
         let sub_gap = effective_gap(&st.flex_grid.column_gap, gap, Some(w));
         let lay = sub_layout(
             cols,
             it.area.col,
-            start + es,
+            content,
             (sub_gap - gap) / 2.0,
             (es, ee),
+            reversed,
         );
         update_input(l, it.id, |i| {
             if let Some(c) = &mut i.cols {
@@ -254,6 +370,7 @@ pub(super) fn item_columns(
         Some(content_w),
         own_gap,
         super::sizing::Constraint::None,
+        None,
     );
     lay
 }
@@ -278,30 +395,44 @@ pub(super) fn collect_rows(
         return;
     }
     let st = sub.style.clone();
+    let rtl = is_rtl(&st);
     let sub_gap = effective_gap(&st.flex_grid.row_gap, parent_gap, None);
     let half = (sub_gap - parent_gap) / 2.0;
     let (es, ee) = edge_spacing(&st, false, false, 0.0);
-    let col_gap = st.flex_grid.column_gap.clone();
+    // The subgrid's column gutter (its parent's for `normal` when it is
+    // also a column subgrid).
+    let parent_col_gap = input(l, sub.id)
+        .and_then(|i| i.cols)
+        .filter(|_| flags(l, sub.id).0)
+        .map(|a| a.parent_gap);
+    let sub_col_gap = match parent_col_gap {
+        Some(pg) => effective_gap(&st.flex_grid.column_gap, pg, None),
+        None => super::gap(&st.flex_grid.column_gap, None),
+    };
     let grid = super::build_grid(
         l,
         sub.id,
-        RepeatSpace::default(),
+        RepeatSpace {
+            gap: sub_col_gap,
+            ..RepeatSpace::default()
+        },
         RepeatSpace {
             gap: sub_gap,
             ..RepeatSpace::default()
         },
     );
-    let sub_col_gap = super::gap(&col_gap, None);
-    let n = sub.area.row.1.saturating_sub(sub.area.row.0);
+    let base = sub.area.row.0;
+    let n = sub.area.row.1.saturating_sub(base);
+    let mut local: Vec<((usize, usize), Contribution)> = Vec::new();
     for si in &grid.items {
         let (s, e) = si.area.row;
         let xs = if s == 0 { extra.0 + es } else { half };
         let xe = if e >= n { extra.1 + ee } else { half };
         let mut t = si.clone();
-        t.area.row = (sub.area.row.0 + s, sub.area.row.0 + e);
+        t.area.row = (base + s, base + e);
         let (fc, fr) = flags(l, si.id);
         if fr {
-            let si_cols = item_columns(l, si, sub_cols, sub_col_gap);
+            let si_cols = item_columns(l, si, sub_cols, sub_col_gap, rtl);
             collect_rows(
                 l,
                 &t,
@@ -313,26 +444,39 @@ pub(super) fn collect_rows(
                 out,
                 depth + 1,
             );
+            local.push(((s, e), Contribution::default()));
             continue;
         }
         let (_, w) = sub_cols.span(si.area.col);
         if fc {
-            item_columns(l, si, sub_cols, sub_col_gap);
+            item_columns(l, si, sub_cols, sub_col_gap, rtl);
         }
-        let (mode, _) = super::item_inline_mode(si, w);
+        let (mode, forced) = super::item_inputs(l, si, w, None);
         let cb = Cb {
             width: w,
             height: None,
         };
-        let o = if fc {
-            layout_fresh(l, si.id, cb, mode, None)
-        } else {
-            super::layout_item(l, si.id, cb, mode, None)
-        };
+        let o = super::layout_item(l, si.id, cb, mode, forced);
         let mut c = super::row_contribution(&t, &o, 0.0, tracks, root_gap);
         c.min_content += xs + xe;
         c.max_content += xs + xe;
         c.minimum += xs + xe;
         out.push(c);
+        local.push(((s, e), c));
+    }
+    for (r, a, b, c) in edge_items(
+        &local,
+        !grid.items.is_empty(),
+        n,
+        extra.0 + es,
+        extra.1 + ee,
+    ) {
+        out.push(Contribution {
+            start: base + r.0,
+            end: base + r.1,
+            min_content: a,
+            max_content: b,
+            minimum: c,
+        });
     }
 }

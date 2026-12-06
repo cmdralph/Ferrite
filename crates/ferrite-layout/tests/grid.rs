@@ -351,6 +351,41 @@ fn subgrid_items_size_and_align_to_parent_tracks() {
 }
 
 #[test]
+fn aspect_ratio_transfers_definite_sizes() {
+    // A 50% height of a fixed 100px row is definite while sizing columns:
+    // the 2/1 ratio makes the item (and its column) 100px wide.
+    let l = grid(
+        "<style>#g { display: grid; width: max-content; grid-template-rows: 100px }
+                #a { aspect-ratio: 2 / 1; height: 50% }</style>
+         <div id=g><div id=a></div></div>",
+    );
+    assert_eq!(l.rect("g").width(), 100.0);
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 100.0, 50.0));
+    // A stretched width transfers to the height (normal alignment is
+    // `start` in the block axis for boxes with a ratio).
+    let l = grid(
+        "<style>#g { display: grid; grid-template: 200px / 80px }
+                #a { aspect-ratio: 2 / 1; justify-self: stretch }</style>
+         <div id=g><div id=a></div></div>",
+    );
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 80.0, 40.0));
+}
+
+#[test]
+fn flexible_rows_of_an_auto_height_grid_rerun_against_its_height() {
+    let l = grid(
+        "<style>#g { display: grid; width: 100px; grid-template-rows: minmax(0, .5fr) }
+                #a { height: 200px }</style>
+         <div id=g><div id=a></div></div>",
+    );
+    // Sized as indefinite: .5 * 200 = 100; then against 100px: 50px.
+    assert_eq!(l.rect("g").height(), 100.0);
+    assert_eq!(l.rect("a").height(), 200.0);
+    let (f, _) = l.frag("g");
+    assert_eq!(f.children[0].rect().y(), 0.0);
+}
+
+#[test]
 fn subgrid_rows_share_parent_rows() {
     let l = grid(
         "<style>#g { display: grid; grid-template-columns: 100px 100px; width: 200px }
