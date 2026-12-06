@@ -271,6 +271,67 @@ fn nested_flex_container_content_height_ignores_its_definite_height() {
 }
 
 #[test]
+fn safe_alignment_puts_overflowing_items_at_the_start() {
+    // Box Alignment 3 §4.4: `safe` aligns an overflowing subject to the
+    // start (the writing-mode start, even for row-reverse).
+    let l = css(&doc(
+        "<div class=f style='width:90px;height:90px;flex-direction:row-reverse;\
+         justify-content:safe flex-start;align-items:safe center'>\
+         <div id=a style='flex:0 0 100px;height:100px'></div></div>\
+         <div class=f style='width:90px;height:90px;align-items:center'>\
+         <div id=b style='flex:0 0 50px;height:100px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 100.0, 100.0));
+    // Unsafe (the default) centers and overflows on both sides.
+    assert_eq!(l.rect("b").y(), 90.0 - 5.0);
+}
+
+#[test]
+fn baseline_alignment_with_a_baseline_outside_the_item() {
+    // WPT baseline-outside-flex-item: the descent below the shared
+    // baseline may be negative; the line is as tall as the item.
+    let l = css(&doc(
+        "<div class=f id=f style='width:100px;align-items:baseline'>\
+         <div style='height:100px;min-width:100px'><div style='margin-top:200px'>X</div>\
+         </div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("f").height(), 100.0);
+}
+
+#[test]
+fn baseline_alignment_in_a_column_container_aligns_line_left_edges() {
+    // WPT align-baseline: with wrap-reverse the widest item is flush with
+    // cross-start (the right), the others share its left edge.
+    let l = css(&doc(
+        "<div class=c style='align-items:baseline;flex-wrap:wrap-reverse'>\
+         <div id=a style='width:100px;height:10px'></div>\
+         <div id=b style='width:300px;height:10px'></div></div>",
+        "",
+    ));
+    assert_eq!(l.rect("b").x(), 500.0);
+    assert_eq!(l.rect("a").x(), 500.0);
+}
+
+#[test]
+fn out_of_flow_children_split_anonymous_items() {
+    // WPT anonymous-flex-item-004: "Two" and "lines" are separate items.
+    let l = css(&doc(
+        "<div class=c id=f style='width:100px'>Two <span style='position:absolute'></span>lines</div>",
+        "",
+    ));
+    let (f, _) = l.frag("f");
+    let boxes = f
+        .children
+        .iter()
+        .filter(|c| matches!(c, Fragment::Box(b) if b.node.is_none()))
+        .count();
+    assert_eq!(boxes, 2);
+    assert_eq!(l.rect("f").height(), 20.0);
+}
+
+#[test]
 fn indefinite_column_item_keeps_percentages_indefinite() {
     // WPT percentage-heights-008 (§9.8): the inner column container's
     // height is not definite, so its 50% item has an auto height.

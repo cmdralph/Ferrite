@@ -373,6 +373,13 @@ pub struct FlexGridGroup {
     pub grid_row_end: GridLine,
     pub grid_column_start: GridLine,
     pub grid_column_end: GridLine,
+    /// The `safe` overflow position (Box Alignment 3 §4.4) was given with
+    /// `justify-content` / `align-content` / `align-items` / `align-self`
+    /// (`unsafe` and no keyword are `false`).
+    pub justify_content_safe: bool,
+    pub align_content_safe: bool,
+    pub align_items_safe: bool,
+    pub align_self_safe: bool,
 }
 
 impl Default for FlexGridGroup {
@@ -403,6 +410,10 @@ impl Default for FlexGridGroup {
             grid_row_end: GridLine::Auto,
             grid_column_start: GridLine::Auto,
             grid_column_end: GridLine::Auto,
+            justify_content_safe: false,
+            align_content_safe: false,
+            align_items_safe: false,
+            align_self_safe: false,
         }
     }
 }

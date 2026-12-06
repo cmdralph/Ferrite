@@ -502,6 +502,13 @@ impl<'a> Builder<'a> {
             self.push_child(top, b);
         } else if cont.inline_run.is_empty() && cont.has_blocks {
             cont.blocks.push(b);
+        } else if is_flex(&cont.style) {
+            // A flex container's out-of-flow children are not part of an
+            // anonymous item: they end the current text run (CSS Flexbox 1
+            // §4, §4.1).
+            self.flush_inline(cont);
+            cont.blocks.push(b);
+            cont.has_blocks = true;
         } else {
             cont.inline_run.push(b);
         }
@@ -597,14 +604,7 @@ impl<'a> Builder<'a> {
     pub(crate) fn finish(&mut self, cont: &mut Container) -> (Vec<BoxId>, bool) {
         // A flex container's contiguous inline content is an anonymous
         // flex item (CSS Flexbox 1 §4), even when it is all its content.
-        let flex = matches!(
-            cont.style.display(),
-            Display::Normal {
-                inside: DisplayInside::Flex,
-                ..
-            }
-        );
-        if !cont.has_blocks && !flex {
+        if !cont.has_blocks && !is_flex(&cont.style) {
             return (std::mem::take(&mut cont.inline_run), true);
         }
         self.flush_inline(cont);
@@ -1026,6 +1026,18 @@ enum ReplacedOrAlt {
 }
 
 /// Outer display classification (CSS Display 3 §2.1, CSS 2.1 §9.7).
+/// A flex container (`flex` / `inline-flex`), whose inline content forms
+/// anonymous flex items.
+fn is_flex(style: &ComputedStyle) -> bool {
+    matches!(
+        style.display(),
+        Display::Normal {
+            inside: DisplayInside::Flex,
+            ..
+        }
+    )
+}
+
 pub(crate) fn classify(style: &ComputedStyle, blockify: bool) -> Outer {
     if style.box_.position.is_absolutely_positioned() {
         return Outer::Abspos;

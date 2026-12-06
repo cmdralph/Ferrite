@@ -90,6 +90,9 @@ pub(super) struct FlexItem {
     /// Resolved `align-self` (`auto` replaced by the container's
     /// `align-items`).
     pub align: Align,
+    /// `align-self` (or the container's `align-items`) has the `safe`
+    /// overflow position.
+    pub align_safe: bool,
     /// `visibility: collapse` (§4.4).
     pub collapsed: bool,
     /// Cross size of the line a collapsed item sat in on the first pass.
@@ -136,9 +139,9 @@ impl FlexItem {
         let pbv = pb_v(&pd, &bd);
         let (main_pb, cross_pb) = if ctx.row { (pbh, pbv) } else { (pbv, pbh) };
         let fg = &st.flex_grid;
-        let align = match fg.align_self {
-            Align::Auto => ctx.align_items,
-            a => a,
+        let (align, align_safe) = match fg.align_self {
+            Align::Auto => (ctx.align_items, ctx.align_items_safe),
+            a => (a, fg.align_self_safe),
         };
         let collapsed = st.inherited.visibility == Visibility::Collapse;
         let mut it = FlexItem {
@@ -170,6 +173,7 @@ impl FlexItem {
             max_cross: None,
             cross_auto: false,
             align,
+            align_safe,
             collapsed,
             strut: None,
             measure_cross: None,

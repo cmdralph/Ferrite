@@ -77,6 +77,11 @@ pub(super) struct Ctx {
     pub align_items: Align,
     pub justify: Align,
     pub align_content: Align,
+    /// The `safe` overflow position of `align-items`, `justify-content`
+    /// and `align-content`.
+    pub align_items_safe: bool,
+    pub justify_safe: bool,
+    pub align_content_safe: bool,
 }
 
 fn gap(g: &Gap, basis: Option<f32>) -> f32 {
@@ -127,7 +132,23 @@ impl Ctx {
             align_items: fg.align_items,
             justify: fg.justify_content,
             align_content: fg.align_content,
+            align_items_safe: fg.align_items_safe,
+            justify_safe: fg.justify_content_safe,
+            align_content_safe: fg.align_content_safe,
         }
+    }
+
+    /// The flex-relative position of the writing-mode start of the main
+    /// axis (where `safe` alignment puts overflowing subjects, Box
+    /// Alignment 3 §4.4).
+    fn main_safe_pos(&self) -> Pos {
+        if self.dir_rev { Pos::End } else { Pos::Start }
+    }
+
+    /// The flex-relative position of the writing-mode start of the cross
+    /// axis.
+    fn cross_safe_pos(&self) -> Pos {
+        if self.wrap_rev { Pos::End } else { Pos::Start }
     }
 
     /// The containing block of the items: the container's content box.
@@ -269,10 +290,16 @@ fn distribute(dist: Dist, pos: Pos, free: f32, count: usize) -> (f32, f32) {
         Dist::Around | Dist::Evenly => Pos::Center,
         Dist::None => pos,
     };
+    (pos_offset(pos, free), 0.0)
+}
+
+/// Offset of a subject positioned at `pos` with `free` space (negative
+/// when it overflows).
+fn pos_offset(pos: Pos, free: f32) -> f32 {
     match pos {
-        Pos::Start => (0.0, 0.0),
-        Pos::End => (free, 0.0),
-        Pos::Center => (free / 2.0, 0.0),
+        Pos::Start => 0.0,
+        Pos::End => free,
+        Pos::Center => free / 2.0,
     }
 }
 
@@ -284,14 +311,15 @@ enum CrossAlign {
     LastBaseline,
 }
 
-/// Does `it` participate in baseline alignment (§8.3: row containers in
-/// horizontal writing modes, no auto cross margins)?
+/// Does `it` participate in baseline alignment (§8.3: no auto cross
+/// margins; in column containers along synthesized inline-axis
+/// baselines)?
 fn first_baseline_item(ctx: &Ctx, it: &FlexItem) -> bool {
-    ctx.row && it.align == Align::Baseline && !it.cross_auto_margin(ctx)
+    it.align == Align::Baseline && !it.cross_auto_margin(ctx)
 }
 
 fn last_baseline_item(ctx: &Ctx, it: &FlexItem) -> bool {
-    ctx.row && it.align == Align::LastBaseline && !it.cross_auto_margin(ctx)
+    it.align == Align::LastBaseline && !it.cross_auto_margin(ctx)
 }
 
 fn cross_align(ctx: &Ctx, it: &FlexItem) -> CrossAlign {
@@ -425,7 +453,9 @@ pub(super) fn layout(
         non_neg(h - g.border.top - g.border.bottom),
     );
     for c in abspos {
-        let static_pos = static_position(l, &ctx, c, content, pad);
+        let is_cb =
+            st.position() != ferrite_css::values::Position::Static || !st.box_.transform.is_empty();
+        let static_pos = static_position(l, &ctx, c, content, pad, is_cb);
         kids.hoisted.push(Hoisted {
             id: c,
             static_pos,
@@ -608,7 +638,11 @@ fn run(l: &mut Layouter<'_>, ctx: &Ctx, items: &mut [FlexItem]) -> Pass {
         } else {
             free
         };
-        let (offset, between) = distribute(dist, pos, free, n_lines);
+        let (offset, between) = if ctx.align_content_safe && free < 0.0 {
+            (pos_offset(ctx.cross_safe_pos(), free), 0.0)
+        } else {
+            distribute(dist, pos, free, n_lines)
+        };
         let mut p = offset;
         for ln in &mut lines {
             ln.pos = p;
@@ -888,30 +922,50 @@ fn replaced_or_ratio_cross(l: &mut Layouter<'_>, ctx: &Ctx, it: &FlexItem) -> Op
 /// Distance from an item's cross-start margin edge to its first baseline
 /// (§9.4 step 8), synthesized from the border box when it has none.
 fn first_asc(ctx: &Ctx, it: &FlexItem) -> f32 {
-    let h = it.hypo_cross;
-    let bl = it.baseline.unwrap_or(h);
-    if ctx.wrap_rev {
-        it.used_margin[BOTTOM] + (h - bl)
+    let size = it.hypo_cross;
+    // Position of the baseline from the physical low (top / left) border
+    // edge. Column containers align along the items' inline axis, where
+    // horizontal items have no baseline: one is synthesized at their
+    // line-left border edge (Box Alignment 3 §9.1).
+    let bl = if ctx.row {
+        it.baseline.unwrap_or(size)
     } else {
-        it.used_margin[TOP] + bl
-    }
+        0.0
+    };
+    from_cross_start(ctx, it, bl)
 }
 
 /// Distance from an item's cross-end margin edge to its last baseline.
 fn last_desc(ctx: &Ctx, it: &FlexItem) -> f32 {
-    let h = it.hypo_cross;
-    let bl = it.last_baseline.unwrap_or(h);
-    if ctx.wrap_rev {
-        it.used_margin[TOP] + bl
+    let size = it.hypo_cross;
+    let bl = if ctx.row {
+        it.last_baseline.unwrap_or(size)
     } else {
-        it.used_margin[BOTTOM] + (h - bl)
+        0.0
+    };
+    let outer = size + it.cross_margins(ctx);
+    outer - from_cross_start(ctx, it, bl)
+}
+
+/// Distance from an item's flex cross-start margin edge to a line at `bl`
+/// from its physical low (top / left) border edge.
+fn from_cross_start(ctx: &Ctx, it: &FlexItem, bl: f32) -> f32 {
+    let low = ctx.cross_low_side();
+    let high = (low + 2) % 4;
+    if ctx.cross_phys_rev {
+        it.used_margin[high] + (it.hypo_cross - bl)
+    } else {
+        it.used_margin[low] + bl
     }
 }
 
-/// §9.4 step 8: the cross size of one line.
+/// §9.4 step 8: the cross size of one line. With baseline alignment the
+/// largest distances above and below the shared baseline add up (either
+/// may be negative when a baseline lies outside its item).
 fn line_cross_size(ctx: &Ctx, items: &[FlexItem], ln: &mut Line, single_definite: bool) {
     let mut max_outer = 0.0f32;
-    let (mut fa, mut fd, mut la, mut ld) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let neg = f32::NEG_INFINITY;
+    let (mut fa, mut fd, mut la, mut ld) = (neg, neg, neg, neg);
     for it in items {
         if let Some(s) = it.strut.filter(|_| it.collapsed) {
             max_outer = max_outer.max(s);
@@ -930,12 +984,14 @@ fn line_cross_size(ctx: &Ctx, items: &[FlexItem], ln: &mut Line, single_definite
             max_outer = max_outer.max(outer);
         }
     }
-    ln.first_asc = fa;
-    ln.last_desc = ld;
+    let first = if fa > neg { fa + fd } else { 0.0 };
+    let last = if ld > neg { la + ld } else { 0.0 };
+    ln.first_asc = if fa > neg { fa } else { 0.0 };
+    ln.last_desc = if ld > neg { ld } else { 0.0 };
     ln.cross = if single_definite {
         ctx.def_cross().unwrap_or(0.0)
     } else {
-        non_neg(max_outer.max(fa + fd).max(la + ld))
+        non_neg(max_outer.max(first).max(last))
     };
 }
 
@@ -1026,7 +1082,11 @@ fn align_line(ctx: &Ctx, items: &mut [FlexItem], ln: &Line, inner_main: f32, inn
     };
     let free = if n_auto > 0 && free > 0.0 { 0.0 } else { free };
     let (dist, pos) = justify_mode(ctx);
-    let (offset, between) = distribute(dist, pos, free, count);
+    let (offset, between) = if ctx.justify_safe && free < 0.0 {
+        (pos_offset(ctx.main_safe_pos(), free), 0.0)
+    } else {
+        distribute(dist, pos, free, count)
+    };
     let mut p = offset;
     // Cross axis: the line's physical start.
     let line_low = if ctx.cross_phys_rev {
@@ -1082,9 +1142,11 @@ fn align_line(ctx: &Ctx, items: &mut [FlexItem], ln: &Line, inner_main: f32, inn
             ml
         } else {
             let fo = match cross_align(ctx, it) {
-                CrossAlign::Pos(Pos::Start) => 0.0,
-                CrossAlign::Pos(Pos::End) => ln.cross - outer,
-                CrossAlign::Pos(Pos::Center) => (ln.cross - outer) / 2.0,
+                // `safe`: an overflowing item goes to the start.
+                CrossAlign::Pos(_) if it.align_safe && ln.cross < outer => {
+                    pos_offset(ctx.cross_safe_pos(), ln.cross - outer)
+                }
+                CrossAlign::Pos(p) => pos_offset(p, ln.cross - outer),
                 CrossAlign::Baseline => ln.first_asc - first_asc(ctx, it),
                 CrossAlign::LastBaseline => ln.cross - outer - (ln.last_desc - last_desc(ctx, it)),
             };
@@ -1117,10 +1179,12 @@ fn container_baselines(
     let border_h = |it: &FlexItem| it.out.as_ref().map_or(0.0, |o| o.frag.border_box.height());
     let first = lines.first().and_then(|ln| {
         let line = &items[ln.start..ln.end];
+        // Items aligned by their (horizontal) first baselines share them
+        // (row containers); otherwise the startmost item gives it.
         let it = line
             .iter()
             .filter(visible)
-            .find(|it| first_baseline_item(ctx, it))
+            .find(|it| ctx.row && first_baseline_item(ctx, it))
             .or_else(|| line.iter().find(visible))?;
         Some(it.y + it.baseline.unwrap_or_else(|| border_h(it)))
     });
@@ -1129,7 +1193,7 @@ fn container_baselines(
         let it = line
             .iter()
             .filter(visible)
-            .find(|it| last_baseline_item(ctx, it))
+            .find(|it| ctx.row && last_baseline_item(ctx, it))
             .or_else(|| line.iter().rev().find(visible))?;
         Some(it.y + it.last_baseline.unwrap_or_else(|| border_h(it)))
     });
@@ -1143,7 +1207,14 @@ fn container_baselines(
 /// border-box coordinates. `content` is the container's content box and
 /// `pad` its padding box (used to size the child when alignment needs its
 /// size; exact when the container is its containing block).
-fn static_position(l: &mut Layouter<'_>, ctx: &Ctx, c: BoxId, content: Rect, pad: Rect) -> Point {
+fn static_position(
+    l: &mut Layouter<'_>,
+    ctx: &Ctx,
+    c: BoxId,
+    content: Rect,
+    pad: Rect,
+    container_is_cb: bool,
+) -> Point {
     let st = l.b(c).style.clone();
     let uses_x = inset(&st, LEFT, 0.0).is_none() && inset(&st, RIGHT, 0.0).is_none();
     let uses_y = inset(&st, TOP, 0.0).is_none() && inset(&st, BOTTOM, 0.0).is_none();
@@ -1165,9 +1236,9 @@ fn static_position(l: &mut Layouter<'_>, ctx: &Ctx, c: BoxId, content: Rect, pad
     };
     let main_frac = to_frac(main_pos, ctx.main_phys_rev);
     // Cross axis: the child's align-self.
-    let align = match st.flex_grid.align_self {
-        Align::Auto => ctx.align_items,
-        a => a,
+    let (align, align_safe) = match st.flex_grid.align_self {
+        Align::Auto => (ctx.align_items, ctx.align_items_safe),
+        a => (a, st.flex_grid.align_self_safe),
     };
     let start = if ctx.wrap_rev { Pos::End } else { Pos::Start };
     let end = if ctx.wrap_rev { Pos::Start } else { Pos::End };
@@ -1193,6 +1264,31 @@ fn static_position(l: &mut Layouter<'_>, ctx: &Ctx, c: BoxId, content: Rect, pad
     let m = margins_zero_auto(&st, pad.width());
     let outer_w = f.border_box.width() + m.left + m.right;
     let outer_h = f.border_box.height() + m.top + m.bottom;
+    // `safe` alignment puts an overflowing box at the start. Overflow is
+    // judged against the containing block (CSS Align 3 §4.4.1.2, csswg
+    // issue 11934): only checked here when the container is it.
+    let (main_size, cross_size) = if !container_is_cb {
+        (true, true)
+    } else if ctx.row {
+        (outer_w <= content.width(), outer_h <= content.height())
+    } else {
+        (outer_h <= content.height(), outer_w <= content.width())
+    };
+    let main_frac = if ctx.justify_safe && !main_size {
+        to_frac(ctx.main_safe_pos(), ctx.main_phys_rev)
+    } else {
+        main_frac
+    };
+    let cross_frac = if align_safe && !cross_size {
+        to_frac(ctx.cross_safe_pos(), ctx.cross_phys_rev)
+    } else {
+        cross_frac
+    };
+    let (fx, fy) = if ctx.row {
+        (main_frac, cross_frac)
+    } else {
+        (cross_frac, main_frac)
+    };
     let x = if need_x {
         content.x() + (content.width() - outer_w) * fx
     } else {
