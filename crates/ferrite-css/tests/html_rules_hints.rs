@@ -761,13 +761,11 @@ fn input_elements() {
             ("aspect-ratio", "auto 10 / 20"),
         ])
     );
-    assert_eq!(input(1), expect(&[("width", "20ch")]));
-    assert_eq!(input(2), expect(&[("width", "5ch")]));
-    assert!(input(3).is_empty());
-    assert_eq!(input(4), expect(&[("width", "20ch")]));
-    assert_eq!(input(5), expect(&[("width", "100000ch")]));
-    assert!(input(6).is_empty());
-    assert!(input(7).is_empty());
+    // Text-entry inputs get no `width` hint: `size` is their intrinsic
+    // width (HTML §15.5.6), applied by layout.
+    for n in 1..=7 {
+        assert!(input(n).is_empty(), "input {n}: {:?}", input(n));
+    }
 }
 
 #[test]
@@ -775,18 +773,13 @@ fn textarea_and_marquee() {
     let doc = parse(&std_mode(
         "<textarea wrap=OFF cols=40 rows=3></textarea><textarea wrap=hard cols=0></textarea>",
     ));
+    // `cols`/`rows` are the intrinsic size (HTML §15.5.17), applied by
+    // layout, not `width`/`height` hints.
     assert_eq!(
         hints(&doc, nth(&doc, "textarea", 0)),
-        expect(&[
-            ("white-space", "pre"),
-            ("width", "40ch"),
-            ("height", "3.6em"),
-        ])
+        expect(&[("white-space", "pre")])
     );
-    assert_eq!(
-        hints(&doc, nth(&doc, "textarea", 1)),
-        expect(&[("width", "20ch"), ("height", "2.4em")])
-    );
+    assert!(hints(&doc, nth(&doc, "textarea", 1)).is_empty());
 
     let log = CompatLog::new();
     let doc = parse(&std_mode(

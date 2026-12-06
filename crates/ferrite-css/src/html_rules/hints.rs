@@ -851,29 +851,12 @@ fn hr(el: &ElementData, out: &mut Vec<Hint>) {
 
 // --- §15.4 / §15.5 form controls --------------------------------------------------
 
-/// The `type` values of input elements whose state is not Text-like
-/// (anything else, including invalid values, is the Text state or one of
-/// the text-entry states).
-const NON_TEXT_INPUT_TYPES: [&str; 16] = [
-    "hidden",
-    "checkbox",
-    "radio",
-    "file",
-    "image",
-    "range",
-    "color",
-    "submit",
-    "reset",
-    "button",
-    "date",
-    "month",
-    "week",
-    "time",
-    "datetime-local",
-    "number",
-];
-
 fn input(el: &ElementData, out: &mut Vec<Hint>) {
+    // Text-entry inputs get no `width` hint: their `size` attribute gives
+    // their intrinsic inline size (§15.5.6), which layout uses as the
+    // control's natural width (ferrite-layout `box_tree::build`), so that
+    // `width: auto` stretches in flex and grid layout and `min-width: auto`
+    // sees a content size.
     let ty = attr(el, "type");
     if ty.is_some_and(|t| t.eq_ignore_ascii_case("image")) {
         // §15.4.3 image buttons.
@@ -882,25 +865,6 @@ fn input(el: &ElementData, out: &mut Vec<Hint>) {
         border_attr(el, out);
         width_height(el, out);
         aspect_ratio_dimensions(el, out);
-        return;
-    }
-    let text_like = ty.is_none_or(|t| {
-        !NON_TEXT_INPUT_TYPES
-            .iter()
-            .any(|k| t.eq_ignore_ascii_case(k))
-    });
-    if text_like {
-        // Milestone 2 approximation of the intrinsic inline size of
-        // text-entry inputs (§15.5.6: (size - 1) × average + maximum
-        // character width, size defaulting to 20), until form controls get
-        // real intrinsic sizes (Milestone 5). Not a presentational hint in
-        // the spec; author CSS still wins.
-        let size = attr(el, "size")
-            .and_then(parse_non_negative_integer)
-            .filter(|&n| n > 0)
-            .unwrap_or(20)
-            .min(100_000);
-        out.push(("width", format!("{size}ch")));
     }
 }
 
@@ -909,24 +873,9 @@ fn textarea(el: &ElementData, out: &mut Vec<Hint>) {
     if attr_is(el, "wrap", "off") {
         push(out, "white-space", "pre");
     }
-    // Milestone 2 approximation of the textarea effective width and height
-    // (§15.5.17: cols × average character width, rows × line height;
-    // scroll bars are not drawn yet). Not hints in the spec.
-    let cols = attr(el, "cols")
-        .and_then(parse_non_negative_integer)
-        .filter(|&n| n > 0)
-        .unwrap_or(20)
-        .min(100_000);
-    let rows = attr(el, "rows")
-        .and_then(parse_non_negative_integer)
-        .filter(|&n| n > 0)
-        .unwrap_or(2)
-        .min(100_000);
-    out.push(("width", format!("{cols}ch")));
-    // `line-height: normal` is about 1.2em; `rows` is at most 100000, so
-    // tenths of an em stay exact integers.
-    let tenths = rows * 12;
-    out.push(("height", format!("{}.{}em", tenths / 10, tenths % 10)));
+    // `cols` and `rows` give the textarea's intrinsic size (§15.5.17, the
+    // textarea effective width and height), not `width`/`height` hints:
+    // layout uses them as the control's natural size.
 }
 
 // --- §15.3.9 Margin collapsing quirks ------------------------------------------------

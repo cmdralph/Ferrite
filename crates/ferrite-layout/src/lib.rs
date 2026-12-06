@@ -263,6 +263,7 @@ impl LayoutTree {
                 doc,
                 ctx.styles,
                 ctx.images,
+                ctx.text,
                 &generated_changed,
             ) {
                 incremental::UpdateResult::Done { built } => stats.boxes_built = built,
@@ -276,6 +277,7 @@ impl LayoutTree {
             };
             self.caches.clear();
             let mut b = Builder::new(doc, ctx.styles, ctx.images, &mut self.boxes);
+            b.text = Some(ctx.text);
             let root = b.build_root();
             stats.boxes_built = b.built;
             self.boxes.root = root;

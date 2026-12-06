@@ -48,6 +48,11 @@ pub(crate) struct Builder<'a> {
     pub reused: Vec<BoxId>,
     pub built: u32,
     depth_reported: bool,
+    /// Font metrics for the intrinsic sizes of text inputs and textareas
+    /// (their character width, HTML §15.5.6, §15.5.17); `None` falls back
+    /// to an approximation. (Set by `LayoutTree::layout` and incremental
+    /// rebuilds; added for the Milestone 3 form-control sizing.)
+    pub text: Option<&'a dyn ferrite_gfx::TextMeasurer>,
 }
 
 /// Children being collected for one block container.
@@ -102,6 +107,7 @@ impl<'a> Builder<'a> {
             reused: Vec::new(),
             built: 0,
             depth_reported: false,
+            text: None,
         }
     }
 
@@ -905,6 +911,18 @@ impl<'a> Builder<'a> {
         // control font (browsers use the font's average advance).
         let ch = fs * 0.55;
         let line = fs * 1.2;
+        // Text inputs and textareas: the average character width of their
+        // font, the `ch` unit's advance of "0" (HTML §15.5.6 converting a
+        // character width to pixels: (size - 1) × avg + max, with the
+        // maximum taken as the average).
+        let avg = self
+            .text
+            .map(|t| {
+                t.metrics(t.resolve_font(&style.font.descriptor()), fs)
+                    .zero_advance
+            })
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(ch);
         match local.as_str() {
             "img" => {
                 if let Some(img) = self.images.by_node.get(&node) {
@@ -1033,6 +1051,8 @@ impl<'a> Builder<'a> {
                         }
                     }
                     "file" => control(ch * 30.0, line),
+                    // Text-entry states: `size` characters wide (§15.5.6,
+                    // default 20), the control's natural width.
                     _ => {
                         let size = el
                             .get_attr(&atoms::SIZE)
@@ -1040,7 +1060,7 @@ impl<'a> Builder<'a> {
                             .filter(|s| *s > 0.0)
                             .unwrap_or(20.0)
                             .min(10_000.0);
-                        control(size * ch, line)
+                        control(size * avg, line)
                     }
                 }
             }
@@ -1057,7 +1077,10 @@ impl<'a> Builder<'a> {
                     .filter(|s| *s > 0.0)
                     .unwrap_or(2.0)
                     .min(10_000.0);
-                control(cols * ch, rows * line)
+                // §15.5.17: the textarea effective width (`cols`
+                // characters; no scroll bar is drawn) and height (`rows`
+                // lines), as its natural size.
+                control(cols * avg, rows * line)
             }
             "select" => {
                 // Width of the longest option label plus the drop-down arrow.
