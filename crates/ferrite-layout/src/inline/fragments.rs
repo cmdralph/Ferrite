@@ -148,6 +148,13 @@ pub(super) fn vertical(l: &mut Layouter<'_>, p: &PreparedIfc, line: &mut Line) -
             continue;
         };
         let h = out.frag.border_box.height() + out.margin.top + out.margin.bottom;
+        // An atomic inline without a baseline (no in-flow line box, or a
+        // scroll container) aligns its bottom margin edge (CSS 2.1 §10.8.1).
+        // For scroll containers this follows CSS Align 3 §9.1 and current
+        // browsers rather than CSS 2.2's "the higher of the bottom margin
+        // edge and the last line box's baseline", which WPT
+        // CSS2/visudet/inline-block-baseline-003..006 still assert: those
+        // tests are expected to fail.
         let bl = match out.last_baseline {
             Some(b) => b + out.margin.top,
             None => h,
