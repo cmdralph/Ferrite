@@ -411,6 +411,7 @@ fn build_grid(
                 names: t.names_in(from, count),
                 parent_gap: gap,
                 layout: None,
+                baselines: None,
             }
         };
         let mut ci = c.then(|| axis(&cols, it.area.col, placement.col_origin, col_space.gap));
@@ -1083,9 +1084,11 @@ pub(crate) fn layout_grid_container(
     let mut rows = make_tracks(&row_t, pl.row_origin, pl.rows, def_h, &used_r);
     let mut items = items;
     exclude_cyclic_baselines(&mut items, &rows, &st, def_h.is_some());
+    let sub_rows_baselines = sub_rows.as_ref().and_then(|a| a.baselines.clone());
     let given_rows = sub_rows.and_then(|a| a.layout);
     let mut measured: Vec<Option<BoxOutput>> = Vec::with_capacity(items.len());
     let mut sub_contribs: Vec<Contribution> = Vec::new();
+    let mut sub_baselines: Vec<subgrid::SubBaseline> = Vec::new();
     if given_rows.is_none() {
         for it in &items {
             if subgrid::flags(l, it.id).1 {
@@ -1099,6 +1102,7 @@ pub(crate) fn layout_grid_container(
                     row_gap,
                     (0.0, 0.0),
                     &mut sub_contribs,
+                    &mut sub_baselines,
                     0,
                 );
                 measured.push(None);
@@ -1119,7 +1123,25 @@ pub(crate) fn layout_grid_container(
             measured.push(Some(out));
         }
     }
-    let shims = baseline_shims(&items, &measured);
+    // Baseline-sharing groups: seeded by the parent when this is a row
+    // subgrid, and by the items of row subgrids among the items (§9).
+    let mut seed = BaselineGroups::default();
+    if let Some(b) = sub_rows_baselines {
+        seed = b;
+    }
+    for b in &sub_baselines {
+        seed.add(b);
+    }
+    let mut measure_groups = seed.clone();
+    let shims = baseline_shims(&items, &measured, &mut measure_groups);
+    for b in &sub_baselines {
+        if let Some(c) = sub_contribs.get_mut(b.contribution) {
+            let shim = measure_groups.shim(b);
+            c.min_content += shim;
+            c.max_content += shim;
+            c.minimum += shim;
+        }
+    }
     let row_contribs_for = |rows: &[Track], row_gap: f32| -> Vec<Contribution> {
         let mut v: Vec<Contribution> = items
             .iter()
@@ -1201,17 +1223,33 @@ pub(crate) fn layout_grid_container(
             let (es, ee) = subgrid::edge_spacing(&it.style, false, false, aw);
             let parent_gap = row_gap;
             let sub_gap = subgrid::effective_gap(&it.style.flex_grid.row_gap, parent_gap, None);
+            let half = (sub_gap - parent_gap) / 2.0;
             let lay = subgrid::sub_layout(
                 &row_layout,
                 it.area.row,
                 (ay + es, ay + ah - ee),
-                (sub_gap - parent_gap) / 2.0,
+                half,
                 (es, ee),
                 false,
             );
+            // The parent's baseline groups over the subgrid's rows.
+            let (base, end) = it.area.row;
+            let n = end.saturating_sub(base);
+            let mut bl = BaselineGroups::default();
+            for k in 0..n {
+                let top = if k == 0 { es } else { half };
+                let bottom = if k + 1 == n { ee } else { half };
+                if let Some(&a) = measure_groups.first.get(&(base + k)) {
+                    bl.add_first(k, a - top);
+                }
+                if let Some(&d) = measure_groups.last.get(&(base + k + 1)) {
+                    bl.add_last(k + 1, d - bottom);
+                }
+            }
             subgrid::update_input(l, it.id, |i| {
                 if let Some(r) = &mut i.rows {
                     r.layout = Some(lay);
+                    r.baselines = Some(bl);
                 }
             });
         }
@@ -1262,7 +1300,8 @@ pub(crate) fn layout_grid_container(
         });
     }
     // Block axis, with baseline groups (§11.4, Box Alignment 3 §9).
-    let groups = baseline_groups(&items, &finals);
+    let mut final_groups = seed.clone();
+    let groups = baseline_groups(&items, &finals, &mut final_groups);
     for (i, it) in items.iter().enumerate() {
         let (ay, ah) = row_layout.span(it.area.row);
         let f = &finals[i];
@@ -1357,14 +1396,14 @@ pub(crate) fn layout_grid_container(
                 content_w,
                 rtl,
             );
-            let sp = abspos_static_position(l, a, area, &st, rtl, true);
+            let sp = abspos_static_position(l, a, area, &st, rtl);
             let f = l.layout_abspos(a, area, sp);
             children.push(Fragment::Box(f));
         } else {
             // §10.2: the static position is that of the sole item in an
             // area covering the content box.
             let content = Rect::new(content_left, content_top, content_w, content_h);
-            let sp = abspos_static_position(l, a, content, &st, rtl, false);
+            let sp = abspos_static_position(l, a, content, &st, rtl);
             remaining.push(Hoisted {
                 id: a,
                 static_pos: sp,
@@ -1592,9 +1631,12 @@ fn item_baselines(it: &Item, out: &BoxOutput) -> (f32, f32) {
 /// their first baseline that start in the same row, and items aligned to
 /// their last baseline that end in the same row. Returns, per item, the
 /// shim placed before (first) or after (last) its margin box.
-fn baseline_offsets(items: &[Item], outs: &[Option<&BoxOutput>]) -> Vec<f32> {
-    let mut first: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
-    let mut last: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+fn baseline_offsets(
+    items: &[Item],
+    outs: &[Option<&BoxOutput>],
+    groups: &mut BaselineGroups,
+) -> Vec<f32> {
+    let BaselineGroups { first, last } = groups;
     let bl: Vec<Option<(f32, f32)>> = items
         .iter()
         .zip(outs)
@@ -1629,15 +1671,58 @@ fn baseline_offsets(items: &[Item], outs: &[Option<&BoxOutput>]) -> Vec<f32> {
 }
 
 /// Baseline shims for row sizing (§12.5 step 1).
-fn baseline_shims(items: &[Item], measured: &[Option<BoxOutput>]) -> Vec<f32> {
+fn baseline_shims(
+    items: &[Item],
+    measured: &[Option<BoxOutput>],
+    groups: &mut BaselineGroups,
+) -> Vec<f32> {
     let outs: Vec<Option<&BoxOutput>> = measured.iter().map(Option::as_ref).collect();
-    baseline_offsets(items, &outs)
+    baseline_offsets(items, &outs, groups)
 }
 
 /// Baseline shims of the final layouts (used to position the items).
-fn baseline_groups(items: &[Item], finals: &[Final]) -> Vec<f32> {
+fn baseline_groups(items: &[Item], finals: &[Final], groups: &mut BaselineGroups) -> Vec<f32> {
     let outs: Vec<Option<&BoxOutput>> = finals.iter().map(|f| Some(&f.out)).collect();
-    baseline_offsets(items, &outs)
+    baseline_offsets(items, &outs, groups)
+}
+
+/// The shared alignment baselines of baseline-sharing groups (Box
+/// Alignment 3 §9.3): the largest first-baseline offset from the top of
+/// each row, by start row, and the largest last-baseline offset from the
+/// bottom, by end line. Items of row subgrids join their parent's groups
+/// (§9), so groups can be seeded before a grid's own items are added.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BaselineGroups {
+    first: std::collections::HashMap<usize, f32>,
+    last: std::collections::HashMap<usize, f32>,
+}
+
+impl BaselineGroups {
+    fn add_first(&mut self, row: usize, a: f32) {
+        let e = self.first.entry(row).or_insert(a);
+        *e = e.max(a);
+    }
+
+    fn add_last(&mut self, line: usize, d: f32) {
+        let e = self.last.entry(line).or_insert(d);
+        *e = e.max(d);
+    }
+
+    fn add(&mut self, b: &subgrid::SubBaseline) {
+        match b.kind {
+            subgrid::BaselineKind::First => self.add_first(b.line, b.offset),
+            subgrid::BaselineKind::Last => self.add_last(b.line, b.offset),
+        }
+    }
+
+    /// The shim of a subgrid item that joined these groups.
+    fn shim(&self, b: &subgrid::SubBaseline) -> f32 {
+        let g = match b.kind {
+            subgrid::BaselineKind::First => self.first.get(&b.line),
+            subgrid::BaselineKind::Last => self.last.get(&b.line),
+        };
+        g.map_or(0.0, |m| non_neg(m - b.offset))
+    }
 }
 
 /// Row-axis contributions of an item from its measuring layout.
@@ -1726,7 +1811,6 @@ fn abspos_static_position(
     rect: Rect,
     container: &ComputedStyle,
     rtl: bool,
-    is_cb: bool,
 ) -> Point {
     // Vertical writing modes are laid out as horizontal-tb: their
     // alignment axes cannot be mapped, so the start corner is used.
@@ -1778,15 +1862,11 @@ fn abspos_static_position(
         SelfAlign::Stretch | SelfAlign::Baseline => SelfAlign::Start,
         a => a,
     };
-    let mut off_x = self_offset(align_of(j), rect.width(), outer_w);
-    let mut off_y = self_offset(align_of(al), rect.height(), outer_h);
-    // A box overflowing its containing block (the grid area) does not
-    // overflow its start edge (CSS Position 3 §4.4 default overflow
-    // alignment for absolutely positioned boxes).
-    if is_cb {
-        off_x = off_x.max(0.0);
-        off_y = off_y.max(0.0);
-    }
+    let off_x = self_offset(align_of(j), rect.width(), outer_w);
+    let off_y = self_offset(align_of(al), rect.height(), outer_h);
+    // Overflow alignment is unsafe by default, as in Blink and Gecko
+    // (css/css-grid/abspos/grid-abspos-staticpos-*); `safe` would need a
+    // flag the style system does not keep.
     let x = if rtl {
         rect.max_x() - off_x - outer_w
     } else {

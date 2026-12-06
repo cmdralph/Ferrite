@@ -42,6 +42,28 @@ pub(crate) struct SubgridAxis {
     /// The tracks, relative to the subgrid's content-box start edge, once
     /// the parent has sized them.
     pub(super) layout: Option<AxisLayout>,
+    /// The parent's baseline-sharing groups over the subgrid's rows (row
+    /// axis only), relative to the subgrid's own tracks.
+    pub(super) baselines: Option<super::BaselineGroups>,
+}
+
+/// Which baseline a subgrid item aligns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BaselineKind {
+    First,
+    Last,
+}
+
+/// A baseline-aligned item of a row subgrid, joining the baseline-sharing
+/// group of the sized grid's row (§9): its first-baseline offset from the
+/// top of row `line` (or last-baseline offset from the bottom of the row
+/// ending at `line`), and the index of its contribution.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SubBaseline {
+    pub(super) kind: BaselineKind,
+    pub(super) line: usize,
+    pub(super) offset: f32,
+    pub(super) contribution: usize,
 }
 
 /// The parent's tracks for a subgrid, per subgridded axis.
@@ -173,10 +195,11 @@ fn to_parent(base: usize, n: usize, (s, e): (usize, usize), reversed: bool) -> (
 }
 
 /// Hypothetical items standing for a subgrid's edge spacing at edges no
-/// item touches (§9): spanning from the edge to the nearest occupied track
-/// with the largest contribution found there, or across the whole subgrid
-/// when it has no items. `local` holds the subgrid's own items as
-/// (subgrid track range, contribution).
+/// item touches (§9): the spacing spans the empty tracks between the edge
+/// and the nearest occupied track (the occupied track already holds its
+/// real items, so the spacing goes to the empty ones, as in Gecko), or the
+/// whole subgrid when it has no items. `local` holds the subgrid's own
+/// items as (subgrid track range, contribution).
 fn edge_items(
     local: &[((usize, usize), Contribution)],
     any_items: bool,
@@ -189,38 +212,23 @@ fn edge_items(
         return out;
     }
     if !any_items {
-        if lead + trail > 0.0 {
-            out.push(((0, n), lead + trail, lead + trail, lead + trail));
+        let v = lead + trail;
+        if v > 0.0 {
+            out.push(((0, n), v, v, v));
         }
         return out;
     }
-    let touched_start = local.iter().any(|(r, _)| r.0 == 0);
-    let touched_end = local.iter().any(|(r, _)| r.1 >= n);
-    let best = |pick: &dyn Fn(&(usize, usize)) -> bool| {
-        local
-            .iter()
-            .filter(|(r, _)| pick(r))
-            .fold((0.0f32, 0.0f32, 0.0f32), |acc, (_, c)| {
-                (
-                    acc.0.max(c.min_content),
-                    acc.1.max(c.max_content),
-                    acc.2.max(c.minimum),
-                )
-            })
-    };
-    if !touched_start
-        && lead > 0.0
+    if lead > 0.0
         && let Some(first) = local.iter().map(|(r, _)| r.0).min()
+        && first > 0
     {
-        let (a, b, c) = best(&|r| r.0 == first);
-        out.push(((0, first + 1), a + lead, b + lead, c + lead));
+        out.push(((0, first), lead, lead, lead));
     }
-    if !touched_end
-        && trail > 0.0
+    if trail > 0.0
         && let Some(last) = local.iter().map(|(r, _)| r.1).max()
+        && last < n
     {
-        let (a, b, c) = best(&|r| r.1 == last);
-        out.push(((last.saturating_sub(1), n), a + trail, b + trail, c + trail));
+        out.push(((last, n), trail, trail, trail));
     }
     out
 }
@@ -389,6 +397,7 @@ pub(super) fn collect_rows(
     parent_gap: f32,
     extra: (f32, f32),
     out: &mut Vec<Contribution>,
+    baselines: &mut Vec<SubBaseline>,
     depth: usize,
 ) {
     if depth > MAX_SUBGRID_DEPTH {
@@ -442,6 +451,7 @@ pub(super) fn collect_rows(
                 sub_gap,
                 (xs, xe),
                 out,
+                baselines,
                 depth + 1,
             );
             local.push(((s, e), Contribution::default()));
@@ -461,6 +471,22 @@ pub(super) fn collect_rows(
         c.min_content += xs + xe;
         c.max_content += xs + xe;
         c.minimum += xs + xe;
+        let (a, d) = super::item_baselines(si, &o);
+        match si.align {
+            super::SelfAlign::Baseline => baselines.push(SubBaseline {
+                kind: BaselineKind::First,
+                line: base + s,
+                offset: xs + a,
+                contribution: out.len(),
+            }),
+            super::SelfAlign::LastBaseline => baselines.push(SubBaseline {
+                kind: BaselineKind::Last,
+                line: base + e,
+                offset: xe + d,
+                contribution: out.len(),
+            }),
+            _ => {}
+        }
         out.push(c);
         local.push(((s, e), c));
     }

@@ -386,6 +386,74 @@ fn flexible_rows_of_an_auto_height_grid_rerun_against_its_height() {
 }
 
 #[test]
+fn calc_gaps_keep_their_fixed_part_while_the_size_is_indefinite() {
+    let l = grid(
+        "<style>#g { display: inline-grid; grid-template: 90px 90px / 90px 90px;
+                     gap: calc(20px + 5%) }</style>
+         <div><span id=g><div id=a></div><div id=b></div><div></div><div id=d></div></span></div>",
+    );
+    // Intrinsic width: 90 + 20 + 90; then the gap is 20 + 5% of 200.
+    assert_eq!(l.rect("g").width(), 200.0);
+    assert_eq!(l.rect("b").x() - l.rect("a").x(), 120.0);
+    // The auto height (200) resolves the row gap the same way.
+    assert_eq!(l.rect("d").y() - l.rect("a").y(), 120.0);
+}
+
+#[test]
+fn abspos_children_static_position_is_aligned() {
+    let l = grid(
+        "<style>#g { display: grid; width: 100px; height: 100px; padding: 5px }
+                #a { position: absolute; width: 50px; height: 20px;
+                     justify-self: end; align-self: center }</style>
+         <div id=g><div id=a></div></div>",
+    );
+    // The static-position rectangle is the content box (§10.2).
+    assert_eq!(l.rect("a"), r(55.0, 45.0, 50.0, 20.0));
+}
+
+#[test]
+fn table_items_stretch_over_their_area() {
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: 100px 100px }
+                #t { display: table } #c { width: 10px; height: 10px }</style>
+         <div id=g><div id=t><div id=c></div></div></div>",
+    );
+    assert_eq!(l.rect("t").width(), 100.0);
+}
+
+#[test]
+fn first_line_of_a_grid_container_does_not_reach_its_items() {
+    let l = grid(
+        "<style>#g { display: grid; color: green } #g::first-line { color: red }</style>
+         <div id=g><div id=i>text</div></div>",
+    );
+    let (f, _) = l.frag("i");
+    let mut color = None;
+    for c in &f.children {
+        if let Fragment::Line(line) = c
+            && let Some(Fragment::Text(t)) = line.children.first()
+        {
+            color = Some(t.style.color());
+        }
+    }
+    assert_eq!(color.map(|c| c.to_rgba8()), Some([0, 128, 0, 255]));
+}
+
+#[test]
+fn subgrid_items_join_the_parent_baseline_groups() {
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: 50px 50px; align-items: baseline }
+                #a { font-size: 30px }
+                #s { display: grid; grid-template-rows: subgrid; align-items: inherit }
+                #b { font-size: 10px }</style>
+         <div id=g><div id=a>x</div><div id=s><div id=b>x</div></div></div>",
+    );
+    // Ahem ascents: 24px and 8px; #b moves down to share #a's baseline.
+    assert_eq!(l.rect("a").y(), 0.0);
+    assert_eq!(l.rect("b").y(), 16.0);
+}
+
+#[test]
 fn subgrid_rows_share_parent_rows() {
     let l = grid(
         "<style>#g { display: grid; grid-template-columns: 100px 100px; width: 200px }
