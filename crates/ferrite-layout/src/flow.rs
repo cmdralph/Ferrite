@@ -1977,7 +1977,8 @@ impl<'a> Layouter<'a> {
         hoisted: Vec<Hoisted>,
     ) -> Vec<Hoisted> {
         let mut rest = Vec::with_capacity(hoisted.len());
-        let rtl_container = self.b(container).style.inherited.direction == Direction::Rtl;
+        let rtl_container = self.b(container).style.inherited.direction == Direction::Rtl
+            && !crate::positioned::is_flex_or_grid(&self.b(container).style);
         for hh in hoisted {
             // Walk the box-tree ancestors inside this container.
             let mut shift = Point::ZERO;

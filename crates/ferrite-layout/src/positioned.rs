@@ -186,6 +186,15 @@ fn place_v(i: &VInput, h: f32, height_given: bool) -> f32 {
     })
 }
 
+/// Flex and grid containers place their absolutely positioned children's
+/// static positions themselves (CSS Flexbox 1 §4.1, CSS Grid 2 §10.1).
+pub(crate) fn is_flex_or_grid(style: &ComputedStyle) -> bool {
+    matches!(
+        inner_display(style),
+        Some(DisplayInside::Flex | DisplayInside::Grid)
+    )
+}
+
 /// Was the box block-level before being absolutely positioned (its
 /// hypothetical box in inline content starts a new line)?
 pub(crate) fn is_block_level_hypothetical(b: &crate::box_tree::LayoutBox) -> bool {
@@ -210,41 +219,24 @@ impl Layouter<'_> {
     /// inline content (`flow::Layouter::finish`). Static positions of
     /// flex/grid/table children are left edges.
     pub(crate) fn static_end_edge(&self, id: BoxId) -> bool {
-        let Some(parent) = self.b(id).parent else {
-            return false;
-        };
-        let p = self.b(parent);
-        match p.kind {
-            BoxKind::Block {
-                inline_content: false,
-            } => {
-                !matches!(
-                    inner_display(&p.style),
-                    Some(DisplayInside::Flex | DisplayInside::Grid)
-                ) && p.style.inherited.direction == Direction::Rtl
-            }
-            BoxKind::Block {
-                inline_content: true,
-            }
-            | BoxKind::Inline { .. } => {
-                // The static-position containing block is the nearest
-                // block container ancestor. (Inline layout reports a
-                // block-level hypothetical box's left edge; the block
-                // container converts it, `flow::Layouter::finish`.)
-                let mut q = Some(parent);
-                let mut guard = 0;
-                while let Some(qid) = q {
-                    let qb = self.b(qid);
-                    if !matches!(qb.kind, BoxKind::Inline { .. }) || guard > 1100 {
-                        return qb.style.inherited.direction == Direction::Rtl;
-                    }
-                    guard += 1;
-                    q = qb.parent;
+        // The static-position containing block: the nearest block
+        // container ancestor (through inline boxes). (Inline layout
+        // reports a block-level hypothetical box's left edge; the block
+        // container converts it, `flow::Layouter::finish`.)
+        let mut q = self.b(id).parent;
+        for _ in 0..1100 {
+            let Some(qid) = q else { return false };
+            let qb = self.b(qid);
+            match qb.kind {
+                BoxKind::Inline { .. } => q = qb.parent,
+                BoxKind::Block { .. } => {
+                    return !is_flex_or_grid(&qb.style)
+                        && qb.style.inherited.direction == Direction::Rtl;
                 }
-                false
+                _ => return false,
             }
-            _ => false,
         }
+        false
     }
 
     /// Lay out abspos box `id` against containing block `cb` (its padding

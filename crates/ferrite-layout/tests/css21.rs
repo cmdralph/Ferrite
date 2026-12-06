@@ -758,3 +758,18 @@ fn quirks_percentage_height_uses_nearest_ancestor_with_height() {
     );
     assert_eq!(p.rect("f").height(), 0.0);
 }
+
+#[test]
+fn object_without_data_or_with_plugin_type_renders_its_children() {
+    // HTML §4.8.7 / §15.4.1 (WPT generated-content/content-151).
+    let p = page(
+        "<!DOCTYPE html><style>body{margin:0} param{display:block;height:10px}</style>
+         <object><param id=a></object>
+         <object data=movie.swf type=application/x-shockwave-flash><span id=b>fallback</span></object>
+         <object id=c data=doc.html type=text/html></object>",
+    );
+    assert_eq!(p.rect("a").height(), 10.0);
+    assert!(p.rect("b").width() > 0.0);
+    // A document type would be a content navigable: a 300×150 placeholder.
+    assert_eq!(p.rect("c").size, Size::new(300.0, 150.0));
+}

@@ -920,6 +920,20 @@ impl<'a> Builder<'a> {
                     .unwrap_or(150.0);
                 fixed(w, h, ReplacedContent::Canvas { key: None })
             }
+            // HTML §4.8.7 / §15.4.1: an `<object>` that does not represent
+            // an image or a content navigable (no `data`, or a plugin type:
+            // plugins are not supported) represents its children and is an
+            // ordinary element.
+            "object" if object_is_fallback(el) => {
+                if el.get_attr(&atoms::DATA).is_some() {
+                    compat::report(
+                        CompatArea::Layout,
+                        "<object> plugin content (fallback rendered)",
+                        el.get_attr(&atoms::TYPE).unwrap_or(""),
+                    );
+                }
+                None
+            }
             "video" | "embed" | "object" => {
                 compat::report(
                     CompatArea::Layout,
@@ -1016,6 +1030,26 @@ impl<'a> Builder<'a> {
             _ => None,
         }
     }
+}
+
+/// Does this `<object>` fall back to its children (HTML §4.8.7): no
+/// `data`, or a `type` that is neither an image nor a document type (a
+/// plugin, which Ferrite does not support)?
+fn object_is_fallback(el: &ferrite_dom::ElementData) -> bool {
+    let data = el.get_attr(&atoms::DATA).map(str::trim).unwrap_or("");
+    if data.is_empty() {
+        return true;
+    }
+    let Some(ty) = el.get_attr(&atoms::TYPE) else {
+        return false;
+    };
+    let ty = ty.trim().to_ascii_lowercase();
+    let essence = ty.split(';').next().unwrap_or("").trim();
+    !(essence.is_empty()
+        || essence.starts_with("image/")
+        || essence == "text/html"
+        || essence.ends_with("+xml")
+        || essence.ends_with("/xml"))
 }
 
 enum ReplacedOrAlt {
