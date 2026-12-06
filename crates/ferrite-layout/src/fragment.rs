@@ -26,9 +26,10 @@
 //!   `style` (position, z-index, float, opacity, ...), not from tree order.
 //! - Tables (details in `crate::table`): an optional wrapper (only with
 //!   captions; anonymous `flow-root` style carrying the table's position,
-//!   float, z-index, transform, opacity and margins) holds the captions
-//!   and the table grid box (`display: table`). The grid box's children
-//!   are column groups/columns, then row groups/rows in visual order, then
+//!   float, z-index, transform, opacity and margins) holds the table grid
+//!   box (`display: table`, first: captions paint above it) and the
+//!   captions. The grid box's children are the collapsed borders (below),
+//!   column groups/columns, then row groups/rows in visual order, then
 //!   cells inside the row they start in; each part's border box is the area
 //!   its tracks cover (CSS 2.1 §17.5.1; paint draws part backgrounds
 //!   inside the cells only, CSS Tables 3 §5.3.2) and parts never carry

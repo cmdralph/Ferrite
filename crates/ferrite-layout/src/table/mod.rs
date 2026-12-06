@@ -46,8 +46,9 @@
 //! wrapper (only with captions)  node = table, style: anonymous flow-root
 //! │                               carrying position/float/z-index/
 //! │                               transform/opacity/filter/margins
-//! ├─ caption …                  (caption-side: top)
 //! ├─ table grid box             node = table, display: table, border/padding
+//! │  ├─ collapsed borders       BoxFragmentKind::CollapsedBorders (collapsing
+//! │  │                          model only, anonymous)
 //! │  ├─ column group            display: table-column-group
 //! │  │  └─ column               display: table-column
 //! │  ├─ column                  (not in a group)
@@ -55,8 +56,13 @@
 //! │  │  └─ row                  display: table-row
 //! │  │     └─ cell              display: table-cell (its border box)
 //! │  └─ row                     (not in a group)
+//! ├─ caption …                  (caption-side: top, above the grid box)
 //! └─ caption …                  (caption-side: bottom)
 //! ```
+//!
+//! The grid box comes first so that captions paint (and are hit) above it.
+//! A table filling its containing block (the root) resolves its auto
+//! margins itself; in block formatting contexts `crate::flow` places it.
 //!
 //! - Every row, row group, column and column group gets a fragment whose
 //!   border box is the area of its tracks (CSS 2.1 §17.5.1): a column
