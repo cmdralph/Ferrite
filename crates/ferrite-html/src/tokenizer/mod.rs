@@ -103,6 +103,20 @@ const ATTR_SET_THRESHOLD: usize = 16;
 /// recorded error per input byte.
 pub const MAX_RECORDED_ERRORS: usize = 1 << 16;
 
+/// The replacement characters of the HTML named character reference
+/// `name` (§13.5; without the `&`, including the final `;`, e.g.
+/// `"nbsp;"`), by exact match. Added for the XML parser (`ferrite-xml`),
+/// which declares these references for documents with an XHTML doctype
+/// (HTML "Parsing XML documents").
+pub fn named_character_reference(name: &str) -> Option<&'static str> {
+    let table: &[(&str, &str)] = &named_entities::NAMED_ENTITIES;
+    table
+        .binary_search_by(|(n, _)| n.as_bytes().cmp(name.as_bytes()))
+        .ok()
+        .and_then(|i| table.get(i))
+        .map(|(_, v)| *v)
+}
+
 /// Record `error` unless [`MAX_RECORDED_ERRORS`] are already pending.
 #[inline]
 pub(crate) fn record_error(errors: &mut Vec<ParseError>, error: ParseError) {
