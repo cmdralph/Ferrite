@@ -14,7 +14,8 @@
 //!   (driver layer cache, uploaded images, scroll position, fallback
 //!   rasterizer).
 //! - `convert` and `images`: color/geometry/pixel-format conversions and the
-//!   GPU image caches.
+//!   GPU image caches ([`ImageResources`]; large new images are converted
+//!   on GPUI's background executor so frames never wait for them).
 
 pub mod compositor;
 mod convert;
@@ -24,5 +25,5 @@ pub mod text;
 
 pub use compositor::{GPUI_CAPABILITIES, GpuiCompositor};
 pub use element::{DisplayListElement, NoopFallback, SurfaceState, WheelInput};
-pub use images::ImageResources;
+pub use images::{ImageResources, SYNC_TEXELS_PER_FRAME, UploadJob};
 pub use text::GpuiTextSystem;

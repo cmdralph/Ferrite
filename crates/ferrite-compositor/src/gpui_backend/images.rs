@@ -151,7 +151,13 @@ impl UploadJob {
 
     /// Convert the image and post the result to its surface.
     pub fn run(self) {
+        let started = std::time::Instant::now();
         let result = self.id.convert(&self.source);
+        tracing::debug!(
+            texels = self.texels(),
+            micros = started.elapsed().as_micros() as u64,
+            "converted an image off the UI thread"
+        );
         let converted = Converted {
             id: self.id,
             source: self.source,

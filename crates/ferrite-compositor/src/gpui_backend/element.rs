@@ -3,7 +3,10 @@
 //! [`GpuiCompositor`]. The per-surface state that must outlive a frame (the
 //! driver's fallback-layer cache, uploaded images, scroll position, the
 //! fallback rasterizer) lives in a [`SurfaceState`] shared through
-//! `Rc<RefCell<_>>`, since GPUI rebuilds elements every frame.
+//! `Rc<RefCell<_>>`, since GPUI rebuilds elements every frame. After each
+//! composite the element hands the surface's pending image conversions
+//! ([`crate::gpui_backend::UploadJob`]) to GPUI's background executor and
+//! refreshes the window as each one finishes.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};

@@ -2,8 +2,9 @@
 //!
 //! - [`backend`]: the [`Compositor`] trait (primitive drawing + capabilities)
 //!   and the [`FallbackRasterizer`] trait.
-//! - [`driver`]: backend-independent walker: culling, scroll frames, the
-//!   native-vs-fallback decision and the fallback-layer cache.
+//! - [`driver`]: backend-independent walker: culling, scroll frames, fixed
+//!   and sticky positioning, clip paths, isolation, the native-vs-fallback
+//!   decision and the fallback-layer cache.
 //! - [`pixelated`]: `image-rendering: pixelated` scaling shared by the
 //!   backends.
 //! - [`software`]: tiny-skia backend; full display-list rasterizer used for
