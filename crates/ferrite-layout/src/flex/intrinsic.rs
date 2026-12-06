@@ -78,7 +78,8 @@ pub(super) fn item_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSi
 /// In-flow children of a flex container (its flex items), skipping
 /// collapsed ones (§9.9.1 "non-collapsed").
 fn item_children(l: &Layouter<'_>, id: BoxId) -> Vec<BoxId> {
-    l.b(id)
+    let mut v: Vec<BoxId> = l
+        .b(id)
         .children
         .iter()
         .copied()
@@ -87,7 +88,43 @@ fn item_children(l: &Layouter<'_>, id: BoxId) -> Vec<BoxId> {
             !matches!(b.outer, Outer::Abspos | Outer::OutsideMarker)
                 && b.style.inherited.visibility != Visibility::Collapse
         })
-        .collect()
+        .collect();
+    // Order-modified document order (§5.4), which line breaking sees.
+    v.sort_by_key(|&c| l.b(c).style.flex_grid.order);
+    v
+}
+
+/// The width an item with an `aspect-ratio` (and `width: auto`) gets from
+/// its fixed `height` and `min-height` through the ratio (CSS Sizing 4
+/// §5.1 transferred sizes), as an outer (margin-box) width.
+fn transferred_width(l: &Layouter<'_>, c: BoxId) -> Option<f32> {
+    let b = l.b(c);
+    let st = &b.style;
+    if !matches!(st.box_.width, Size::Auto) || matches!(b.kind, BoxKind::Replaced(_)) {
+        return None;
+    }
+    let ratio = super::item::item_ratio(b)?;
+    let pbh = pb_h(&padding(st, 0.0), &border(st));
+    let pbv = pb_v(&padding(st, 0.0), &border(st));
+    let m = margins(st, 0.0);
+    let mh = m[1].unwrap_or(0.0) + m[3].unwrap_or(0.0);
+    let to_width = |h: f32| -> f32 {
+        if super::item::ratio_on_border_box(b) {
+            non_neg(h * ratio).max(pbh)
+        } else {
+            non_neg(non_neg(h - pbv) * ratio) + pbh
+        }
+    };
+    // Border-box heights of `height` and `min-height`.
+    let border_h = |s: &Size| match s {
+        Size::Length(lv) => fixed(lv).map(|v| to_content(st, v, pbv) + pbv),
+        _ => None,
+    };
+    let h = border_h(&st.box_.height)
+        .into_iter()
+        .chain(border_h(&st.box_.min_height))
+        .fold(None, |acc: Option<f32>, v| Some(acc.map_or(v, |a| a.max(v))))?;
+    Some(to_width(h) + mh)
 }
 
 /// Content-box min-/max-content inline sizes of flex container `id`.
@@ -162,8 +199,9 @@ pub(super) fn container_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> Intrin
     let mut max = 0.0f32;
     for &c in &children {
         let ci = l.contribution(c);
-        min = min.max(ci.min);
-        max = max.max(ci.max);
+        let t = transferred_width(l, c).unwrap_or(0.0);
+        min = min.max(ci.min).max(t);
+        max = max.max(ci.max).max(t);
     }
     if wrap && let Some(limit) = column_limit(&st) {
         max = max.max(column_wrap_width(
