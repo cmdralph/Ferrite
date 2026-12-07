@@ -35,19 +35,22 @@
 //! Times are kept as [`Duration`]s since the time origin, so no timeout can
 //! overflow an [`Instant`].
 
-// Nothing outside the tests drives the event loop until the engine wiring
-// lands in the Milestone 4 integration step, which removes this attribute.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
+
+// Queueing tasks ([`EventLoop::queue_task`], [`TaskSource`]) is the API of
+// the areas that create tasks (event firing, networking, history); the
+// scheduler only runs them. Until one of those queues a task, these items
+// are used by the tests alone, hence the narrow `dead_code` allowances.
 
 /// Most queued tasks; beyond it [`EventLoop::queue_task`] refuses new tasks
 /// (except user interaction tasks, which have [`USER_INTERACTION_RESERVE`]
 /// extra slots).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MAX_QUEUED_TASKS: usize = 100_000;
 /// Extra queue slots only user interaction tasks may use, so a page that
 /// floods the queue cannot make the browser drop the user's input.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const USER_INTERACTION_RESERVE: usize = 10_000;
 /// Most live timers (scheduled, or intervals whose callback is running);
 /// beyond it [`EventLoop::add_timer`] returns 0.
@@ -70,6 +73,7 @@ const TIME_RESOLUTION_MICROS: u128 = 100;
 
 /// The task source a task is queued on (HTML §8.1.7.4 "generic task
 /// sources", plus the timer and posted message sources).
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TaskSource {
     DomManipulation,
@@ -170,6 +174,13 @@ impl<C, T> EventLoop<C, T> {
         self.time_origin
     }
 
+    /// Move the time origin to `time_origin` (the engine does this once,
+    /// when it attaches its clock to a new document, before any script
+    /// ran). Scheduled timers keep their offsets from the origin.
+    pub(crate) fn set_time_origin(&mut self, time_origin: Instant) {
+        self.time_origin = time_origin;
+    }
+
     /// The `DOMHighResTimeStamp` of `at`: milliseconds since the time
     /// origin, coarsened down to [`TIME_RESOLUTION_MICROS`] (High Resolution
     /// Time "coarsen time"). Instants before the origin give 0. Always
@@ -198,6 +209,7 @@ impl<C, T> EventLoop<C, T> {
     /// learns it at once and can fail its operation. User interaction
     /// tasks may use [`USER_INTERACTION_RESERVE`] further slots, so input
     /// still reaches a page that flooded its own queue.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn queue_task(&mut self, source: TaskSource, task: T) -> bool {
         let limit = match source {
             TaskSource::UserInteraction => MAX_QUEUED_TASKS + USER_INTERACTION_RESERVE,
@@ -401,6 +413,7 @@ impl<C, T> EventLoop<C, T> {
         self.timers.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn has_scheduled_timers(&self) -> bool {
         !self.timer_order.is_empty()
     }

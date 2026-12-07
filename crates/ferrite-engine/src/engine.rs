@@ -31,10 +31,16 @@ use crate::messages::{
 };
 use crate::page::{DocKind, Indicated, Page, PageEnv, PageInit, PageRef};
 use crate::script::ScriptRuntime;
+use crate::script::bindings::window::NavigatorInfo;
 use crate::script::parse::{ParserState, start_html_bytes, start_html_text};
+use crate::script::scheduler::{Clock, Pending};
 
 /// Minimum interval between frames while content keeps changing.
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Most moments [`Engine::advance_virtual_time`] stops at to run work.
+const MAX_VIRTUAL_STEPS: usize = 100_000;
+/// Most event loop turns [`Engine::drain_event_loop`] runs.
+const MAX_DRAIN_TURNS: usize = 1000;
 /// The display list covers this many viewports above the root scroll
 /// position and this many below the viewport, so scrolling within that
 /// range needs no repaint.
@@ -193,6 +199,12 @@ pub(crate) struct Engine {
     progress: f32,
     load_finished_sent: bool,
     pub(crate) shutdown: bool,
+    /// The clock documents' scripts see (virtual in headless pages that
+    /// drive time themselves).
+    clock: Clock,
+    /// An [`EngineEvent::AnimationFrameRequested`] was sent and not yet
+    /// answered with [`EngineCommand::AnimationFrame`].
+    animation_frame_requested: bool,
 }
 
 fn sanitize_viewport(s: Size) -> Size {
@@ -286,6 +298,8 @@ impl Engine {
             progress: 1.0,
             load_finished_sent: true,
             shutdown: false,
+            clock: Clock::default(),
+            animation_frame_requested: false,
         }
     }
 
@@ -391,9 +405,14 @@ impl Engine {
             }
             EngineCommand::ScrollTo(p) => self.ui_scrolled(p),
             EngineCommand::Input(event) => self.input(event),
-            EngineCommand::AnimationFrame => {}
+            EngineCommand::AnimationFrame => self.animation_frame(),
             EngineCommand::SetVisible(visible) => {
                 self.visible = visible;
+                // Hidden documents' timers are throttled; they get no
+                // animation frames (none are requested while hidden).
+                if let Some(runtime) = &self.script {
+                    runtime.set_hidden(!visible);
+                }
                 if visible {
                     // Resend the current frame on show.
                     self.frame.page_id = 0;
@@ -414,6 +433,7 @@ impl Engine {
     /// After a batch of messages: forward page events, progress and
     /// completion.
     pub(crate) fn after_messages(&mut self) {
+        self.sync_script_view();
         self.run_scripts();
         self.flush_page_events();
         if let Some(nav) = &self.nav {
@@ -1118,6 +1138,7 @@ impl Engine {
             self.script = Some(ScriptRuntime::new(&**engine, self.page.clone()));
         }
         self.reset_document_state();
+        self.attach_script_runtime();
         let title = self.display_title();
         let entry = HistoryEntry {
             url: url.clone(),
@@ -1471,25 +1492,49 @@ impl Engine {
         self.page.borrow().needs_update() || self.frame.page_id != self.page.borrow().id
     }
 
-    /// When the engine thread must wake up next without a message.
+    /// When the engine thread must wake up next without a message: now
+    /// when script work is left over, else the earliest of the event
+    /// loop's next timer, task or idle callback (real clock only: virtual
+    /// time does not pass by itself), the end of render blocking while an
+    /// animation frame waits for it, and the next frame.
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
         if self.has_script_work() {
             return Some(now);
         }
-        if !self.visible || self.setup.headless || !self.wants_frame() {
-            return None;
+        let mut deadline: Option<Instant> = None;
+        let mut consider = |t: Option<Instant>| {
+            if let Some(t) = t {
+                deadline = Some(deadline.map_or(t, |d| d.min(t)));
+            }
+        };
+        if let Some(runtime) = &self.script
+            && !self.clock.is_virtual()
+        {
+            consider(runtime.next_wakeup());
+            if self.wants_animation_frame() && self.page.borrow().render_blocked(now) {
+                consider(self.page.borrow().render_block_deadline());
+            }
         }
-        if self.page.borrow().render_blocked(now) {
-            return self.page.borrow().render_block_deadline();
+        if self.visible && !self.setup.headless && self.wants_frame() {
+            consider(if self.page.borrow().render_blocked(now) {
+                self.page.borrow().render_block_deadline()
+            } else {
+                Some(match self.frame.last_at {
+                    Some(t) => (t + FRAME_INTERVAL).max(now),
+                    None => now,
+                })
+            });
         }
-        Some(match self.frame.last_at {
-            Some(t) => (t + FRAME_INTERVAL).max(now),
-            None => now,
-        })
+        deadline
     }
 
-    /// Produce a frame if one is due (at most one per [`FRAME_INTERVAL`]).
+    /// One pass of the engine's own work between message batches: a
+    /// bounded turn of the document's event loop (tasks, timers, idle
+    /// callbacks), an animation frame request if callbacks wait for one,
+    /// then a frame if one is due (at most one per [`FRAME_INTERVAL`]).
     pub(crate) fn tick(&mut self, now: Instant) {
+        self.run_event_loop();
+        self.request_animation_frame_if_needed(now);
         if !self.visible || self.setup.headless || !self.wants_frame() {
             return;
         }
@@ -1538,6 +1583,168 @@ impl Engine {
             epoch: self.frame.epoch,
             scroll: self.scroll,
         }));
+    }
+
+    // ------------------------------------------------------------------
+    // The event loop (HTML §8.1.7.3), see `crate::script::scheduler`
+    // ------------------------------------------------------------------
+
+    /// Connect a newly committed document's script runtime: the clock,
+    /// what `navigator` reports, visibility (timer throttling) and the
+    /// viewport.
+    fn attach_script_runtime(&mut self) {
+        let navigator = match &self.setup.net {
+            Some(net) => NavigatorInfo::from_config(net.config()),
+            None => NavigatorInfo::default(),
+        };
+        let clock = self.clock.clone();
+        let hidden = !self.visible;
+        if let Some(runtime) = self.script.as_mut() {
+            runtime.attach(clock, navigator, hidden);
+        }
+        self.sync_script_view();
+    }
+
+    /// Tell the document's window the current viewport and scroll
+    /// position (`innerWidth`, `scrollY`, …).
+    pub(crate) fn sync_script_view(&self) {
+        if let Some(runtime) = &self.script {
+            runtime.set_view(&self.device, self.scroll);
+        }
+    }
+
+    /// Run one bounded turn of the document's event loop (see
+    /// [`ScriptRuntime::run_turn`]). Returns whether runnable work is
+    /// left.
+    pub(crate) fn run_event_loop(&mut self) -> bool {
+        if self.script.is_none() {
+            return false;
+        }
+        self.sync_script_view();
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        let Some(runtime) = self.script.as_mut() else {
+            return false;
+        };
+        log.scope(Some(url), || runtime.run_turn())
+    }
+
+    /// Animation frame callbacks wait for a rendering opportunity.
+    fn wants_animation_frame(&self) -> bool {
+        self.script
+            .as_ref()
+            .is_some_and(ScriptRuntime::has_animation_frame_callbacks)
+    }
+
+    /// Ask the UI for an animation frame when callbacks wait for one, the
+    /// tab is visible, rendering is not blocked and no request is
+    /// outstanding (the protocol in [`crate::messages`]).
+    fn request_animation_frame_if_needed(&mut self, now: Instant) {
+        if self.setup.headless
+            || !self.visible
+            || self.animation_frame_requested
+            || !self.wants_animation_frame()
+            || self.page.borrow().render_blocked(now)
+        {
+            return;
+        }
+        self.animation_frame_requested = true;
+        self.send(EngineEvent::AnimationFrameRequested);
+    }
+
+    /// [`EngineCommand::AnimationFrame`]: the window showing the tab is
+    /// drawing a frame. Run "update the rendering" with this moment as
+    /// the frame's time, unless the tab was hidden or rendering became
+    /// blocked meanwhile (then the callbacks keep waiting and are asked
+    /// for again once that changes).
+    fn animation_frame(&mut self) {
+        self.animation_frame_requested = false;
+        let now = Instant::now();
+        if self.setup.headless || !self.visible || self.page.borrow().render_blocked(now) {
+            return;
+        }
+        self.update_the_rendering(now);
+        // Callbacks registered by these callbacks need the next frame.
+        self.request_animation_frame_if_needed(now);
+    }
+
+    /// HTML §8.1.7.3 "update the rendering" for the document: run the
+    /// animation frame callbacks, then style, layout and paint, producing
+    /// the frame at once (not at the next [`FRAME_INTERVAL`]) so animation
+    /// keeps pace with the display.
+    fn update_the_rendering(&mut self, now: Instant) {
+        self.run_animation_frame_callbacks();
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        log.scope(Some(url), || self.produce_frame(now));
+    }
+
+    /// HTML §8.10 "run the animation frame callbacks" for the document.
+    pub(crate) fn run_animation_frame_callbacks(&mut self) {
+        if self.script.is_none() {
+            return;
+        }
+        self.sync_script_view();
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        if let Some(runtime) = self.script.as_mut() {
+            log.scope(Some(url), || runtime.run_animation_frame_callbacks());
+        }
+        self.flush_page_events();
+    }
+
+    /// Switch documents (the current one and later ones) to a virtual
+    /// clock starting now, which only [`Engine::advance_virtual_time`]
+    /// moves. No effect if the clock is virtual already.
+    pub(crate) fn use_virtual_clock(&mut self) {
+        if self.clock.is_virtual() {
+            return;
+        }
+        self.clock = Clock::virtual_at(Instant::now());
+        if let Some(runtime) = &self.script {
+            runtime.set_clock(self.clock.clone());
+        }
+    }
+
+    /// Move the virtual clock forward by `by`, running the event loop at
+    /// each moment work becomes due on the way (timers fire at their due
+    /// times, in order). At most [`MAX_VIRTUAL_STEPS`] stops are made;
+    /// work still due after that runs at the target time. Switches to the
+    /// virtual clock first if needed.
+    pub(crate) fn advance_virtual_time(&mut self, by: Duration) {
+        self.use_virtual_clock();
+        let start = self.clock.now();
+        let target = start.checked_add(by).unwrap_or(start);
+        for _ in 0..MAX_VIRTUAL_STEPS {
+            let next = self.script.as_ref().and_then(ScriptRuntime::next_wakeup);
+            match next {
+                Some(t) if t <= target => {
+                    self.clock.advance_to(t);
+                    self.drain_event_loop();
+                }
+                _ => break,
+            }
+        }
+        self.clock.advance_to(target);
+        self.drain_event_loop();
+    }
+
+    /// Run event loop turns while work is runnable now, at most
+    /// [`MAX_DRAIN_TURNS`] of them.
+    pub(crate) fn drain_event_loop(&mut self) {
+        for _ in 0..MAX_DRAIN_TURNS {
+            if !self.run_event_loop() {
+                break;
+            }
+        }
+        self.after_messages();
+    }
+
+    /// What the document's event loop holds (nothing without scripting).
+    pub(crate) fn pending_script_work(&self) -> Pending {
+        self.script
+            .as_ref()
+            .map_or_else(Pending::default, ScriptRuntime::pending)
     }
 
     /// Headless rendering: the full update, the whole canvas.
@@ -1887,12 +2094,18 @@ impl Engine {
             self.send(EngineEvent::LoadFinished);
         }
         self.frame.page_id = 0;
+        // The UI drops an outstanding animation frame request when it
+        // sees `Crashed`; the crash page has no callbacks anyway.
+        self.animation_frame_requested = false;
     }
 
-    /// A last-resort engine after recovery itself failed.
+    /// A last-resort engine after recovery itself failed (keeping the
+    /// clock, so a headless page's virtual time stays virtual).
     pub(crate) fn fresh(&self) -> Self {
         let tx = self.env.loader.sender().clone();
-        Self::new(self.tab, self.setup.clone(), self.sink.clone(), tx)
+        let mut engine = Self::new(self.tab, self.setup.clone(), self.sink.clone(), tx);
+        engine.clock = self.clock.clone();
+        engine
     }
 }
 
