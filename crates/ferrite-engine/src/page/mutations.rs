@@ -244,14 +244,19 @@ impl Page {
         }
 
         // Structural invalidation: the parents of inserted subtrees and of
-        // removed nodes, and of changed text.
+        // removed nodes, and of changed text. Changes inside a subtree
+        // inserted by this drain need none (the subtree is styled anew).
         if invalidate {
+            let mut inside: HashMap<NodeId, bool> = HashMap::new();
             let mut invalidated: HashSet<NodeId> = HashSet::new();
-            let inserted_parents = roots.iter().filter_map(|&r| self.doc.parent(r));
-            let targets: Vec<NodeId> = inserted_parents
-                .chain(changed.iter().copied())
-                .filter(|&p| invalidated.insert(p))
-                .collect();
+            let inserted_parents: Vec<NodeId> =
+                roots.iter().filter_map(|&r| self.doc.parent(r)).collect();
+            let mut targets: Vec<NodeId> = Vec::new();
+            for p in inserted_parents.into_iter().chain(changed.iter().copied()) {
+                if invalidated.insert(p) && !self.inside_added(p, &added_set, &mut inside) {
+                    targets.push(p);
+                }
+            }
             for p in targets {
                 if self.doc.get(p).is_some() && self.doc.is_connected(p) {
                     self.stylist.invalidate_children_change(&mut self.doc, p);
@@ -448,6 +453,35 @@ impl Page {
     /// inside it (parser-inserted sheets there block rendering).
     fn before_body(&self, node: NodeId, body: NodeId) -> bool {
         !self.doc.is_inclusive_ancestor(body, node) && tree_order_precedes(&self.doc, node, body)
+    }
+
+    /// Whether `node` is one of `added` or inside one (memoized in
+    /// `memo`, so a drain walks each ancestor chain once).
+    fn inside_added(
+        &self,
+        node: NodeId,
+        added: &HashSet<NodeId>,
+        memo: &mut HashMap<NodeId, bool>,
+    ) -> bool {
+        let mut path = Vec::new();
+        let mut current = Some(node);
+        let mut result = false;
+        while let Some(n) = current {
+            if let Some(&known) = memo.get(&n) {
+                result = known;
+                break;
+            }
+            if added.contains(&n) {
+                result = true;
+                break;
+            }
+            path.push(n);
+            current = self.doc.parent(n);
+        }
+        for n in path {
+            memo.insert(n, result);
+        }
+        result
     }
 
     /// Unbind everything in a subtree that left the document.
