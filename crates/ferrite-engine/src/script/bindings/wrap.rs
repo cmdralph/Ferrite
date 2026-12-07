@@ -30,7 +30,7 @@ pub(crate) fn wrapper_kind(doc: &Document, node: NodeId) -> Option<WrapperKind> 
     let data = &doc.get(node)?.data;
     let interface = interface_for(doc, node)?;
     let legacy = match data {
-        NodeData::Document => node::document_legacy_hooks(doc),
+        NodeData::Document => node::document_legacy_hooks(doc, node),
         NodeData::Element(e) if e.name.ns == Namespace::Html => {
             html_elements::legacy_hooks(&e.name.local)
         }
@@ -42,11 +42,13 @@ pub(crate) fn wrapper_kind(doc: &Document, node: NodeId) -> Option<WrapperKind> 
 /// The most derived interface `node` implements.
 pub(crate) fn interface_for(doc: &Document, node: NodeId) -> Option<&'static str> {
     Some(match &doc.get(node)?.data {
-        // DOM §4.5: documents created by the HTML parser are
-        // `HTMLDocument`s in every engine (HTML §3.1.1 keeps the name as
-        // an alias of `Document`'s HTML flavour); XML documents are
-        // `XMLDocument`s.
-        NodeData::Document => match doc.kind {
+        // DOM §4.5: HTML documents are `HTMLDocument`s in every engine
+        // (HTML §3.1.1 keeps the name as an alias of `Document`'s HTML
+        // flavour); XML documents are `XMLDocument`s. Each Document node
+        // has its own type (documents script created share the arena).
+        // `new Document()` documents implement `Document` itself, which
+        // [`node_object`] knows from the realm's state.
+        NodeData::Document => match doc.document_info(node).kind {
             ferrite_dom::DocumentKind::Html => "HTMLDocument",
             ferrite_dom::DocumentKind::Xml => "XMLDocument",
         },
@@ -70,13 +72,49 @@ pub(crate) fn node_object(realm: &mut dyn Realm, node: NodeId) -> Result<Object,
     if let Some(object) = host.bindings.wrappers.borrow().get(&node) {
         return Ok(object.clone());
     }
-    let Some(kind) = with_doc(realm, |doc| wrapper_kind(doc, node))? else {
+    let Some(mut kind) = with_doc(realm, |doc| wrapper_kind(doc, node))? else {
         return Err(realm.new_error(ErrorKind::TypeError, "The node no longer exists."));
     };
+    if host.bindings.node.is_plain_document(node) {
+        kind = WrapperKind {
+            interface: "Document",
+            legacy: None,
+        };
+    }
     let data = Rc::new(NodeRef(node));
     let object = match kind.legacy {
         Some(hooks) => realm.new_legacy_platform_object(kind.interface, data, hooks)?,
         None => realm.new_platform_object(kind.interface, data)?,
+    };
+    host.bindings
+        .wrappers
+        .borrow_mut()
+        .insert(node, object.clone());
+    Ok(object)
+}
+
+/// The wrapper of `node`, just created by the constructor of `interface`
+/// (`new Text()`, `new Document()`, …), which becomes its cached wrapper.
+/// Its prototype comes from NewTarget (WebIDL §3.7.1 "internally create a
+/// new object implementing the interface"), so subclasses work.
+pub(crate) fn construct_node_object(
+    realm: &mut dyn Realm,
+    node: NodeId,
+    new_target: Option<&Object>,
+    interface: &'static str,
+) -> Result<Object, Throw> {
+    let host = host(realm)?;
+    let proto = match new_target {
+        Some(target) => match realm.get(target, "prototype")? {
+            Value::Object(p) => Some(p),
+            _ => None,
+        },
+        None => None,
+    };
+    let data = Rc::new(NodeRef(node));
+    let object = match proto.or_else(|| realm.interface_prototype(interface)) {
+        Some(proto) => realm.new_platform_object_with_proto(&proto, data),
+        None => realm.new_platform_object(interface, data)?,
     };
     host.bindings
         .wrappers
