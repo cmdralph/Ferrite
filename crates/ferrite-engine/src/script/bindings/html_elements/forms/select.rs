@@ -9,8 +9,10 @@
 //! first enabled one when none is selected — unless script explicitly
 //! deselected everything since the list of options last changed.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use ferrite_dom::{Document, NodeData, NodeId, atoms};
 use ferrite_script::{
@@ -26,6 +28,7 @@ use super::super::table::{insert, remove};
 use super::super::{Factory, factory, interface, text};
 use super::{collection_root, form_owner, form_value};
 use crate::ConsoleLevel;
+use crate::script::ScriptHost;
 
 const SELECT_I: &str = "HTMLSelectElement";
 const OPTION_I: &str = "HTMLOptionElement";
@@ -199,17 +202,68 @@ fn options_signature(options: &[NodeId]) -> u64 {
     hasher.finish()
 }
 
+/// A memoized [`Selection`] with the document generation and the
+/// selection version it was computed at.
+pub(crate) type MemoizedSelection = (u64, u64, Rc<Selection>);
+
 /// The selection state of a select, read without the page borrowed.
-struct Selection {
+pub(crate) struct Selection {
+    /// The list of options.
     options: Vec<NodeId>,
     /// Selectedness, parallel to `options`.
     selected: Vec<bool>,
+    /// Each option's index in `options`.
+    index: HashMap<NodeId, usize>,
 }
 
-/// Compute the selectedness of `select`'s options (HTML §4.10.7
-/// "selectedness setting algorithm" applied on read).
-fn selection(realm: &mut dyn Realm, select: NodeId) -> Result<Selection, Throw> {
+impl Selection {
+    /// Whether `option` is in the list of options and selected.
+    fn is_selected(&self, option: NodeId) -> bool {
+        self.index
+            .get(&option)
+            .and_then(|&i| self.selected.get(i))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+/// Note that an option's selectedness or a select's explicit "no
+/// selection" changed (the memoized [`Selection`]s are stale).
+fn selection_changed(host: &ScriptHost) {
+    let version = &host.bindings.html.selection_version;
+    version.set(version.get().wrapping_add(1));
+}
+
+/// The selectedness of `select`'s options (HTML §4.10.7 "selectedness
+/// setting algorithm" applied on read), memoized per select until the
+/// document or the stored selectedness changes: reading `option.selected`
+/// or `select[i]` for every option of a large select must not rebuild the
+/// list of options each time.
+fn selection(realm: &mut dyn Realm, select: NodeId) -> Result<Rc<Selection>, Throw> {
     let host = host(realm)?;
+    let generation = with_doc(realm, |doc| doc.generation())?;
+    let version = host.bindings.html.selection_version.get();
+    if let Some((g, v, cached)) = host.bindings.html.selections.borrow().get(&select)
+        && *g == generation
+        && *v == version
+    {
+        return Ok(Rc::clone(cached));
+    }
+    let computed = Rc::new(compute_selection(realm, &host, select)?);
+    host.bindings
+        .html
+        .selections
+        .borrow_mut()
+        .insert(select, (generation, version, Rc::clone(&computed)));
+    Ok(computed)
+}
+
+/// [`selection`], computed.
+fn compute_selection(
+    realm: &mut dyn Realm,
+    host: &ScriptHost,
+    select: NodeId,
+) -> Result<Selection, Throw> {
     let options = with_doc(realm, |doc| list_of_options(doc, select))?;
     let stored: Vec<Option<bool>> = {
         let map = host.bindings.html.selectedness.borrow();
@@ -245,7 +299,12 @@ fn selection(realm: &mut dyn Realm, select: NodeId) -> Result<Selection, Throw> 
                 selected[first] = true;
             }
         }
-        Selection { options, selected }
+        let index = options.iter().enumerate().map(|(i, &o)| (o, i)).collect();
+        Selection {
+            options,
+            selected,
+            index,
+        }
     })
 }
 
@@ -257,9 +316,12 @@ fn store_selectedness(
     dirty: bool,
 ) -> Result<(), Throw> {
     let host = host(realm)?;
-    let mut map = host.bindings.html.selectedness.borrow_mut();
-    let was_dirty = map.get(&option).is_some_and(|&(_, d)| d);
-    map.insert(option, (selected, dirty || was_dirty));
+    {
+        let mut map = host.bindings.html.selectedness.borrow_mut();
+        let was_dirty = map.get(&option).is_some_and(|&(_, d)| d);
+        map.insert(option, (selected, dirty || was_dirty));
+    }
+    selection_changed(&host);
     Ok(())
 }
 
@@ -273,12 +335,15 @@ fn select_index(realm: &mut dyn Realm, select: NodeId, index: Option<usize>) -> 
         store_selectedness(realm, option, chosen, chosen)?;
     }
     let host = host(realm)?;
-    let mut none = host.bindings.html.no_selection.borrow_mut();
-    if index.is_some_and(|i| i < options.len()) {
-        none.remove(&select);
-    } else {
-        none.insert(select, options_signature(&options));
+    {
+        let mut none = host.bindings.html.no_selection.borrow_mut();
+        if index.is_some_and(|i| i < options.len()) {
+            none.remove(&select);
+        } else {
+            none.insert(select, options_signature(&options));
+        }
     }
+    selection_changed(&host);
     Ok(())
 }
 
@@ -290,12 +355,9 @@ fn set_option_selected(realm: &mut dyn Realm, option: NodeId, selected: bool) ->
     let Some(select) = select else {
         return Ok(());
     };
-    host(realm)?
-        .bindings
-        .html
-        .no_selection
-        .borrow_mut()
-        .remove(&select);
+    let host = host(realm)?;
+    host.bindings.html.no_selection.borrow_mut().remove(&select);
+    selection_changed(&host);
     let multiple = with_doc(realm, |doc| has_attr(doc, select, "multiple"))?;
     if selected && !multiple {
         let options = with_doc(realm, |doc| list_of_options(doc, select))?;
@@ -327,6 +389,7 @@ pub(crate) fn selected_attribute_changed(
         return Ok(());
     }
     host.bindings.html.selectedness.borrow_mut().remove(&option);
+    selection_changed(&host);
     let (selected, select) = with_doc(realm, |doc| {
         (
             has_attr(doc, option, "selected"),
@@ -335,6 +398,7 @@ pub(crate) fn selected_attribute_changed(
     })?;
     if selected && let Some(select) = select {
         host.bindings.html.no_selection.borrow_mut().remove(&select);
+        selection_changed(&host);
         let (multiple, options) = with_doc(realm, |doc| {
             (
                 has_attr(doc, select, "multiple"),
@@ -346,6 +410,63 @@ pub(crate) fn selected_attribute_changed(
                 store_selectedness(realm, other, false, false)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// HTML §4.10.7: "If the multiple attribute is absent, whenever an
+/// option element in the select element's list of options has its
+/// selectedness set to true, and whenever an option element with its
+/// selectedness set to true is inserted into the select element's list
+/// of options, the user agent must set the selectedness of all the other
+/// option elements in its list of options to false." Run for the nodes a
+/// binding just inserted (an inserted `optgroup` brings its options), in
+/// order. Parser-inserted options need no step: they are inserted in tree
+/// order, which the read-time rule of [`compute_selection`] (the last
+/// selected option wins) already follows.
+pub(crate) fn options_inserted(realm: &mut dyn Realm, nodes: &[NodeId]) -> Result<(), Throw> {
+    let inserted = with_doc(realm, |doc| {
+        let mut inserted: Vec<(NodeId, NodeId)> = Vec::new();
+        for &n in nodes {
+            if doc.is_html_element(n, &atoms::OPTION) {
+                inserted.extend(option_select(doc, n).map(|s| (n, s)));
+            } else if doc.is_html_element(n, &atoms::OPTGROUP) {
+                for option in doc
+                    .element_children(n)
+                    .filter(|&c| doc.is_html_element(c, &atoms::OPTION))
+                {
+                    inserted.extend(option_select(doc, option).map(|s| (option, s)));
+                }
+            }
+        }
+        inserted.retain(|&(_, select)| !has_attr(doc, select, "multiple"));
+        inserted
+    })?;
+    if inserted.is_empty() {
+        return Ok(());
+    }
+    let host = host(realm)?;
+    for (option, select) in inserted {
+        let stored = host
+            .bindings
+            .html
+            .selectedness
+            .borrow()
+            .get(&option)
+            .map(|&(s, _)| s);
+        let selected = match stored {
+            Some(s) => s,
+            None => with_doc(realm, |doc| has_attr(doc, option, "selected"))?,
+        };
+        if !selected {
+            continue;
+        }
+        let options = with_doc(realm, |doc| list_of_options(doc, select))?;
+        for other in options.into_iter().filter(|&o| o != option) {
+            store_selectedness(realm, other, false, false)?;
+        }
+        host.bindings.html.no_selection.borrow_mut().remove(&select);
+        selection_changed(&host);
     }
     Ok(())
 }
@@ -403,7 +524,15 @@ fn select_options(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, T
 }
 
 fn option_count(realm: &mut dyn Realm, select: NodeId) -> Result<usize, Throw> {
-    with_doc(realm, |doc| list_of_options(doc, select).len())
+    Ok(selection(realm, select)?.options.len())
+}
+
+/// The option at `index` in `select`'s list of options.
+fn option_at(realm: &mut dyn Realm, select: NodeId, index: u32) -> Result<Option<NodeId>, Throw> {
+    let selection = selection(realm, select)?;
+    Ok(usize::try_from(index)
+        .ok()
+        .and_then(|i| selection.options.get(i).copied()))
 }
 
 fn select_length_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -513,11 +642,7 @@ fn select_item(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
     let select = this_element(realm, args, SELECT_I)?;
     webidl::require_args(realm, args, 1, "item")?;
     let index = webidl::unsigned_long(realm, args.arg(0))?;
-    let option = with_doc(realm, |doc| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| list_of_options(doc, select).get(i).copied())
-    })?;
+    let option = option_at(realm, select, index)?;
     wrap::node_value(realm, option)
 }
 
@@ -595,7 +720,10 @@ fn add_option(realm: &mut dyn Realm, select: NodeId, args: &CallArgs<'_>) -> Res
     let reference = match before {
         Before::None => None,
         Before::Element(n) => {
-            let inside = with_doc(realm, |doc| doc.is_inclusive_ancestor(select, n))?;
+            // A descendant: the select itself is not one.
+            let inside = with_doc(realm, |doc| {
+                n != select && doc.is_inclusive_ancestor(select, n)
+            })?;
             if !inside {
                 return Err(dom_exception(
                     realm,
@@ -670,12 +798,7 @@ fn select_index_get(
     let Some(select) = select_ref(data) else {
         return Ok(None);
     };
-    let option = with_doc(realm, |doc| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| list_of_options(doc, select).get(i).copied())
-    })?;
-    match option {
+    match option_at(realm, select, index)? {
         Some(o) => wrap::node_object(realm, o).map(|o| Some(Value::Object(o))),
         None => Ok(None),
     }
@@ -901,13 +1024,7 @@ fn option_selected_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Val
     let option = this_element(realm, args, OPTION_I)?;
     let select = with_doc(realm, |doc| option_select(doc, option))?;
     if let Some(select) = select {
-        let selection = selection(realm, select)?;
-        let selected = selection
-            .options
-            .iter()
-            .zip(&selection.selected)
-            .any(|(&o, &s)| o == option && s);
-        return Ok(selected.into());
+        return Ok(selection(realm, select)?.is_selected(option).into());
     }
     let stored = host(realm)?
         .bindings
@@ -933,11 +1050,14 @@ fn option_selected_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Val
 /// `option.index`: the index in its select's list of options, else 0.
 fn option_index(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let option = this_element(realm, args, OPTION_I)?;
-    let index = with_doc(realm, |doc| {
-        option_select(doc, option)
-            .and_then(|s| list_of_options(doc, s).iter().position(|&o| o == option))
-            .unwrap_or(0)
-    })?;
+    let index = match with_doc(realm, |doc| option_select(doc, option))? {
+        Some(select) => selection(realm, select)?
+            .index
+            .get(&option)
+            .copied()
+            .unwrap_or(0),
+        None => 0,
+    };
     Ok(Value::Number(index as f64))
 }
 

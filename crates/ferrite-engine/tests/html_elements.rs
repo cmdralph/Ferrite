@@ -318,3 +318,434 @@ fn inner_text_on_a_document() {
         );
     });
 }
+
+#[test]
+fn inner_text_of_a_very_deep_tree_does_not_overflow_the_stack() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><div id=root></div>");
+        js::run_clean(
+            &mut page,
+            "let e = document.createTextNode('leaf'); \
+             for (let i = 0; i < 200000; i++) { const d = document.createElement('span'); d.appendChild(e); e = d; } \
+             root.appendChild(e);",
+        );
+        assert_eq!(js::eval(&mut page, "root.innerText"), "leaf");
+        // Block boxes, select contents and table separators keep their
+        // breaks on the iterative walk.
+        let mut page = js::page(
+            "<!doctype html><div id=d><p>a</p><select><option>x<option>y</select><table>\
+             <tr><td>1<td>2<tr><td>3</table>b<br>c</div>",
+        );
+        assert_eq!(
+            js::eval(&mut page, "JSON.stringify(d.innerText)"),
+            "\"a\\n\\nx\\ny\\n1\\t2\\n3\\nb\\nc\""
+        );
+    });
+}
+
+#[test]
+fn form_property_access_and_control_loops_scale_linearly() {
+    use std::time::{Duration, Instant};
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><form id=f></form>");
+        js::run_clean(
+            &mut page,
+            "for (let i = 0; i < 4000; i++) { const x = document.createElement('input'); x.name = 'n' + i; f.appendChild(x); }",
+        );
+        let t = Instant::now();
+        let out = js::eval(
+            &mut page,
+            "let v = 0; for (let i = 0; i < f.elements.length; i++) v += f.elements[i].value.length + 1; \
+             for (let i = 0; i < 1000; i++) v += f.action.length > 0; v",
+        );
+        let elapsed = t.elapsed();
+        assert_eq!(out, "5000");
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "f.elements loop took {elapsed:?}"
+        );
+        // Named properties still come from the index.
+        check(
+            &mut page,
+            &[
+                ("f.n7.name", "n7"),
+                ("f.elements.namedItem('n9').name", "n9"),
+                ("f.n4000 === undefined", "true"),
+            ],
+        );
+
+        // Controls associated through the form attribute, before their form.
+        let mut page = js::page("<!doctype html><div id=d></div><form id=f></form>");
+        js::run_clean(
+            &mut page,
+            "for (let i = 0; i < 8000; i++) { const x = document.createElement('input'); x.setAttribute('form', 'f'); d.appendChild(x); }",
+        );
+        let t = Instant::now();
+        let out = js::eval(
+            &mut page,
+            "document.body.append(document.createElement('b')); f.length",
+        );
+        let elapsed = t.elapsed();
+        assert_eq!(out, "8000");
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "one f.length took {elapsed:?}"
+        );
+    });
+}
+
+#[test]
+fn form_named_properties_follow_controls_then_images() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><form id=f><input id=a name=b><img name=b><img id=pic>\
+             <input name=r type=radio><input id=r type=radio></form>\
+             <input form=f id=late><div id=f2></div>",
+        );
+        check(
+            &mut page,
+            &[
+                ("f.a.localName + f.b.localName", "inputinput"),
+                ("f.pic.localName", "img"),
+                ("f.r instanceof RadioNodeList", "true"),
+                ("f.r.length", "2"),
+                ("f.late === late", "true"),
+                (
+                    "Object.getOwnPropertyNames(f).join()",
+                    "0,1,2,3,a,b,r,late,pic",
+                ),
+                // The first element with the id in tree order owns the
+                // controls that name it.
+                (
+                    "f2.id = 'f'; const g = document.createElement('form'); g.id = 'f'; \
+                     document.body.prepend(g); [late.form === g, g.length].join()",
+                    "true,1",
+                ),
+            ],
+        );
+    });
+}
+
+#[test]
+fn radio_node_list_value_uses_its_own_nodes() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><form id=f><input type=radio name=a value=1><input type=radio name=a value=2></form>\
+             <input type=radio name=z value=other checked id=other>",
+        );
+        js::run_clean(
+            &mut page,
+            "Object.defineProperty(NodeList.prototype, '2', { get() { return other; }, configurable: true });",
+        );
+        assert_eq!(js::eval(&mut page, "f.a.length"), "2");
+        assert_eq!(js::eval(&mut page, "JSON.stringify(f.a.value)"), "\"\"");
+        js::run_clean(&mut page, "f.a.value = '2';");
+        assert_eq!(js::eval(&mut page, "f.a.value"), "2");
+        assert_eq!(
+            throws(&mut page, "Object.create(RadioNodeList.prototype).value"),
+            "TypeError"
+        );
+        // A proxy that claims the prototype is not a RadioNodeList, and
+        // its traps never run.
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "(() => { const desc = Object.getOwnPropertyDescriptor(RadioNodeList.prototype, 'value'); \
+                 let gets = 0; \
+                 const p = new Proxy({}, { getPrototypeOf() { return RadioNodeList.prototype; }, get() { gets++; return document.body; } }); \
+                 try { desc.get.call(p); return 'none' } catch (e) { return e.name + gets } })()"
+            ),
+            "TypeError0"
+        );
+        // Neither is a querySelectorAll list given its prototype.
+        assert_eq!(
+            throws(
+                &mut page,
+                "Object.setPrototypeOf(document.querySelectorAll('input'), RadioNodeList.prototype).value"
+            ),
+            "TypeError"
+        );
+    });
+}
+
+#[test]
+fn radio_group_stays_exclusive_when_parsed_renamed_or_inserted() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><form><input type=radio name=r id=r1 checked><input type=radio name=r id=r2 checked>\
+             <input type=radio name=q id=r3 checked></form>",
+        );
+        check(
+            &mut page,
+            &[
+                (
+                    "[r1.checked, r2.checked, document.querySelectorAll('[name=r]:checked').length].join()",
+                    "false,true,1",
+                ),
+                (
+                    "r3.name = 'r'; [r1.checked, r2.checked, r3.checked].join()",
+                    "false,false,true",
+                ),
+                (
+                    "const x = document.createElement('input'); x.type = 'radio'; x.name = 'r'; x.defaultChecked = true; \
+                     document.forms[0].appendChild(x); [r1.checked, r2.checked, r3.checked, x.checked].join()",
+                    "false,false,false,true",
+                ),
+                // A type change is signalled: a checked checkbox becoming a
+                // radio button joins the group.
+                (
+                    "const c = document.createElement('input'); c.type = 'checkbox'; c.name = 'r'; c.checked = true; \
+                     document.forms[0].appendChild(c); c.type = 'radio'; [x.checked, c.checked].join()",
+                    "false,true",
+                ),
+                ("document.querySelectorAll(':checked').length", "1"),
+                // Another tree is another group; a clone keeps its
+                // checkedness.
+                (
+                    "const y = x.cloneNode(); y.checked = true; [y.checked, c.checked, c.cloneNode().checked].join()",
+                    "true,true,true",
+                ),
+                // The dirty checkedness survives changes of the attribute,
+                // which a clean control follows.
+                (
+                    "r1.checked = true; r1.removeAttribute('checked'); r1.setAttribute('checked', ''); \
+                     r1.removeAttribute('checked'); [r1.checked, c.checked].join()",
+                    "true,false",
+                ),
+                (
+                    "r2.setAttribute('checked', ''); [r1.checked, r2.checked].join()",
+                    "false,true",
+                ),
+                (
+                    "r2.removeAttribute('checked'); [r1.checked, r2.checked].join()",
+                    "false,false",
+                ),
+            ],
+        );
+    });
+}
+
+#[test]
+fn checking_radios_in_a_large_group_scales_linearly() {
+    use std::time::{Duration, Instant};
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><form id=f></form>");
+        js::run_clean(
+            &mut page,
+            "for (let i = 0; i < 4000; i++) { const x = document.createElement('input'); x.type = 'radio'; x.name = 'r'; f.appendChild(x); }",
+        );
+        let t = Instant::now();
+        js::run_clean(
+            &mut page,
+            "for (const r of f.querySelectorAll('input')) r.checked = true;",
+        );
+        let elapsed = t.elapsed();
+        check(
+            &mut page,
+            &[
+                ("f.querySelectorAll(':checked').length", "1"),
+                ("f.lastChild.checked", "true"),
+            ],
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "checking 4000 radios took {elapsed:?}"
+        );
+
+        let mut page = js::page("<!doctype html><div id=d></div><form id=f></form>");
+        js::run_clean(
+            &mut page,
+            "for (let i = 0; i < 4000; i++) { const x = document.createElement('input'); x.type = 'radio'; x.name = 'r'; x.setAttribute('form', 'f'); d.appendChild(x); }",
+        );
+        let t = Instant::now();
+        js::run_clean(&mut page, "d.firstChild.checked = true;");
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(30),
+            "one check took {elapsed:?}"
+        );
+
+        // Parsing many checked radios of one group stays linear too.
+        let html = format!(
+            "<!doctype html><form>{}</form>",
+            "<input type=radio name=p checked>".repeat(4000)
+        );
+        let t = Instant::now();
+        let mut page = js::page(&html);
+        assert_eq!(
+            js::eval(&mut page, "document.querySelectorAll(':checked').length"),
+            "1"
+        );
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "parsing 4000 checked radios took {elapsed:?}"
+        );
+    });
+}
+
+#[test]
+fn iterating_a_large_select_scales_linearly() {
+    use std::time::{Duration, Instant};
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><select id=s></select>");
+        js::run_clean(&mut page, "s.length = 5000;");
+        let t = Instant::now();
+        let out = js::eval(
+            &mut page,
+            "let k = 0; for (const o of s.options) if (o.selected) k++; let m = 0; \
+             for (let i = 0; i < s.length; i++) if (s[i] && s[i].index === i) m++; k + ',' + m",
+        );
+        let elapsed = t.elapsed();
+        assert_eq!(out, "1,5000");
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "select loops took {elapsed:?}"
+        );
+        // The memoized selection follows script changes.
+        check(
+            &mut page,
+            &[
+                (
+                    "s[3].selected = true; [s.selectedIndex, s[0].selected].join()",
+                    "3,false",
+                ),
+                ("s.selectedIndex = -1; s.selectedIndex", "-1"),
+                ("s[4].setAttribute('selected', ''); s.selectedIndex", "4"),
+                ("s.remove(4); s.selectedIndex", "0"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn inserting_a_selected_option_deselects_the_others() {
+    js::on_tab_thread(|| {
+        let mut page =
+            js::page("<!doctype html><select id=s><option>a</option><option>b</option></select>");
+        check(
+            &mut page,
+            &[
+                (
+                    "s.selectedIndex = 1; s.add(new Option('x', 'x', false, true), 0); [s.selectedIndex, s.value].join()",
+                    "0,x",
+                ),
+                (
+                    "const o = document.createElement('option'); o.defaultSelected = true; o.text = 'y'; \
+                     s.insertBefore(o, s.firstChild); [s.selectedIndex, s.value, s.options[1].selected].join()",
+                    "0,y,false",
+                ),
+                (
+                    "const g = document.createElement('optgroup'); g.append(new Option('z', 'z', true, true)); \
+                     s.append(g); [s.selectedIndex, s.value].join()",
+                    "4,z",
+                ),
+                // An unselected option inserted later changes nothing.
+                ("s.add(new Option('w'), 0); s.value", "z"),
+            ],
+        );
+        // A multiple select keeps every selected option.
+        let mut page = js::page(
+            "<!doctype html><select id=s multiple><option selected>a</option><option>b</option></select>",
+        );
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "s.add(new Option('x', 'x', false, true)); [s.options[0].selected, s.options[2].selected].join()"
+            ),
+            "true,true"
+        );
+    });
+}
+
+#[test]
+fn options_add_before_the_select_itself_throws() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><select id=s><option>a</option></select>");
+        assert_eq!(
+            throws(&mut page, "s.add(new Option('q'), s)"),
+            "NotFoundError"
+        );
+        assert_eq!(
+            throws(&mut page, "s.options.add(new Option('q'), s)"),
+            "NotFoundError"
+        );
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "s.length + ' ' + document.body.firstChild.nodeName"
+            ),
+            "1 SELECT"
+        );
+    });
+}
+
+#[test]
+fn tab_index_default_follows_the_html_list() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><details><summary id=sm>s</summary><summary id=s2>t</summary></details>",
+        );
+        check(
+            &mut page,
+            &[
+                (
+                    "['a','area','button','frame','iframe','input','object','select','textarea','div','span','summary','audio']\
+                     .map(n => n + '=' + document.createElement(n).tabIndex).join()",
+                    "a=0,area=0,button=0,frame=0,iframe=0,input=0,object=0,select=0,textarea=0,div=-1,span=-1,summary=-1,audio=-1",
+                ),
+                (
+                    "(() => { const i = document.createElement('input'); i.type = 'hidden'; return i.tabIndex })()",
+                    "0",
+                ),
+                (
+                    "document.createElementNS('http://www.w3.org/2000/svg', 'a').tabIndex",
+                    "0",
+                ),
+                ("[sm.tabIndex, s2.tabIndex].join()", "0,-1"),
+                (
+                    "(() => { const d = document.createElement('div'); d.tabIndex = 3; return d.tabIndex })()",
+                    "3",
+                ),
+            ],
+        );
+    });
+}
+
+#[test]
+fn range_value_is_step_aligned_and_serialized_as_javascript_numbers() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html>");
+        let mut range = |setup: &str| {
+            js::eval(
+                &mut page,
+                &format!(
+                    "(() => {{ const i = document.createElement('input'); i.type = 'range'; {setup}; return i.value }})()"
+                ),
+            )
+        };
+        assert_eq!(range("i.value = '5.5'"), "6");
+        assert_eq!(range("i.value = '5.4'"), "5");
+        assert_eq!(range("i.step = 'any'; i.value = '5.5'"), "5.5");
+        assert_eq!(range("i.min = '0'; i.max = '1e-7'"), "0");
+        assert_eq!(range("i.max = '1e21'; i.value = '1e21'"), "1e+21");
+        assert_eq!(range("i.step = '0.1'; i.value = '0.33'"), "0.3");
+        assert_eq!(range("i.min = '1'; i.step = '4'; i.value = '100'"), "97");
+        assert_eq!(range("i.step = '0'; i.value = '2.6'"), "3");
+        assert_eq!(range("i.value = 'x'"), "50");
+    });
+}
+
+#[test]
+fn progress_with_an_unparseable_value_is_determinate() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><progress id=p value=abc></progress><progress id=q></progress>\
+             <progress id=r value=3 max=4></progress>",
+        );
+        assert_eq!(
+            js::eval(&mut page, "[p.position, q.position, r.position].join()"),
+            "0,-1,0.75"
+        );
+    });
+}

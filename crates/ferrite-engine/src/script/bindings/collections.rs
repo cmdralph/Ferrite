@@ -264,6 +264,31 @@ pub(crate) fn static_node_list(realm: &mut dyn Realm, nodes: Vec<NodeId>) -> Res
     node_list::new(realm, Members::fixed(nodes))
 }
 
+/// The static `NodeList` behind a `RadioNodeList` (HTML §4.10.3) of
+/// `form`'s controls `nodes`. Unlike `querySelectorAll`'s lists it has a
+/// root (the form), which is what [`radio_node_list_nodes`] recognizes.
+pub(crate) fn radio_node_list(
+    realm: &mut dyn Realm,
+    form: NodeId,
+    nodes: Vec<NodeId>,
+) -> Result<Object, Throw> {
+    node_list::new(realm, Members::new(form, Source::Static(nodes)))
+}
+
+/// The nodes of a list [`radio_node_list`] made (read from its host data,
+/// not through its observable properties); `None` for any other value.
+pub(crate) fn radio_node_list_nodes(realm: &dyn Realm, value: &Value) -> Option<Vec<NodeId>> {
+    let Value::Object(o) = value else {
+        return None;
+    };
+    let data = realm.host_data(o)?;
+    let list = data.downcast_ref::<node_list::NodeListData>()?;
+    match (&list.0.root, &list.0.source) {
+        (Some(_), Source::Static(nodes)) => Some(nodes.clone()),
+        _ => None,
+    }
+}
+
 /// `node.childNodes`: the live `NodeList` of its children, one per node.
 pub(crate) fn child_nodes(realm: &mut dyn Realm, node: NodeId) -> Result<Object, Throw> {
     let host = host(realm)?;

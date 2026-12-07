@@ -175,8 +175,11 @@ pub(crate) fn attribute_changed(
 
 pub(crate) fn post_insert(realm: &mut dyn Realm, nodes: &[NodeId]) -> Result<(), Throw> {
     let host = host(realm)?;
+    // The insertion steps of the inserted nodes run before any script
+    // they bring (the post-connection steps), which run in any case.
+    let inserted = html_elements::inserted(realm, nodes);
     super::loading::post_insert(realm, &host, nodes);
-    Ok(())
+    inserted
 }
 
 /// Add operations and attributes to an already defined interface's
