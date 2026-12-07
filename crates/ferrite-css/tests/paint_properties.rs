@@ -212,6 +212,24 @@ fn clip_path_shapes() {
     assert!(valid("-webkit-clip-path: polygon(0 0, 1px 1px)"));
 }
 
+/// `polygon()` holds at most 65,536 vertices (a resource limit; CSS Shapes 1
+/// sets none). A longer one invalidates the declaration, and the drop is
+/// reported to the compat log rather than silent.
+#[test]
+fn oversized_polygons_are_dropped_and_reported() {
+    let polygon = |n: usize| {
+        let points: Vec<String> = (0..n).map(|i| format!("{i}px {}px", i % 7)).collect();
+        format!("clip-path: polygon({})", points.join(","))
+    };
+    let log = ferrite_gfx::compat::CompatLog::new();
+    let (at_limit, over) = log.scope(None, || (valid(&polygon(65_536)), valid(&polygon(65_537))));
+    assert!(at_limit);
+    assert!(!over);
+    let entries = log.entries();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].feature.contains("polygon()"), "{entries:?}");
+}
+
 #[test]
 fn border_image_longhands_and_shorthand() {
     let s = child(
