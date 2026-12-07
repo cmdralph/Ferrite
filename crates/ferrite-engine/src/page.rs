@@ -437,6 +437,11 @@ pub(crate) struct Page {
     pub(crate) phase: LoadPhase,
     /// Console messages and reported exceptions (bounded).
     pub(crate) console: Console,
+    /// Event handler content attributes (`on…`, no namespace) the HTML
+    /// parser added to an existing element (a second `<body>` or `<html>`
+    /// start tag), for the script bindings to run the attribute change
+    /// steps of (HTML §8.1.8.1). Only kept with scripting enabled.
+    pub(crate) parser_handler_attributes: Vec<(NodeId, ferrite_dom::Atom)>,
 }
 
 /// HTML "child text content": the concatenated data of Text children.
@@ -634,6 +639,7 @@ impl Page {
             parser,
             phase: LoadPhase::Parsing,
             console: Console::default(),
+            parser_handler_attributes: Vec::new(),
         };
         let start = Instant::now();
         page.discover();

@@ -39,7 +39,7 @@ use ferrite_script::{Realm, ScriptOrigin};
 
 use super::ScriptHost;
 use super::bindings::Task;
-use super::bindings::events::{EventInit, Flags};
+use super::bindings::events::{self, EventInit, Flags};
 use super::bindings::interaction::{self, fire_event};
 use super::event_loop::TaskSource;
 use super::parse::{DocumentReadyState, LoadPhase};
@@ -1104,49 +1104,59 @@ fn fire_load(realm: &mut dyn Realm, host: &ScriptHost, document: NodeId) {
 /// canceled it or set `returnValue`, which is when a browser would ask the
 /// user to confirm; there is no such prompt here (the specification lets
 /// the user agent skip it), so the caller logs that and navigates.
+///
+/// The document's unload counter is raised while the listeners run (steps
+/// 5–7 of "checking if unloading is canceled"), so hyperlinks they
+/// activate are not followed (HTML §7.4.2.2 "navigate").
 pub(crate) fn before_unload(realm: &mut dyn Realm, host: &ScriptHost) -> bool {
-    fire_event(
-        realm,
-        host,
-        EventTarget::Window,
-        "beforeunload",
-        Flags {
-            bubbles: false,
-            cancelable: true,
-            composed: false,
-        },
-        EventInit::BeforeUnloadEvent,
-    )
+    events::with_unload_counter(host, || {
+        fire_event(
+            realm,
+            host,
+            EventTarget::Window,
+            "beforeunload",
+            Flags {
+                bubbles: false,
+                cancelable: true,
+                composed: false,
+            },
+            EventInit::BeforeUnloadEvent,
+        )
+    })
     .unwrap_or(true)
 }
 
 /// HTML §7.4.6.3 "unload a document" for a document being replaced:
 /// `pagehide` (a page transition event with `persisted` false, fired only
 /// if the document was shown: its load completed) and then `unload`, both
-/// at the window with the document as their target.
+/// at the window with the document as their target, with the document's
+/// unload counter raised (steps 4 and 11), so hyperlinks their listeners
+/// activate are not followed.
 pub(crate) fn unload(realm: &mut dyn Realm, host: &ScriptHost) {
-    if host.ready_state() == DocumentReadyState::Complete {
+    events::with_unload_counter(host, || {
+        if host.ready_state() == DocumentReadyState::Complete {
+            fire_event(
+                realm,
+                host,
+                EventTarget::Window,
+                "pagehide",
+                Flags {
+                    bubbles: true,
+                    cancelable: true,
+                    composed: false,
+                },
+                EventInit::PageTransitionEvent { persisted: false },
+            );
+        }
         fire_event(
             realm,
             host,
             EventTarget::Window,
-            "pagehide",
-            Flags {
-                bubbles: true,
-                cancelable: true,
-                composed: false,
-            },
-            EventInit::PageTransitionEvent { persisted: false },
+            "unload",
+            Flags::default(),
+            EventInit::Plain,
         );
-    }
-    fire_event(
-        realm,
-        host,
-        EventTarget::Window,
-        "unload",
-        Flags::default(),
-        EventInit::Plain,
-    );
+    });
 }
 
 /// HTML §13.2.7 "the end" from step 3 on: run the deferred scripts in

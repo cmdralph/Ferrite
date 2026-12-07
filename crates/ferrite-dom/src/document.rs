@@ -306,12 +306,27 @@ impl Document {
                     .attribute_changed(id, &attr.name.local, None, Some(&attr.value));
             }
         }
+        // DOM §4.9 "append an attribute" queues a mutation record per
+        // attribute (consumers such as event handler content attributes
+        // need the parser's merges too).
+        let names: Vec<QualName> = if self.journal.accepts() {
+            attrs.iter().map(|a| a.name.clone()).collect()
+        } else {
+            Vec::new()
+        };
         if let Some(element) = self
             .nodes
             .get_mut(id.index())
             .and_then(Node::as_element_mut)
         {
             element.append_new_attrs(attrs);
+        }
+        for name in names {
+            self.journal.push(Mutation::Attribute {
+                element: id,
+                name,
+                old: None,
+            });
         }
     }
 

@@ -1,14 +1,23 @@
 //! Document lifecycle events (HTML §13.2.7 "the end": `readystatechange`,
 //! `DOMContentLoaded`, `load`, `pageshow`), script element `load`/`error`
-//! events (HTML §4.12.1.1 "execute the script element"), and synchronous
+//! events (HTML §4.12.1.1 "execute the script element"), synchronous
 //! preparation of scripts inserted by script (HTML §4.12.1.1, from the
-//! post-connection steps), end to end through real JavaScript.
+//! post-connection steps), and the unloading events (`beforeunload`,
+//! `pagehide`, `unload`, and the navigations their listeners cannot
+//! start, HTML §7.4.2.2), end to end through real JavaScript.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod js;
 
-use ferrite_engine::DocumentReadyState;
+mod common;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{FakeSink, Resp, Server, config, net};
+use ferrite_engine::{DocumentReadyState, EngineCommand, TabId, spawn_tab};
+use ferrite_script::BoaEngine;
 
 /// Listeners that record the lifecycle into `log`, installed by the first
 /// script of a document.
@@ -396,4 +405,46 @@ fn navigating_away_fires_beforeunload_pagehide_and_unload() {
             vec!["beforeunload:true:complete pagehide:false:true unload:false:true".to_string()]
         );
     });
+}
+
+#[test]
+fn links_activated_while_unloading_are_not_followed() {
+    // HTML §7.4.2.2 "navigate" ignores navigations while the document's
+    // unload counter is raised, as "checking if unloading is canceled"
+    // (§7.4.2.3) does around beforeunload: a listener clicking a link (or
+    // a fragment link) cannot replace the navigation away, and cannot keep
+    // restarting it.
+    let server = Server::start(|req| match req.path.as_str() {
+        "/trap" => Resp::html(
+            "<!doctype html><a id=b href=/b>b</a><a id=f href=#frag>f</a><script>\
+             window.addEventListener('beforeunload', function () {\
+               document.getElementById('b').click();\
+               document.getElementById('f').click(); });\
+             window.addEventListener('pagehide', function () {\
+               document.getElementById('b').click(); });</script>",
+        ),
+        "/b" => Resp::html("<title>B</title>b").delay(Duration::from_millis(50)),
+        "/c" => Resp::html("<title>C</title>c").delay(Duration::from_millis(50)),
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let mut cfg = config(net());
+    cfg.script = Some(Arc::new(BoaEngine));
+    let t = spawn_tab(TabId(7), cfg, None, sink.clone()).unwrap();
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/trap")
+    }));
+    sink.wait_finished();
+    sink.clear();
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/c")
+    }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && sink.committed_urls().is_empty() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sink.wait_finished();
+    assert_eq!(sink.committed_urls(), vec![server.url("/c")]);
+    assert_eq!(server.count("/b"), 0);
+    assert_eq!(server.count("/c"), 1);
 }

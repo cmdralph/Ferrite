@@ -12,6 +12,8 @@
 
 mod js;
 
+use std::time::Instant;
+
 use ferrite_engine::HeadlessPage;
 
 /// `thrown(f)`: the name of what `f` throws (`DOMException:` and the
@@ -1276,5 +1278,330 @@ fn a_late_handler_fires_rejectionhandled() {
         // Handling it again is not news.
         js::run_clean(&mut page, "late.then(() => {}, () => {});");
         check(&mut page, "seen.join()", "unhandled:r1,handled:true:r1");
+    });
+}
+
+// ----- inert documents -----
+
+#[test]
+fn inert_documents_do_not_bubble_to_the_window_or_navigate() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><body><template id=t><a href='#from-template'>x</a></template></body>",
+        );
+        // DOM §4.5 "get the parent": a document without a browsing context
+        // has no parent.
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "var d = document.implementation.createHTMLDocument(''); var log = [];\
+                 window.addEventListener('x', function () { log.push('window'); });\
+                 d.addEventListener('x', function () { log.push('doc'); });\
+                 d.body.dispatchEvent(new Event('x', {bubbles: true}));\
+                 new Document().dispatchEvent(new Event('x', {bubbles: true}));\
+                 log.join()"
+            ),
+            "doc"
+        );
+        // HTML §7.4 "cannot navigate": the node document is not fully
+        // active (a document script created, a template's contents).
+        js::run_clean(
+            &mut page,
+            "var d4 = document.implementation.createHTMLDocument(''); var a = d4.createElement('a');\
+             a.href = '#foreign'; d4.body.appendChild(a); a.click();",
+        );
+        assert_eq!(page.url().to_string(), js::URL);
+        js::run_clean(
+            &mut page,
+            "document.getElementById('t').content.querySelector('a').click();",
+        );
+        assert_eq!(page.url().to_string(), js::URL);
+        // The page's own document still bubbles to its window, and its
+        // links still navigate.
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "var n = 0; window.addEventListener('y', function () { n++; });\
+                 document.body.dispatchEvent(new Event('y', {bubbles: true})); String(n)"
+            ),
+            "1"
+        );
+        js::run_clean(
+            &mut page,
+            "var own = document.createElement('a'); own.href = '#own';\
+             document.body.appendChild(own); own.click();",
+        );
+        assert_eq!(page.url().to_string(), format!("{}#own", js::URL));
+    });
+}
+
+#[test]
+fn body_handlers_of_inert_documents_do_not_touch_the_window() {
+    // HTML §8.1.8.1 "determining the target of an event handler" step 3:
+    // null for a body whose node document is not active, so the getter
+    // returns null, the setter does nothing and the attribute change
+    // steps do nothing.
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><body></body>");
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "var d2 = document.implementation.createHTMLDocument('');\
+                 d2.body.onload = function () { };\
+                 String(window.onload) + '|' + String(d2.body.onload)"
+            ),
+            "null|null"
+        );
+        js::eval(
+            &mut page,
+            "var d3 = document.implementation.createHTMLDocument('');\
+             d3.body.setAttribute('onerror', 'window.pwned = (window.pwned || 0) + 1');\
+             var t = document.createElement('template');\
+             t.content.appendChild(document.createElement('body'))\
+               .setAttribute('onerror', 'window.pwned = (window.pwned || 0) + 1');\
+             t.content.firstChild.onfocus = function () {}; 1",
+        );
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "String(window.onerror) + '|' + String(window.onfocus) + '|'\
+                 + String(t.content.firstChild.onfocus)"
+            ),
+            "null|null|null"
+        );
+        page.evaluate_script("throw new Error('boom')");
+        assert_eq!(js::eval(&mut page, "String(window.pwned)"), "undefined");
+        // Removing the inert body's attribute leaves the window's handler.
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "window.onerror = function () { return true; };\
+                 d3.body.removeAttribute('onerror'); typeof window.onerror"
+            ),
+            "function"
+        );
+        // The active document's body still reflects the window's handlers.
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "document.body.onload = function () {};\
+                 String(window.onload === document.body.onload)"
+            ),
+            "true"
+        );
+    });
+}
+
+#[test]
+fn attributes_a_second_body_tag_merges_activate_event_handlers() {
+    // HTML "in body" insertion mode, a `body` start tag: the parser adds
+    // the new attributes to the body element, and the attribute change
+    // steps (HTML §8.1.8.1) activate their handlers, even after the
+    // body's handlers were looked at.
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><body onclick=\"log.push('first')\"><script>var log = [];\
+             window.addEventListener('x', function () {});\
+             document.body.onclick = function () { log.push('idl'); };</script><p>x</p>\
+             <body onload=\"log.push('onload')\" onclick=\"log.push('ignored')\"\
+              onkeydown=\"log.push('key')\">",
+        );
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "document.body.dispatchEvent(new Event('click'));\
+                 document.body.dispatchEvent(new Event('keydown'));\
+                 log.join() + '|' + (window.onload === null)"
+            ),
+            "onload,idl,key|false"
+        );
+    });
+}
+
+// ----- event handler compilation -----
+
+#[test]
+fn a_handler_set_while_its_compile_error_is_reported_survives() {
+    // HTML §8.1.8.1 "getting the current value of the event handler": the
+    // value is set to null before the SyntaxError is reported.
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><body><div id=d onclick='}'>x</div><script>var log = [];\
+             window.onerror = function () { if (!window.once) { window.once = 1;\
+               document.getElementById('d').setAttribute('onclick', 'log.push(\"new\")'); }\
+               return true; };</script></body>",
+        );
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "var d = document.getElementById('d'); d.dispatchEvent(new Event('click'));\
+                 d.dispatchEvent(new Event('click'));\
+                 log.join() + '|' + d.getAttribute('onclick') + '|' + String(d.onclick === null)"
+            ),
+            "new|log.push(\"new\")|false"
+        );
+    });
+}
+
+// ----- activation -----
+
+#[test]
+fn click_builds_its_event_without_object_prototype() {
+    // HTML "fire a synthetic pointer event": only bubbles, cancelable,
+    // composed, the modifier keys and view are set.
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><body><a id=l href='#x'>l</a></body>");
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "var calls = 0;\
+                 Object.defineProperty(Object.prototype, 'relatedTarget', {get: function () { calls++; return document.body; }, configurable: true});\
+                 Object.defineProperty(Object.prototype, 'bubbles', {get: function () { return false; }, set: function () {}, configurable: true});\
+                 Object.prototype.button = 1; Object.prototype.detail = 7; Object.prototype.clientX = 99;\
+                 var seen = [];\
+                 document.body.addEventListener('click', function (e) {\
+                   seen.push(e.button + ':' + e.detail + ':' + e.clientX + ':' + (e.relatedTarget === null) + ':' + e.bubbles);\
+                   e.preventDefault(); });\
+                 document.getElementById('l').click();\
+                 delete Object.prototype.relatedTarget; delete Object.prototype.bubbles;\
+                 delete Object.prototype.button; delete Object.prototype.detail; delete Object.prototype.clientX;\
+                 seen.join() + ' calls=' + calls"
+            ),
+            "0:0:0:true:true calls=0"
+        );
+        assert_eq!(page.url().to_string(), js::URL);
+    });
+}
+
+#[test]
+fn a_link_with_an_unparsable_href_is_the_activation_target() {
+    // HTML §4.6.4: an `a` with an href has activation behaviour; "follow
+    // the hyperlink" does nothing when the URL does not parse, and the
+    // enclosing link is not followed instead.
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><body><a id=o href='#outer'>o</a></body>");
+        js::run_clean(
+            &mut page,
+            "var inner = document.createElement('a'); inner.setAttribute('href', 'http://[::1');\
+             document.getElementById('o').appendChild(inner); inner.click();",
+        );
+        assert_eq!(page.url().to_string(), js::URL);
+        // An inner element without an href leaves the outer link to follow.
+        js::run_clean(
+            &mut page,
+            "var span = document.createElement('span');\
+             document.getElementById('o').appendChild(span); span.click();",
+        );
+        assert_eq!(page.url().to_string(), format!("{}#outer", js::URL));
+    });
+}
+
+// ----- cost -----
+
+/// Run `setup`, then time `measured` alone (milliseconds).
+fn time(page: &mut HeadlessPage, setup: &str, measured: &str) -> f64 {
+    js::run_clean(page, setup);
+    let start = Instant::now();
+    js::run_clean(page, measured);
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+#[test]
+fn abort_signals_scale_linearly() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><body></body>");
+        let n = 40_000;
+        let plain = time(
+            &mut page,
+            &format!(
+                "var ts = []; for (var i = 0; i < {n}; i++) ts.push(new EventTarget());\
+                 var f = function () {{}};"
+            ),
+            &format!("for (var i = 0; i < {n}; i++) ts[i].addEventListener('x', f);"),
+        );
+        let signalled = time(
+            &mut page,
+            &format!(
+                "var c = new AbortController(); var ts = [];\
+                 for (var i = 0; i < {n}; i++) ts.push(new EventTarget());"
+            ),
+            &format!(
+                "for (var i = 0; i < {n}; i++) ts[i].addEventListener('x', f, {{signal: c.signal}});"
+            ),
+        );
+        assert!(
+            signalled < 4.0 * plain + 200.0,
+            "{n} listeners: {signalled} ms with one signal, {plain} ms without"
+        );
+        let any = time(
+            &mut page,
+            "var ss = []; for (var i = 0; i < 65536; i++) ss.push(new AbortController().signal);",
+            "AbortSignal.any(ss);",
+        );
+        assert!(
+            any < 500.0,
+            "AbortSignal.any() of 65536 signals took {any} ms"
+        );
+        let fan_out = time(
+            &mut page,
+            "var big = []; for (var i = 0; i < 2048; i++) big.push(new AbortController().signal);\
+             var dep = AbortSignal.any(big); var arr = [];\
+             for (var i = 0; i < 2048; i++) arr.push(dep);",
+            "AbortSignal.any(arr);",
+        );
+        assert!(
+            fan_out < 500.0,
+            "AbortSignal.any() of one dependent 2048 times took {fan_out} ms"
+        );
+        let repeated = time(
+            &mut page,
+            "var sc = new AbortController(); var s = sc.signal; var keep = [];",
+            "for (var i = 0; i < 40000; i++) keep.push(AbortSignal.any([s]));",
+        );
+        assert!(
+            repeated < 2000.0,
+            "40000 AbortSignal.any([s]) took {repeated} ms"
+        );
+        // Still correct: aborting reaches every listener's removal and
+        // every dependent.
+        check(
+            &mut page,
+            "var heard = 0; var t = new EventTarget();\
+             t.addEventListener('x', function () { heard++; }, {signal: keep[123]});\
+             t.dispatchEvent(new Event('x')); sc.abort('r'); t.dispatchEvent(new Event('x'));\
+             var ctl = new AbortController();\
+             var dep2 = AbortSignal.any([ctl.signal, AbortSignal.any([ctl.signal]), ctl.signal]);\
+             ctl.abort('why');\
+             [heard, keep[0].aborted, keep[39999].reason, dep2.aborted, dep2.reason].join()",
+            "1,true,r,true,why",
+        );
+    });
+}
+
+#[test]
+fn dispatch_through_a_deep_tree_scales_linearly() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><body></body>");
+        let ms = time(
+            &mut page,
+            "var leaf = document.createElement('i'); var c = leaf;\
+             for (var i = 0; i < 40000; i++) {\
+               var p = document.createElement('b'); p.appendChild(c); c = p; }",
+            "leaf.dispatchEvent(new Event('x'));\
+             leaf.dispatchEvent(new Event('x', {bubbles: true}));\
+             leaf.click();",
+        );
+        assert!(
+            ms < 2000.0,
+            "three dispatches through 40000 ancestors took {ms} ms"
+        );
+        // The target is still right at every step of the path.
+        check(
+            &mut page,
+            "var wrong = 0; c.addEventListener('x', function (e) { if (e.target !== leaf) wrong++; }, true);\
+             c.addEventListener('x', function (e) { if (e.target !== leaf) wrong++; });\
+             leaf.dispatchEvent(new Event('x', {bubbles: true})); String(wrong)",
+            "0",
+        );
     });
 }

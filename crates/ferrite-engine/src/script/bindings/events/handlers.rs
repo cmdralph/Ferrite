@@ -13,7 +13,9 @@
 //! Content attributes the parser sets are activated lazily: an element's
 //! attributes are read the first time its listener list is touched
 //! (adding a listener, reading or setting a handler, dispatching through
-//! it). Script changes reach [`attribute_changed`] in order. Either way the
+//! it). Script changes reach [`attribute_changed`] in order, and so do
+//! the attributes the parser adds to an existing element (a second
+//! `<body>` start tag), before any handler is used again. Either way the
 //! handler's listener sits where the spec puts it: parser-set attributes
 //! count as set before any script could touch the element.
 
@@ -25,7 +27,7 @@ use ferrite_script::{CallArgs, ErrorKind, HostData, Object, Realm, ScriptOrigin,
 
 use super::super::wrap::{node_object, node_of};
 use super::super::{host, with_doc, with_page};
-use super::{forget_if_unused, remember_object};
+use super::{forget_if_unused, in_active_document, remember_object};
 use crate::script::ScriptHost;
 
 /// HTML `GlobalEventHandlers`, with the partial interface mixins of CSS
@@ -245,6 +247,18 @@ fn content_attribute(kind: Kind, local: &str) -> Option<(&'static str, bool)> {
     None
 }
 
+/// HTML §8.1.8.1 "determining the target of an event handler" for a
+/// handler of `element` whose name says it is the Window's (`window`, from
+/// [`content_attribute`]): the element itself, the Window, or `None` (step
+/// 3) when a body or frameset element's node document is not the active
+/// document.
+fn handler_target(doc: &Document, element: NodeId, window: bool) -> Option<EventTarget> {
+    if !window {
+        return Some(EventTarget::Node(element));
+    }
+    in_active_document(doc, element).then_some(EventTarget::Window)
+}
+
 // ----- the handler map -----
 
 fn placeholder(host: &ScriptHost) -> Option<Object> {
@@ -299,11 +313,32 @@ fn deactivate(host: &ScriptHost, target: EventTarget, name: &str) {
     forget_if_unused(host, target);
 }
 
+/// Run the attribute change steps (HTML §8.1.8.1) for the event handler
+/// content attributes the HTML parser added to existing elements since
+/// the last call (a second `<body>` start tag; see
+/// `Page::parser_handler_attributes`). Every use of an element's or the
+/// Window's handlers comes through [`process_element`], which calls this
+/// first, so the merged attributes are active before anything can observe
+/// them.
+fn apply_parser_attributes(realm: &mut dyn Realm, host: &ScriptHost) -> Result<(), Throw> {
+    let merged = match host.page().try_borrow_mut() {
+        Some(mut page) if !page.parser_handler_attributes.is_empty() => {
+            std::mem::take(&mut page.parser_handler_attributes)
+        }
+        _ => return Ok(()),
+    };
+    for (element, local) in merged {
+        attribute_changed(realm, element, &local)?;
+    }
+    Ok(())
+}
+
 /// Activate the event handler content attributes of `element` that the
 /// parser set (or that were set before anything touched its handlers),
 /// once.
 fn process_element(realm: &mut dyn Realm, element: NodeId) -> Result<(), Throw> {
     let host = host(realm)?;
+    apply_parser_attributes(realm, &host)?;
     if !host.bindings.events.processed.borrow_mut().insert(element) {
         return Ok(());
     }
@@ -322,12 +357,9 @@ fn process_element(realm: &mut dyn Realm, element: NodeId) -> Result<(), Throw> 
             })
             .collect();
         for (name, window, body) in found {
-            let target = if window {
-                EventTarget::Window
-            } else {
-                EventTarget::Node(element)
-            };
-            set_raw(&host, doc, target, name, body);
+            if let Some(target) = handler_target(doc, element, window) {
+                set_raw(&host, doc, target, name, body);
+            }
         }
     })
 }
@@ -367,10 +399,8 @@ pub(super) fn attribute_changed(
         let Some((name, window)) = content_attribute(kind_of(doc, element), local.as_str()) else {
             return;
         };
-        let target = if window {
-            EventTarget::Window
-        } else {
-            EventTarget::Node(element)
+        let Some(target) = handler_target(doc, element, window) else {
+            return;
         };
         match doc.element(element).and_then(|e| e.get_attr(local)) {
             Some(value) => set_raw(&host, doc, target, name, value.to_owned()),
@@ -384,8 +414,9 @@ pub(super) fn attribute_changed(
 /// The outcome of compiling a raw uncompiled handler.
 enum Compiled {
     Function(Object),
-    /// The body did not compile: the handler's value is now null.
-    Failed,
+    /// The body did not compile: the handler's value is now null, and the
+    /// SyntaxError (if any) is to be reported once it is.
+    Failed(Option<Throw>),
     /// Scripting is disabled: the value stays raw but reads as null.
     Disabled,
 }
@@ -426,8 +457,14 @@ pub(super) fn current_value(
             );
             Ok(Some(function))
         }
-        Compiled::Failed => {
+        Compiled::Failed(thrown) => {
+            // Step 1.10: the value becomes null before the error is
+            // reported, so a handler set while it is reported (by an
+            // `error` listener) stays.
             host.bindings.events.raw.borrow_mut().remove(&key);
+            if let Some(thrown) = thrown {
+                host.report_exception(realm, &thrown, false);
+            }
             Ok(None)
         }
         Compiled::Disabled => Ok(None),
@@ -439,7 +476,8 @@ pub(super) fn current_value(
 /// owner and the element (for element handlers), named after the handler,
 /// with the parameters `(event)` (or `(event, source, lineno, colno,
 /// error)` for the Window's `onerror`). A body that does not parse alone
-/// as a FunctionBody is reported as a SyntaxError and compiles to null.
+/// as a FunctionBody compiles to null with a SyntaxError for the caller
+/// to report.
 fn compile(
     realm: &mut dyn Realm,
     host: &ScriptHost,
@@ -456,11 +494,12 @@ fn compile(
             .and_then(|e| e.form_owner)
             .filter(|&f| page.doc.element(f).is_some());
         // Step 1: the element's node document must be fully active; a
-        // document script created has no browsing context, so its
-        // elements' handlers stay null (what keeps `<img onerror>` in
-        // markup parsed into such a document inert).
+        // document script created (or a template's contents) has no
+        // browsing context, so its elements' handlers stay null (what
+        // keeps `<img onerror>` in markup parsed into such a document
+        // inert).
         let root = page.doc.root();
-        let active = element.is_none_or(|e| page.doc.node_document(e) == root);
+        let active = element.is_none_or(|e| in_active_document(&page.doc, e));
         (
             page.scripts.enabled() && active,
             page.url.to_string(),
@@ -479,7 +518,7 @@ fn compile(
         .as_ref()
         .map(|o| o.function.clone());
     let Some(function) = function else {
-        return Ok(Compiled::Failed);
+        return Ok(Compiled::Failed(None));
     };
     let params = if raw.name == "onerror" && target == EventTarget::Window {
         "event, source, lineno, colno, error"
@@ -495,8 +534,7 @@ fn compile(
         &[Value::from(params), Value::from(raw.body.as_str())],
     );
     if let Err(thrown) = checked {
-        host.report_exception(realm, &thrown, false);
-        return Ok(Compiled::Failed);
+        return Ok(Compiled::Failed(Some(thrown)));
     }
     // The scopes are `this[i]` (never a binding the body could see) of a
     // sloppy wrapper; the handler is a property of an object literal so
@@ -531,11 +569,8 @@ fn compile(
         .and_then(|wrapper| realm.call(&wrapper, &Value::Object(holder), &[]));
     match compiled {
         Ok(Value::Object(f)) => Ok(Compiled::Function(f)),
-        Ok(_) => Ok(Compiled::Failed),
-        Err(thrown) => {
-            host.report_exception(realm, &thrown, false);
-            Ok(Compiled::Failed)
-        }
+        Ok(_) => Ok(Compiled::Failed(None)),
+        Err(thrown) => Ok(Compiled::Failed(Some(thrown))),
     }
 }
 
@@ -608,45 +643,56 @@ struct HandlerAttribute {
     owner: Owner,
 }
 
-/// The event target behind `this` for attribute `attr`: `None` when
-/// `this` is not of the attribute's interface and the attribute is
-/// `[LegacyLenientThis]`.
+/// The event target behind `this` for an event handler IDL attribute.
+enum AttributeTarget {
+    Target(EventTarget),
+    /// HTML §8.1.8.1 "determining the target of an event handler" returned
+    /// null (a body or frameset element of a document that is not active):
+    /// the getter returns null and the setter does nothing.
+    Null,
+    /// `this` is not of the attribute's interface and the attribute is
+    /// `[LegacyLenientThis]`: ignored.
+    Lenient,
+}
+
+/// The event target behind `this` for attribute `attr`.
 fn attribute_target(
     realm: &mut dyn Realm,
     args: &CallArgs<'_>,
     attr: &HandlerAttribute,
-) -> Result<Option<EventTarget>, Throw> {
+) -> Result<AttributeTarget, Throw> {
     let target = if attr.owner == Owner::Window {
         let is_global = match args.this {
             Value::Undefined | Value::Null => true,
             Value::Object(o) => *o == realm.global(),
             _ => false,
         };
-        is_global.then_some(EventTarget::Window)
+        is_global.then_some(AttributeTarget::Target(EventTarget::Window))
     } else if let Some(node) = node_of(realm, args.this) {
-        let kind = with_doc(realm, |doc| kind_of(doc, node))?;
-        let fits = match attr.owner {
-            Owner::HtmlElement => matches!(kind, Kind::Html | Kind::BodyOrFrameSet),
-            Owner::SvgElement => kind == Kind::Svg,
-            Owner::MathMlElement => kind == Kind::MathMl,
-            Owner::Document => kind == Kind::Document,
-            Owner::BodyOrFrameSet => kind == Kind::BodyOrFrameSet,
-            Owner::Window => false,
-        };
-        // "Determining the target of an event handler".
-        let window = kind == Kind::BodyOrFrameSet
-            && (WINDOW_REFLECTING_BODY.contains(&attr.name) || WINDOW.contains(&attr.name));
-        fits.then_some(if window {
-            EventTarget::Window
-        } else {
-            EventTarget::Node(node)
-        })
+        with_doc(realm, |doc| {
+            let kind = kind_of(doc, node);
+            let fits = match attr.owner {
+                Owner::HtmlElement => matches!(kind, Kind::Html | Kind::BodyOrFrameSet),
+                Owner::SvgElement => kind == Kind::Svg,
+                Owner::MathMlElement => kind == Kind::MathMl,
+                Owner::Document => kind == Kind::Document,
+                Owner::BodyOrFrameSet => kind == Kind::BodyOrFrameSet,
+                Owner::Window => false,
+            };
+            // "Determining the target of an event handler".
+            let window = kind == Kind::BodyOrFrameSet
+                && (WINDOW_REFLECTING_BODY.contains(&attr.name) || WINDOW.contains(&attr.name));
+            fits.then(|| {
+                handler_target(doc, node, window)
+                    .map_or(AttributeTarget::Null, AttributeTarget::Target)
+            })
+        })?
     } else {
         None
     };
     match target {
-        Some(target) => Ok(Some(target)),
-        None if LENIENT_THIS.contains(&attr.name) => Ok(None),
+        Some(target) => Ok(target),
+        None if LENIENT_THIS.contains(&attr.name) => Ok(AttributeTarget::Lenient),
         None => Err(realm.new_error(ErrorKind::TypeError, "Illegal invocation")),
     }
 }
@@ -673,15 +719,16 @@ fn handler_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
     let attr = attribute_data(realm, args)?;
     ensure_this(realm, args)?;
     match attribute_target(realm, args, &attr)? {
-        Some(target) => event_handler_value(realm, target, attr.name),
-        None => Ok(Value::Undefined),
+        AttributeTarget::Target(target) => event_handler_value(realm, target, attr.name),
+        AttributeTarget::Null => Ok(Value::Null),
+        AttributeTarget::Lenient => Ok(Value::Undefined),
     }
 }
 
 fn handler_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let attr = attribute_data(realm, args)?;
     ensure_this(realm, args)?;
-    if let Some(target) = attribute_target(realm, args, &attr)? {
+    if let AttributeTarget::Target(target) = attribute_target(realm, args, &attr)? {
         set_event_handler_value(realm, target, None, attr.name, args.arg(0))?;
     }
     Ok(Value::Undefined)

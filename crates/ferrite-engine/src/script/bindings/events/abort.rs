@@ -10,6 +10,7 @@
 //! dependent signal.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::mem;
 use std::rc::{Rc, Weak};
 
@@ -64,6 +65,16 @@ impl AbortAlgorithm {
     }
 }
 
+/// Drop the entries of `list` that are no longer `live`, amortised: only
+/// once the list has doubled since the last pruning left `mark` entries,
+/// so adding n entries costs O(n) liveness checks in all.
+fn prune<T>(list: &mut Vec<T>, mark: &Cell<usize>, live: impl FnMut(&T) -> bool) {
+    if list.len() >= mark.get().saturating_mul(2) {
+        list.retain(live);
+        mark.set(list.len());
+    }
+}
+
 /// An `AbortSignal`'s state (DOM §3.2).
 #[derive(Default)]
 pub(crate) struct SignalState {
@@ -80,6 +91,13 @@ pub(crate) struct SignalState {
     dependents: RefCell<Vec<Weak<SignalState>>>,
     /// Dependent signals kept alive because they have abort algorithms.
     retained: RefCell<Vec<Rc<SignalState>>>,
+    /// The signals in `retained` (each kept valid by its `Rc` there).
+    retained_set: RefCell<HashSet<*const SignalState>>,
+    /// Lengths of `algorithms`, `dependents` and `retained` after they
+    /// were last pruned ([`prune`]).
+    algorithms_mark: Cell<usize>,
+    dependents_mark: Cell<usize>,
+    retained_mark: Cell<usize>,
 }
 
 impl SignalState {
@@ -93,16 +111,36 @@ impl SignalState {
 
     /// Keep dependent signal `dependent` alive while this source is.
     fn retain_dependent(&self, dependent: &Rc<SignalState>) {
-        let mut retained = self.retained.borrow_mut();
-        retained.retain(|d| d.has_live_algorithms());
-        if !retained.iter().any(|d| Rc::ptr_eq(d, dependent)) {
-            retained.push(Rc::clone(dependent));
+        if self.retained_set.borrow().contains(&Rc::as_ptr(dependent)) {
+            return;
         }
+        let mut retained = self.retained.borrow_mut();
+        let mut set = self.retained_set.borrow_mut();
+        let before = retained.len();
+        prune(&mut retained, &self.retained_mark, |d| {
+            d.has_live_algorithms()
+        });
+        if retained.len() != before {
+            set.clear();
+            set.extend(retained.iter().map(Rc::as_ptr));
+        }
+        set.insert(Rc::as_ptr(dependent));
+        retained.push(Rc::clone(dependent));
+    }
+
+    /// Release the retained dependent signals (the signal aborted).
+    fn release_retained(&self) {
+        let retained = mem::take(&mut *self.retained.borrow_mut());
+        self.retained_set.borrow_mut().clear();
+        self.retained_mark.set(0);
+        drop(retained);
     }
 
     fn add_dependent(&self, dependent: &Rc<SignalState>) {
         let mut dependents = self.dependents.borrow_mut();
-        dependents.retain(|d| d.strong_count() > 0);
+        prune(&mut dependents, &self.dependents_mark, |d| {
+            d.strong_count() > 0
+        });
         dependents.push(Rc::downgrade(dependent));
     }
 }
@@ -129,7 +167,11 @@ impl SignalRef {
         }
         {
             let mut algorithms = self.0.algorithms.borrow_mut();
-            algorithms.retain(AbortAlgorithm::is_live);
+            prune(
+                &mut algorithms,
+                &self.0.algorithms_mark,
+                AbortAlgorithm::is_live,
+            );
             algorithms.push(algorithm);
         }
         if self.0.dependent.get() {
@@ -189,7 +231,6 @@ pub(crate) fn signal_abort(
     *state.reason.borrow_mut() = Some(reason.clone());
     // Steps 3–4.
     let dependents = mem::take(&mut *state.dependents.borrow_mut());
-    let retained = mem::take(&mut *state.retained.borrow_mut());
     let mut to_abort = Vec::new();
     for dependent in dependents.iter().filter_map(Weak::upgrade) {
         if !dependent.is_aborted() {
@@ -197,7 +238,7 @@ pub(crate) fn signal_abort(
             to_abort.push(dependent);
         }
     }
-    drop(retained);
+    state.release_retained();
     // Steps 5–6.
     let mut result = run_abort_steps(realm, state, &reason);
     for dependent in to_abort {
@@ -217,8 +258,7 @@ fn run_abort_steps(
     reason: &Value,
 ) -> Result<(), Throw> {
     let algorithms = mem::take(&mut *state.algorithms.borrow_mut());
-    let retained = mem::take(&mut *state.retained.borrow_mut());
-    drop(retained);
+    state.release_retained();
     let host = host(realm)?;
     for algorithm in algorithms {
         match algorithm {
@@ -438,23 +478,35 @@ fn static_any(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw
     }
     // Step 3.
     result.0.dependent.set(true);
-    // Step 4.
-    let mut sources: Vec<Rc<SignalState>> = Vec::new();
+    // Step 4: each input once (a dependent signal's sources are flattened
+    // only the first time it appears), each source linked once, so the
+    // cost is linear in the inputs and their distinct sources.
+    let mut inputs: HashSet<*const SignalState> = HashSet::new();
+    let mut linked: HashSet<*const SignalState> = HashSet::new();
     for signal in &signals {
-        if !signal.0.dependent.get() {
-            sources.push(Rc::clone(&signal.0));
-        } else {
-            sources.extend(signal.0.sources.borrow().iter().filter_map(Weak::upgrade));
-        }
-    }
-    let mut linked: Vec<Rc<SignalState>> = Vec::with_capacity(sources.len());
-    for source in sources {
-        if linked.iter().any(|s| Rc::ptr_eq(s, &source)) {
+        if !inputs.insert(Rc::as_ptr(&signal.0)) {
             continue;
         }
-        result.0.sources.borrow_mut().push(Rc::downgrade(&source));
-        source.add_dependent(&result.0);
-        linked.push(source);
+        let candidates: Vec<Rc<SignalState>> = if signal.0.dependent.get() {
+            signal
+                .0
+                .sources
+                .borrow()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect()
+        } else {
+            vec![Rc::clone(&signal.0)]
+        };
+        for source in candidates {
+            // The result keeps a `Weak` to every linked source (and
+            // `signals` holds the inputs), so their allocations, and the
+            // pointers in `linked` and `inputs`, stay unique meanwhile.
+            if linked.insert(Rc::as_ptr(&source)) {
+                result.0.sources.borrow_mut().push(Rc::downgrade(&source));
+                source.add_dependent(&result.0);
+            }
+        }
     }
     Ok(Value::Object(object))
 }
