@@ -1,40 +1,191 @@
 //! `EventTarget`, `Event` and its subclasses (DOM §2, UI Events), the
 //! realm's [`ferrite_dom::events::DispatchHost`], event handler IDL and
 //! content attributes (HTML §8.1.8), and firing events from the engine.
+//!
+//! Layout:
+//! - [`target`]: the `EventTarget` interface (DOM §2.7), mapping JavaScript
+//!   values to [`EventTarget`]s and back, and event targets that are
+//!   neither nodes nor the Window ([`ObjectTarget`]).
+//! - [`event`]: the `Event` interface (DOM §2.2), the host data of every
+//!   event object ([`event::EventData`]) and `document.createEvent()`.
+//! - [`ui`]: `UIEvent` and its subclasses (UI Events, Pointer Events,
+//!   CSSOM View's `MouseEvent` extensions).
+//! - [`misc`]: `CustomEvent` and the HTML/XHR event interfaces.
+//! - [`abort`]: `AbortController` and `AbortSignal` (DOM §3).
+//! - [`dispatch`]: the realm's dispatch host — listener invocation,
+//!   `window.event`, activation behaviour.
+//! - [`handlers`]: event handlers (HTML §8.1.8).
+//!
+//! Listener lists live in the realm's [`super::State::listeners`] registry
+//! keyed by target. A target that is neither a node nor the Window keeps
+//! its JavaScript object in [`EventsState`] only while it has listeners or
+//! event handlers (the object is the listeners' `this`), so an
+//! `EventTarget` nobody listens to is never retained.
+//!
+//! Approximations:
+//! - `MouseEvent.pageX`/`pageY` add the root scroll position the engine
+//!   reports with [`set_root_scroll`]; `offsetX`/`offsetY` use the
+//!   target's first box in the last layout (no layout is forced).
+//! - Event handler content attributes have no source line (the parser
+//!   does not record attribute positions): errors in them report lines
+//!   relative to the attribute value, attributed to the document URL.
+//! - A hyperlink's activation behaviour does not navigate by itself: it
+//!   records the hyperlink ([`take_link_activation`]) for the engine,
+//!   which follows it; `ismap` coordinates are not appended.
 
-use ferrite_dom::events::EventTarget;
+pub(crate) mod abort;
+mod dispatch;
+mod event;
+pub(crate) mod handlers;
+mod misc;
+pub(crate) mod target;
+mod ui;
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+
+use ferrite_dom::events::{DispatchOptions, EventTarget};
 use ferrite_dom::{Atom, NodeId};
-use ferrite_script::{InterfaceDef, Object, Realm, Throw, Value};
+use ferrite_script::{Object, Realm, Throw, Value};
+use url::Url;
 
+use super::{host, with_doc};
 use crate::messages::Modifiers;
+use crate::script::ScriptHost;
 
-/// DOM §2.7 `EventTarget`.
-pub(crate) const EVENT_TARGET: InterfaceDef = InterfaceDef {
-    name: "EventTarget",
-    parent: None,
-    constructor: None,
-    constructor_length: 0,
-    methods: &[],
-    attributes: &[],
-    constants: &[],
-    static_methods: &[],
-    global: true,
-};
-
-/// Define `EventTarget`, `Event` and the event interfaces.
+/// Define `EventTarget`, `Event` and the event interfaces,
+/// `AbortController` and `AbortSignal`.
 pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
-    realm.define_interface(&EVENT_TARGET)
+    target::install(realm)?;
+    event::install(realm)?;
+    ui::install(realm)?;
+    misc::install(realm)?;
+    abort::install(realm)?;
+    capture_originals(realm)
 }
 
 /// Add the `GlobalEventHandlers`/`WindowEventHandlers` IDL attributes
-/// (`onclick`, `onload`, …) to `HTMLElement`, `Document` and `Window`.
-pub(crate) fn install_event_handlers(_realm: &mut dyn Realm) -> Result<(), Throw> {
+/// (`onclick`, `onload`, …) to `HTMLElement`, `SVGElement`,
+/// `MathMLElement`, `Document` and `Window` (and `HTMLBodyElement`/
+/// `HTMLFrameSetElement` where those interfaces exist), `window.event`,
+/// and `document.createEvent()`.
+pub(crate) fn install_event_handlers(realm: &mut dyn Realm) -> Result<(), Throw> {
+    handlers::install(realm)?;
+    dispatch::install_window_event(realm)?;
+    event::install_create_event(realm)
+}
+
+/// Built-ins captured before any page script runs, so that page scripts
+/// replacing them cannot change what the bindings do.
+struct Originals {
+    /// `%Function%`, used to check that an event handler content
+    /// attribute is a valid function body on its own.
+    function: Object,
+    /// `%Object.freeze%` (WebIDL `FrozenArray` values).
+    freeze: Object,
+    /// `%Object.defineProperty%`, for the event handler IDL attributes
+    /// (accessors that carry their handler's name).
+    define_property: Object,
+    /// The callback stored in the listener registry for an event handler
+    /// whose value is not an object (an uncompiled content attribute, or
+    /// null after a compile error).
+    placeholder: Object,
+}
+
+fn capture_originals(realm: &mut dyn Realm) -> Result<(), Throw> {
+    let global = realm.global();
+    let function = realm.get(&global, "Function")?;
+    let object = realm.get(&global, "Object")?;
+    let (freeze, define_property) = match &object {
+        Value::Object(o) => (realm.get(o, "freeze")?, realm.get(o, "defineProperty")?),
+        _ => (Value::Undefined, Value::Undefined),
+    };
+    let (Value::Object(function), Value::Object(freeze), Value::Object(define_property)) =
+        (function, freeze, define_property)
+    else {
+        return Err(realm.new_error(
+            ferrite_script::ErrorKind::TypeError,
+            "The realm has no Function, Object.freeze or Object.defineProperty.",
+        ));
+    };
+    let placeholder = realm.new_object();
+    let host = host(realm)?;
+    *host.bindings.events.originals.borrow_mut() = Some(Originals {
+        function,
+        freeze,
+        define_property,
+        placeholder,
+    });
     Ok(())
+}
+
+/// A hyperlink whose activation behaviour ran (HTML §4.6.4 "follow the
+/// hyperlink"): the engine follows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkActivation {
+    /// The `a` or `area` element.
+    pub link: NodeId,
+    /// Its `href`, parsed against the document base URL when it was
+    /// activated.
+    pub url: Url,
+    /// `MouseEvent.button` of the activating event (0 for other events).
+    pub button: i16,
+    /// The activating event's modifier keys.
+    pub modifiers: Modifiers,
+    /// The activating event was trusted (HTML "user navigation
+    /// involvement" is "activation").
+    pub user_activated: bool,
 }
 
 /// This area's per-realm state ([`super::State`]).
 #[derive(Default)]
-pub(crate) struct EventsState {}
+pub(crate) struct EventsState {
+    /// The last id handed to an [`ObjectTarget`].
+    last_object_id: Cell<u64>,
+    /// The JavaScript objects of object targets that have listeners or
+    /// event handlers, by id (the listeners' `this`).
+    objects: RefCell<HashMap<u64, Object>>,
+    /// Elements whose event handler content attributes have been turned
+    /// into event handlers (see [`handlers`]).
+    processed: RefCell<HashSet<NodeId>>,
+    /// Event handlers whose value is an internal raw uncompiled handler
+    /// (HTML §8.1.8.1): (target, event type) → the attribute's value.
+    raw: RefCell<HashMap<(EventTarget, String), handlers::RawHandler>>,
+    /// The Window's "current event" (DOM §2.3, `window.event`).
+    current_event: RefCell<Option<Object>>,
+    originals: RefCell<Option<Originals>>,
+    /// The root scroll position in CSS px (`MouseEvent.pageX`).
+    root_scroll: Cell<(f64, f64)>,
+    /// The last hyperlink activated and not yet followed.
+    activation: RefCell<Option<LinkActivation>>,
+}
+
+impl EventsState {
+    /// A fresh object target id.
+    fn next_object_id(&self) -> u64 {
+        let id = self.last_object_id.get().saturating_add(1);
+        self.last_object_id.set(id);
+        id
+    }
+}
+
+/// Tell the bindings where the root scroller is (CSS px, page
+/// coordinates of the viewport's top-left). The engine calls this when
+/// the root scroll position changes.
+pub(crate) fn set_root_scroll(host: &ScriptHost, x: f64, y: f64) {
+    let clean = |v: f64| if v.is_finite() { v } else { 0.0 };
+    host.bindings.events.root_scroll.set((clean(x), clean(y)));
+}
+
+/// The hyperlink activated by the last dispatched event, if the engine
+/// has not followed it yet. A later activation replaces an earlier one
+/// (as a later navigation cancels an earlier one).
+pub(crate) fn take_link_activation(host: &ScriptHost) -> Option<LinkActivation> {
+    host.bindings.events.activation.borrow_mut().take()
+}
 
 /// HTML §8.1.8.1: an attribute of `element` named `local` (no namespace)
 /// was set, changed or removed by script. Every binding that changes
@@ -45,9 +196,7 @@ pub(crate) fn attribute_changed(
     element: NodeId,
     local: &Atom,
 ) -> Result<(), Throw> {
-    // CONTRACT STUB (M4 pass 2): replaced by worker P2-C before merge.
-    let _ = (realm, element, local);
-    Ok(())
+    handlers::attribute_changed(realm, element, local)
 }
 
 /// How an event the engine fires propagates (DOM §2.2 `EventInit`).
@@ -123,6 +272,47 @@ pub(crate) enum EventInit {
     PageTransitionEvent {
         persisted: bool,
     },
+    /// `BeforeUnloadEvent` (HTML "unloading documents", `beforeunload`);
+    /// see [`fire`] for what its result means.
+    BeforeUnloadEvent,
+    /// `HashChangeEvent` (`hashchange`).
+    HashChangeEvent {
+        old_url: String,
+        new_url: String,
+    },
+    /// `PopStateEvent` (`popstate`).
+    PopStateEvent {
+        state: Value,
+        has_ua_visual_transition: bool,
+    },
+    /// `ProgressEvent` (XMLHttpRequest "interface ProgressEvent").
+    ProgressEvent {
+        length_computable: bool,
+        loaded: f64,
+        total: f64,
+    },
+    /// `MessageEvent` (HTML "the MessageEvent interface"); `source_window`:
+    /// the source is the Window (otherwise null).
+    MessageEvent {
+        data: Value,
+        origin: String,
+        last_event_id: String,
+        source_window: bool,
+    },
+    /// `CustomEvent` with its `detail`.
+    CustomEvent {
+        detail: Value,
+    },
+    /// `InputEvent` (`beforeinput`/`input`).
+    InputEvent {
+        data: Option<String>,
+        input_type: String,
+        is_composing: bool,
+    },
+    /// `CompositionEvent` (`compositionstart`/`update`/`end`).
+    CompositionEvent {
+        data: String,
+    },
 }
 
 /// DOM §2.10 "fire an event": create a trusted event of `init`'s interface
@@ -130,6 +320,13 @@ pub(crate) enum EventInit {
 /// [`ferrite_dom::events::DispatchHost`], running listeners and event
 /// handlers, with activation behaviour for clicks), and return whether it
 /// was not canceled. Engine code calls this with no page borrow held.
+///
+/// Firing `load` or a `PageTransitionEvent` at the Window sets the legacy
+/// target override flag (HTML §13.2.7 "the end", "fire a page transition
+/// event"): the Document is the event's target. For a
+/// `BeforeUnloadEvent` the result is false also when a listener set
+/// `returnValue` to a non-empty string (HTML "checking if unloading is
+/// canceled").
 pub(crate) fn fire(
     realm: &mut dyn Realm,
     target: EventTarget,
@@ -137,10 +334,83 @@ pub(crate) fn fire(
     flags: Flags,
     init: EventInit,
 ) -> Result<bool, Throw> {
-    // CONTRACT STUB (M4 pass 2): replaced by worker P2-C before merge.
-    let _ = (target, type_, flags, init);
-    Err(realm.new_error(
-        ferrite_script::ErrorKind::TypeError,
-        "firing events is not implemented",
-    ))
+    let host = host(realm)?;
+    let legacy_override = target == EventTarget::Window
+        && (type_ == "load" || matches!(init, EventInit::PageTransitionEvent { .. }));
+    let before_unload = matches!(init, EventInit::BeforeUnloadEvent);
+    let data = event::trusted_event(realm, &host, type_, flags, init)?;
+    let options = if legacy_override {
+        let document = with_doc(realm, |doc| doc.root())?;
+        DispatchOptions {
+            legacy_target_override: Some(EventTarget::Node(document)),
+        }
+    } else {
+        DispatchOptions::default()
+    };
+    let target_object = match target {
+        EventTarget::Object(id) => host.bindings.events.objects.borrow().get(&id).cloned(),
+        _ => None,
+    };
+    let outcome = dispatch::dispatch(
+        realm,
+        target,
+        target_object,
+        &data,
+        None,
+        dispatch::How::Engine(options),
+    )?;
+    let mut not_canceled = outcome.not_canceled;
+    if before_unload && let event::Fields::BeforeUnload { return_value } = &*data.fields.borrow() {
+        not_canceled &= return_value.is_empty();
+    }
+    Ok(not_canceled)
+}
+
+/// The JavaScript value of `target` as `event`'s listeners see it: a
+/// node's wrapper, the global object, or an object target's object
+/// (`null` when it is unknown, which happens only for object targets
+/// nobody can observe).
+fn target_value(
+    realm: &mut dyn Realm,
+    event: Option<&event::EventData>,
+    target: EventTarget,
+) -> Result<Value, Throw> {
+    match target {
+        EventTarget::Node(node) => match super::wrap::node_object(realm, node) {
+            Ok(object) => Ok(Value::Object(object)),
+            Err(_) => Ok(Value::Null),
+        },
+        EventTarget::Window => Ok(Value::Object(realm.global())),
+        EventTarget::Object(id) => {
+            if let Some(object) = event.and_then(|e| e.object(id)) {
+                return Ok(Value::Object(object));
+            }
+            let host = host(realm)?;
+            let object = host.bindings.events.objects.borrow().get(&id).cloned();
+            Ok(object.map_or(Value::Null, Value::Object))
+        }
+    }
+}
+
+/// Forget an object target's JavaScript object once it has no listeners
+/// or event handlers left.
+fn forget_if_unused(host: &ScriptHost, target: EventTarget) {
+    if let EventTarget::Object(id) = target
+        && !host.bindings.listeners.borrow().has_any(target)
+    {
+        host.bindings.events.objects.borrow_mut().remove(&id);
+    }
+}
+
+/// Remember an object target's JavaScript object while it has listeners.
+fn remember_object(host: &ScriptHost, target: EventTarget, object: Option<&Object>) {
+    if let (EventTarget::Object(id), Some(object)) = (target, object)
+        && host.bindings.listeners.borrow().has_any(target)
+    {
+        host.bindings
+            .events
+            .objects
+            .borrow_mut()
+            .insert(id, object.clone());
+    }
 }
