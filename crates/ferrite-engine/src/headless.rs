@@ -208,9 +208,17 @@ impl HeadlessPage {
         self.timeout = timeout;
     }
 
-    /// Run style → layout → paint and return the display list (the whole
-    /// canvas).
+    /// "Update the rendering" (HTML §8.1.7.3) and return the display list
+    /// (the whole canvas): run the document's animation frame callbacks
+    /// (`requestAnimationFrame`, one frame's worth, timestamped with the
+    /// page clock) and wait for what they started to load, then style →
+    /// layout → paint.
     pub fn render(&mut self) -> Arc<DisplayList> {
+        let frame_callbacks = self.engine.pending_script_work().animation_frame_callbacks;
+        if frame_callbacks > 0 {
+            guarded(&mut self.engine, Engine::run_animation_frame_callbacks);
+            self.wait_until_loaded();
+        }
         let mut list = None;
         guarded(&mut self.engine, |e| list = Some(e.render_now()));
         let list = match list {
@@ -305,6 +313,44 @@ impl HeadlessPage {
         });
         self.wait_until_loaded();
         text
+    }
+
+    /// Freeze the page clock (`performance.now()`, timers, idle callback
+    /// deadlines, animation frame timestamps): from now on, for this
+    /// document and later ones, time passes only through
+    /// [`Self::advance_time`], so timer-driven pages behave the same on
+    /// every run. Work already due (a `setTimeout(f, 0)`, queued tasks)
+    /// still runs whenever the page waits for loads.
+    pub fn enable_virtual_time(&mut self) {
+        guarded(&mut self.engine, Engine::use_virtual_clock);
+    }
+
+    /// Advance the virtual clock by `by` (turning virtual time on first if
+    /// needed), running timers at their due times in order — so
+    /// `setInterval(f, 100)` runs `f` ten times per second advanced —
+    /// along with queued tasks and idle callbacks, then wait for what they
+    /// started to load.
+    pub fn advance_time(&mut self, by: Duration) {
+        guarded(&mut self.engine, |e| e.advance_virtual_time(by));
+        self.wait_until_loaded();
+    }
+
+    /// Live timers (`setTimeout`/`setInterval` not yet run or cleared) of
+    /// the document.
+    pub fn pending_timers(&self) -> usize {
+        self.engine.pending_script_work().timers
+    }
+
+    /// Registered animation frame callbacks of the document (they run at
+    /// the next [`Self::render`]).
+    pub fn pending_animation_frame_callbacks(&self) -> usize {
+        self.engine.pending_script_work().animation_frame_callbacks
+    }
+
+    /// Tasks the document's event loop has queued and not run yet (they
+    /// run whenever the page waits, e.g. after [`Self::evaluate_script`]).
+    pub fn pending_tasks(&self) -> usize {
+        self.engine.pending_script_work().tasks
     }
 
     /// Console messages and uncaught exceptions of the document (the last
@@ -419,6 +465,9 @@ impl HeadlessPage {
                 }
             }
             guarded(&mut self.engine, Engine::after_messages);
+            // Tasks the page queued and timers already due on the page
+            // clock run as the event loop would while loading.
+            guarded(&mut self.engine, Engine::drain_event_loop);
             if self.engine.has_script_work() {
                 if Instant::now() >= deadline {
                     let cmd = EngineCommand::Stop;
