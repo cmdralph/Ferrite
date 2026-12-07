@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<title>box-decoration-break: clone wraps each line's piece in the box's edges</title>
+<link rel="help" href="https://drafts.csswg.org/css-break-3/#break-decoration">
+<!-- "Each box fragment is independently wrapped with the border, padding,
+     and margin." The span breaks after its first word; both pieces have
+     both side borders, which take room on their lines. -->
+<style>
+  body { margin: 0 }
+  div { font: 20px/1 Ahem; width: 140px }
+  span {
+    color: green;
+    border: solid green;
+    border-width: 0 10px;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+</style>
+<div>XX <span>XX XX</span></div>

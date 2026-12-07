@@ -7,12 +7,20 @@
 //! inline box edges and atomic inline widths, which depend on the
 //! containing block width). Tabs are measured sequentially from the line
 //! start ([`Cursor`]), each tab once per line.
+//!
+//! `box-decoration-break: clone` (CSS Fragmentation 3 §5.4): "each box
+//! fragment is independently wrapped with the border, padding, and
+//! margin", so a box split by a line break has its end edge at the end of
+//! the line and its start edge at the start of the next; these "split
+//! edges" are sparse prefix sums too ([`Meas::split_edges`]).
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use ferrite_css::ComputedStyle;
-use ferrite_css::values::{Direction, Display, DisplayOutside, Position, TextAlign, TextOverflow};
+use ferrite_css::values::{
+    BoxDecorationBreak, Direction, Display, DisplayOutside, Position, TextAlign, TextOverflow,
+};
 use ferrite_gfx::compat::{self, CompatArea};
 use ferrite_gfx::{FontMetrics, Rect, ShapedText, SideOffsets};
 
@@ -37,6 +45,9 @@ pub(super) struct Edges {
     /// Width of the inline-start / inline-end edge (the box's direction).
     pub start: f32,
     pub end: f32,
+    /// `box-decoration-break: clone`: every piece of the box has both
+    /// edges (`start` and `end` are then never zeroed for a piece).
+    pub clone: bool,
     /// Width of the physical left / right edge.
     pub left: f32,
     pub right: f32,
@@ -49,6 +60,7 @@ impl Edges {
     const ZERO: Edges = Edges {
         start: 0.0,
         end: 0.0,
+        clone: false,
         left: 0.0,
         right: 0.0,
         bd: SideOffsets::ZERO,
@@ -65,9 +77,13 @@ pub(super) fn ibox_edges(b: &IBox, cb_w: f32) -> Edges {
     let right = m.right + bd.right + pd.right;
     let rtl = b.style.inherited.direction == Direction::Rtl;
     let (start, end) = if rtl { (right, left) } else { (left, right) };
+    // CSS Fragmentation 3 §5.4: with `clone` the pieces around a block
+    // inside the box (CSS 2.1 §9.2.1.1) are wrapped too.
+    let clone = b.style.box_.box_decoration_break == BoxDecorationBreak::Clone;
     Edges {
-        start: if b.first { start } else { 0.0 },
-        end: if b.last { end } else { 0.0 },
+        start: if b.first || clone { start } else { 0.0 },
+        end: if b.last || clone { end } else { 0.0 },
+        clone,
         left,
         right,
         bd,
@@ -84,6 +100,9 @@ pub(crate) struct MeasBufs {
     ex_cum: Vec<f32>,
     ex: Vec<(u32, f32)>,
     start_pos: Vec<u32>,
+    splits: Vec<(u32, f32, f32)>,
+    split_keys: Vec<u32>,
+    split_cum: Vec<(f32, f32)>,
 }
 
 /// Buffers of [`layout`] kept by the [`Layouter`] between inline formatting
@@ -112,6 +131,12 @@ pub(super) struct Meas<'a> {
     /// the width of `[a, b)` when `a < k <= b`.
     keys: Vec<u32>,
     ex_cum: Vec<f32>,
+    /// Sorted keys of the split edges of `clone` boxes: a box with content
+    /// `[a, b)` adds its (start, end) edges at key `a + 1` and removes them
+    /// at key `b`, so the sum over keys `<= p` is what a break at `p`
+    /// splits (`a < p < b`). Empty without `clone` boxes.
+    split_keys: Vec<u32>,
+    split_cum: Vec<(f32, f32)>,
 }
 
 impl<'a> Meas<'a> {
@@ -140,6 +165,8 @@ impl<'a> Meas<'a> {
         ex.clear();
         let start_pos = &mut bufs.start_pos;
         start_pos.clear();
+        let splits = &mut bufs.splits;
+        splits.clear();
         for (ii, it) in p.items.iter().enumerate() {
             match it {
                 Item::Start { ibox, pos } => {
@@ -152,6 +179,15 @@ impl<'a> Meas<'a> {
                 }
                 Item::End { ibox, pos } => {
                     let sp = start_pos.pop();
+                    if let Some(e) = edges.get(*ibox as usize)
+                        && let Some(a) = sp
+                        && e.clone
+                        && *pos > a.saturating_add(1)
+                        && (e.start != 0.0 || e.end != 0.0)
+                    {
+                        splits.push((a + 1, e.start, e.end));
+                        splits.push((*pos, -e.start, -e.end));
+                    }
                     if let Some(e) = edges.get(*ibox as usize)
                         && e.end != 0.0
                     {
@@ -187,11 +223,28 @@ impl<'a> Meas<'a> {
         let mut keys = std::mem::take(&mut bufs.keys);
         keys.clear();
         keys.extend(ex.iter().map(|e| e.0));
+        splits.sort_unstable_by_key(|e| e.0);
+        let mut split_keys = std::mem::take(&mut bufs.split_keys);
+        split_keys.clear();
+        let mut split_cum = std::mem::take(&mut bufs.split_cum);
+        split_cum.clear();
+        if !splits.is_empty() {
+            split_cum.push((0.0, 0.0));
+            let (mut s, mut e) = (0.0f32, 0.0f32);
+            for &(k, ds, de) in splits.iter() {
+                s += ds;
+                e += de;
+                split_keys.push(k);
+                split_cum.push((s, e));
+            }
+        }
         Self {
             p,
             edges,
             keys,
             ex_cum,
+            split_keys,
+            split_cum,
         }
     }
 
@@ -200,6 +253,23 @@ impl<'a> Meas<'a> {
         bufs.edges = self.edges;
         bufs.keys = self.keys;
         bufs.ex_cum = self.ex_cum;
+        bufs.split_keys = self.split_keys;
+        bufs.split_cum = self.split_cum;
+    }
+
+    /// The edges `box-decoration-break: clone` repeats at a line break
+    /// before text position `p`: (start edges opening the next line, end
+    /// edges closing this one) of the boxes the break splits.
+    #[inline]
+    pub(super) fn split_edges(&self, p: usize) -> (f32, f32) {
+        if self.split_keys.is_empty() {
+            return (0.0, 0.0);
+        }
+        let p = u32::try_from(p).unwrap_or(u32::MAX);
+        let i = self.split_keys.partition_point(|&k| k <= p);
+        let (s, e) = self.split_cum.get(i).copied().unwrap_or((0.0, 0.0));
+        // Sums of additions and removals: clamp float residue.
+        (s.max(0.0), e.max(0.0))
     }
 
     #[inline]
@@ -224,7 +294,8 @@ impl<'a> Meas<'a> {
 
     /// Fit width of a line `[s, pos)` whose content (after Phase II
     /// trimming) is `[s2, fe)`: `cur` measures from `s2`; edges among the
-    /// trimmed white space at either end still count.
+    /// trimmed white space at either end still count, and so do the edges
+    /// `clone` boxes split at either end repeat.
     #[inline]
     pub(super) fn fit_width(
         &self,
@@ -234,7 +305,12 @@ impl<'a> Meas<'a> {
         fe: usize,
         pos: usize,
     ) -> f32 {
-        self.extras_between(s, s2) + cur.width(fe) + self.extras_between(fe, pos)
+        let w = self.extras_between(s, s2) + cur.width(fe) + self.extras_between(fe, pos);
+        if self.split_keys.is_empty() {
+            w
+        } else {
+            w + self.split_edges(s).0 + self.split_edges(pos).1
+        }
     }
 
     /// Width of `[a, b)` ignoring tab stops.
@@ -616,12 +692,21 @@ pub(super) fn build_line(
     });
     stack.clear();
     stack.push(0);
+    let mut pen = 0.0f32;
     for &ib in inp.open {
         let parent = stack.last().copied().unwrap_or(0);
+        // A `clone` box continued from the previous line starts afresh.
+        let ed = m.edge(ib);
+        if ed.clone {
+            pen += ed.start;
+            if ed.start != 0.0 {
+                line.has_content = true;
+            }
+        }
         line.boxes.push(LBox {
             ibox: ib,
             parent,
-            start: false,
+            start: ed.clone,
             end: false,
             shift: 0.0,
             aroot: 0,
@@ -631,7 +716,6 @@ pub(super) fn build_line(
     }
     open.clear();
     open.extend_from_slice(inp.open);
-    let mut pen = 0.0f32;
     let mut ii = inp.item_idx;
     let tab_x = inp.x0 + inp.indent;
     let mut last_level = para;
@@ -763,7 +847,7 @@ pub(super) fn build_line(
                 line.boxes.push(LBox {
                     ibox: *ibox,
                     parent: top,
-                    start: b.is_some_and(|b| b.first),
+                    start: ed.clone || b.is_some_and(|b| b.first),
                     end: false,
                     shift: 0.0,
                     aroot: 0,
@@ -786,7 +870,7 @@ pub(super) fn build_line(
                     && let Some(lb) = stack.pop()
                     && let Some(x) = line.boxes.get_mut(lb as usize)
                 {
-                    x.end = p.boxes.get(*ibox as usize).is_some_and(|b| b.last);
+                    x.end = ed.clone || p.boxes.get(*ibox as usize).is_some_and(|b| b.last);
                     if line.leaves.len() == x.leaves_at_open {
                         let lvl = if bidi && ip < p.text.len() {
                             p.level(ip)
@@ -867,14 +951,19 @@ pub(super) fn build_line(
             }
         }
     }
-    // Boxes continuing past the line that have nothing on it still show
-    // their start edge.
+    // Boxes continuing past the line: a `clone` box ends here too (its end
+    // edge closes the line); those with nothing on it still show their
+    // edges.
     for &lb in stack.iter().skip(1) {
-        if let Some(x) = line.boxes.get(lb as usize)
-            && line.leaves.len() == x.leaves_at_open
-            && x.start
-        {
-            line.leaves.push(leaf(LeafKind::Empty, lb, 0.0, last_level));
+        if let Some(x) = line.boxes.get_mut(lb as usize) {
+            let ed = m.edge(x.ibox);
+            if ed.clone {
+                x.end = true;
+                pen += ed.end;
+            }
+            if line.leaves.len() == x.leaves_at_open && (x.start || x.end) {
+                line.leaves.push(leaf(LeafKind::Empty, lb, 0.0, last_level));
+            }
         }
     }
     // Soft hyphen: the hyphen goes after the last text run.
