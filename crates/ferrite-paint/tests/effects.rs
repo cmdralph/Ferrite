@@ -532,6 +532,143 @@ fn positioned_boxes_paint_in_tree_order() {
     assert_eq!(rect_colors(&paint(None)), vec![GREEN, RED]);
 }
 
+/// Paints `t` with `doc` for DOM tree order.
+fn paint_with_doc(
+    t: &ferrite_layout::fragment::FragmentTree,
+    doc: &ferrite_dom::Document,
+) -> DisplayList {
+    let inputs = Inputs::default();
+    build_from_fragments(&PaintInput {
+        fragments: t,
+        canvas_size: t.initial_containing_block.size,
+        images: &inputs.images,
+        resources: &inputs.resources,
+        scroll_offsets: &inputs.scroll_offsets,
+        visible: t.initial_containing_block,
+        doc: Some(doc),
+        styles: None,
+    })
+}
+
+/// An absolutely positioned box for `node` (or its pseudo-element).
+fn abs_box(
+    node: ferrite_dom::NodeId,
+    pseudo: Option<ferrite_css::PseudoElement>,
+    color: u32,
+) -> Fragment {
+    let st = St::block().position(Position::Absolute).bg(color);
+    let mut b = (*bx(
+        BoxFragmentKind::Block,
+        node.to_u32(),
+        r(0.0, 0.0, 10.0, 10.0),
+        &st,
+        vec![],
+    ))
+    .clone();
+    b.pseudo = pseudo;
+    Fragment::Box(Arc::new(b))
+}
+
+/// Tree order puts an element's `::before` before its children and its
+/// `::after` after them, whatever order layout left the boxes in.
+#[test]
+fn positioned_pseudo_elements_paint_in_box_tree_order() {
+    use ferrite_css::PseudoElement;
+    let mut doc = ferrite_dom::Document::new();
+    let el = |doc: &mut ferrite_dom::Document, parent| {
+        let e = doc.create_html_element("div", &[]);
+        doc.append_child(parent, e).unwrap();
+        e
+    };
+    let root = doc.root();
+    let html = el(&mut doc, root);
+    let body = el(&mut doc, html);
+    let a = el(&mut doc, body);
+    let b = el(&mut doc, body);
+    let b1 = el(&mut doc, b);
+    let c = el(&mut doc, body);
+    let rel = block(
+        b.to_u32(),
+        r(0.0, 0.0, 100.0, 100.0),
+        &St::block().position(Position::Relative).bg(GREEN),
+        vec![],
+    );
+    let body_frag = block(
+        body.to_u32(),
+        r(0.0, 0.0, 400.0, 100.0),
+        &St::block(),
+        vec![rel],
+    );
+    let t = tree(
+        block(
+            html.to_u32(),
+            r(0.0, 0.0, 400.0, 400.0),
+            &St::block(),
+            vec![
+                body_frag,
+                abs_box(c, None, 0x000011),
+                abs_box(b, Some(PseudoElement::After), 0x000022),
+                abs_box(b1, None, 0x000033),
+                abs_box(a, None, RED),
+                abs_box(b, Some(PseudoElement::Before), BLUE),
+            ],
+        ),
+        400.0,
+        400.0,
+    );
+    assert_eq!(
+        rect_colors(&paint_with_doc(&t, &doc)),
+        vec![RED, GREEN, BLUE, 0x000033, 0x000022, 0x000011]
+    );
+}
+
+/// Deep documents switch from per-box ancestor paths to one preorder walk
+/// part way through a list; the list still comes out in tree order.
+#[test]
+fn positioned_boxes_in_deep_documents_paint_in_tree_order() {
+    let mut doc = ferrite_dom::Document::new();
+    let el = |doc: &mut ferrite_dom::Document, parent| {
+        let e = doc.create_html_element("div", &[]);
+        doc.append_child(parent, e).unwrap();
+        e
+    };
+    let root = doc.root();
+    let html = el(&mut doc, root);
+    let body = el(&mut doc, html);
+    let p = el(&mut doc, body);
+    let mut deep = el(&mut doc, body);
+    for _ in 0..4000 {
+        deep = el(&mut doc, deep);
+    }
+    let q = el(&mut doc, deep);
+    let r_ = el(&mut doc, deep);
+    let s = el(&mut doc, deep);
+    let t_ = el(&mut doc, body);
+    let t = tree(
+        block(
+            html.to_u32(),
+            r(0.0, 0.0, 400.0, 400.0),
+            &St::block(),
+            vec![
+                block(
+                    body.to_u32(),
+                    r(0.0, 0.0, 400.0, 100.0),
+                    &St::block(),
+                    vec![],
+                ),
+                abs_box(s, None, 0x000004),
+                abs_box(t_, None, 0x000005),
+                abs_box(q, None, 0x000002),
+                abs_box(p, None, 0x000001),
+                abs_box(r_, None, 0x000003),
+            ],
+        ),
+        400.0,
+        400.0,
+    );
+    assert_eq!(rect_colors(&paint_with_doc(&t, &doc)), vec![1, 2, 3, 4, 5]);
+}
+
 /// `overflow` does not clip table rows and row groups (CSS 2.1 §11.1.1:
 /// it applies to block containers); columns take no outline (§17.3).
 #[test]

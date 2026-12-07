@@ -36,6 +36,7 @@
 //! parents are containing blocks for out-of-flow boxes, CSS 2.1 §11.1.1).
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use ferrite_css::ComputedStyle;
@@ -382,60 +383,33 @@ pub(crate) fn build_tree<'f>(
     });
     b.run(root);
     b.slice_inline_pieces();
-    let order = env.doc.and_then(|doc| TreeOrder::if_needed(&b.tree, doc));
+    let mut order = env
+        .doc
+        .filter(|_| TreeOrder::needed(&b.tree))
+        .map(TreeOrder::new);
     let mut tree = b.tree;
-    let key = |tree: &PaintTree<'_>, idx: NodeIdx, prev: u64| -> u64 {
-        match (&order, tree.nodes.get(idx as usize)) {
-            (Some(o), Some(n)) => o.key(n.frag).unwrap_or(prev),
-            _ => prev,
-        }
-    };
     for i in 0..tree.nodes.len() {
         // Stable: equal z-index keeps tree order (§E.2 steps 3, 8 and 9).
         // Fragment order is tree order except for out-of-flow boxes, which
         // layout places under their containing block: with the document,
-        // sort by DOM tree order (pseudo-elements at their box-tree place).
-        if order.is_some() {
-            let mut prev = 0;
+        // sort by DOM tree order (pseudo-elements at their box-tree place)
+        // the lists that hold one (the others already are in tree order).
+        let order = order.as_mut().filter(|_| {
+            tree.nodes
+                .get(i)
+                .is_some_and(|n| TreeOrder::node_may_be_out_of_order(&tree, n))
+        });
+        if let Some(order) = order {
             let Some(node) = tree.nodes.get(i) else { break };
-            let zero_keys: Vec<(u64, NodeIdx)> = node
-                .zero
-                .iter()
-                .map(|&c| {
-                    prev = key(&tree, c, prev);
-                    (prev, c)
-                })
-                .collect();
-            prev = 0;
-            let neg_keys: Vec<(i32, u64, NodeIdx)> = node
-                .neg
-                .iter()
-                .map(|&(z, c)| {
-                    prev = key(&tree, c, prev);
-                    (z, prev, c)
-                })
-                .collect();
-            prev = 0;
-            let pos_keys: Vec<(i32, u64, NodeIdx)> = node
-                .pos
-                .iter()
-                .map(|&(z, c)| {
-                    prev = key(&tree, c, prev);
-                    (z, prev, c)
-                })
-                .collect();
+            let zero = order.sorted(&tree, node.zero.iter().map(|&c| (0, c)));
+            let neg = order.sorted(&tree, node.neg.iter().copied());
+            let pos = order.sorted(&tree, node.pos.iter().copied());
             let Some(node) = tree.nodes.get_mut(i) else {
                 break;
             };
-            let mut zero_keys = zero_keys;
-            zero_keys.sort_by_key(|&(k, _)| k);
-            node.zero = zero_keys.into_iter().map(|(_, c)| c).collect();
-            let mut neg_keys = neg_keys;
-            neg_keys.sort_by_key(|&(z, k, _)| (z, k));
-            node.neg = neg_keys.into_iter().map(|(z, _, c)| (z, c)).collect();
-            let mut pos_keys = pos_keys;
-            pos_keys.sort_by_key(|&(z, k, _)| (z, k));
-            node.pos = pos_keys.into_iter().map(|(z, _, c)| (z, c)).collect();
+            node.zero = zero.into_iter().map(|(_, c)| c).collect();
+            node.neg = neg;
+            node.pos = pos;
         } else if let Some(node) = tree.nodes.get_mut(i) {
             node.neg.sort_by_key(|&(z, _)| z);
             node.pos.sort_by_key(|&(z, _)| z);
@@ -444,73 +418,231 @@ pub(crate) fn build_tree<'f>(
     tree
 }
 
-/// DOM tree order of elements and their pseudo-elements: preorder
-/// positions and, per element, the last position in its subtree (for
-/// `::after`, which follows the element's children).
-struct TreeOrder {
-    pre: Vec<u32>,
-    end: Vec<u32>,
+/// DOM tree order of boxes, for the stacking-context lists that need
+/// sorting. A key is a sequence compared lexicographically:
+///
+/// - while cheap, an element's path of sibling positions from the root
+///   (each `+ 4`), then `1` for `::marker`, `2` for other pseudo-elements
+///   before the children, `u64::MAX` for `::after` (box-tree order:
+///   the element, `::marker`, `::before`, children, `::after`). Only the
+///   ancestors of the boxes being sorted are visited, and each parent's
+///   children are counted once;
+/// - past a budget proportional to the document (deep trees, many boxes
+///   to sort), one preorder walk of the whole document numbers every node
+///   and keys are single positions (`::after` after its element's
+///   subtree).
+struct TreeOrder<'d> {
+    doc: &'d ferrite_dom::Document,
+    /// Per node, its position among its siblings (`u32::MAX`: not counted
+    /// yet); all children of a parent are counted together.
+    sibling: Vec<u32>,
+    /// Preorder positions and the last position in each subtree, once
+    /// paths went past the budget.
+    full: Option<(Vec<u32>, Vec<u32>)>,
+    /// Key storage for the list being sorted.
+    keys: Vec<u64>,
+    /// Path components pushed so far, against `budget`.
+    spent: usize,
+    budget: usize,
 }
 
-impl TreeOrder {
+/// A path ran past the budget.
+struct OverBudget;
+
+impl<'d> TreeOrder<'d> {
+    fn new(doc: &'d ferrite_dom::Document) -> Self {
+        let len = doc.len().saturating_add(1);
+        TreeOrder {
+            doc,
+            sibling: vec![u32::MAX; len],
+            full: None,
+            keys: Vec::new(),
+            spent: 0,
+            budget: len.saturating_mul(2).max(4096),
+        }
+    }
+
     /// Only when some stacking context paints an absolutely positioned
     /// box among other positioned boxes or contexts (otherwise fragment
     /// order already is tree order).
-    fn if_needed(tree: &PaintTree<'_>, doc: &ferrite_dom::Document) -> Option<TreeOrder> {
-        let abspos = |idx: &NodeIdx| {
-            tree.nodes
-                .get(*idx as usize)
-                .is_some_and(|n| n.frag.style.box_.position.is_absolutely_positioned())
-        };
-        let needed = tree.nodes.iter().any(|n| {
-            (n.zero.len() > 1 && n.zero.iter().any(abspos))
-                || (n.neg.len() > 1 && n.neg.iter().any(|(_, c)| abspos(c)))
-                || (n.pos.len() > 1 && n.pos.iter().any(|(_, c)| abspos(c)))
-        });
-        if !needed {
-            return None;
-        }
-        let len = doc.len().saturating_add(1);
-        let mut pre = vec![u32::MAX; len];
-        let mut end = vec![0u32; len];
-        let mut seq: Vec<NodeId> = Vec::with_capacity(len);
-        for (i, n) in doc.descendants(doc.root()).enumerate() {
-            let i = u32::try_from(i).unwrap_or(u32::MAX);
-            if let Some(slot) = pre.get_mut(n.index()) {
-                *slot = i;
+    fn needed(tree: &PaintTree<'_>) -> bool {
+        tree.nodes
+            .iter()
+            .any(|n| Self::node_may_be_out_of_order(tree, n))
+    }
+
+    fn node_may_be_out_of_order(tree: &PaintTree<'_>, n: &Node<'_>) -> bool {
+        Self::may_be_out_of_order(tree, n.zero.iter())
+            || Self::may_be_out_of_order(tree, n.neg.iter().map(|(_, c)| c))
+            || Self::may_be_out_of_order(tree, n.pos.iter().map(|(_, c)| c))
+    }
+
+    /// Whether a stacking context's child list can be out of tree order:
+    /// it holds an absolutely positioned box among other entries.
+    fn may_be_out_of_order<'a>(
+        tree: &PaintTree<'_>,
+        mut list: impl ExactSizeIterator<Item = &'a NodeIdx>,
+    ) -> bool {
+        list.len() > 1
+            && list.any(|idx| {
+                tree.nodes
+                    .get(*idx as usize)
+                    .is_some_and(|n| n.frag.style.box_.position.is_absolutely_positioned())
+            })
+    }
+
+    /// The entries stably sorted by z-index, then tree order. Boxes without
+    /// an element (anonymous boxes) keep the key of the entry before them.
+    fn sorted(
+        &mut self,
+        tree: &PaintTree<'_>,
+        list: impl Iterator<Item = (i32, NodeIdx)> + Clone,
+    ) -> Vec<(i32, NodeIdx)> {
+        loop {
+            let full = self.full.is_some();
+            self.keys.clear();
+            let mut prev = 0..0;
+            let keyed: Vec<(i32, Range<usize>, NodeIdx)> = list
+                .clone()
+                .map(|(z, c)| {
+                    if let Some(k) = tree.nodes.get(c as usize).and_then(|n| self.key(n.frag)) {
+                        prev = k;
+                    }
+                    (z, prev.clone(), c)
+                })
+                .collect();
+            if self.full.is_some() != full {
+                // Switched to preorder positions part way: key the whole
+                // list again so that all its keys compare alike.
+                continue;
             }
-            if let Some(slot) = end.get_mut(n.index()) {
-                *slot = i;
-            }
-            seq.push(n);
+            let mut keyed = keyed;
+            let keys = &self.keys;
+            keyed.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| keys.get(a.1.clone()).cmp(&keys.get(b.1.clone())))
+            });
+            return keyed.into_iter().map(|(z, _, c)| (z, c)).collect();
         }
-        // Children come after their parents in preorder: fold subtree ends
-        // upward in reverse.
-        for &n in seq.iter().rev() {
-            if let Some(p) = doc.parent(n) {
-                let e = end.get(n.index()).copied().unwrap_or(0);
-                if let Some(slot) = end.get_mut(p.index()) {
-                    *slot = (*slot).max(e);
+    }
+
+    /// Pushes the tree-order key of a box (its element or pseudo-element)
+    /// and returns where it is in `keys`; `None` for anonymous boxes and
+    /// nodes outside the document tree.
+    fn key(&mut self, b: &BoxFragment) -> Option<Range<usize>> {
+        let n = b.node?;
+        let start = self.keys.len();
+        if self.full.is_none() {
+            match self.push_path(n) {
+                Ok(true) => {
+                    self.keys.push(match b.pseudo {
+                        None => return Some(start..self.keys.len()),
+                        Some(ferrite_css::PseudoElement::Marker) => 1,
+                        Some(ferrite_css::PseudoElement::After) => u64::MAX,
+                        Some(_) => 2,
+                    });
+                    return Some(start..self.keys.len());
+                }
+                Ok(false) => {
+                    self.keys.truncate(start);
+                    return None;
+                }
+                Err(OverBudget) => {
+                    self.keys.truncate(start);
+                    self.full = Some(preorder(self.doc));
                 }
             }
         }
-        Some(TreeOrder { pre, end })
+        let (pre, end) = self.full.as_ref()?;
+        let p = u64::from(*pre.get(n.index()).filter(|&&p| p != u32::MAX)?);
+        self.keys.push(match b.pseudo {
+            None => p * 4,
+            Some(ferrite_css::PseudoElement::Marker) => p * 4 + 1,
+            Some(ferrite_css::PseudoElement::After) => {
+                u64::from(end.get(n.index()).copied().unwrap_or(0)) * 4 + 3
+            }
+            Some(_) => p * 4 + 2,
+        });
+        Some(start..self.keys.len())
     }
 
-    /// The tree-order key of a box: its element (or pseudo-element) in
-    /// box-tree order (`::marker`, `::before`, children, `::after`).
-    fn key(&self, b: &BoxFragment) -> Option<u64> {
-        let n = b.node?;
-        let pre = u64::from(*self.pre.get(n.index()).filter(|&&p| p != u32::MAX)?);
-        Some(match b.pseudo {
-            None => pre * 4,
-            Some(ferrite_css::PseudoElement::Marker) => pre * 4 + 1,
-            Some(ferrite_css::PseudoElement::After) => {
-                u64::from(self.end.get(n.index()).copied().unwrap_or(0)) * 4 + 3
+    /// Pushes the sibling positions from the root down to `n`; `false`
+    /// when `n` is not in the document tree.
+    fn push_path(&mut self, n: NodeId) -> Result<bool, OverBudget> {
+        let start = self.keys.len();
+        let root = self.doc.root();
+        let mut cur = n;
+        while cur != root {
+            let Some(parent) = self.doc.parent(cur) else {
+                return Ok(false);
+            };
+            if self.spent >= self.budget {
+                return Err(OverBudget);
             }
-            Some(_) => pre * 4 + 2,
-        })
+            self.spent += 1;
+            let position = self.sibling_position(parent, cur);
+            self.keys.push(u64::from(position) + 4);
+            cur = parent;
+        }
+        if let Some(path) = self.keys.get_mut(start..) {
+            path.reverse();
+        }
+        Ok(true)
     }
+
+    fn sibling_position(&mut self, parent: NodeId, child: NodeId) -> u32 {
+        if self.sibling.get(child.index()) == Some(&u32::MAX) {
+            let mut position = 0u32;
+            let mut next = self.doc.first_child(parent);
+            while let Some(c) = next {
+                if let Some(slot) = self.sibling.get_mut(c.index()) {
+                    *slot = position;
+                }
+                position = position.saturating_add(1);
+                next = self.doc.next_sibling(c);
+            }
+        }
+        self.sibling.get(child.index()).copied().unwrap_or(0)
+    }
+}
+
+/// Every node's preorder position in the document, and the last position
+/// in its subtree, in one walk.
+fn preorder(doc: &ferrite_dom::Document) -> (Vec<u32>, Vec<u32>) {
+    let len = doc.len().saturating_add(1);
+    let mut pre = vec![u32::MAX; len];
+    let mut end = vec![0u32; len];
+    let root = doc.root();
+    let mut next: u32 = 0;
+    let mut cur = Some(root);
+    while let Some(n) = cur {
+        if let Some(slot) = pre.get_mut(n.index()) {
+            *slot = next;
+        }
+        next = next.saturating_add(1);
+        if let Some(child) = doc.first_child(n) {
+            cur = Some(child);
+            continue;
+        }
+        // Leave `n` and every ancestor whose last child it ends.
+        let mut up = n;
+        cur = loop {
+            if let Some(slot) = end.get_mut(up.index()) {
+                *slot = next - 1;
+            }
+            if up == root {
+                break None;
+            }
+            if let Some(s) = doc.next_sibling(up) {
+                break Some(s);
+            }
+            match doc.parent(up) {
+                Some(p) => up = p,
+                None => break None,
+            }
+        };
+    }
+    (pre, end)
 }
 
 fn is_flex_or_grid(style: &ComputedStyle) -> bool {

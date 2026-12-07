@@ -498,6 +498,25 @@ fn deep_isolation_blend_and_clip_path_nesting() {
     );
 }
 
+#[test]
+fn positioned_boxes_out_of_tree_order() {
+    // Absolutely positioned boxes are laid out under their containing
+    // block, out of tree order; paint sorts them back (§E.2 step 8) by
+    // ancestor paths, or one document walk when the paths get long.
+    let flat = "<div style='position:relative'>r</div><b style='position:absolute;top:1px'>a</b>"
+        .repeat(50_000);
+    check("100,000 interleaved positioned boxes", html(&flat));
+    check(
+        "1,000 nested positioned boxes",
+        html(&nested(
+            1000,
+            "<div><i style='position:absolute;left:2px'>a</i><u style='position:relative'>r</u>",
+            "</div>",
+            "deep",
+        )),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // XML
 // ---------------------------------------------------------------------------

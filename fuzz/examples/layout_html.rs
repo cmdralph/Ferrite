@@ -1,11 +1,14 @@
 //! Times parse, style, layout, paint and the software compositor on an
-//! HTML file (inline styles and `<style>` text only; the Ahem font), the
-//! way the `layout_flex_grid` harness drives them. Built with debug info,
-//! so it is also the convenient target for `sample`/`perf` when a hostile
-//! document is slow.
+//! HTML file (inline styles, `<style>` text and an optional extra style
+//! sheet file; the Ahem font), the way the `layout_flex_grid` harness
+//! drives them. Built with debug info, so it is also the convenient target
+//! for `sample`/`perf` when a hostile document (or a saved page) is slow;
+//! `FERRITE_PAINT_LOOP=N` repeats the display list build N times per round
+//! to profile paint; `FERRITE_PAINT_DUMP=FILE` writes the last display
+//! list (`Debug`, one item per line) to compare paint changes.
 //!
 //! ```sh
-//! cargo run --release --manifest-path fuzz/Cargo.toml --example layout_html -- FILE [ROUNDS]
+//! cargo run --release --manifest-path fuzz/Cargo.toml --example layout_html -- FILE [ROUNDS] [CSS]
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
@@ -37,17 +40,24 @@ fn style_text(doc: &Document) -> String {
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(path) = args.next() else {
-        eprintln!("usage: layout_html FILE [ROUNDS]");
+        eprintln!("usage: layout_html FILE [ROUNDS] [CSS]");
         std::process::exit(2);
     };
     let rounds: usize = args.next().and_then(|r| r.parse().ok()).unwrap_or(1);
-    let html = match std::fs::read_to_string(&path) {
+    let read = |path: &str| match std::fs::read_to_string(path) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("{path}: {e}");
             std::process::exit(1);
         }
     };
+    let html = read(&path);
+    let extra_css = args.next().map(|p| read(&p)).unwrap_or_default();
+    let paint_loop: usize = std::env::var("FERRITE_PAINT_LOOP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
     let viewport = Size::new(800.0, 600.0);
     for round in 0..rounds {
         let mut t = [Duration::ZERO; 5];
@@ -57,7 +67,7 @@ fn main() {
 
         let start = Instant::now();
         let sheet = Arc::new(Stylesheet::parse(
-            &style_text(&doc),
+            &(extra_css.clone() + &style_text(&doc)),
             None,
             Origin::Author,
             false,
@@ -88,16 +98,28 @@ fn main() {
         let start = Instant::now();
         let decoded = BTreeMap::new();
         let offsets = HashMap::new();
-        let list = build_display_list(&PaintContext {
-            doc: &doc,
-            styles: &styles,
-            layout: &tree,
-            images: &decoded,
-            resources: &images,
-            scroll_offsets: &offsets,
-            visible: Rect::new(0.0, 0.0, viewport.width, viewport.height),
-        });
-        t[3] = start.elapsed();
+        let paint = || {
+            build_display_list(&PaintContext {
+                doc: &doc,
+                styles: &styles,
+                layout: &tree,
+                images: &decoded,
+                resources: &images,
+                scroll_offsets: &offsets,
+                visible: Rect::new(0.0, 0.0, viewport.width, viewport.height),
+            })
+        };
+        let mut list = paint();
+        for _ in 1..paint_loop {
+            list = paint();
+        }
+        t[3] = start.elapsed() / paint_loop as u32;
+        if let Ok(path) = std::env::var("FERRITE_PAINT_DUMP") {
+            let dump: String = list.items.iter().map(|i| format!("{i:?}\n")).collect();
+            if let Err(e) = std::fs::write(&path, dump) {
+                eprintln!("{path}: {e}");
+            }
+        }
 
         let start = Instant::now();
         let params = FrameParams {
