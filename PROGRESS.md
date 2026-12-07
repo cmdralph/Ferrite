@@ -5,44 +5,60 @@
 
 ## Resume here
 
-**Status (2026-12-07):** Milestone 4 pass 2 (bindings) is integrated on
-branch `m4-pass2-integration` and its review fixes are merged there, but
-the merged result is **not yet built or tested**: the disk filled up
-during the fix round (1 GB free).
+**Status (2026-12-07, paused for the weekly usage limit):** Milestone 4
+pass 2 (bindings) is done on branch `m4-pass2-integration` (see Milestone
+4 below). One scanner fix round is still open.
 
-- Integration commit `e8e51af6`: fmt, workspace clippy (macOS, Windows
-  x64 and ARM64) and all workspace tests clean; WPT 7,255 / 9,135
-  (baseline unchanged; script tests stay NOTRUN until pass 4).
-- The Tier 3 review confirmed about 50 defects. Five fixers fixed all of
-  them on their own branches (Tier 1 clean on each), merged as
-  `8c6bb785`..`8b53500f`.
-- A re-attack of the fixed nesting pre-scan confirmed r2-1..r2-8 closed.
-  It found two new items for the scanner and one runtime item:
-  - Regex literals with about 105k–260k alternatives abort in regress
-    (right-nested alternation). Fix: cap `|` per literal (10,000) and
-    groups per literal in `scan_regex`.
-  - Declarator lists are still charged as comma chains after an
-    unparenthesized `in` or a name `of` in an initializer, or after `let`
-    and a line break. Clear `declarators` on `in`/`of` only in a `for`
-    head.
-  - `new RegExp(s)` / `s.match(…)` with about 110k alternatives aborts at
-    run time; no pre-scan sees it. See Known issues.
+- **Tier 3 on the merged branch (`9eff9b8f`):**
+  - fmt and workspace clippy clean on macOS, Windows x64 and Windows ARM64.
+  - All 2,084 workspace tests pass.
+  - WPT 7,255 / 9,135, the baseline unchanged. Script tests stay NOTRUN
+    until pass 4.
+- **Scanner follow-up `1c0a5043` (merged):**
+  - Regex literals are bounded at 10,000 `|`, 5,000 groups and 1,000
+    named groups per literal.
+  - Declarator false positives after `in`/`of` and `let` + line break
+    are fixed.
+  - 0 of 4,673 corpus files rejected.
+  - All 2,090 workspace tests pass with it.
+  - Its verifier found four remaining gaps (details:
+    `scratchpad/scan-followup-round1.json` in the session scratchpad, if
+    it still exists):
+    - **F1, critical.** Boa also lexes `/…/` as a regex where the scanner
+      reads a division, so the bounds above are skipped there and a
+      262 KB alternation still aborts. Examples: after object or class
+      keys, after `let`/`async`/`using`, after `new super`. Suggested
+      fix: in `slash()`, also run `scan_regex` as a check only at
+      divisions, charged to the lookahead budget.
+    - **F3, high.** `\k<a>` references × duplicate named groups grow
+      memory without bound (3.6 GB at 40k × 1,000). Fix: bound
+      references × named groups at about 100,000.
+    - **F2, medium.** regress copies the rest of a literal at every
+      lookahead clone (`(`, `{`, `\x`, `\u`, back references), so 400k
+      `{` take 16 s to lex. Fix: bound an estimate of that work per
+      literal.
+    - **F4, low.** A 10,000-alternative literal compiles in about
+      0.09 s. Document it; it is a hang-watchdog matter.
+  - Round 2 (one fixer, then an attack verifier and a false-positive and
+    linearity verifier) was started and stopped before its fixer
+    finished. Its script is
+    `~/.claude/projects/-Users-ralph-Developer-Rust-Ferrite/30cbb1e9-2c20-4b57-8e38-6ef3c5d1238c/workflows/scripts/m4-pass2-scanner-round2-wf_247d0f34-f7e.js`.
+    Its unfinished edit sits uncommitted in
+    `.claude/worktrees/wf_247d0f34-f7e-1`. Discard it and re-run the
+    round from scratch. That round is the last fix attempt for these
+    items; whatever stays open becomes a known issue.
 
 Next:
-1. Free disk.
-2. Build and run fmt, workspace clippy (plus Windows), all workspace
-   tests and WPT on the merged branch.
-3. Make the two scanner fixes above.
-4. Fast-forward `main`.
-5. Pass 3 (Web APIs).
+1. Scanner round 2 (F1–F3, plus F4 docs), then `cargo test --workspace`.
+2. Fast-forward `main`.
+3. Pass 3 (Web APIs): `fetch`/XHR, storage, history, `location`,
+   `MutationObserver`, CSSOM, `getComputedStyle`, geometry.
 
 Housekeeping waiting on the owner:
-- The merged agent worktrees under `.claude/worktrees/` (Milestone 3 and
-  4 build, integration and fix rounds; 30 worktrees, about 118 GB, every
-  branch merged) can be removed. The session scratchpad also holds about
-  6 GB of probe build caches.
-- The W3C XML Conformance Test Suite is not vendored (it is a download);
-  the runner `crates/ferrite-xml/tests/xmlconf.rs` is ready for it.
+- The worktrees `.claude/worktrees/wf_200e2f45-227-1` (merged) and
+  `wf_247d0f34-f7e-1` (stopped) can be removed.
+- The W3C XML Conformance Test Suite is not vendored (it is a download).
+  The runner `crates/ferrite-xml/tests/xmlconf.rs` is ready for it.
 
 ## Milestone status
 
@@ -51,7 +67,7 @@ Housekeeping waiting on the owner:
 | 1 | Foundations | **done** (Windows: type-checked only) |
 | 2 | Static CSS rendering | **done** (Windows: type-checked only) |
 | 3 | Full CSS 2.1 and modern layout | **done** (Windows: type-checked only) |
-| 4 | JavaScript and DOM APIs | in progress (pass 1 of 4) |
+| 4 | JavaScript and DOM APIs | in progress (pass 2 of 4 done) |
 | 5 | Forms and interaction | not started |
 | 6 | Browser features | not started |
 | 7 | Customization | not started |
@@ -223,6 +239,46 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   default actions from engine input), `classList`, `dataset`,
   `innerHTML`/`outerHTML`/`textContent`, `console`, timers,
   `queueMicrotask`, `DOMContentLoaded`/`load`.
+  *Done.* Tier 3: fmt, workspace clippy (macOS, Windows x64 and ARM64)
+  and all 2,084 workspace tests clean; WPT 7255 (baseline). The pass
+  review confirmed about 50 defects, all fixed with regression tests:
+  - **Boa VM stack.** Every host-to-JS entry (callbacks, listeners,
+    timers, microtask and promise jobs) now runs in a JS guard frame, so
+    a call that fails before the callee runs, or hits a runtime limit,
+    no longer leaves operands behind. Error reporting and the console
+    printer run no page code (no getters, no proxy traps).
+    `unhandledrejection`/`rejectionhandled` follow HTML's order.
+  - **Nesting pre-scan.** Eight more ways past it were closed: postfix
+    `++`/`--` after ambiguous names, `let` and a line break, `||`
+    chains, and chains that Boa deep-copies (`LIGHT` raised to 3). The
+    scanner stays linear.
+  - **DOM correctness:**
+    - `cloneNode`/`importNode` copy a script's "already started" flag.
+    - Text and fragments are created in the right document.
+    - `Attr.ownerDocument` follows adoption.
+    - Template contents have their own inert owner document.
+    - The fragment parser takes quirks mode from the context's document.
+    - Parser-created attributes are journaled.
+  - **Quadratic patterns removed:**
+    - Live collections are keyed on per-document change stamps
+      (tree, elements, class, id, name).
+    - `getElementById` answers from the id index.
+    - Nodes keep an O(1) connected bit.
+    - Indexed `dataset`/`attributes` lookups.
+    - Cached form, radio and `select` state.
+    - An iterative `innerText`.
+  - **Events:**
+    - Pointer events fire before the compatibility mouse events.
+    - No navigation during unload.
+    - Events in inert and script-created documents stop at their document.
+    - Event-handler targets and errors follow HTML.
+    - Dispatch is O(path).
+  - **Forms:**
+    - Checkedness matches `:checked`.
+    - Radio groups are settled on insertion, with scripting on or off.
+    - `range` values snap to `step`.
+    - Fixed `progress.position`, `tabIndex` defaults and
+      `select.add(o, select)`.
 - **Pass 3 (Web APIs):** `fetch`/`Headers`/`Request`/`Response`/
   `AbortController`, `XMLHttpRequest`, `localStorage`/`sessionStorage`,
   `history.pushState`/`replaceState`/`popstate`, `location`,
@@ -242,7 +298,10 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   built in a loop can still overflow the 16 MiB tab stack. So can one
   `new RegExp(s)` (or `s.match(p)`) whose pattern string has about 110k
   alternatives: regress builds and walks alternation as a right-nested
-  chain. Scripting stays off in the shipped binary until this is resolved
+  chain. Until the open scanner round lands (see Resume here), a long
+  alternation in a regex literal at a position the pre-scan reads as a
+  division still aborts at lex time. Scripting stays off in the shipped
+  binary until this is resolved
   (options under consideration: out-of-process tabs, depth guards in Boa,
   or both).
 - **Boa's VM operand stack after failed calls.** When a call fails before
@@ -253,6 +312,36 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   refuses at the recursion limit before the guard frame itself runs. The
   root fix is a few lines in Boa's `JsObject::call`/`construct` and
   `Script::evaluate`. It belongs to the same decision as patching Boa.
+- **Script bindings (pass 2 residuals):**
+  - **Host-held values are never collected in a cycle.** Values held in
+    Rust host data stay GC roots for the realm's lifetime because host
+    data is not traced. Examples: CustomEvent `detail`, ErrorEvent
+    `error`.
+  - **Slow appends to connected parents.** Deep `appendChild` chains
+    (about 13 s at depth 20,000) and many children under one parent are
+    superlinear. The cost is in `ferrite-css`
+    `Stylist::invalidate_children_change` →
+    `invalidation::apply_unchanged`.
+  - **Table collections over-invalidate.** `table.rows`, `tBodies` and
+    `cells` use custom filters, so they are rebuilt after any element
+    change, such as a `className` write in a loop. They need a tree-only
+    stamp.
+  - **Radio groups and form `id` changes.** Radio-group exclusivity is
+    not re-run when a form's `id` changes. It is re-run only when a
+    control's `name`, `type` or `form` changes, or when it is inserted.
+  - **Pointer events are partial.** Pointer capture and `pointercancel`
+    are not modeled, and `setPointerCapture` is not exposed. A canceled
+    `pointerdown` also skips focus, as Chromium does.
+  - **WindowProperties deviations.** The Window's named properties
+    object accepts property definitions and reports `EventTarget` as its
+    `@@toStringTag`.
+  - **No source positions in console entries.**
+  - **`HeadlessPage` has no input methods yet.** They are needed for WPT
+    testdriver in pass 4.
+  - **Lost `on*` attributes on journal overflow.** If one parser chunk
+    overflows the mutation journal (more than 2^20 records), its
+    parser-made `on*` attributes are not compiled. Other journal
+    consumers have the same limit.
 
 - **Windows is unverified beyond type-checking.** The development host is
   macOS arm64. GPUI (at this pin) compiles HLSL only when the build machine
