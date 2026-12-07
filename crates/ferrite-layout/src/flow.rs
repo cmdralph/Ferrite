@@ -1186,7 +1186,15 @@ impl<'a> Layouter<'a> {
                     {
                         kids.first_baseline = Some(p.origin.y + bl);
                     }
-                    if let Some(bl) = p.last_baseline {
+                    // (A flex or grid container reaches block flow only in a
+                    // reported fallback: a vertical writing mode, or inline
+                    // content. Its items take baselines by flex/grid rules,
+                    // where a scroll container's block-end margin edge,
+                    // CSS Align 3 §9.1, is not one.)
+                    if let Some(bl) = p.last_baseline
+                        && !(crate::positioned::is_flex_or_grid(&b.style)
+                            && p.frag.style.box_.overflow_y.is_scrollable())
+                    {
                         kids.last_baseline = Some(p.origin.y + bl);
                     }
                     kids.placed.push(p);

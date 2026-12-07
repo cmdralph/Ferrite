@@ -1593,6 +1593,10 @@ impl Driver {
         let env = StickyEnv {
             root_scroll: group.space.sticky_scroll,
             open: env.open.get(..group.scrolls).unwrap_or(env.open),
+            // The page's backdrop holds fixed contexts nested in top-level
+            // clips (`background-attachment: fixed` tiles, CSS Backgrounds 3
+            // §2.5) where the walk pins them: at the root scroll offset.
+            fixed_scroll: (self.honor_fixed && group.root).then_some(params.viewport.origin),
             ..*env
         };
         let Some(range) = backdrop::backdrop_range(

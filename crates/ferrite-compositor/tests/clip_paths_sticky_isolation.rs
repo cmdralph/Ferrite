@@ -774,6 +774,80 @@ fn blend_mode_backdrops_hold_stuck_and_fixed_content() {
     }
 }
 
+/// A `background-attachment: fixed` layer (CSS Backgrounds 3 §2.5) is a
+/// clip of its painting area around a fixed context, possibly inside a
+/// `background-clip: text` clip; in a blending context's backdrop it is
+/// where the walk pins it, at the viewport, not where it is at scroll 0.
+#[test]
+fn blend_mode_backdrops_hold_fixed_backgrounds_inside_clips() {
+    for text in [false, true] {
+        let mut dl = list(100.0, 400.0);
+        dl.push(rect(Rect::new(0.0, 0.0, 100.0, 400.0), BLUE));
+        if text {
+            // Four lines of Ahem squares cover 0..100 × 180..260.
+            let lines = (0..4)
+                .map(|i| ahem("XXXXX", 0.0, 196.0 + 20.0 * i as f32, 20.0, BLACK))
+                .collect();
+            dl.push(text_clip(lines, Rect::new(0.0, 180.0, 100.0, 80.0)));
+        }
+        dl.push(DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 100.0, 400.0),
+            radii: CornerRadii::ZERO,
+        });
+        let tile = Rect::new(0.0, 0.0, 100.0, 50.0);
+        dl.push(DisplayItem::PushStackingContext(StackingContext {
+            bounds: tile,
+            transform: Transform2D::IDENTITY,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            filters: Vec::new(),
+            id: 5,
+            fixed: true,
+            isolate: false,
+        }));
+        dl.push(rect(tile, YELLOW));
+        dl.push(DisplayItem::PopStackingContext);
+        dl.push(DisplayItem::PopClip);
+        if text {
+            dl.push(DisplayItem::PopClip);
+        }
+        dl.push(DisplayItem::PushStackingContext(StackingContext {
+            bounds: Rect::new(10.0, 0.0, 60.0, 400.0),
+            transform: Transform2D::IDENTITY,
+            opacity: 1.0,
+            blend_mode: BlendMode::Multiply,
+            filters: Vec::new(),
+            id: 6,
+            fixed: false,
+            isolate: false,
+        }));
+        dl.push(rect(Rect::new(10.0, 0.0, 60.0, 400.0), RED));
+        dl.push(DisplayItem::PopStackingContext);
+        let shared = Arc::new(dl);
+        let mut driver = Driver::new();
+        let mut gpui = Limited(SoftwareCompositor::new(Arc::new(AhemFont)), GPUI_LIKE);
+        let mut raster = SoftwareRasterizer::new(Arc::new(AhemFont));
+        for y in [0.0, 200.0] {
+            let p = FrameParams {
+                viewport: Rect::new(0.0, y, 100.0, 100.0),
+                ..params(100.0, 100.0)
+            };
+            let native = via_driver(&shared, &p, &HashMap::new(), Capabilities::ALL);
+            driver.composite_shared(&shared, &p, &HashMap::new(), &mut gpui, &mut raster);
+            let layered = gpui
+                .0
+                .pixmap()
+                .map(Rgba8Image::from_pixmap)
+                .unwrap_or_else(|| Rgba8Image::new(1, 1));
+            assert_eq!(
+                diff_images(&native, &layered, 1).differing_pixels,
+                0,
+                "text clip {text}, scroll {y}"
+            );
+        }
+    }
+}
+
 /// A sticky frame painted earlier but elsewhere on the page moves every
 /// frame while scrolling; it must not enter a blending context's backdrop
 /// layer, or the layer changes (and is rasterized again) every frame (the

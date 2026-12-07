@@ -24,8 +24,10 @@
 //! physical for row containers and `start` otherwise; distributed
 //! alignment falls back to `flex-start` (`space-between`) or `center`
 //! (`space-around`, `space-evenly`) with one item or negative free space.
-//! `safe` / `unsafe` are not distinguished (the computed values do not keep
-//! them; the parser reports `safe`), so alignment is unsafe as in Blink.
+//! `safe` alignment (Box Alignment 3 §4.4) is honoured for
+//! `justify-content`, `align-content` and `align-items`/`align-self`: an
+//! overflowing subject goes to the start edge; without `safe` alignment is
+//! unsafe, as in Blink.
 
 use std::sync::Arc;
 
