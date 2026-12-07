@@ -5,19 +5,25 @@
 //! it only through the `Error.prototype.stack` getter, as lines of the form
 //! `    at name (path:line:column)`, innermost frame first. The position of
 //! an error is the first such frame with a source position.
+//!
+//! Reporting runs no script (HTML only asks for the error's message and
+//! position): `name` and `message` are read as data properties, a getter
+//! or proxy on the way counts as absent, and a thrown object that is not
+//! an error is described without calling its `toString`. Host entries'
+//! guard frames ([`super::guard`]) are left out of positions and stacks.
 
 use boa_engine::builtins::error::Error as ErrorData;
 use boa_engine::value::JsVariant;
-use boa_engine::{Context, JsObject, JsString, JsValue};
+use boa_engine::{Context, JsObject, JsValue};
 
 use crate::api::{ErrorReport, Throw};
 
 use super::convert::{rust_string, to_js};
+use super::guard::HOST_FRAME;
+use super::props::{self, Lookup};
 use super::state::{Position, shared};
 
-/// Describe `thrown`. Never throws: anything that fails while reading the
-/// value (a throwing `name` getter, a throwing `toString`) falls back to a
-/// generic description.
+/// Describe `thrown`. Never throws and never runs script.
 pub(crate) fn report(thrown: &Throw, context: &mut Context) -> ErrorReport {
     let value = to_js(&thrown.0);
     let mut report = ErrorReport::default();
@@ -33,7 +39,8 @@ pub(crate) fn report(thrown: &Throw, context: &mut Context) -> ErrorReport {
                 report.stack = Some(stack);
             }
         }
-        _ => {
+        Some(object) => report.message = object_message(&object, context),
+        None => {
             report.message = match value.variant() {
                 JsVariant::Symbol(symbol) => rust_string(&symbol.descriptive_string()),
                 _ => value
@@ -50,44 +57,99 @@ pub(crate) fn report(thrown: &Throw, context: &mut Context) -> ErrorReport {
         report.line = position.line;
         report.column = position.column;
         if report.stack.is_none() {
-            report.stack = position.stack;
+            report.stack = position.stack.map(|stack| without_host_frames(&stack));
         }
     }
     report
 }
 
-/// ECMA-262 §20.5.3.4 Error.prototype.toString, computed by the host so a
-/// script overriding `toString` cannot change (or break) the report.
-fn error_message(error: &JsObject, context: &mut Context) -> String {
-    let field = |key: &'static str, default: &str, context: &mut Context| match error
-        .get(JsString::from(key), context)
+/// A thrown object that is not an error: described the way
+/// `Error.prototype.toString` would if that is the `toString` it inherits
+/// (an error-like object, a `DOMException`), else as
+/// `[object Tag]` ([`props::to_string_tag`]). Its own `toString` would be
+/// page code, so it is not called.
+fn object_message(object: &JsObject, context: &mut Context) -> String {
+    let error_to_string = shared(context).originals().map(|o| o.error_to_string);
+    if let Lookup::Data(to_string) = props::lookup(object, &props::key("toString"), context)
+        && let (Some(to_string), Some(original)) = (to_string.as_object(), error_to_string)
+        && JsObject::equals(&to_string, &original)
     {
-        Ok(v) if v.is_undefined() => Some(default.to_string()),
-        Ok(v) => v.to_string(context).ok().map(|s| rust_string(&s)),
-        Err(_) => None,
+        return error_message(object, context);
+    }
+    format!("[object {}]", props::to_string_tag(object, context))
+}
+
+/// A `name` or `message` read without running script (`None` when only
+/// script could tell: a getter, a proxy, an object value).
+fn field(error: &JsObject, key: &str, default: &str, context: &mut Context) -> Option<String> {
+    let value = match props::lookup(error, &props::key(key), context) {
+        Lookup::Data(value) => value,
+        Lookup::Absent => JsValue::undefined(),
+        Lookup::Opaque => return None,
     };
-    let name = field("name", "Error", context);
-    let message = field("message", "", context);
-    match (name, message) {
-        (Some(name), Some(message)) if name.is_empty() => message,
-        (Some(name), Some(message)) if message.is_empty() => name,
-        (Some(name), Some(message)) => format!("{name}: {message}"),
-        _ => "Error".to_string(),
+    match value.variant() {
+        JsVariant::Undefined => Some(default.to_string()),
+        JsVariant::Object(_) | JsVariant::Symbol(_) => None,
+        // ToString of any other primitive runs no script.
+        _ => value.to_string(context).ok().map(|s| rust_string(&s)),
+    }
+}
+
+/// ECMA-262 §20.5.3.4 Error.prototype.toString over data properties: a
+/// `name` only script could read is `"Error"`, such a `message` empty.
+fn error_message(error: &JsObject, context: &mut Context) -> String {
+    let name = field(error, "name", "Error", context).unwrap_or_else(|| "Error".to_string());
+    let message = field(error, "message", "", context).unwrap_or_default();
+    if name.is_empty() {
+        message
+    } else if message.is_empty() {
+        name
+    } else {
+        format!("{name}: {message}")
     }
 }
 
 /// The error's stack trace from the original `Error.prototype.stack`
-/// getter, if Boa recorded one.
+/// getter (a native that reads the backtrace Boa recorded), without the
+/// host's guard frames.
 fn error_stack(error: &JsValue, context: &mut Context) -> Option<String> {
     let getter = shared(context).originals()?.error_stack?;
     let stack = getter.call(error, &[], context).ok()?;
-    let stack = rust_string(&stack.as_string()?);
+    let stack = without_host_frames(&rust_string(&stack.as_string()?));
     (!stack.trim().is_empty()).then_some(stack)
 }
 
-/// The position of the innermost frame of a stack trace that has one.
+/// Whether a stack trace line is one of the host's guard frames: the guard
+/// function (`(ferrite:host:line:column)`) or its native
+/// (`ferrite:host (native)`).
+fn is_host_frame(line: &str) -> bool {
+    let Some(frame) = line.trim_start().strip_prefix("at ") else {
+        return false;
+    };
+    frame.starts_with(HOST_FRAME) || frame.contains(&format!("({HOST_FRAME}:"))
+}
+
+/// `stack` without the host's guard frames.
+fn without_host_frames(stack: &str) -> String {
+    if !stack.contains(HOST_FRAME) {
+        return stack.to_string();
+    }
+    let mut out = String::with_capacity(stack.len());
+    for line in stack.split_inclusive('\n') {
+        if !is_host_frame(line) {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// The position of the innermost frame of a stack trace that has one (the
+/// host's guard frames aside).
 pub(crate) fn first_frame(stack: &str) -> Option<Position> {
-    stack.lines().find_map(parse_frame)
+    stack
+        .lines()
+        .filter(|line| !is_host_frame(line))
+        .find_map(parse_frame)
 }
 
 /// Parse `    at name (path:line:column)`.
@@ -141,6 +203,22 @@ mod tests {
         assert!(parse_frame("    at bar (native)").is_none());
         let p = first_frame("    at bar (native)\n    at <main> (doc.html:3:1)\n").unwrap();
         assert_eq!((p.filename.as_str(), p.line, p.column), ("doc.html", 3, 1));
+    }
+
+    #[test]
+    fn host_frames_are_left_out() {
+        let stack = "    at f (doc.html:2:3)\n    at ferrite:host (native)\n    \
+                     at <main> (ferrite:host:3:24)\n    at <main> (doc.html:9:1)\n";
+        assert_eq!(
+            without_host_frames(stack),
+            "    at f (doc.html:2:3)\n    at <main> (doc.html:9:1)\n"
+        );
+        let p = first_frame("    at <main> (ferrite:host:3:24)\n    at g (a.js:4:5)\n").unwrap();
+        assert_eq!((p.filename.as_str(), p.line, p.column), ("a.js", 4, 5));
+        assert_eq!(
+            without_host_frames("    at f (a.js:1:1)\n"),
+            "    at f (a.js:1:1)\n"
+        );
     }
 
     #[test]

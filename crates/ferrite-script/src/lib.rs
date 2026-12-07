@@ -14,6 +14,7 @@ pub use api::{
     AttributeDef, CallArgs, ConstantDef, Deferred, ErrorKind, ErrorReport, Handle, HostData,
     HostMicrotask, IndexCount, IndexedGetter, IndexedSetter, InterfaceDef, LegacyHooks, Limits,
     MethodDef, Microtask, NamedDeleter, NamedGetter, NamedSetter, NativeFn, Object, Opaque,
-    PropertyDef, PropertyNames, Realm, RealmOptions, ScriptEngine, ScriptOrigin, Throw, Value,
+    OwnProperty, PropertyDef, PropertyNames, Realm, RealmOptions, ScriptEngine, ScriptOrigin,
+    Throw, Value,
 };
 pub use boa::BoaEngine;

@@ -10,23 +10,26 @@ use std::borrow::{BorrowMut, Cow};
 use std::path::Path;
 
 use boa_engine::builtins::object::OrdinaryObject;
+use boa_engine::builtins::proxy::Proxy;
 use boa_engine::object::builtins::{
     AlignedVec, JsArray, JsArrayBuffer, JsDataView, JsPromise, JsTypedArray, JsUint8Array,
 };
 use boa_engine::property::PropertyDescriptor;
-use boa_engine::{Context, JsObject, JsSymbol, JsValue, Script, Source, js_string};
+use boa_engine::{
+    Context, JsError, JsObject, JsResult, JsSymbol, JsValue, Script, Source, js_string,
+};
 
 use crate::api::{
     Deferred, ErrorKind, ErrorReport, HostData, InterfaceDef, LegacyHooks, Microtask, NativeFn,
-    Object, PropertyDef, Realm, ScriptOrigin, Throw, Value,
+    Object, OwnProperty, PropertyDef, Realm, ScriptOrigin, Throw, Value,
 };
 
 use super::convert::{
-    expect_object, js_object, js_string, js_to_throw, new_error, object, rust_string, to_js,
-    to_value,
+    expect_object, js_object, js_string, js_to_throw, new_error, object, rust_string, throw_to_js,
+    to_js, to_value,
 };
 use super::state::{Pending, shared};
-use super::{errors, interfaces, jobs, legacy, nesting};
+use super::{errors, guard, interfaces, jobs, legacy, nesting, props};
 
 /// Inline scripts deeper into a document than this many lines report
 /// positions relative to this line (the newline padding that shifts Boa's
@@ -52,92 +55,94 @@ impl<C: BorrowMut<Context>> BoaRealm<C> {
     }
 }
 
-/// Run a Boa operation, converting its abrupt completion.
+/// Run a Boa operation that runs no script, converting its abrupt
+/// completion.
 fn attempt<T>(
     context: &mut Context,
-    f: impl FnOnce(&mut Context) -> boa_engine::JsResult<T>,
+    f: impl FnOnce(&mut Context) -> JsResult<T>,
 ) -> Result<T, Throw> {
     f(context).map_err(|e| js_to_throw(e, context))
 }
 
-/// Frames a host call needs: the trampoline's and the callee's.
-const HOST_CALL_FRAMES: usize = 2;
+/// Run a Boa operation that may run script inside the guard frame
+/// ([`guard::guarded`]: whatever a failing call leaves on Boa's value
+/// stack is cleared when it returns), converting its abrupt completion.
+fn guarded<T: 'static>(
+    context: &mut Context,
+    work: impl FnOnce(&mut Context) -> JsResult<T> + 'static,
+) -> Result<T, Throw> {
+    guard::guarded(context, work).map_err(|e| js_to_throw(e, context))
+}
 
-/// Fail with Boa's recursion-limit error when a host call would exceed
-/// the recursion limit. Boa counts every frame plus every nested host
-/// call; frames are visible ([`Context::stack_trace`]), and the host calls
-/// in progress are at least the natives that made them (their nesting
-/// depth). Boa-internal host calls (accessors, array callbacks) are not
-/// visible, so this can let a call through that Boa then refuses; see
-/// [`host_call`] for what that costs.
-fn check_host_call_depth(context: &mut Context) -> boa_engine::JsResult<()> {
-    let frames = context.stack_trace().count();
-    let natives = shared(context).native_depth();
-    let limit = context.runtime_limits_mut().recursion_limit();
-    if frames
-        .saturating_add(natives)
-        .saturating_add(HOST_CALL_FRAMES)
-        > limit
-    {
-        return Err(boa_engine::error::RuntimeLimitError::Recursion.into());
+/// A TypeError for operations that run inside the guard frame.
+fn type_error(message: &str, context: &mut Context) -> JsError {
+    throw_to_js(&new_error(ErrorKind::TypeError, message, context), context)
+}
+
+/// ECMA-262 §7.4.2 GetIterator(iterable, sync) and §7.4.8
+/// IteratorStepValue, closing the iterator (§7.4.11) when `max` is
+/// exceeded.
+fn iterate_values(value: &JsValue, max: usize, context: &mut Context) -> JsResult<Vec<JsValue>> {
+    let target = value.to_object(context)?;
+    let method = target.get(JsSymbol::iterator(), context)?;
+    let Some(method) = method.as_callable() else {
+        return Err(type_error("value is not iterable", context));
+    };
+    let iterator = method.call(value, &[], context)?;
+    let Some(iterator) = iterator.as_object() else {
+        return Err(type_error(
+            "Result of the Symbol.iterator method is not an object",
+            context,
+        ));
+    };
+    let next = iterator.get(js_string!("next"), context)?;
+    let Some(next) = next.as_callable() else {
+        return Err(type_error("iterator.next is not a function", context));
+    };
+    let receiver = JsValue::from(iterator.clone());
+    let mut out = Vec::new();
+    loop {
+        let result = next.call(&receiver, &[], context)?;
+        let Some(result) = result.as_object() else {
+            return Err(type_error("iterator result is not an object", context));
+        };
+        if result.get(js_string!("done"), context)?.to_boolean() {
+            return Ok(out);
+        }
+        let item = result.get(js_string!("value"), context)?;
+        if out.len() >= max {
+            // IteratorClose with a throw completion: errors from `return`
+            // are discarded in favour of ours.
+            if let Ok(close) = iterator.get(js_string!("return"), context)
+                && let Some(close) = close.as_callable()
+            {
+                let _ = close.call(&receiver, &[], context);
+            }
+            let thrown = new_error(
+                ErrorKind::RangeError,
+                &format!("iterable yields more than {max} values"),
+                context,
+            );
+            return Err(throw_to_js(&thrown, context));
+        }
+        out.push(item);
     }
-    Ok(())
 }
 
-/// ECMA-262 Call(function, this, args) from the host.
-///
-/// Boa's `JsObject::call` pushes `this`, the function and the arguments
-/// onto the VM stack and leaves them there when the callee fails before
-/// running (a class constructor called without `new`, a revoked proxy, a
-/// throwing `apply` trap getter, a runtime limit). Inside bytecode the
-/// failing frame's unwinding clears them, but a native that catches the
-/// error and returns normally (an event dispatch reporting a listener's
-/// exception) would hand its caller a misaligned operand stack. So the
-/// call goes through a JavaScript trampoline: the callee's failure unwinds
-/// the trampoline's frame, which truncates the stack. The trampoline
-/// itself can only fail on the recursion limit, which is checked first
-/// ([`check_host_call_depth`]).
-fn host_call(
-    function: &JsObject,
-    this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> boa_engine::JsResult<JsValue> {
-    let Some(originals) = shared(context).originals() else {
-        return function.call(this, args, context);
+/// `Object.keys(target)` as strings.
+fn object_keys(target: JsObject, context: &mut Context) -> JsResult<Vec<String>> {
+    let keys = OrdinaryObject::keys(&JsValue::undefined(), &[target.into()], context)?;
+    let Some(keys) = keys.as_object() else {
+        return Ok(Vec::new());
     };
-    check_host_call_depth(context)?;
-    let list = JsArray::from_iter(args.iter().cloned(), context);
-    originals.call_trampoline.call(
-        &JsValue::undefined(),
-        &[function.clone().into(), this.clone(), list.into()],
-        context,
-    )
-}
-
-/// ECMA-262 Construct(function, args) from the host, through a trampoline
-/// for the reason [`host_call`] gives.
-fn host_construct(
-    function: &JsObject,
-    args: &[JsValue],
-    context: &mut Context,
-) -> boa_engine::JsResult<JsObject> {
-    let Some(originals) = shared(context).originals() else {
-        return function.construct(args, None, context);
-    };
-    check_host_call_depth(context)?;
-    let list = JsArray::from_iter(args.iter().cloned(), context);
-    let value = originals.construct_trampoline.call(
-        &JsValue::undefined(),
-        &[function.clone().into(), list.into()],
-        context,
-    )?;
-    // Reflect.construct returns an object or throws.
-    value.as_object().ok_or_else(|| {
-        boa_engine::JsNativeError::typ()
-            .with_message("the constructor did not return an object")
-            .into()
-    })
+    let keys = JsArray::from_object(keys)?;
+    let len = keys.length(context)?;
+    let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    for i in 0..len {
+        let key = keys.get(i, context)?;
+        out.push(key.as_string().map(|s| rust_string(&s)).unwrap_or_default());
+    }
+    Ok(out)
 }
 
 /// Copy `len` bytes at `offset` out of an ArrayBuffer (`None` if it is
@@ -207,9 +212,10 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
             }
         };
         drop(text);
-        attempt(context, |cx| script.evaluate(cx)).map(|v| to_value(&v))
+        guarded(context, move |cx| script.evaluate(cx)).map(|v| to_value(&v))
     }
 
+    /// ECMA-262 §7.3.14 Call(function, this, args), in the guard frame.
     fn call(&mut self, f: &Value, this: &Value, args: &[Value]) -> Result<Value, Throw> {
         let context = self.cx();
         let Some(function) = to_js(f).as_callable() else {
@@ -217,9 +223,10 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
         };
         let this = to_js(this);
         let args: Vec<JsValue> = args.iter().map(to_js).collect();
-        attempt(context, |cx| host_call(&function, &this, &args, cx)).map(|v| to_value(&v))
+        guarded(context, move |cx| function.call(&this, &args, cx)).map(|v| to_value(&v))
     }
 
+    /// ECMA-262 §7.3.15 Construct(function, args), in the guard frame.
     fn construct(&mut self, f: &Object, args: &[Value]) -> Result<Object, Throw> {
         let context = self.cx();
         let function = expect_object(f, context)?;
@@ -231,7 +238,7 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
             ));
         }
         let args: Vec<JsValue> = args.iter().map(to_js).collect();
-        attempt(context, |cx| host_construct(&function, &args, cx)).map(object)
+        guarded(context, move |cx| function.construct(&args, None, cx)).map(object)
     }
 
     fn is_callable(&self, v: &Value) -> bool {
@@ -277,17 +284,28 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
 
     // ----- conversions -----
 
+    /// ECMA-262 §7.1.17 ToString: an object's `toString`/`valueOf` run in
+    /// the guard frame.
     fn to_string(&mut self, v: &Value) -> Result<String, Throw> {
         if let Value::String(s) = v {
             return Ok(s.clone());
         }
         let value = to_js(v);
-        attempt(self.cx(), |cx| value.to_string(cx)).map(|s| rust_string(&s))
+        if value.is_object() {
+            guarded(self.cx(), move |cx| value.to_string(cx)).map(|s| rust_string(&s))
+        } else {
+            attempt(self.cx(), |cx| value.to_string(cx)).map(|s| rust_string(&s))
+        }
     }
 
+    /// ECMA-262 §7.1.4 ToNumber, as [`Realm::to_string`].
     fn to_number(&mut self, v: &Value) -> Result<f64, Throw> {
         let value = to_js(v);
-        attempt(self.cx(), |cx| value.to_number(cx))
+        if value.is_object() {
+            guarded(self.cx(), move |cx| value.to_number(cx))
+        } else {
+            attempt(self.cx(), |cx| value.to_number(cx))
+        }
     }
 
     // ----- objects -----
@@ -319,40 +337,69 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
         .map(|r| r.to_boolean())
     }
 
+    /// `[[Get]]`: read straight from storage along a chain of ordinary
+    /// objects ([`props::fast_get`]), else in the guard frame (getters and
+    /// proxy traps run script).
     fn get(&mut self, obj: &Object, key: &str) -> Result<Value, Throw> {
         let context = self.cx();
         let target = expect_object(obj, context)?;
-        attempt(context, |cx| target.get(js_string(key), cx)).map(|v| to_value(&v))
+        let key = props::key(key);
+        if let Some(value) = props::fast_get(&target, &key) {
+            return Ok(to_value(&value));
+        }
+        guarded(context, move |cx| target.get(key, cx)).map(|v| to_value(&v))
     }
 
+    /// `[[Set]]`: directly when no setter or proxy trap can run
+    /// ([`props::can_set_directly`]), else in the guard frame.
     fn set(&mut self, obj: &Object, key: &str, value: Value) -> Result<(), Throw> {
         let context = self.cx();
         let target = expect_object(obj, context)?;
+        let key = props::key(key);
         let value = to_js(&value);
-        attempt(context, |cx| target.set(js_string(key), value, true, cx)).map(drop)
+        if props::can_set_directly(&target, &key) {
+            return attempt(context, |cx| target.set(key, value, true, cx)).map(drop);
+        }
+        guarded(context, move |cx| target.set(key, value, true, cx)).map(drop)
     }
 
+    /// `[[HasProperty]]`, as [`Realm::get`].
     fn has(&mut self, obj: &Object, key: &str) -> Result<bool, Throw> {
         let context = self.cx();
         let target = expect_object(obj, context)?;
-        attempt(context, |cx| target.has_property(js_string(key), cx))
+        let key = props::key(key);
+        if let Some(found) = props::fast_has(&target, &key) {
+            return Ok(found);
+        }
+        guarded(context, move |cx| target.has_property(key, cx))
     }
 
     /// `[[Delete]]` (ECMA-262 §7.3.10 without the throw): `false` when the
     /// property is non-configurable. Uses the original
-    /// `Reflect.deleteProperty`.
+    /// `Reflect.deleteProperty`; a proxy's trap runs in the guard frame.
     fn delete(&mut self, obj: &Object, key: &str) -> Result<bool, Throw> {
         let context = self.cx();
         let target = expect_object(obj, context)?;
         let Some(delete) = shared(context).originals().map(|o| o.delete_property) else {
-            return attempt(context, |cx| {
-                target.delete_property_or_throw(js_string(key), cx)
+            return guarded(context, {
+                let key = props::key(key);
+                move |cx| target.delete_property_or_throw(key, cx)
             });
         };
+        let plain = props::is_plain(&target);
         let args = [JsValue::from(target), JsValue::from(js_string(key))];
-        attempt(context, |cx| delete.call(&JsValue::undefined(), &args, cx)).map(|r| r.to_boolean())
+        let run = move |cx: &mut Context| delete.call(&JsValue::undefined(), &args, cx);
+        if plain {
+            attempt(context, run)
+        } else {
+            guarded(context, run)
+        }
+        .map(|r| r.to_boolean())
     }
 
+    /// `[[DefineOwnProperty]]`: directly on an ordinary object (no script
+    /// runs), else in the guard frame (proxy traps; an array's `length`
+    /// converts the value).
     fn define_property(&mut self, obj: &Object, key: &str, def: PropertyDef) -> Result<(), Throw> {
         let context = self.cx();
         let target = expect_object(obj, context)?;
@@ -384,44 +431,115 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
                     .build()
             }
         };
-        attempt(context, |cx| {
-            target.define_property_or_throw(js_string(key), descriptor, cx)
-        })
+        let direct = props::is_plain(&target) && !target.is_array();
+        let key = props::key(key);
+        let run = move |cx: &mut Context| target.define_property_or_throw(key, descriptor, cx);
+        if direct {
+            attempt(context, run)
+        } else {
+            guarded(context, run)
+        }
         .map(drop)
     }
 
-    /// `Object.keys` (ECMA-262 §20.1.2.18).
+    /// `Object.keys` (ECMA-262 §20.1.2.18); a proxy's traps run in the
+    /// guard frame.
     fn own_keys(&mut self, obj: &Object) -> Result<Vec<String>, Throw> {
         let context = self.cx();
         let target = expect_object(obj, context)?;
-        let keys = attempt(context, |cx| {
-            OrdinaryObject::keys(&JsValue::undefined(), &[target.into()], cx)
-        })?;
-        let Some(keys) = keys.as_object() else {
-            return Ok(Vec::new());
-        };
-        let keys = attempt(context, |_| JsArray::from_object(keys))?;
-        let len = attempt(context, |cx| keys.length(cx))?;
-        let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-        for i in 0..len {
-            let key = attempt(context, |cx| keys.get(i, cx))?;
-            out.push(key.as_string().map(|s| rust_string(&s)).unwrap_or_default());
+        if props::is_plain(&target) {
+            attempt(context, |cx| object_keys(target, cx))
+        } else {
+            guarded(context, move |cx| object_keys(target, cx))
         }
-        Ok(out)
     }
 
-    /// `Object.getPrototypeOf` (ECMA-262 §20.1.2.12): proxy traps run.
+    fn is_proxy(&self, obj: &Object) -> bool {
+        js_object(obj).is_some_and(|o| props::is_page_proxy(&o, self.cx_ref()))
+    }
+
+    fn own_property(&mut self, obj: &Object, key: &str) -> Result<Option<OwnProperty>, Throw> {
+        let context = self.cx();
+        let target = expect_object(obj, context)?;
+        let key = props::key(key);
+        let own = if legacy::is_legacy(&target, context) {
+            // The host's [[GetOwnProperty]] (WebIDL §3.9.1), through its
+            // trap.
+            let descriptor = guarded(context, move |cx| {
+                OrdinaryObject::get_own_property_descriptor(
+                    &JsValue::undefined(),
+                    &[target.into(), key.into()],
+                    cx,
+                )
+            })?;
+            descriptor
+                .as_object()
+                .and_then(|d| props::from_descriptor_object(&d))
+        } else {
+            props::own(&target, &key, context).ok().flatten()
+        };
+        Ok(own.map(|own| match own {
+            props::Own::Data { value, enumerable } => OwnProperty::Data {
+                value: to_value(&value),
+                enumerable,
+            },
+            props::Own::Accessor {
+                get,
+                set,
+                enumerable,
+            } => OwnProperty::Accessor {
+                get: get.is_some(),
+                set: set.is_some(),
+                enumerable,
+            },
+        }))
+    }
+
+    fn own_keys_bounded(
+        &mut self,
+        obj: &Object,
+        max: usize,
+    ) -> Result<(Vec<String>, usize), Throw> {
+        let context = self.cx();
+        let target = expect_object(obj, context)?;
+        if legacy::is_legacy(&target, context) {
+            // The host's [[OwnPropertyKeys]] (WebIDL §3.9.6): its supported
+            // indices and names, which the host bounds.
+            let mut keys = self.own_keys(obj)?;
+            let total = keys.len();
+            keys.truncate(max);
+            return Ok((keys, total));
+        }
+        Ok(props::own_keys_bounded(&target, max, context).unwrap_or_default())
+    }
+
+    fn to_string_tag(&mut self, obj: &Object) -> String {
+        let context = self.cx();
+        match js_object(obj) {
+            Some(target) => props::to_string_tag(&target, context),
+            None => "Object".to_string(),
+        }
+    }
+
+    /// `Object.getPrototypeOf` (ECMA-262 §20.1.2.12): a proxy's trap runs
+    /// in the guard frame.
     fn get_prototype(&mut self, obj: &Object) -> Result<Option<Object>, Throw> {
         let context = self.cx();
         let target = expect_object(obj, context)?;
-        let proto = attempt(context, |cx| {
+        let run = move |cx: &mut Context| {
             OrdinaryObject::get_prototype_of(&JsValue::undefined(), &[target.into()], cx)
-        })?;
+        };
+        let proto = if js_object(obj).is_some_and(|o| o.is::<Proxy>()) {
+            guarded(context, run)?
+        } else {
+            attempt(context, run)?
+        };
         Ok(proto.as_object().map(object))
     }
 
     /// `Object.setPrototypeOf` (ECMA-262 §20.1.2.23): throws when
-    /// [[SetPrototypeOf]] returns false.
+    /// [[SetPrototypeOf]] returns false; a proxy's trap runs in the guard
+    /// frame.
     fn set_prototype(&mut self, obj: &Object, proto: Option<&Object>) -> Result<(), Throw> {
         let context = self.cx();
         let target = expect_object(obj, context)?;
@@ -429,75 +547,25 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
             Some(p) => JsValue::from(expect_object(p, context)?),
             None => JsValue::null(),
         };
-        attempt(context, |cx| {
+        let is_proxy = target.is::<Proxy>();
+        let run = move |cx: &mut Context| {
             OrdinaryObject::set_prototype_of(&JsValue::undefined(), &[target.into(), proto], cx)
-        })
+        };
+        if is_proxy {
+            guarded(context, run)
+        } else {
+            attempt(context, run)
+        }
         .map(drop)
     }
 
     /// ECMA-262 §7.4.2 GetIterator(iterable, sync) and §7.4.8
     /// IteratorStepValue, closing the iterator (§7.4.11) when `max` is
-    /// exceeded.
+    /// exceeded; in the guard frame.
     fn iterate(&mut self, iterable: &Value, max: usize) -> Result<Vec<Value>, Throw> {
-        let context = self.cx();
         let value = to_js(iterable);
-        let target = attempt(context, |cx| value.to_object(cx))?;
-        let method = attempt(context, |cx| target.get(JsSymbol::iterator(), cx))?;
-        let Some(method) = method.as_callable() else {
-            return Err(new_error(
-                ErrorKind::TypeError,
-                "value is not iterable",
-                context,
-            ));
-        };
-        let iterator = attempt(context, |cx| method.call(&value, &[], cx))?;
-        let Some(iterator) = iterator.as_object() else {
-            return Err(new_error(
-                ErrorKind::TypeError,
-                "Result of the Symbol.iterator method is not an object",
-                context,
-            ));
-        };
-        let next = attempt(context, |cx| iterator.get(js_string!("next"), cx))?;
-        let Some(next) = next.as_callable() else {
-            return Err(new_error(
-                ErrorKind::TypeError,
-                "iterator.next is not a function",
-                context,
-            ));
-        };
-        let receiver = JsValue::from(iterator.clone());
-        let mut out = Vec::new();
-        loop {
-            let result = attempt(context, |cx| next.call(&receiver, &[], cx))?;
-            let Some(result) = result.as_object() else {
-                return Err(new_error(
-                    ErrorKind::TypeError,
-                    "iterator result is not an object",
-                    context,
-                ));
-            };
-            let done = attempt(context, |cx| result.get(js_string!("done"), cx))?;
-            if done.to_boolean() {
-                return Ok(out);
-            }
-            let item = attempt(context, |cx| result.get(js_string!("value"), cx))?;
-            if out.len() >= max {
-                // IteratorClose with a throw completion: errors from
-                // `return` are discarded in favour of ours.
-                if let Ok(close) = iterator.get(js_string!("return"), context)
-                    && let Some(close) = close.as_callable()
-                {
-                    let _ = close.call(&receiver, &[], context);
-                }
-                return Err(new_error(
-                    ErrorKind::RangeError,
-                    &format!("iterable yields more than {max} values"),
-                    context,
-                ));
-            }
-            out.push(to_value(&item));
-        }
+        let values = guarded(self.cx(), move |cx| iterate_values(&value, max, cx))?;
+        Ok(values.iter().map(to_value).collect())
     }
 
     // ----- functions -----
@@ -585,19 +653,20 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
             ));
         };
         match legacy::new_object(context, entry.prototype, data, hooks) {
-            Some(proxy) => Ok(object(proxy)),
-            None => Err(new_error(
+            Ok(Some(proxy)) => Ok(object(proxy)),
+            Ok(None) => Err(new_error(
                 ErrorKind::RangeError,
                 &format!("could not create a '{name}' object"),
                 context,
             )),
+            Err(error) => Err(js_to_throw(error, context)),
         }
     }
 
     /// A prototype handle of another engine falls back to
     /// %Object.prototype%. Should Boa be unable to build the proxy (out of
-    /// symbols), the object is a plain platform object: no named
-    /// properties, but still branded.
+    /// symbols, or at the recursion or value stack limit), the object is a
+    /// plain platform object: no named properties, but still branded.
     fn new_legacy_platform_object_with_proto(
         &mut self,
         proto: &Object,
@@ -608,8 +677,8 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
         let prototype = js_object(proto)
             .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
         match legacy::new_object(context, prototype.clone(), HostData::clone(&data), hooks) {
-            Some(proxy) => object(proxy),
-            None => {
+            Ok(Some(proxy)) => object(proxy),
+            Ok(None) | Err(_) => {
                 tracing::debug!("could not build a legacy platform object proxy");
                 object(interfaces::new_platform_object(context, prototype, data))
             }
@@ -714,10 +783,15 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
                 context,
             ));
         };
+        // An object's `toJSON` methods and getters run in the guard frame.
         let value = to_js(v);
-        let result = attempt(context, |cx| {
-            stringify.call(&JsValue::undefined(), &[value], cx)
-        })?;
+        let is_object = value.is_object();
+        let run = move |cx: &mut Context| stringify.call(&JsValue::undefined(), &[value], cx);
+        let result = if is_object {
+            guarded(context, run)?
+        } else {
+            attempt(context, run)?
+        };
         Ok(result.as_string().map(|s| rust_string(&s)))
     }
 

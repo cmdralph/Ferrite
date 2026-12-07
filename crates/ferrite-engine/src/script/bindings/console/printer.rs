@@ -16,19 +16,24 @@
 //!   `Array(n)`; at most [`MAX_ITEMS`] entries of each container are shown;
 //!   a value that contains itself prints `[Circular]`.
 //!
-//! Printing reads properties, which may run getters and proxy traps (as
-//! browsers' consoles do when they expand an object). A hostile object
-//! costs bounded work: at most [`MAX_VALUES`] values are visited and
-//! [`MAX_OUTPUT`] bytes produced per message, and an exception from a
-//! getter prints as `[Exception: …]` instead of escaping `console.log`.
+//! Printing runs no page code (only `%s` converts its argument with
+//! `%String%`, as the Formatter requires): properties are read as data
+//! ([`Realm::own_property`]), accessors print as `[Getter]`, `[Setter]` or
+//! `[Getter/Setter]` without being called, and a proxy prints as
+//! `Proxy {…}` without its traps running. A hostile object costs bounded
+//! work: at most [`MAX_VALUES`] values are visited and [`MAX_OUTPUT`] bytes
+//! produced per message, and only the keys shown are listed
+//! ([`Realm::own_keys_bounded`]). An exception from `%s` prints as
+//! `[Exception: …]` instead of escaping `console.log`.
 
 use ferrite_dom::NodeData;
 use ferrite_dom::names::qualified_name;
-use ferrite_script::{Object, Realm, Throw, Value};
+use ferrite_script::{Object, OwnProperty, Realm, Throw, Value};
 
 use super::super::dom_exception::DomExceptionData;
 use super::super::webidl::data_of;
 use super::super::{with_doc, wrap};
+use crate::script::error_report;
 
 /// Nesting levels expanded below the top-level value.
 pub(crate) const MAX_DEPTH: usize = 2;
@@ -58,12 +63,15 @@ pub(crate) struct Originals {
     parse_int: Option<Object>,
     parse_float: Option<Object>,
     object_proto: Option<Object>,
-    object_to_string: Option<Object>,
     error_proto: Option<Object>,
     date_proto: Option<Object>,
     date_to_string: Option<Object>,
     regexp_proto: Option<Object>,
-    regexp_to_string: Option<Object>,
+    /// `RegExp.prototype`'s `source` getter and flag getters (with their
+    /// letters, in `flags` order): they read a regular expression's
+    /// internal slots, where its `toString` would read properties.
+    regexp_source: Option<Object>,
+    regexp_flags: Vec<(char, Object)>,
     map_proto: Option<Object>,
     map_size: Option<Object>,
     map_entries: Option<Object>,
@@ -145,13 +153,31 @@ impl Originals {
         let set_proto = get_object(realm, set.as_ref(), "prototype");
         let map_entries = get_object(realm, map_proto.as_ref(), "entries");
         let set_values = get_object(realm, set_proto.as_ref(), "values");
+        // ECMA-262 §22.2.6.4 get RegExp.prototype.flags, in its order.
+        const FLAGS: [(char, &str); 8] = [
+            ('d', "hasIndices"),
+            ('g', "global"),
+            ('i', "ignoreCase"),
+            ('m', "multiline"),
+            ('s', "dotAll"),
+            ('u', "unicode"),
+            ('v', "unicodeSets"),
+            ('y', "sticky"),
+        ];
+        let regexp_flags = FLAGS
+            .iter()
+            .filter_map(|&(letter, name)| {
+                own_getter(realm, gopd.as_ref(), regexp_proto.as_ref(), name)
+                    .map(|getter| (letter, getter))
+            })
+            .collect();
         Self {
             string: get_object(realm, g, "String"),
             parse_int: get_object(realm, g, "parseInt"),
             parse_float: get_object(realm, g, "parseFloat"),
-            object_to_string: get_object(realm, object_proto.as_ref(), "toString"),
             date_to_string: get_object(realm, date_proto.as_ref(), "toString"),
-            regexp_to_string: get_object(realm, regexp_proto.as_ref(), "toString"),
+            regexp_source: own_getter(realm, gopd.as_ref(), regexp_proto.as_ref(), "source"),
+            regexp_flags,
             map_size: own_getter(realm, gopd.as_ref(), map_proto.as_ref(), "size"),
             set_size: own_getter(realm, gopd.as_ref(), set_proto.as_ref(), "size"),
             map_iterator_next: iterator_next(realm, map.as_ref(), map_entries.as_ref()),
@@ -227,10 +253,19 @@ fn number_text(realm: &mut dyn Realm, n: f64) -> String {
         .unwrap_or_else(|_| n.to_string())
 }
 
-/// `[Exception: TypeError: …]`: what a throwing getter prints as.
+/// `[Exception: TypeError: …]`: what a failed conversion prints as.
 fn exception_text(realm: &mut dyn Realm, thrown: &Throw) -> String {
-    let report = realm.error_report(thrown);
+    let report = error_report(realm, thrown);
     format!("[Exception: {}]", report.message)
+}
+
+/// How an accessor property prints (its getter is not called).
+fn accessor_text(get: bool, set: bool) -> &'static str {
+    match (get, set) {
+        (true, true) => "[Getter/Setter]",
+        (false, true) => "[Setter]",
+        _ => "[Getter]",
+    }
 }
 
 /// The `    at …` lines of a stack trace, at most [`MAX_STACK_LINES`].
@@ -502,9 +537,12 @@ impl<'a> Printer<'a> {
     fn top(&mut self, v: &Value) {
         match v {
             Value::String(s) => self.push(s),
-            Value::Object(o) if matches!(self.kind(o), Kind::Error) => {
+            Value::Object(o)
+                if data_of::<DomExceptionData>(self.realm, v).is_none()
+                    && matches!(self.kind(o), Kind::Error) =>
+            {
                 self.visits += 1;
-                let report = self.realm.error_report(&Throw(v.clone()));
+                let report = error_report(self.realm, &Throw(v.clone()));
                 self.push(&report.message);
                 for frame in stack_frames(report.stack.as_deref().unwrap_or_default()) {
                     self.push("\n");
@@ -552,9 +590,17 @@ impl<'a> Printer<'a> {
             return;
         }
         let v = Value::Object(o.clone());
+        if self.realm.is_proxy(o) {
+            // Its target is only reachable through its traps.
+            self.push("Proxy {…}");
+            return;
+        }
         if self.realm.is_callable(&v) {
-            let name = match self.realm.get(o, "name") {
-                Ok(Value::String(name)) => name,
+            let name = match self.realm.own_property(o, "name") {
+                Ok(Some(OwnProperty::Data {
+                    value: Value::String(name),
+                    ..
+                })) => name,
                 _ => String::new(),
             };
             let text = if name.is_empty() {
@@ -595,11 +641,11 @@ impl<'a> Printer<'a> {
         }
         match self.kind(o) {
             Kind::Error => {
-                let report = self.realm.error_report(&Throw(v));
+                let report = error_report(self.realm, &Throw(v));
                 self.push(&report.message);
             }
-            Kind::Date => self.string_form(o, self.originals.date_to_string.clone(), depth),
-            Kind::RegExp => self.string_form(o, self.originals.regexp_to_string.clone(), depth),
+            Kind::Date => self.date(o, depth),
+            Kind::RegExp => self.regexp(o, depth),
             Kind::Map => self.within(o, |p| p.collection(o, depth, true)),
             Kind::Set => self.within(o, |p| p.collection(o, depth, false)),
             Kind::Plain => self.within(o, |p| p.plain(o, depth)),
@@ -613,11 +659,36 @@ impl<'a> Printer<'a> {
         self.stack.pop();
     }
 
+    /// `o`'s prototype, unless only a proxy trap could tell.
+    fn prototype_of(&mut self, o: &Object) -> Option<Object> {
+        if self.realm.is_proxy(o) {
+            return None;
+        }
+        self.realm.get_prototype(o).ok().flatten()
+    }
+
+    /// `o[key]` if reading it runs no script: the value of a data property
+    /// found on the prototype chain (`None` at a getter or a proxy).
+    fn data_get(&mut self, o: &Object, key: &str) -> Option<Value> {
+        let mut current = o.clone();
+        for _ in 0..MAX_PROTO_WALK {
+            if self.realm.is_proxy(&current) {
+                return None;
+            }
+            match self.realm.own_property(&current, key).ok()? {
+                Some(OwnProperty::Data { value, .. }) => return Some(value),
+                Some(OwnProperty::Accessor { .. }) => return None,
+                None => current = self.prototype_of(&current)?,
+            }
+        }
+        None
+    }
+
     /// Classify `o` by the built-in prototypes on its prototype chain.
     fn kind(&mut self, o: &Object) -> Kind {
         let originals = self.originals;
         let is = |p: &Object, original: &Option<Object>| original.as_ref() == Some(p);
-        let mut current = self.realm.get_prototype(o).ok().flatten();
+        let mut current = self.prototype_of(o);
         for _ in 0..MAX_PROTO_WALK {
             let Some(proto) = current else {
                 return Kind::Plain;
@@ -640,20 +711,44 @@ impl<'a> Printer<'a> {
             if is(&proto, &originals.set_proto) {
                 return Kind::Set;
             }
-            current = self.realm.get_prototype(&proto).ok().flatten();
+            current = self.prototype_of(&proto);
         }
         Kind::Plain
     }
 
-    /// A date or regular expression as its built-in `toString` prints it;
-    /// an object merely inheriting from their prototypes prints as a plain
-    /// object.
-    fn string_form(&mut self, o: &Object, to_string: Option<Object>, depth: usize) {
+    /// A date as the original `Date.prototype.toString` prints it (from
+    /// its time value); an object merely inheriting from `Date.prototype`
+    /// prints as a plain object.
+    fn date(&mut self, o: &Object, depth: usize) {
         let this = Value::Object(o.clone());
-        match call(self.realm, to_string.as_ref(), &this, &[]) {
+        let to_string = self.originals.date_to_string.as_ref();
+        match call(self.realm, to_string, &this, &[]) {
             Some(Ok(Value::String(s))) => self.push(&s),
             _ => self.within(o, |p| p.plain(o, depth)),
         }
+    }
+
+    /// A regular expression as `/source/flags`, from its internal slots
+    /// through the original `source` and flag getters (ECMA-262 §22.2.6.13
+    /// `toString` would read `source` and `flags` as properties); an object
+    /// merely inheriting from `RegExp.prototype` prints as a plain object.
+    fn regexp(&mut self, o: &Object, depth: usize) {
+        let this = Value::Object(o.clone());
+        let originals = self.originals;
+        let Some(Ok(Value::String(source))) =
+            call(self.realm, originals.regexp_source.as_ref(), &this, &[])
+        else {
+            return self.within(o, |p| p.plain(o, depth));
+        };
+        let mut text = format!("/{source}/");
+        for (letter, getter) in &originals.regexp_flags {
+            if let Ok(Value::Bool(true)) =
+                self.realm.call(&Value::Object(getter.clone()), &this, &[])
+            {
+                text.push(*letter);
+            }
+        }
+        self.push(&text);
     }
 
     /// The name of `o`'s constructor, when it is worth showing (not
@@ -665,35 +760,36 @@ impl<'a> Printer<'a> {
         Some(ellipsize(&name, MAX_NODE_TEXT))
     }
 
-    /// `o`'s prototype's `constructor.name`, unless it is `Object`'s.
+    /// `o`'s prototype's `constructor.name`, unless it is `Object`'s (data
+    /// properties only).
     fn constructor_name_property(&mut self, o: &Object) -> Option<String> {
-        let proto = self.realm.get_prototype(o).ok().flatten()?;
+        let proto = self.prototype_of(o)?;
         if self.originals.object_proto.as_ref() == Some(&proto) {
             return None;
         }
-        let ctor = get_object(self.realm, Some(&proto), "constructor")?;
-        match self.realm.get(&ctor, "name") {
-            Ok(Value::String(name)) if !name.is_empty() && name != "Object" => Some(name),
+        let Some(Value::Object(ctor)) = self.data_get(&proto, "constructor") else {
+            return None;
+        };
+        match self.data_get(&ctor, "name") {
+            Some(Value::String(name)) if !name.is_empty() && name != "Object" => Some(name),
             _ => None,
         }
     }
 
-    /// The `@@toStringTag` that the original `Object.prototype.toString`
-    /// reports (`Math`, `JSON`), unless it is `Object`.
+    /// The tag `Object.prototype.toString` would report (`Math`, `JSON`),
+    /// unless it is `Object` ([`Realm::to_string_tag`]: no getter runs).
     fn string_tag(&mut self, o: &Object) -> Option<String> {
-        let this = Value::Object(o.clone());
-        let to_string = self.originals.object_to_string.as_ref();
-        let Some(Ok(Value::String(text))) = call(self.realm, to_string, &this, &[]) else {
-            return None;
-        };
-        let tag = text.strip_prefix("[object ")?.strip_suffix(']')?;
-        (!tag.is_empty() && tag != "Object").then(|| tag.to_string())
+        let tag = self.realm.to_string_tag(o);
+        (!tag.is_empty() && tag != "Object").then_some(tag)
     }
 
     /// `[1, 2, 3]`, or `Array(n)` beyond [`MAX_DEPTH`].
     fn array(&mut self, o: &Object, depth: usize) {
-        let length = match self.realm.get(o, "length") {
-            Ok(Value::Number(n)) if n.is_finite() && n >= 0.0 => n as u64,
+        let length = match self.realm.own_property(o, "length") {
+            Ok(Some(OwnProperty::Data {
+                value: Value::Number(n),
+                ..
+            })) if n.is_finite() && n >= 0.0 => n as u64,
             Ok(_) => 0,
             Err(thrown) => {
                 let text = exception_text(self.realm, &thrown);
@@ -728,27 +824,21 @@ impl<'a> Printer<'a> {
             }
             self.probes += 1;
             let key = index.to_string();
-            match self.realm.has(o, &key) {
-                Ok(false) => {
+            match self.realm.own_property(o, &key) {
+                Ok(None) => {
                     holes += 1;
                     // A long run of holes costs one entry.
                     if holes == 1 {
                         shown += 1;
                     }
                 }
-                Ok(true) => {
+                Ok(Some(property)) => {
                     flush_holes(self, &mut holes, &mut first);
                     if !first {
                         self.push(", ");
                     }
                     first = false;
-                    match self.realm.get(o, &key) {
-                        Ok(item) => self.value(&item, depth + 1),
-                        Err(thrown) => {
-                            let text = exception_text(self.realm, &thrown);
-                            self.push(&text);
-                        }
-                    }
+                    self.property(property, depth);
                     shown += 1;
                 }
                 Err(thrown) => {
@@ -780,7 +870,7 @@ impl<'a> Printer<'a> {
             self.push("{…}");
             return;
         }
-        let keys = match self.realm.own_keys(o) {
+        let (keys, total) = match self.realm.own_keys_bounded(o, MAX_ITEMS) {
             Ok(keys) => keys,
             Err(thrown) => {
                 let text = exception_text(self.realm, &thrown);
@@ -789,15 +879,12 @@ impl<'a> Printer<'a> {
             }
         };
         self.push("{");
-        for (i, key) in keys.iter().enumerate() {
+        let mut shown = 0usize;
+        for key in &keys {
             if self.truncated {
                 break;
             }
-            if i >= MAX_ITEMS {
-                self.push(&format!(", … {} more", keys.len() - i));
-                break;
-            }
-            if i > 0 {
+            if shown > 0 {
                 self.push(", ");
             }
             if plain_key(key) {
@@ -808,15 +895,33 @@ impl<'a> Printer<'a> {
                 self.push(&text);
             }
             self.push(": ");
-            match self.realm.get(o, key) {
-                Ok(item) => self.value(&item, depth + 1),
+            match self.realm.own_property(o, key) {
+                Ok(Some(property)) => self.property(property, depth),
+                // Deleted since it was listed.
+                Ok(None) => self.push("undefined"),
                 Err(thrown) => {
                     let text = exception_text(self.realm, &thrown);
                     self.push(&text);
                 }
             }
+            shown += 1;
+        }
+        if total > shown && !self.truncated {
+            if shown > 0 {
+                self.push(", ");
+            }
+            self.push(&format!("… {} more", total - shown));
         }
         self.push("}");
+    }
+
+    /// An own property's value (nested at `depth + 1`), or what its
+    /// accessor prints as.
+    fn property(&mut self, property: OwnProperty, depth: usize) {
+        match property {
+            OwnProperty::Data { value, .. } => self.value(&value, depth + 1),
+            OwnProperty::Accessor { get, set, .. } => self.push(accessor_text(get, set)),
+        }
     }
 
     /// `Map(n) {k => v}` or `Set(n) {v}` through the original built-ins;

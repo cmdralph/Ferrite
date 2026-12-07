@@ -25,6 +25,7 @@ use boa_engine::{Context, JsNativeError, JsObject, JsResult, JsString, JsValue, 
 
 use crate::api::{HostData, HostMicrotask};
 
+use super::guard::{self, Guard, GuardedWork};
 use super::legacy::LegacySetup;
 use super::nesting;
 
@@ -92,11 +93,11 @@ pub(crate) struct Originals {
     pub(crate) reflect_define_property: JsObject,
     /// The `Error.prototype.stack` getter (Boa's stack traces).
     pub(crate) error_stack: Option<JsObject>,
-    /// `(f, this, args) => Reflect.apply(f, this, args)` and
-    /// `(f, args) => Reflect.construct(f, args)`, as JavaScript functions:
-    /// host calls run through them (see [`super::realm`]'s `host_call`).
-    pub(crate) call_trampoline: JsObject,
-    pub(crate) construct_trampoline: JsObject,
+    /// `Error.prototype.toString` and `Object.prototype.toString`: error
+    /// reports recognize objects that still use them, and the latter
+    /// computes built-in tags (see [`super::errors`] and [`super::props`]).
+    pub(crate) error_to_string: JsObject,
+    pub(crate) object_to_string: JsObject,
 }
 
 /// The host data of a platform object or native function, in a slot the
@@ -149,6 +150,10 @@ pub(crate) struct Shared {
     /// The handler and link symbol of legacy platform objects (see
     /// [`super::legacy`]), created on first use.
     legacy: RefCell<Option<LegacySetup>>,
+    /// The guard frame host entries run in (see [`super::guard`]).
+    guard: RefCell<Option<Guard>>,
+    /// Work handed to guard frames and not yet run, innermost last.
+    guarded: RefCell<Vec<GuardedWork>>,
 }
 
 /// The [`Shared`] state of the realm `context` belongs to.
@@ -168,17 +173,37 @@ pub(crate) fn shared(context: &Context) -> Rc<Shared> {
 impl Shared {
     // ----- set-up and tear-down -----
 
-    /// Capture the pristine built-ins of a fresh context.
+    /// Capture the pristine built-ins of a fresh context and create its
+    /// guard frame.
     pub(crate) fn capture_originals(&self, context: &mut Context) {
         let originals = capture(context);
         if originals.is_none() {
             tracing::debug!("could not capture Boa built-ins");
         }
         *self.originals.borrow_mut() = originals;
+        let guard = guard::create(context);
+        if guard.is_none() {
+            tracing::debug!("could not create the host guard frame");
+        }
+        *self.guard.borrow_mut() = guard;
     }
 
     pub(crate) fn originals(&self) -> Option<Originals> {
         self.originals.borrow().clone()
+    }
+
+    pub(crate) fn guard(&self) -> Option<Guard> {
+        self.guard.borrow().clone()
+    }
+
+    /// Hand `work` to the guard frame about to be entered.
+    pub(crate) fn push_guarded(&self, work: GuardedWork) {
+        self.guarded.borrow_mut().push(work);
+    }
+
+    /// The innermost work handed to a guard frame and not yet run.
+    pub(crate) fn pop_guarded(&self) -> Option<GuardedWork> {
+        self.guarded.borrow_mut().pop()
     }
 
     /// Drop everything the realm holds: queued microtasks, interfaces,
@@ -197,6 +222,8 @@ impl Shared {
         let limit_errors = mem::take(&mut *self.limit_errors.borrow_mut());
         let slots = mem::take(&mut self.slots.borrow_mut().slots);
         let legacy = self.legacy.borrow_mut().take();
+        let guard = self.guard.borrow_mut().take();
+        let guarded = mem::take(&mut *self.guarded.borrow_mut());
         drop((
             queue,
             rejections,
@@ -208,6 +235,8 @@ impl Shared {
             positions,
             limit_errors,
             legacy,
+            guard,
+            guarded,
         ));
         for slot in slots {
             if let Some(slot) = slot.upgrade() {
@@ -355,15 +384,13 @@ fn capture(context: &mut Context) -> Option<Originals> {
     let error_proto = context.intrinsics().constructors().error().prototype();
     let stack_descriptor = OrdinaryObject::get_own_property_descriptor(
         &JsValue::undefined(),
-        &[error_proto.into(), js_string!("stack").into()],
+        &[error_proto.clone().into(), js_string!("stack").into()],
         context,
     )
     .ok()
     .and_then(|d| d.as_object());
     let error_stack = stack_descriptor.and_then(|d| method(&d, js_string!("get"), context));
-    let apply = method(&reflect, js_string!("apply"), context)?;
-    let construct = method(&reflect, js_string!("construct"), context)?;
-    let (call_trampoline, construct_trampoline) = trampolines(apply, construct, context)?;
+    let object_proto = context.intrinsics().constructors().object().prototype();
     Some(Originals {
         json_parse: method(&json, js_string!("parse"), context)?,
         json_stringify: method(&json, js_string!("stringify"), context)?,
@@ -373,39 +400,9 @@ fn capture(context: &mut Context) -> Option<Originals> {
         reflect_set: method(&reflect, js_string!("set"), context)?,
         reflect_define_property: method(&reflect, js_string!("defineProperty"), context)?,
         error_stack,
-        call_trampoline,
-        construct_trampoline,
+        error_to_string: method(&error_proto, js_string!("toString"), context)?,
+        object_to_string: method(&object_proto, js_string!("toString"), context)?,
     })
-}
-
-/// The host call trampolines ([`Originals::call_trampoline`]): ordinary
-/// strict functions over the original `Reflect.apply` and
-/// `Reflect.construct`, compiled before any page script runs.
-fn trampolines(
-    apply: JsObject,
-    construct: JsObject,
-    context: &mut Context,
-) -> Option<(JsObject, JsObject)> {
-    const SOURCE: &str = "(function (apply, construct) {\n\
-        'use strict';\n\
-        return [function (f, t, a) { return apply(f, t, a); },\n\
-                function (f, a) { return construct(f, a); }];\n\
-    })";
-    let factory = context
-        .eval(boa_engine::Source::from_bytes(SOURCE))
-        .ok()?
-        .as_callable()?;
-    let pair = factory
-        .call(
-            &JsValue::undefined(),
-            &[apply.into(), construct.into()],
-            context,
-        )
-        .ok()?
-        .as_object()?;
-    let call = pair.get(0, context).ok()?.as_callable()?;
-    let construct = pair.get(1, context).ok()?.as_callable()?;
-    Some((call, construct))
 }
 
 impl JobExecutor for Shared {

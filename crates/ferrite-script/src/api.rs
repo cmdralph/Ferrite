@@ -379,6 +379,22 @@ pub struct LegacyHooks {
     pub unenumerable_names: bool,
 }
 
+/// An own property as [`Realm::own_property`] reads it: a data property's
+/// value, but only whether an accessor has a getter and a setter (calling
+/// them would run script).
+#[derive(Clone, Debug)]
+pub enum OwnProperty {
+    Data {
+        value: Value,
+        enumerable: bool,
+    },
+    Accessor {
+        get: bool,
+        set: bool,
+        enumerable: bool,
+    },
+}
+
 /// A property to define with [`Realm::define_property`].
 #[derive(Clone, Debug)]
 pub enum PropertyDef {
@@ -518,6 +534,30 @@ pub trait Realm {
     /// Own enumerable string-keyed property names, in property order
     /// (`Object.keys`).
     fn own_keys(&mut self, obj: &Object) -> Result<Vec<String>, Throw>;
+    /// Whether `obj` is a Proxy exotic object (ECMA-262 §10.5) made by
+    /// script. Legacy platform objects
+    /// ([`Realm::new_legacy_platform_object`]) are not: their internal
+    /// methods are the host's.
+    fn is_proxy(&self, obj: &Object) -> bool;
+    /// `obj`'s own property `key` as its [[GetOwnProperty]] reports it,
+    /// read without running script: no getter, setter or proxy trap runs
+    /// (a legacy platform object answers through the host's hooks, WebIDL
+    /// §3.9.1). `Ok(None)` when there is no such property, and for a
+    /// [proxy](Realm::is_proxy), whose answer would need a trap.
+    fn own_property(&mut self, obj: &Object, key: &str) -> Result<Option<OwnProperty>, Throw>;
+    /// The first `max` names [`Realm::own_keys`] would return, and how many
+    /// it would return in all, without running script and without building
+    /// the names beyond the first `max` (a typed array or String object
+    /// counts its indices from its length). A [proxy](Realm::is_proxy) has
+    /// none (its keys would need a trap).
+    fn own_keys_bounded(&mut self, obj: &Object, max: usize)
+    -> Result<(Vec<String>, usize), Throw>;
+    /// The tag `Object.prototype.toString` (ECMA-262 §20.1.3.6) shows for
+    /// `obj` — `"Math"` for `[object Math]` — without running script: an
+    /// `@@toStringTag` behind a getter or a proxy is not consulted, the
+    /// built-in tag (`Object`, `Array`, `Function`, `Error`, …) is used
+    /// instead.
+    fn to_string_tag(&mut self, obj: &Object) -> String;
     fn get_prototype(&mut self, obj: &Object) -> Result<Option<Object>, Throw>;
     fn set_prototype(&mut self, obj: &Object, proto: Option<&Object>) -> Result<(), Throw>;
     /// Iterate an iterable (ECMA-262 GetIterator + IteratorStep), taking at

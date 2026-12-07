@@ -37,7 +37,8 @@ use ferrite_gfx::Size;
 use ferrite_gfx::test_font::AhemFont;
 use ferrite_script::{
     Deferred, ErrorKind, ErrorReport, Handle, HostData, InterfaceDef, LegacyHooks, Microtask,
-    NativeFn, Object, PropertyDef, Realm, RealmOptions, ScriptEngine, ScriptOrigin, Throw, Value,
+    NativeFn, Object, OwnProperty, PropertyDef, Realm, RealmOptions, ScriptEngine, ScriptOrigin,
+    Throw, Value,
 };
 
 type Log = Arc<Mutex<Vec<(String, Instant)>>>;
@@ -274,6 +275,22 @@ impl Realm for FakeRealm {
     }
     fn own_keys(&mut self, _obj: &Object) -> Result<Vec<String>, Throw> {
         fail()
+    }
+    fn is_proxy(&self, _obj: &Object) -> bool {
+        false
+    }
+    fn own_property(&mut self, _obj: &Object, _key: &str) -> Result<Option<OwnProperty>, Throw> {
+        fail()
+    }
+    fn own_keys_bounded(
+        &mut self,
+        _obj: &Object,
+        _max: usize,
+    ) -> Result<(Vec<String>, usize), Throw> {
+        fail()
+    }
+    fn to_string_tag(&mut self, _obj: &Object) -> String {
+        "Object".to_string()
     }
     fn get_prototype(&mut self, _obj: &Object) -> Result<Option<Object>, Throw> {
         fail()
