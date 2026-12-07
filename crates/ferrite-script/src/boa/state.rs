@@ -25,6 +25,7 @@ use boa_engine::{Context, JsNativeError, JsObject, JsResult, JsString, JsValue, 
 
 use crate::api::{HostData, HostMicrotask};
 
+use super::legacy::LegacySetup;
 use super::nesting;
 
 /// How many recently converted limit errors are remembered (see
@@ -81,7 +82,14 @@ pub(crate) struct Originals {
     pub(crate) json_parse: JsObject,
     pub(crate) json_stringify: JsObject,
     pub(crate) is_array: JsObject,
+    /// `Reflect.deleteProperty`.
     pub(crate) delete_property: JsObject,
+    /// `Reflect.get`, `Reflect.set` and `Reflect.defineProperty`: the
+    /// [[Get]], [[Set]] and [[DefineOwnProperty]] of any object with an
+    /// explicit receiver (the legacy platform objects' traps).
+    pub(crate) reflect_get: JsObject,
+    pub(crate) reflect_set: JsObject,
+    pub(crate) reflect_define_property: JsObject,
     /// The `Error.prototype.stack` getter (Boa's stack traces).
     pub(crate) error_stack: Option<JsObject>,
 }
@@ -122,6 +130,9 @@ pub(crate) struct Shared {
     slots: RefCell<SlotRegistry>,
     /// Nesting depth of native calls (see [`super::interfaces`]).
     native_depth: Cell<usize>,
+    /// The handler and link symbol of legacy platform objects (see
+    /// [`super::legacy`]), created on first use.
+    legacy: RefCell<Option<LegacySetup>>,
 }
 
 /// The [`Shared`] state of the realm `context` belongs to.
@@ -167,6 +178,7 @@ impl Shared {
         let positions = mem::take(&mut *self.positions.borrow_mut());
         let limit_errors = mem::take(&mut *self.limit_errors.borrow_mut());
         let slots = mem::take(&mut self.slots.borrow_mut().slots);
+        let legacy = self.legacy.borrow_mut().take();
         drop((
             queue,
             rejections,
@@ -175,6 +187,7 @@ impl Shared {
             originals,
             positions,
             limit_errors,
+            legacy,
         ));
         for slot in slots {
             if let Some(slot) = slot.upgrade() {
@@ -233,6 +246,17 @@ impl Shared {
         }
         registry.slots.push(Rc::downgrade(&slot));
         slot
+    }
+
+    // ----- legacy platform objects -----
+
+    pub(crate) fn legacy_setup(&self) -> Option<LegacySetup> {
+        self.legacy.borrow().clone()
+    }
+
+    pub(crate) fn set_legacy_setup(&self, setup: LegacySetup) {
+        let old = self.legacy.borrow_mut().replace(setup);
+        drop(old);
     }
 
     // ----- native call depth -----
@@ -310,6 +334,9 @@ fn capture(context: &mut Context) -> Option<Originals> {
         json_stringify: method(&json, js_string!("stringify"), context)?,
         is_array: method(&array, js_string!("isArray"), context)?,
         delete_property: method(&reflect, js_string!("deleteProperty"), context)?,
+        reflect_get: method(&reflect, js_string!("get"), context)?,
+        reflect_set: method(&reflect, js_string!("set"), context)?,
+        reflect_define_property: method(&reflect, js_string!("defineProperty"), context)?,
         error_stack,
     })
 }

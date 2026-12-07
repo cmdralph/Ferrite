@@ -68,7 +68,7 @@ pub(crate) struct PlatformData {
 }
 
 /// Restores the native call depth when a native returns (or unwinds).
-struct DepthGuard {
+pub(crate) struct DepthGuard {
     state: std::rc::Rc<super::state::Shared>,
     depth: usize,
 }
@@ -79,6 +79,18 @@ impl Drop for DepthGuard {
     }
 }
 
+/// Count one more level of native nesting ([`MAX_NATIVE_DEPTH`]) until the
+/// guard drops; past the bound, Boa's uncatchable recursion-limit error.
+pub(crate) fn enter_native(context: &Context) -> JsResult<DepthGuard> {
+    let state = shared(context);
+    let depth = state.native_depth();
+    if depth >= MAX_NATIVE_DEPTH {
+        return Err(RuntimeLimitError::Recursion.into());
+    }
+    state.set_native_depth(depth + 1);
+    Ok(DepthGuard { state, depth })
+}
+
 /// The Boa entry point of every native function.
 fn trampoline(
     this: &JsValue,
@@ -86,13 +98,7 @@ fn trampoline(
     captures: &NativeCaptures,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let state = shared(context);
-    let depth = state.native_depth();
-    if depth >= MAX_NATIVE_DEPTH {
-        return Err(RuntimeLimitError::Recursion.into());
-    }
-    state.set_native_depth(depth + 1);
-    let _guard = DepthGuard { state, depth };
+    let _guard = enter_native(context)?;
 
     // Boa passes NewTarget as `this` when a constructor is constructed,
     // and `undefined` when it is merely called (ECMA-262 §10.3.1, §10.3.2).
@@ -383,11 +389,14 @@ pub(crate) fn new_platform_object(
     JsObject::from_proto_and_data(Some(prototype), PlatformData { slot })
 }
 
-/// `Realm::host_data`: the host data of a platform object.
-pub(crate) fn host_data(o: &Object) -> Option<HostData> {
+/// `Realm::host_data`: the host data of a platform object, legacy
+/// platform objects included (see [`super::legacy`]).
+pub(crate) fn host_data(o: &Object, context: &Context) -> Option<HostData> {
     let object = js_object(o)?;
-    let platform = object.downcast_ref::<PlatformData>()?;
-    platform.slot.borrow().clone()
+    if let Some(platform) = object.downcast_ref::<PlatformData>() {
+        return platform.slot.borrow().clone();
+    }
+    super::legacy::host_data(&object, context)
 }
 
 /// `Realm::define_indexed_iteration`: `@@iterator` (non-enumerable, WebIDL
