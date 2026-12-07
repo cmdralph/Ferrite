@@ -78,6 +78,15 @@ impl Journal {
         {
             return;
         }
+        self.push_exact(m);
+    }
+
+    /// Append without coalescing, for the spec-level CharacterData
+    /// algorithms (DOM §4.10 "replace data" queues one record per call).
+    pub(crate) fn push_exact(&mut self, m: Mutation) {
+        if !self.recording || self.overflowed {
+            return;
+        }
         if self.records.len() >= MAX_JOURNAL {
             self.overflowed = true;
             self.records.clear();
@@ -120,6 +129,12 @@ impl Document {
     /// records themselves.
     pub fn record(&mut self, m: Mutation) {
         self.journal.push(m);
+    }
+
+    /// Append a record without coalescing it into a preceding
+    /// CharacterData record for the same node (no-op while not recording).
+    pub(crate) fn record_exact(&mut self, m: Mutation) {
+        self.journal.push_exact(m);
     }
 
     /// Run `f` with recording suspended (DOM's "suppress observers flag"),
