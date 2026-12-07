@@ -4,6 +4,7 @@
 use std::num::NonZeroU32;
 
 use crate::atom::{Atom, atoms};
+use crate::mutation::{Journal, Mutation};
 use crate::node::{
     Attribute, DoctypeData, ElementData, Namespace, Node, NodeData, NodeFlags, NodeId, QualName,
     QuirksMode,
@@ -33,6 +34,8 @@ pub struct Document {
     /// matching and the HTML-only rendering rules apply their HTML-document
     /// behaviour only to HTML documents.
     pub kind: DocumentKind,
+    /// The mutation journal (see [`crate::mutation`]).
+    pub(crate) journal: Journal,
 }
 
 /// DOM §4.5: a document's type is "xml" or "html".
@@ -74,6 +77,7 @@ impl Document {
             url: None,
             base_url: None,
             kind: DocumentKind::Html,
+            journal: Journal::default(),
         };
         d.alloc(NodeData::Document);
         d
@@ -511,6 +515,13 @@ impl Document {
             (n.parent, n.prev_sibling, n.next_sibling)
         };
         let Some(parent) = parent else { return };
+        self.journal.push(Mutation::ChildList {
+            parent,
+            added: Vec::new(),
+            removed: vec![child],
+            prev,
+            next,
+        });
         self.detach_count = self.detach_count.wrapping_add(1);
         match prev {
             Some(p) => self.nodes[p.index()].next_sibling = next,
@@ -577,6 +588,13 @@ impl Document {
             Some(r) => self.nodes[r.index()].prev_sibling = Some(child),
             None => self.nodes[parent.index()].last_child = Some(child),
         }
+        self.journal.push(Mutation::ChildList {
+            parent,
+            added: vec![child],
+            removed: Vec::new(),
+            prev,
+            next: reference,
+        });
         self.mark_dirty(parent, NodeFlags::CHILDREN_DIRTY | NodeFlags::STYLE_DIRTY);
         self.mark_dirty(child, NodeFlags::STYLE_DIRTY | NodeFlags::LAYOUT_DIRTY);
         Ok(())
@@ -637,9 +655,16 @@ impl Document {
             None => self.last_child(parent),
         };
         if let Some(prev) = before
-            && let NodeData::Text(t) = &mut self.nodes[prev.index()].data
+            && matches!(self.nodes[prev.index()].data, NodeData::Text(_))
         {
-            t.push_str(text);
+            if self.journal.recording {
+                let old = self.character_data(prev).unwrap_or_default().to_string();
+                self.journal
+                    .push(Mutation::CharacterData { node: prev, old });
+            }
+            if let NodeData::Text(t) = &mut self.nodes[prev.index()].data {
+                t.push_str(text);
+            }
             self.mark_dirty(prev, NodeFlags::CONTENT_DIRTY | NodeFlags::LAYOUT_DIRTY);
             return Ok(prev);
         }
@@ -654,6 +679,12 @@ impl Document {
 
     /// Replace the data of a Text/Comment/PI node.
     pub fn set_character_data(&mut self, id: NodeId, value: String) {
+        if self.journal.recording
+            && let Some(old) = self.character_data(id)
+        {
+            let old = old.to_string();
+            self.journal.push(Mutation::CharacterData { node: id, old });
+        }
         match &mut self.nodes[id.index()].data {
             NodeData::Text(t) | NodeData::Comment(t) => *t = value,
             NodeData::ProcessingInstruction { data, .. } => *data = value,
@@ -664,14 +695,80 @@ impl Document {
 
     /// Remove all children and insert a single Text node (DOM "string replace all").
     pub fn replace_all_with_text(&mut self, parent: NodeId, text: &str) {
-        while let Some(c) = self.first_child(parent) {
-            self.detach(c);
+        let removed: Vec<NodeId> = self.children(parent).collect();
+        let mut added = Vec::new();
+        self.without_recording(|d| {
+            for &c in &removed {
+                d.detach(c);
+            }
+            if !text.is_empty() {
+                let t = d.create_text(text);
+                // Cannot fail: fresh node, parent is not its descendant.
+                if d.append_child(parent, t).is_ok() {
+                    added.push(t);
+                }
+            }
+        });
+        if !added.is_empty() || !removed.is_empty() {
+            self.journal.push(Mutation::ChildList {
+                parent,
+                added,
+                removed,
+                prev: None,
+                next: None,
+            });
         }
-        if !text.is_empty() {
-            let t = self.create_text(text);
-            // Cannot fail: fresh node, parent is not its descendant.
-            let _ = self.append_child(parent, t);
-        }
+    }
+
+    /// Set (or add) attribute `name` on element `id`, recording the change
+    /// (DOM §4.9 "change an attribute" / "append an attribute"). Returns the
+    /// old value; `None` also when `id` is not an element. Matching is on
+    /// `(namespace, local name)`. Style invalidation is the caller's: the
+    /// engine feeds the journal record to the stylist, which knows which
+    /// selectors depend on the attribute.
+    pub fn set_attribute(&mut self, id: NodeId, name: QualName, value: String) -> Option<String> {
+        let element = self
+            .nodes
+            .get_mut(id.index())
+            .and_then(Node::as_element_mut)?;
+        let old = if name.ns == Namespace::None {
+            element.set_attr(name.local.clone(), value)
+        } else {
+            element.set_attr_ns(name.clone(), value)
+        };
+        self.bump();
+        self.journal.push(Mutation::Attribute {
+            element: id,
+            name,
+            old: old.clone(),
+        });
+        old
+    }
+
+    /// Remove attribute `(ns, local)` from element `id`, recording the
+    /// change (DOM §4.9 "remove an attribute"). Returns the removed value.
+    pub fn remove_attribute(&mut self, id: NodeId, ns: &Namespace, local: &Atom) -> Option<String> {
+        let element = self
+            .nodes
+            .get_mut(id.index())
+            .and_then(Node::as_element_mut)?;
+        let pos = element
+            .attrs
+            .iter()
+            .position(|a| &a.name.ns == ns && &a.name.local == local)?;
+        let name = element.attrs[pos].name.clone();
+        let old = if *ns == Namespace::None {
+            element.remove_attr(local)
+        } else {
+            Some(element.attrs.remove(pos).value)
+        };
+        self.bump();
+        self.journal.push(Mutation::Attribute {
+            element: id,
+            name,
+            old: old.clone(),
+        });
+        old
     }
 
     /// Deep (or shallow) clone of `id` into a new detached subtree (DOM

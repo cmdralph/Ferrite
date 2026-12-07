@@ -1,1 +1,15 @@
-//! `ferrite-script` (scaffold; implemented in its milestone, see PROGRESS.md).
+//! `ferrite-script`: JavaScript for Ferrite.
+//!
+//! [`api`] is the engine-neutral contract ([`ScriptEngine`], [`Realm`],
+//! [`Value`], WebIDL [`InterfaceDef`]s) that the event loop and the DOM and
+//! Web API bindings (in `ferrite-engine`) are written against. The backend
+//! implementing it wraps Boa; swapping JavaScript engines means replacing
+//! the backend module and nothing outside this crate.
+
+pub mod api;
+
+pub use api::{
+    AttributeDef, CallArgs, ConstantDef, Deferred, ErrorKind, ErrorReport, Handle, HostData,
+    HostMicrotask, InterfaceDef, Limits, MethodDef, Microtask, NativeFn, Object, Opaque,
+    PropertyDef, Realm, RealmOptions, ScriptEngine, ScriptOrigin, Throw, Value,
+};
