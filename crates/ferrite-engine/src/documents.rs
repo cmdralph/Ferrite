@@ -30,9 +30,11 @@ pub(crate) enum ContentKind {
     Unsupported(String),
 }
 
-/// Parse options for every document: no script runs before Milestone 4,
-/// so the parser's scripting flag is off and `<noscript>` content renders,
-/// as in a browser with scripting disabled (HTML §13.2.4.5).
+/// Parse options for documents parsed in one go, which are the ones that
+/// run no script (scripting disabled, internal and error pages): the
+/// parser's scripting flag is off and `<noscript>` content renders, as in a
+/// browser with scripting disabled (HTML §13.2.4.5). Documents that run
+/// script are parsed incrementally by `crate::script::parse`.
 pub(crate) fn parse_options() -> ParseOptions {
     ParseOptions { scripting: false }
 }

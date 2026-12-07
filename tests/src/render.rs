@@ -312,7 +312,7 @@ mod tests {
             };
             let rendered = renderer.render(&doc).unwrap();
             for expected in [
-                "script: script (not executed before Milestone 4)",
+                "script: script not executed (scripting disabled)",
                 "html: embedded content (iframe/object/embed) not rendered",
             ] {
                 assert!(

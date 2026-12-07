@@ -666,7 +666,7 @@ impl Engine {
         if url.scheme() == "javascript" {
             report(
                 CompatArea::Script,
-                "javascript: URL (not executed before Milestone 4)",
+                "javascript: URL (not supported yet)",
                 &ellipsize(url.as_str(), 200),
             );
             return;
@@ -914,11 +914,14 @@ impl Engine {
             ContentKind::Xml | ContentKind::Svg => {
                 // HTML §7.5.2 "loading XML documents" (crate::documents).
                 let start = Instant::now();
-                let loaded = if kind == ContentKind::Svg {
+                let mut loaded = if kind == ContentKind::Svg {
                     svg_document(&response.body, charset.as_deref(), &url)
                 } else {
                     xml_document(&response.body, charset.as_deref(), &url)
                 };
+                // DOM §4.5 "content type": `createElement` creates HTML
+                // elements in XHTML documents (DOM §4.6).
+                loaded.doc.content_type = mime.as_ref().map(|m| Arc::from(m.essence().as_str()));
                 let parse = start.elapsed();
                 if let Some(e) = &loaded.error {
                     tracing::info!(url = %url, "{e}");

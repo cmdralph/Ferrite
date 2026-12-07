@@ -232,7 +232,10 @@ fn compat_page_lists_reports() {
     page.load_url("ferrite://compat").unwrap();
     assert_eq!(page.title().as_deref(), Some("Compatibility log"));
     let text = page.dump_dom();
-    assert!(text.contains("script (not executed"), "{text}");
+    assert!(
+        text.contains("script not executed (scripting disabled)"),
+        "{text}"
+    );
     assert!(text.contains("embedded content"), "{text}");
     assert!(text.contains("image format: SVG"), "{text}");
     assert!(text.contains("https://example.test/"), "{text}");

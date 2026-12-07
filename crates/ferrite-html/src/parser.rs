@@ -9,10 +9,10 @@
 //! processes as many tokens as the input allows and reports why it stopped:
 //! the input is exhausted ([`ParserStatus::NeedsInput`]), parsing finished
 //! ([`ParserStatus::Done`]), or a parser-inserted script's end tag was just
-//! processed ([`ParserStatus::PendingScript`]). In Milestone 1 nothing
-//! executes scripts; callers simply call `run` again. Script execution
-//! (Milestone 4) will run the script at that point and may use
-//! [`Parser::insert_input`] for `document.write`.
+//! processed ([`ParserStatus::PendingScript`]). A caller that runs no
+//! scripts simply calls `run` again; the engine's script loader prepares
+//! and runs the script at that point and uses [`Parser::insert_input`] for
+//! `document.write`.
 
 use encoding_rs::Encoding;
 use ferrite_dom::{Document, NodeId};
@@ -50,9 +50,10 @@ pub enum ParserStatus {
     /// All fed input has been consumed and [`Parser::end`] has not been
     /// called: feed more input, then call `run` again.
     NeedsInput,
-    /// A parser-inserted script element's end tag was processed. The script
-    /// would be prepared and run now (Milestone 4); call `run` again to
-    /// continue parsing.
+    /// A parser-inserted script element's end tag was processed. A scripting
+    /// caller prepares and runs the script now (HTML §13.2.6.4.4, "an end
+    /// tag whose tag name is 'script'"); call `run` again to continue
+    /// parsing.
     PendingScript(NodeId),
     /// While the encoding confidence was tentative (see
     /// [`Parser::set_encoding_confidence_tentative`]), a `<meta>` declared
@@ -170,7 +171,7 @@ impl Parser {
     }
 
     /// Run to completion after [`Parser::end`], ignoring pending scripts
-    /// (none execute in Milestone 1). If the tokenizer ever stops producing
+    /// (for callers that run no script). If the tokenizer ever stops producing
     /// tokens before its end-of-file token, the end of the input is
     /// processed anyway so the tree is always complete.
     pub fn finish(&mut self, doc: &mut Document) {

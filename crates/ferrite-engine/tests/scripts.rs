@@ -722,13 +722,10 @@ fn scripting_disabled_leaves_documents_unchanged() {
     assert!(plain.console().is_empty());
     assert_eq!(plain.ready_state(), DocumentReadyState::Complete);
     assert!(!plain.evaluate_script("log:y"));
-    assert!(
-        plain
-            .compat()
-            .entries()
-            .iter()
-            .any(|e| e.feature.contains("script (not executed"))
-    );
+    assert!(plain.compat().entries().iter().any(|e| {
+        e.feature
+            .contains("script not executed (scripting disabled)")
+    }));
 
     let (mut page, _) = scripted(false);
     page.load_html(html, "https://example.test/");
