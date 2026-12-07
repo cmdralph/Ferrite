@@ -8,25 +8,50 @@
 //!
 //! # The estimate
 //!
-//! Measured on a 16 MiB stack, Boa overflows at about 580 nested brackets
-//! (each costs ~30 KiB: a full descent through the expression grammar), at
-//! 5,500–10,000 links of prefix and right-associative chains (`!!!x`,
-//! `a=b=…`, `a?b:c?…`, `x=>x=>…`, `if(a)if(b)…`, `else if` chains: ~1.5–3
-//! KiB each), and at ~28,000 links of left-associative chains (`a+b+…`,
-//! `a.b.c…`, `a,b,c…`: under 0.75 KiB each, in the compiler and the AST
-//! destructor). The scanner charges [`BRACKET`], [`HEAVY`] and [`LIGHT`]
-//! points accordingly and allows [`BUDGET`] points — under half of what
-//! overflows, leaving the rest of the tab thread's stack to the embedder,
-//! to natives re-entering `eval`, and to differences between build
-//! profiles.
+//! Measured in a release build on a 16 MiB stack, Boa overflows at about
+//! 590 nested brackets (each costs ~28 KiB: a full descent through the
+//! expression grammar); at 3,600–8,500 links of prefix and
+//! right-associative chains (`!!!x`, `a=b=…`, `a?b:c?…`, `x=>x=>…`,
+//! `a||b||…`, whose right operand Boa parses by recursing, `if(a)if(b)…`,
+//! `for(;;)for(;;)…`, `else if` chains: 2–4.5 KiB each); and at ~18,700
+//! links of left-associative chains (`a+b+…`, `a.b.c…`, `a,b,c…`: ~0.9
+//! KiB each, in the compiler and the AST destructor). Boa deep-copies some
+//! subtrees, and a copied link costs twice as much (left-associative chains
+//! overflow at ~9,400 links): every parenthesized expression (it clones
+//! the CoverParenthesizedExpressionAndArrowParameterList, §13.2), whole
+//! function declarations, the initializers of `var` declarations (as it
+//! collects VarScopedDeclarations, §8.2.7), member expressions that are
+//! assigned to or updated, destructuring defaults, parameters, and
+//! parenthesized `for`-`in`/`of` heads.
+//!
+//! The scanner charges [`BRACKET`] points for an open bracket and [`HEAVY`]
+//! points for a prefix, right-associative or statement-nesting operator. A
+//! left-associative operator or comma costs [`LIGHT`] points, enough for a
+//! copied link, except in a top-level statement other than a `var`
+//! declaration, which Boa does not copy: there it costs [`TOP_LIGHT`]
+//! (bundlers emit top-level chains of thousands of links). Member accesses,
+//! calls and tagged templates, which may be assignment targets, cost
+//! [`LIGHT`] everywhere. A source may reach [`BUDGET`] points. The margins
+//! this leaves (the length at which Boa overflows over the longest length
+//! accepted) are about 1.5 for arrow and `for` chains in a function body,
+//! 1.9 for left-associative chains in a top-level statement, and 2.3–6 for
+//! the other constructs measured. The rest of the tab thread's stack is
+//! left to the embedder, to natives re-entering `eval`, and to differences
+//! between builds: the overflow points of release builds vary with
+//! inlining, and the workspace builds this crate, where Boa's parser is
+//! instantiated for scripts, with optimizations in dev builds too
+//! (`Cargo.toml`). `eval` and `Function` source is parsed by code compiled
+//! in `boa_engine`, which overflows later still.
 //!
 //! Points are kept per bracket level: an open bracket costs [`BRACKET`] for
 //! as long as it is open, and inside a level the operators since the last
 //! statement boundary add up (a chain is one ever-deeper AST path). Points
 //! do not add up across siblings: the elements of array literals, call
-//! arguments and object literals are separate subtrees, so each starts from
-//! zero; in a comma *expression* each comma costs [`LIGHT`] plus the
-//! deepest element. A `;`, or a token that can only start a new statement
+//! arguments and object literals, and the declarators of a `var`, `let` or
+//! `const` declaration (§14.3.1, §14.3.2), which Boa keeps in a flat list,
+//! are separate subtrees, so each starts from zero; in a comma *expression*
+//! each comma costs a left-associative operator's points plus the deepest
+//! element. A `;`, or a token that can only start a new statement
 //! (a name, number or string after a value and a line break — automatic
 //! semicolon insertion, ECMA-262 §12.10 — or after a statement's `}`),
 //! resets the level's expression chain. Statement nesting (`if`, `else`,
@@ -40,7 +65,9 @@
 //! The scanner tokenizes as Boa's lexer does (ECMA-262 §12, with the Annex B
 //! §B.1.1 HTML-like comments of classic scripts): it skips comments, string
 //! literals, template text and regular expression literals, and tracks
-//! brackets, template substitutions and the previous token. What its tokens
+//! brackets, template substitutions and the previous token. In a regular
+//! expression literal it counts only the nesting of groups, which may not
+//! exceed [`MAX_REGEX_NESTING`]. What its tokens
 //! cannot always settle is whether `/` starts a regular expression or
 //! divides (§12 "goal symbols"), which depends on the parser's state. Boa's
 //! parser settles it like this:
@@ -71,7 +98,9 @@
 //! literal or comment, a `\` outside an identifier escape, a stray
 //! character, a closing bracket that does not match), where Boa, had it
 //! read the source that way, has stopped. Two tracks at the same offset in
-//! the same state merge, keeping the larger points. Every track checks the
+//! the same state merge, keeping the larger points. (Each level carries a
+//! keyed hash of the levels outside it, so telling apart tracks that stay
+//! apart does not walk their bracket levels.) Every track checks the
 //! budget, so a source is rejected if any reading of it nests too deeply.
 //! (The last live track scans on past such errors, as a second line of
 //! defence.) The readings of ordinary code reconverge within a token or
@@ -89,15 +118,37 @@
 //! `class` keywords to their bodies), so that a `/` after any other `}`
 //! forks. Legitimate scripts are rejected only by genuinely extreme
 //! nesting (about 250 open brackets).
+//!
+//! # Not covered
+//!
+//! The bound is on stack depth, not on time. Within it, some sources take
+//! Boa super-linear time: many names declared in one scope (40,000 take
+//! seconds), multi-megabyte sources, and regular expression literals with
+//! many groups one after another, which Boa's lexer validates, as it does
+//! nested ones, by copying the rest of the literal at every `(` (40,000
+//! take seconds). Pattern strings passed to `RegExp` are not scanned at
+//! all; regress bounds their nesting itself.
+
+use std::hash::{BuildHasher, RandomState};
 
 /// Points of an open bracket.
 const BRACKET: u32 = 40;
-/// Points of a prefix, right-associative or statement-nesting operator.
+/// Points of a prefix, right-associative or statement-nesting operator, and
+/// of `||`.
 const HEAVY: u32 = 4;
 /// Points of a left-associative operator, member access, call or comma.
-const LIGHT: u32 = 1;
-/// The points a source may reach (about 7.5 MiB of Boa's stack).
+const LIGHT: u32 = 3;
+/// Points of a left-associative operator or comma in a statement at the top
+/// level, which Boa does not copy (outside a `var` declaration).
+const TOP_LIGHT: u32 = 1;
+/// The points a source may reach: 6–11 MiB of Boa's stack in a release
+/// build, depending on the construct (see the module documentation).
 const BUDGET: u32 = 10_000;
+/// The most groups a regular expression literal may nest. regress, which
+/// validates the literals for Boa, rejects deeper nesting (its limit of 256
+/// disjunctions counts the outermost one), but only after a pass over the
+/// literal that copies the rest of it at every `(`.
+const MAX_REGEX_NESTING: u32 = 255;
 /// The most readings of a source scanned at once.
 const MAX_TRACKS: usize = 16;
 /// How far undecided `/`s may make the scan read ahead in all: this many
@@ -142,7 +193,8 @@ impl TooDeep {
 
 /// Check that `src` stays within the recursion budget.
 pub(crate) fn check(src: &[u16]) -> Result<(), TooDeep> {
-    let mut first = Track::new(src);
+    let keys = RandomState::new();
+    let mut first = Track::new(src, &keys);
     // §12.5 Hashbang comment.
     if first.starts_with("#!") {
         first.skip_line();
@@ -270,7 +322,7 @@ enum Prev {
 }
 
 /// The kind of a bracket level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
     /// The source's top level (statements).
     Top,
@@ -292,7 +344,7 @@ enum Kind {
 }
 
 /// What the `}` of a brace level ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Close {
     /// A statement (a block, a declaration, a method body): a `/` after it
     /// starts a regular expression.
@@ -307,6 +359,22 @@ enum Close {
     Unknown,
 }
 
+/// Everything about a level but its points (see [`Level::shape`]).
+type Shape = (
+    Kind,
+    bool,
+    Close,
+    bool,
+    bool,
+    bool,
+    u32,
+    u32,
+    bool,
+    Option<Close>,
+    Option<Close>,
+    u32,
+);
+
 /// One bracket level.
 #[derive(Clone, Copy, Debug)]
 struct Level {
@@ -315,6 +383,19 @@ struct Level {
     list: bool,
     /// What the closing `}` ends (brace levels).
     close: Close,
+    /// The commas that follow separate the declarators of a `var`, `let`
+    /// or `const` declaration (§14.3.1, §14.3.2), which Boa keeps in a
+    /// flat list: siblings, like [`Level::list`], until a statement may
+    /// start.
+    declarators: bool,
+    /// A `var` declaration may be in progress, whose initializers Boa
+    /// copies (as it collects VarScopedDeclarations, §8.2.7): until the
+    /// statement certainly ends.
+    copied: bool,
+    /// A keyed hash of the shapes of the levels outside this one (which
+    /// cannot change while this one is open), so that comparing two tracks
+    /// rarely walks their stacks (see [`Track::same_state`]).
+    outer_shape: u64,
     /// Points of the levels outside this one.
     outer: u32,
     /// Points of the operators of the current element.
@@ -342,11 +423,14 @@ struct Level {
 }
 
 impl Level {
-    fn new(kind: Kind, list: bool, close: Close, outer: u32) -> Self {
+    fn new(kind: Kind, list: bool, close: Close, outer: u32, outer_shape: u64) -> Self {
         Self {
             kind,
             list,
             close,
+            declarators: false,
+            copied: false,
+            outer_shape,
             outer,
             ops: 0,
             ops_max: 0,
@@ -381,23 +465,34 @@ impl Level {
         self.seq = 0;
         self.ternary = 0;
         self.case_pending = false;
+        self.declarators = false;
+        self.copied = false;
         self.function_body = None;
         self.class_body = None;
         self.inner_classes = 0;
     }
 
+    /// Everything but the points (and the summary of the outer levels).
+    fn shape(&self) -> Shape {
+        (
+            self.kind,
+            self.list,
+            self.close,
+            self.declarators,
+            self.copied,
+            self.stmt_end,
+            self.dos,
+            self.ternary,
+            self.case_pending,
+            self.function_body,
+            self.class_body,
+            self.inner_classes,
+        )
+    }
+
     /// Everything but the points is the same.
     fn same_shape(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && self.list == other.list
-            && self.close == other.close
-            && self.stmt_end == other.stmt_end
-            && self.dos == other.dos
-            && self.ternary == other.ternary
-            && self.case_pending == other.case_pending
-            && self.function_body == other.function_body
-            && self.class_body == other.class_body
-            && self.inner_classes == other.inner_classes
+        self.shape() == other.shape()
     }
 
     /// Take the larger points of `other`, a level of the same shape.
@@ -467,6 +562,9 @@ enum Step<'a> {
 #[derive(Clone, Debug)]
 struct Track<'a> {
     src: &'a [u16],
+    /// The keys of [`Level::outer_shape`], shared by all tracks of a scan
+    /// (and random, so that a source cannot pick stacks that collide).
+    keys: &'a RandomState,
     pos: usize,
     /// Never empty: the bottom level is [`Kind::Top`].
     levels: Vec<Level>,
@@ -498,11 +596,12 @@ const CONTINUATIONS: &[&str] = &[
 const STATEMENT_CONTINUATIONS: &[&str] = &["else", "catch", "finally"];
 
 impl<'a> Track<'a> {
-    fn new(src: &'a [u16]) -> Self {
+    fn new(src: &'a [u16], keys: &'a RandomState) -> Self {
         Self {
             src,
+            keys,
             pos: 0,
-            levels: vec![Level::new(Kind::Top, false, Close::Statement, 0)],
+            levels: vec![Level::new(Kind::Top, false, Close::Statement, 0, 0)],
             context: Context {
                 newline: true,
                 ..Context::after(Prev::Start)
@@ -538,15 +637,24 @@ impl<'a> Track<'a> {
         }
     }
 
-    /// The same offset and state: the two readings go on alike.
+    /// The same offset and state: the two readings go on alike. Readings
+    /// that stay apart usually differ in their innermost level or in the
+    /// summary of the levels outside it, which settles the comparison
+    /// without walking the stacks; tracks in the same state are compared
+    /// in full (innermost level first) before they merge.
     fn same_state(&self, other: &Self) -> bool {
         self.pos == other.pos
             && self.context == other.context
             && self.levels.len() == other.levels.len()
+            && match (self.levels.last(), other.levels.last()) {
+                (Some(a), Some(b)) => a.outer_shape == b.outer_shape && a.same_shape(b),
+                _ => true,
+            }
             && self
                 .levels
                 .iter()
-                .zip(&other.levels)
+                .rev()
+                .zip(other.levels.iter().rev())
                 .all(|(a, b)| a.same_shape(b))
     }
 
@@ -560,7 +668,7 @@ impl<'a> Track<'a> {
     fn top(&mut self) -> &mut Level {
         if self.levels.is_empty() {
             self.levels
-                .push(Level::new(Kind::Top, false, Close::Statement, 0));
+                .push(Level::new(Kind::Top, false, Close::Statement, 0, 0));
         }
         let last = self.levels.len() - 1;
         &mut self.levels[last]
@@ -580,6 +688,16 @@ impl<'a> Track<'a> {
         }
     }
 
+    /// Points of a left-associative operator or comma at the innermost
+    /// level: [`TOP_LIGHT`] in a top-level statement Boa does not copy,
+    /// [`LIGHT`] anywhere else.
+    fn binary_points(&self) -> u32 {
+        match self.levels.last() {
+            Some(level) if level.kind == Kind::Top && !level.copied => TOP_LIGHT,
+            _ => LIGHT,
+        }
+    }
+
     /// Charge `points` to the innermost level's expression chain.
     fn charge(&mut self, points: u32) -> Result<(), TooDeep> {
         let level = self.top();
@@ -596,7 +714,11 @@ impl<'a> Track<'a> {
 
     fn push(&mut self, kind: Kind, list: bool, close: Close) -> Result<(), TooDeep> {
         let outer = self.total();
-        self.levels.push(Level::new(kind, list, close, outer));
+        let outer_shape = self.levels.last().map_or(0, |level| {
+            self.keys.hash_one((level.outer_shape, level.shape()))
+        });
+        self.levels
+            .push(Level::new(kind, list, close, outer, outer_shape));
         self.within_budget()
     }
 
@@ -626,6 +748,13 @@ impl<'a> Track<'a> {
             Prev::CloseStatement | Prev::CloseUnknown => true,
             _ => false,
         }
+    }
+
+    /// A statement may start at the next token: [`Track::after_statement`],
+    /// or after `yield`, `await` or `of` (keywords or names) and a line
+    /// break.
+    fn may_start_statement(&self) -> bool {
+        self.after_statement() || self.context.prev == Prev::Ambiguous && self.context.newline
     }
 
     /// The next token is the `while` of a `do` statement whose body just
@@ -692,6 +821,11 @@ impl<'a> Track<'a> {
         let Some(c) = self.peek(0) else {
             return Ok(Step::End);
         };
+        if c != ascii(b',') && self.may_start_statement() {
+            // Should a statement start here (by automatic semicolon
+            // insertion, §12.10), the commas that follow are operators.
+            self.top().declarators = false;
+        }
         if is_digit(c) || c == ascii(b'.') && self.peek(1).is_some_and(is_digit) {
             self.statement_boundary();
             self.number();
@@ -775,13 +909,14 @@ impl<'a> Track<'a> {
             }
             b',' => {
                 self.pos += 1;
+                let points = self.binary_points();
                 let level = self.top();
-                if level.list {
+                if level.list || level.declarators {
                     level.ops = 0;
                 } else {
                     level.ops_max = level.ops_max.max(level.ops);
                     level.ops = 0;
-                    level.seq = level.seq.saturating_add(LIGHT);
+                    level.seq = level.seq.saturating_add(points);
                 }
                 self.token(Prev::Operator);
                 self.within_budget()?;
@@ -824,7 +959,7 @@ impl<'a> Track<'a> {
                 Ok(Step::Token)
             }
             Prev::Value | Prev::CloseUnknown | Prev::Ambiguous => {
-                let (end, terminated) = self.scan_regex();
+                let (end, terminated) = self.scan_regex()?;
                 // Reading ahead for every undecided `/` of a long line would
                 // take quadratic time.
                 *lookahead = lookahead
@@ -840,7 +975,7 @@ impl<'a> Track<'a> {
                 Ok(regex.map_or(Step::Token, Step::Fork))
             }
             _ => {
-                let (end, terminated) = self.scan_regex();
+                let (end, terminated) = self.scan_regex()?;
                 self.pos = end;
                 self.token(Prev::Value);
                 Ok(if terminated { Step::Token } else { Step::Error })
@@ -854,7 +989,8 @@ impl<'a> Track<'a> {
         let assign = self.at(1, b'=');
         self.pos += if assign { 2 } else { 1 };
         self.token(Prev::Operator);
-        self.charge(if assign { HEAVY } else { LIGHT })
+        let points = if assign { HEAVY } else { self.binary_points() };
+        self.charge(points)
     }
 
     /// `{`: a block, a body, an object literal or binding pattern, or
@@ -893,12 +1029,21 @@ impl<'a> Track<'a> {
             (None, Prev::ExpressionKeyword) if !(context.restricted && context.newline) => {
                 (Kind::Object, Close::Value)
             }
-            (None, Prev::Binding) => (Kind::Object, Close::Unknown),
-            (None, Prev::Value) if context.after_let => (Kind::Object, Close::Unknown),
+            // A binding pattern, after which only `=` (or the `in` or `of`
+            // of a `for` head) may follow: anything else is a SyntaxError
+            // right there. So the declaration goes on after its `}`.
+            (None, Prev::Binding) => (Kind::Object, Close::Value),
+            // `let {` on one line declares (or is a SyntaxError).
+            (None, Prev::Value) if context.after_let && !context.newline => {
+                level.declarators = true;
+                (Kind::Object, Close::Value)
+            }
             (None, Prev::Arrow) => (Kind::Block, Close::Body),
             (None, Prev::Ambiguous | Prev::Either) => (Kind::Brace, Close::Unknown),
             // A block, a method body, or a block after automatic semicolon
-            // insertion (anything else is a SyntaxError).
+            // insertion (anything else is a SyntaxError). After `let` and a
+            // line break, a binding pattern where a declaration may stand
+            // (whose `}` only `=` may follow), a block elsewhere.
             (None, _) => (Kind::Block, Close::Statement),
         };
         self.pos += 1;
@@ -977,6 +1122,7 @@ impl<'a> Track<'a> {
         };
         self.pos += found.len();
         let after_value = self.context.prev == Prev::Value;
+        let ambiguous = self.context.prev == Prev::Ambiguous;
         let newline = self.context.newline;
         let mut prev = Prev::Operator;
         let mut statement = false;
@@ -994,6 +1140,12 @@ impl<'a> Track<'a> {
             "++" | "--" if after_value && !newline => {
                 prev = Prev::Value;
                 0
+            }
+            // Postfix after `yield`, `await` or `of` as a name, prefix
+            // after the keyword: what follows is as undecided.
+            "++" | "--" if ambiguous && !newline => {
+                prev = Prev::Ambiguous;
+                HEAVY
             }
             "?" => {
                 let level = self.top();
@@ -1028,10 +1180,11 @@ impl<'a> Track<'a> {
                     }
                 }
             }
-            "+" | "-" if after_value => LIGHT,
+            "+" | "-" if after_value => self.binary_points(),
             "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | ">>>" | "&"
-            | "|" | "^" | "&&" | "||" | "??" | "*" | "%" => LIGHT,
-            // Prefix operators, assignments, `**`, `...`.
+            | "|" | "^" | "&&" | "??" | "*" | "%" => self.binary_points(),
+            // Prefix operators, assignments, `**`, `...`, and `||`, whose
+            // right operand Boa parses by recursing (a right-nested chain).
             _ => HEAVY,
         };
         self.token(prev);
@@ -1095,6 +1248,15 @@ impl<'a> Track<'a> {
         if !do_while && (!maybe_keyword || !CONTINUATIONS.iter().any(is)) {
             self.statement_boundary();
         }
+        // `let` and a name on one line: a declaration (Boa reads one
+        // wherever a declaration may stand) or a SyntaxError, unless the
+        // name is an operator.
+        if self.context.after_let
+            && !self.context.newline
+            && !(maybe_keyword && ["in", "instanceof", "of"].iter().any(is))
+        {
+            self.top().declarators = true;
+        }
         if !maybe_keyword {
             self.token(Prev::Value);
             return Ok(Step::Token);
@@ -1117,8 +1279,11 @@ impl<'a> Track<'a> {
             self.token(Prev::Ambiguous);
             self.charge(HEAVY)?;
         } else if is(&"of") {
+            // A `for … of` head's expression follows.
+            self.top().declarators = false;
+            let points = self.binary_points();
             self.token(Prev::Ambiguous);
-            self.charge(LIGHT)?;
+            self.charge(points)?;
         } else if PREFIX_KEYWORDS.iter().any(is) {
             self.token(Prev::ExpressionKeyword);
             self.charge(HEAVY)?;
@@ -1127,15 +1292,19 @@ impl<'a> Track<'a> {
             self.token(Prev::ExpressionKeyword);
             self.charge(BRACKET)?;
         } else if EXPRESSION_KEYWORDS.iter().any(is) {
+            let points = if is(&"in") || is(&"instanceof") {
+                self.binary_points()
+            } else {
+                0
+            };
             let level = self.top();
             if (is(&"case") || is(&"default")) && matches!(level.kind, Kind::Top | Kind::Block) {
                 level.case_pending = true;
             }
-            let points = if is(&"in") || is(&"instanceof") {
-                LIGHT
-            } else {
-                0
-            };
+            if is(&"in") {
+                // A `for … in` head's expression follows.
+                level.declarators = false;
+            }
             self.token(Prev::ExpressionKeyword);
             self.context.restricted = is(&"return") || is(&"throw");
             self.charge(points)?;
@@ -1158,6 +1327,9 @@ impl<'a> Track<'a> {
             }
             self.token(Prev::OtherKeyword);
         } else if is(&"var") || is(&"const") {
+            let level = self.top();
+            level.declarators = true;
+            level.copied |= is(&"var");
             self.token(Prev::Binding);
         } else if is(&"else") || is(&"do") {
             if is(&"do") {
@@ -1261,12 +1433,16 @@ impl<'a> Track<'a> {
     }
 
     /// A regular expression literal (§12.9.5) starting at `pos`; classes
-    /// may contain `/`. (Its own nesting is bounded by the regular
-    /// expression parser.) Where it ends, and whether it is terminated.
-    fn scan_regex(&self) -> (usize, bool) {
+    /// may contain `/`. Where it ends, and whether it is terminated. Its
+    /// own recursion is bounded by the regular expression parser, but one
+    /// whose groups nest deeper than [`MAX_REGEX_NESTING`] is rejected
+    /// here, before that parser spends time on it.
+    fn scan_regex(&self) -> Result<(usize, bool), TooDeep> {
         let at = |i: usize| self.src.get(i).copied();
         let mut i = self.pos + 1;
         let mut class = false;
+        let mut groups: u32 = 0;
+        let mut too_deep = None;
         let terminated = loop {
             let Some(c) = at(i) else {
                 break false;
@@ -1286,15 +1462,26 @@ impl<'a> Track<'a> {
                 class = false;
             } else if c == ascii(b'/') && !class {
                 break true;
+            } else if c == ascii(b'(') && !class {
+                groups = groups.saturating_add(1);
+                if groups > MAX_REGEX_NESTING && too_deep.is_none() {
+                    too_deep = Some(TooDeep { offset: i - 1 });
+                }
+            } else if c == ascii(b')') && !class {
+                groups = groups.saturating_sub(1);
             }
         };
+        // Boa validates only terminated literals.
+        if terminated && let Some(too_deep) = too_deep {
+            return Err(too_deep);
+        }
         if terminated {
             // The flags.
             while at(i).is_some_and(|c| u8::try_from(c).is_ok_and(|b| b.is_ascii_alphabetic())) {
                 i += 1;
             }
         }
-        (i.min(self.src.len()), terminated)
+        Ok((i.min(self.src.len()), terminated))
     }
 
     /// Template text (§12.9.6), from just after a backtick or the `}`
@@ -1413,10 +1600,37 @@ mod tests {
         assert!(ok(&format!("`{parens}`")));
         assert!(ok(&format!("// {parens}\nx")));
         assert!(ok(&format!("/* {parens} */")));
-        assert!(ok(&format!("x = /{parens}/")));
+        // Escaped parentheses (a regular expression's own groups are
+        // bounded separately: see `bounds_regular_expression_groups`).
+        let escaped = "\\(".repeat(5000);
+        assert!(ok(&format!("x = /{escaped}/")));
         assert!(ok(&format!("<!-- {parens}\nx")));
-        assert!(ok(&format!("if (a) /{parens}/.test(b)")));
-        assert!(ok(&format!("x = /[/]{parens}/")));
+        assert!(ok(&format!("if (a) /{escaped}/.test(b)")));
+        assert!(ok(&format!("x = /[/]{escaped}/")));
+        assert!(ok(&format!("x = /[{parens}]/")));
+    }
+
+    #[test]
+    fn bounds_regular_expression_groups() {
+        // regress rejects groups nested deeper than 255, after a pass
+        // that copies the rest of the literal at every `(`.
+        assert!(ok(&format!("x = /{}/", nested("(", ")", 255))));
+        assert!(!ok(&format!("x = /{}/", nested("(", ")", 256))));
+        assert!(!ok(&format!("x = /{}/", nested("(?:", ")", 300))));
+        assert!(!ok(&format!("x = /{}/", "(".repeat(5000))));
+        assert!(!ok(&format!("if (a) /{}/.test(b)", "(".repeat(5000))));
+        // In the reading where `/` starts one, too (Boa divides here).
+        assert!(!ok(&format!(
+            "var of = 1; x = of /'{}'/ 1",
+            nested("(", ")", 300)
+        )));
+        // Only nesting counts, not groups in classes or escaped.
+        assert!(ok(&format!("x = /{}/", "()".repeat(5000))));
+        assert!(ok(&format!("x = /[{}]/", "(".repeat(5000))));
+        assert!(ok(&format!("x = /{}/", "\\(".repeat(5000))));
+        // An unterminated reading (whose parentheses here are a string's
+        // in Boa's reading) is no regular expression.
+        assert!(ok(&format!("x = a\n/ 2 + '{}';", "(".repeat(300))));
     }
 
     #[test]
@@ -1604,7 +1818,7 @@ mod tests {
     #[test]
     fn follows_function_and_class_bodies() {
         let parens = deep();
-        let regex = format!("/{}/", "(".repeat(5000));
+        let regex = format!("/{}/", "\\(".repeat(5000));
         // The `}` of an expression: `/` divides.
         for expression in [
             "function () {}",
@@ -1688,6 +1902,166 @@ mod tests {
         // Readings that reconverge are fine, however many.
         assert!(ok(&"x = of / 2 / 3;\n".repeat(20_000)));
         assert!(ok(&"for (const x of /a/g.exec(s)) f(x);\n".repeat(20_000)));
+    }
+
+    /// The best time of `runs` scans of `src`.
+    fn scan_time(src: &[u16], runs: usize) -> std::time::Duration {
+        (0..runs)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let _ = check(src);
+                start.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn lockstep_readings_scale_linearly() {
+        // Each `of /x?/ 1 /2/` forks; the readings count different `?`s,
+        // so they never merge, and step through the elements together.
+        // Comparing them must not walk their bracket levels: scanning as
+        // deep inside brackets as the budget allows takes about as long as
+        // scanning at the top.
+        let elements = ", 1".repeat(30_000);
+        let forks = "of /x?/ 1 /2/ ".repeat(8);
+        let source = |depth: usize, inner: bool| -> Vec<u16> {
+            let (open, close) = ("(".repeat(depth), ")".repeat(depth));
+            let text = if inner {
+                format!("{open}[{forks}1{elements}]{close}")
+            } else {
+                format!("{forks}{open}[1{elements}]{close}")
+            };
+            text.encode_utf16().collect()
+        };
+        for inner in [true, false] {
+            let (shallow, deep) = (source(0, inner), source(240, inner));
+            assert!(check(&deep).is_ok(), "inner {inner}");
+            let mut last = Default::default();
+            // The best of several runs, retried with more: the machine may
+            // be busy.
+            let linear = [3, 5, 7].into_iter().any(|runs| {
+                last = (scan_time(&shallow, runs), scan_time(&deep, runs));
+                last.1.as_secs_f64() < 5.0 * last.0.as_secs_f64().max(1e-3)
+            });
+            assert!(linear, "inner {inner}: {:?} then {:?}", last.0, last.1);
+        }
+    }
+
+    #[test]
+    fn updates_after_ambiguous_names_follow_both_readings() {
+        let brackets = format!("{}1{}", "[".repeat(3000), "]".repeat(3000));
+        let labels = format!("{}0", "a:".repeat(3000));
+        for name in ["of", "yield", "await"] {
+            for op in ["++", "--"] {
+                // Postfix after a name: `/` divides.
+                assert!(
+                    !ok(&format!("{name}{op} / 1 + {brackets} / 1")),
+                    "{name}{op}"
+                );
+                // A block after automatic semicolon insertion.
+                assert!(!ok(&format!("{name}{op}\n{{{labels}}}")), "{name}{op}");
+            }
+        }
+        // Prefix after the keywords.
+        assert!(ok(
+            &"function* g() { yield ++x / 2; yield --x; }\n".repeat(5000)
+        ));
+        assert!(ok(&"of++ / 2; of--\n/x/.test(s);\n".repeat(5000)));
+    }
+
+    #[test]
+    fn let_and_a_line_break_open_a_block() {
+        let labels = format!("{}0", "a:".repeat(3000));
+        assert!(!ok(&format!("x = let\n{{{labels}}}")));
+        assert!(!ok(&format!("x = let/*\n*/{{{labels}}}")));
+        assert!(!ok(&format!("if (1) let\n{{{labels}}}")));
+        assert!(!ok(&format!("x = () => let\n{{{labels}}}")));
+        assert!(!ok(&format!("x = let\n{{1{}}}", ",1".repeat(20_000))));
+        // On one line, a binding pattern (or a SyntaxError).
+        let properties: Vec<String> = (0..5000).map(|i| format!("p{i}: q{i}")).collect();
+        assert!(ok(&format!("let {{{}}} = o;", properties.join(", "))));
+    }
+
+    #[test]
+    fn bounds_or_chains() {
+        // Boa parses the right operand of `||` by recursing.
+        assert!(ok(&format!("x = a{}", "||a".repeat(2400))));
+        assert!(!ok(&format!("x = a{}", "||a".repeat(2600))));
+        assert!(ok(&format!("x = a{}", "&&a".repeat(9000))));
+    }
+
+    #[test]
+    fn bounds_copied_chains() {
+        // Outside a top-level statement, Boa may copy an expression (a
+        // parenthesized one, a function declaration, a `var` initializer,
+        // a destructuring default, parameters), which costs about twice
+        // as much per link.
+        let links = 3400;
+        for (open, close) in [
+            ("x = (a", ")"),
+            ("(function () { x = a", " })()"),
+            ("function f() { x = a", " }"),
+            ("var x = a", ""),
+            ("[x = a", "] = []"),
+            ("x = [a", "]"),
+            ("f(a", ")"),
+        ] {
+            assert!(
+                !ok(&format!("{open}{}{close}", "+a".repeat(links))),
+                "{open}"
+            );
+            assert!(
+                ok(&format!("{open}{}{close}", "+a".repeat(links / 2))),
+                "{open}"
+            );
+        }
+        // Member accesses and calls may be copied as assignment targets.
+        for link in [".b", "()", "[0]", "``"] {
+            assert!(!ok(&format!("a{} = 1", link.repeat(links))), "{link}");
+            assert!(!ok(&format!("x = a{}", link.repeat(links))), "{link}");
+        }
+        // A top-level statement is not copied (bundlers emit long chains).
+        let exports: Vec<String> = (0..9000).map(|i| format!("e.a{i} = b{i}")).collect();
+        assert!(ok(&exports.join(", ")));
+        assert!(ok(&format!("x = a{}", "+a".repeat(9000))));
+        assert!(ok(&format!("if (a) x = a{}", "+a".repeat(9000))));
+        // Unless a `var` declaration may still be in progress.
+        assert!(!ok(&format!("var x = a\n{}", "+a\n".repeat(9000))));
+        assert!(ok(&format!("var x = a;\n{}", "+a\n".repeat(9000))));
+    }
+
+    #[test]
+    fn declarators_are_siblings() {
+        let declarators: Vec<String> = (0..20_000).map(|i| format!("a{i} = !b")).collect();
+        let list = declarators.join(", ");
+        assert!(ok(&format!("var {list};")));
+        assert!(ok(&format!("let {list};")));
+        assert!(ok(&format!("const {list};")));
+        assert!(ok(&format!("var {list}\nx = 1")));
+        assert!(ok(&format!("let {{a}} = b, {list};")));
+        assert!(ok(&format!("for (var {list}; a; ) b();")));
+        assert!(ok(&format!("function f() {{ let {list}; }}")));
+        assert!(ok(&format!("var f = x => {{}}, {list};")));
+        // Where a statement may start, a comma is an operator again.
+        let commas = ",1".repeat(20_000);
+        for source in [
+            format!("var a = 1;1{commas}"),
+            format!("var a = (1{commas});"),
+            format!("var a = 1\nb{commas}"),
+            format!("var a = 1\n!b{commas}"),
+            format!("var a = 1\n++b{commas}"),
+            format!("var a = x => {{}}\nb{commas}"),
+            format!("var a = of\n!b{commas}"),
+            format!("function* g() {{ var a = yield\n!b{commas} }}"),
+            format!("for (var a in b{commas});"),
+            format!("x = let\nb{commas}"),
+            format!("x = let in b{commas}"),
+            format!("x = let [b]{commas}"),
+            format!("if (a) let\nb{commas}"),
+        ] {
+            assert!(!ok(&source), "{:.40}", source);
+        }
     }
 
     #[test]
