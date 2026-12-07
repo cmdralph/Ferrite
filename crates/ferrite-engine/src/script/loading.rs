@@ -428,6 +428,16 @@ impl Page {
             .already_started = true;
     }
 
+    /// A script element's "already started" flag (HTML §4.12.1): set by
+    /// preparation, by the fragment parsing algorithm and by cloning a
+    /// started script; false for elements never seen.
+    pub(crate) fn script_already_started(&self, node: NodeId) -> bool {
+        self.scripts
+            .elements
+            .get(&node)
+            .is_some_and(|s| s.already_started)
+    }
+
     /// A script element the fragment parsing algorithm created (`innerHTML`,
     /// `insertAdjacentHTML`, …): already started, and force async false
     /// like every script element a parser creates (HTML §13.2.6.4.4).
@@ -624,15 +634,18 @@ impl Page {
     /// (scripting is disabled for a document without a browsing context)
     /// stops them, so they never run, even if moved into the page's
     /// document later. Script elements whose children changed count too.
+    ///
+    /// O(1) per root outside such a document: a node in a document's tree
+    /// has that document as its node document, and whether its root is a
+    /// document at all is a bit the tree keeps (no walk to the root).
     fn mark_foreign_scripts(&mut self, roots: &[NodeId]) {
         let page_root = self.doc.root();
         let mut scripts: Vec<NodeId> = Vec::new();
         for &root in roots {
-            if self.doc.get(root).is_none() {
-                continue;
-            }
-            let top = self.doc.root_node(root);
-            if top == page_root || !matches!(self.doc.node(top).data, NodeData::Document) {
+            if self.doc.get(root).is_none()
+                || self.doc.node_document(root) == page_root
+                || !self.doc.in_document_tree(root)
+            {
                 continue;
             }
             if let Some(parent) = self.doc.parent(root)

@@ -1,6 +1,8 @@
 //! HTML §3.2.6.6 `DOMStringMap` (`element.dataset`): the element's
 //! `data-*` attributes as `[LegacyOverrideBuiltIns]` named properties.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use ferrite_dom::error::DomError;
@@ -12,8 +14,38 @@ use crate::script::bindings::dom_exception::throw_dom_error;
 use crate::script::bindings::webidl::dom_string;
 use crate::script::bindings::{attribute_changed, with_doc};
 
-/// The host data of a `DOMStringMap`: its element.
-pub(super) struct StringMapData(NodeId);
+/// The host data of a `DOMStringMap`: its element, and where each
+/// supported property name's attribute is.
+pub(super) struct StringMapData {
+    element: NodeId,
+    index: RefCell<Option<PairIndex>>,
+}
+
+/// The position in the element's attribute list of each name-value pair's
+/// attribute, by property name, built for one [`super::attributes_key`]:
+/// looking each name up (as `Object.keys(dataset)` does, once per name)
+/// then costs O(1), not a pass over every attribute.
+struct PairIndex {
+    key: (NodeId, u64),
+    positions: HashMap<String, usize>,
+}
+
+impl PairIndex {
+    fn build(doc: &Document, element: NodeId) -> Self {
+        let mut positions = HashMap::new();
+        if let Some(e) = doc.element(element) {
+            for (i, a) in e.attrs.iter().enumerate() {
+                if let Some(name) = pair_name(a) {
+                    positions.entry(name).or_insert(i);
+                }
+            }
+        }
+        Self {
+            key: super::attributes_key(doc, element),
+            positions,
+        }
+    }
+}
 
 const DOM_STRING_MAP: InterfaceDef = InterfaceDef {
     name: "DOMStringMap",
@@ -44,7 +76,24 @@ pub(super) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
 }
 
 pub(super) fn new(realm: &mut dyn Realm, element: NodeId) -> Result<Object, Throw> {
-    realm.new_legacy_platform_object("DOMStringMap", Rc::new(StringMapData(element)), &HOOKS)
+    let data = StringMapData {
+        element,
+        index: RefCell::new(None),
+    };
+    realm.new_legacy_platform_object("DOMStringMap", Rc::new(data), &HOOKS)
+}
+
+/// The property name of the attribute `a` if it forms a name-value pair
+/// (see [`pairs`]).
+fn pair_name(a: &ferrite_dom::Attribute) -> Option<String> {
+    if a.name.ns != Namespace::None {
+        return None;
+    }
+    let rest = a.name.local.as_str().strip_prefix("data-")?;
+    if rest.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    Some(attribute_to_property(rest))
 }
 
 /// HTML §3.2.6.6 "get the DOMStringMap's name-value pairs": for each
@@ -57,14 +106,7 @@ fn pairs(doc: &Document, element: NodeId) -> Vec<(String, String)> {
     };
     e.attrs
         .iter()
-        .filter(|a| a.name.ns == Namespace::None)
-        .filter_map(|a| {
-            let rest = a.name.local.as_str().strip_prefix("data-")?;
-            if rest.bytes().any(|b| b.is_ascii_uppercase()) {
-                return None;
-            }
-            Some((attribute_to_property(rest), a.value.clone()))
-        })
+        .filter_map(|a| Some((pair_name(a)?, a.value.clone())))
         .collect()
 }
 
@@ -120,7 +162,7 @@ fn attribute_for_set(name: &str) -> Result<String, DomError> {
 }
 
 fn element_of(data: &HostData) -> Option<NodeId> {
-    data.downcast_ref::<StringMapData>().map(|d| d.0)
+    data.downcast_ref::<StringMapData>().map(|d| d.element)
 }
 
 fn names(realm: &mut dyn Realm, data: &HostData) -> Result<Vec<String>, Throw> {
@@ -133,14 +175,27 @@ fn names(realm: &mut dyn Realm, data: &HostData) -> Result<Vec<String>, Throw> {
 }
 
 fn named_get(realm: &mut dyn Realm, data: &HostData, name: &str) -> Result<Option<Value>, Throw> {
-    let Some(element) = element_of(data) else {
+    let Some(map) = data.downcast_ref::<StringMapData>() else {
         return Ok(None);
     };
+    let element = map.element;
     let value = with_doc(realm, |doc| {
-        pairs(doc, element)
-            .into_iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v)
+        let Ok(mut index) = map.index.try_borrow_mut() else {
+            return pairs(doc, element)
+                .into_iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v);
+        };
+        let key = super::attributes_key(doc, element);
+        let index = match index.take() {
+            Some(i) if i.key == key => index.insert(i),
+            _ => index.insert(PairIndex::build(doc, element)),
+        };
+        let position = *index.positions.get(name)?;
+        doc.element(element)?
+            .attrs
+            .get(position)
+            .map(|a| a.value.clone())
     })?;
     Ok(value.map(Value::String))
 }

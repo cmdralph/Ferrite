@@ -63,7 +63,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use ferrite_dom::{Atom, Document, Namespace, NodeId, atoms};
+use ferrite_dom::{Atom, Document, Namespace, NodeId, QuirksMode, atoms};
 
 use crate::tokenizer::{Doctype, ParseError, State, Tag, Token, Tokenizer};
 
@@ -382,8 +382,9 @@ impl TreeBuilder {
     /// DocumentFragment that receives the parsed nodes (see
     /// [`TreeBuilder::fragment`]), sets the tokenizer state the context
     /// requires, the stack of template insertion modes, the insertion mode
-    /// and the form element pointer. The document's quirks mode is used as
-    /// is (the fragment's nodes live in `doc`). A `context` id that does not
+    /// and the form element pointer. The mode is the context's node
+    /// document's (HTML §13.4: the fragment parser's document copies it;
+    /// see [`TreeBuilder::quirks_mode`]). A `context` id that does not
     /// belong to `doc` is replaced by a new detached `body` element.
     pub fn new_fragment(
         doc: &mut Document,
@@ -650,6 +651,16 @@ impl TreeBuilder {
         e.name.ns == Namespace::Html
             || tags::is_mathml_text_integration_point(&e.name)
             || self.is_html_integration_point(doc, acn)
+    }
+
+    /// The mode of the document being parsed into: the document's, or in
+    /// the fragment case the context element's node document's (HTML
+    /// §13.4 fragment parsing algorithm, step 2).
+    pub(crate) fn quirks_mode(&self, doc: &Document) -> QuirksMode {
+        match self.context {
+            Some(context) => doc.quirks_mode_of(context),
+            None => doc.quirks_mode(),
+        }
     }
 
     /// An HTML integration point (§13.2.6). For the fragment context element

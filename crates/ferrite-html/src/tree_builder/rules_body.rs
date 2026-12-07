@@ -198,7 +198,7 @@ impl TreeBuilder {
                 self.frameset_ok = false;
             }
             "table" => {
-                if doc.quirks_mode() != QuirksMode::Quirks {
+                if self.quirks_mode(doc) != QuirksMode::Quirks {
                     self.close_p_if_in_button_scope(doc);
                 }
                 if !self.can_push() {

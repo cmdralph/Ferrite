@@ -13,7 +13,7 @@
 //! the parent's node document, DOM §4.2.3 "insert" step 7.1), and so do
 //! [`Document::adopt_node`] and cloning.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{Document, DocumentKind};
@@ -65,6 +65,10 @@ pub(super) struct Owners {
     nodes: HashMap<NodeId, NodeId>,
     /// The Document nodes other than the root.
     documents: HashMap<NodeId, DocumentInfo>,
+    /// Each document's associated inert template document (HTML §4.12.3).
+    inert: HashMap<NodeId, NodeId>,
+    /// The inert template documents.
+    inert_documents: HashSet<NodeId>,
 }
 
 impl Owners {
@@ -148,29 +152,69 @@ impl Document {
             .map_or(QuirksMode::NoQuirks, |info| info.quirks_mode)
     }
 
-    /// Set the node document of `id` and its shadow-including descendants
-    /// (template contents included: they share their template's node
-    /// document here) to `document`. Iterative; O(subtree).
+    /// Set the node document of `id` and its descendants to `document`,
+    /// and that of the template contents in the subtree (and their
+    /// descendants) to `document`'s template contents owner document (HTML
+    /// §4.12.3 adopting steps). Iterative; O(subtree).
     pub(super) fn set_subtree_owner(&mut self, id: NodeId, document: NodeId) {
         let root = self.root();
-        let mut stack = vec![id];
-        while let Some(n) = stack.pop() {
-            if document == root {
+        let mut stack = vec![(id, document)];
+        while let Some((n, owner)) = stack.pop() {
+            if owner == root {
                 self.owners.nodes.remove(&n);
             } else {
-                self.owners.nodes.insert(n, document);
+                self.owners.nodes.insert(n, owner);
             }
-            let Some(node) = self.get(n) else { continue };
-            if let Some(contents) = node.as_element().and_then(|e| e.template_contents) {
-                stack.push(contents);
-            }
-            let mut child = node.first_child();
-            while let Some(c) = child {
-                stack.push(c);
-                child = self.get(c).and_then(|k| k.next_sibling());
-            }
+            let Some(contents) = self.template_contents(n) else {
+                self.push_children(n, owner, &mut stack);
+                continue;
+            };
+            let inert = self.template_contents_owner(owner);
+            stack.push((contents, inert));
+            self.push_children(n, owner, &mut stack);
         }
         self.bump_tree();
+    }
+
+    /// Push `(child, owner)` for each child of `n`.
+    fn push_children(&self, n: NodeId, owner: NodeId, stack: &mut Vec<(NodeId, NodeId)>) {
+        let mut child = self.get(n).and_then(|k| k.first_child());
+        while let Some(c) = child {
+            stack.push((c, owner));
+            child = self.get(c).and_then(|k| k.next_sibling());
+        }
+    }
+
+    /// HTML §4.12.3 "the appropriate template contents owner document" for
+    /// a template whose node document is `document`: `document` itself if
+    /// it is an inert template document, else its associated inert
+    /// template document, created on first use: a Document without a
+    /// browsing context, an HTML document if `document` is one, in
+    /// no-quirks mode. Template contents belong to it, so they are not
+    /// "fully active" (no event handlers, no scripts) and adopting a
+    /// template adopts its contents into the new document's.
+    pub fn template_contents_owner(&mut self, document: NodeId) -> NodeId {
+        if self.owners.inert_documents.contains(&document) {
+            return document;
+        }
+        if let Some(&inert) = self.owners.inert.get(&document) {
+            return inert;
+        }
+        let info = DocumentInfo {
+            kind: self.document_info(document).kind,
+            ..DocumentInfo::default()
+        };
+        let inert = self.create_document(info);
+        self.owners.inert.insert(document, inert);
+        self.owners.inert_documents.insert(inert);
+        inert
+    }
+
+    /// Whether `document` is an inert template document (see
+    /// [`Self::template_contents_owner`]): the nodes whose node document
+    /// it is are in template contents.
+    pub fn is_inert_template_document(&self, document: NodeId) -> bool {
+        self.owners.inert_documents.contains(&document)
     }
 
     /// DOM §4.5 "adopt" `id` into `document`: remove it from its parent
@@ -185,12 +229,19 @@ impl Document {
         self.detach(id);
         if self.node_document(id) != document {
             self.set_subtree_owner(id, document);
+            // Caches over the subtree now follow `document`'s stamps, and
+            // how names and classes match in it may have changed. (The
+            // old document's caches cannot see a parentless subtree; the
+            // removal above was a change of its own.)
+            self.record_document_change(document, super::changes::Change::Tree);
         }
     }
 
     /// Make the Document node `document` the node document of the new,
-    /// parentless node `id` (and its template contents). The creation
-    /// methods of a document script created use this.
+    /// parentless node `id` (and its template contents, `document`'s
+    /// template contents owner document). The creation methods of a
+    /// document script created use this. (No cache can cover a new node,
+    /// so this is not recorded as a change.)
     pub fn assign_to_document(&mut self, id: NodeId, document: NodeId) {
         if self.parent(id).is_none()
             && !self.is_document(id)
@@ -317,13 +368,40 @@ mod tests {
         d.adopt_node(p, other);
         assert_eq!(d.parent(p), None);
         assert_eq!(d.node_document(p), other);
-        // Template contents follow their template.
+        // Template contents belong to the template's document's inert
+        // template document, and follow their template into the new
+        // document's.
         let t = d.create_html_element("template", &[]);
         let contents = d.template_contents(t).unwrap();
         let inner = d.create_html_element("b", &[]);
         d.append_child(contents, inner).unwrap();
+        let page_inert = d.template_contents_owner(d.root());
+        assert!(d.is_inert_template_document(page_inert));
+        assert_eq!(d.node_document(contents), page_inert);
+        assert_eq!(d.node_document(inner), page_inert);
+        assert_eq!(d.template_contents_owner(page_inert), page_inert);
         d.adopt_node(t, other);
-        assert_eq!(d.node_document(inner), other);
+        let other_inert = d.template_contents_owner(other);
+        assert_ne!(other_inert, page_inert);
+        assert_eq!(d.node_document(t), other);
+        assert_eq!(d.node_document(inner), other_inert);
+        // Moving a node out of the contents adopts it back.
+        let body = d.create_html_element("body", &[]);
+        d.append_child(d.root(), body).unwrap();
+        d.append_child(body, inner).unwrap();
+        assert_eq!(d.node_document(inner), d.root());
+        // Copies of the contents (and of templates) get the same owners.
+        let copy = d.clone_node(contents, true);
+        assert_eq!(d.node_document(copy), other_inert);
+        let t2 = d.create_html_element("template", &[]);
+        let i2 = d.create_html_element("i", &[]);
+        d.append_child(d.template_contents(t2).unwrap(), i2)
+            .unwrap();
+        let t2_copy = d.clone_node(t2, true);
+        let i2_copy = d
+            .first_child(d.template_contents(t2_copy).unwrap())
+            .unwrap();
+        assert_eq!(d.node_document(i2_copy), page_inert);
     }
 
     #[test]

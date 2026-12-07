@@ -219,10 +219,10 @@ fn base_uri(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> 
     Ok(Value::String(url))
 }
 
-/// `isConnected`: the root is a document (no shadow trees here).
+/// `isConnected`: the root is a document (no shadow trees here); O(1).
 fn is_connected(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let node = this_node(realm, args)?;
-    let connected = with_doc(realm, |doc| doc.is_document(doc.root_node(node)))?;
+    let connected = with_doc(realm, |doc| doc.in_document_tree(node))?;
     Ok(Value::Bool(connected))
 }
 
@@ -355,9 +355,12 @@ fn normalize(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw>
 fn clone_node(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let node = this_node(realm, args)?;
     let deep = boolean(args.arg(0));
-    let (copy, started) = with_doc(realm, |doc| {
-        let copy = doc.clone_node(node, deep);
-        (copy, scripts::started_in_clone(doc, node, copy, deep))
+    let (copy, started) = with_page(realm, |page| {
+        let copy = page.doc.clone_node(node, deep);
+        let started = scripts::started_in_clone(&page.doc, node, copy, deep, |n| {
+            page.script_already_started(n)
+        });
+        (copy, started)
     })?;
     let host = host(realm)?;
     if host.bindings.node.is_plain_document(node) {

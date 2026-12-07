@@ -14,43 +14,101 @@
 //! *pending*: lookups check it directly, and the next change to the
 //! document re-indexes it with whatever values it then has. At most one
 //! element is pending at a time.
+//!
+//! Few elements usually share a value, so each value's elements are a
+//! list; once more than [`SET_ABOVE`] share one it becomes a set, so that
+//! changing the values of many elements that share one (a reused id, a
+//! radio group's name) one by one stays linear overall.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::Document;
 use crate::atom::{Atom, atoms};
 use crate::node::{ElementData, Node, NodeId};
 
+/// Above this many elements, a value's [`Bucket`] is a set.
+const SET_ABOVE: usize = 16;
+
+/// The elements listed under one value (each at most once).
+#[derive(Clone, Debug)]
+enum Bucket {
+    List(Vec<NodeId>),
+    Set(HashSet<NodeId>),
+}
+
+impl Bucket {
+    fn insert(&mut self, id: NodeId) {
+        match self {
+            Bucket::List(list) => {
+                list.push(id);
+                if list.len() > SET_ABOVE {
+                    *self = Bucket::Set(list.drain(..).collect());
+                }
+            }
+            Bucket::Set(set) => {
+                set.insert(id);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: NodeId) {
+        match self {
+            Bucket::List(list) => {
+                if let Some(pos) = list.iter().position(|&n| n == id) {
+                    list.swap_remove(pos);
+                }
+            }
+            Bucket::Set(set) => {
+                set.remove(&id);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Bucket::List(list) => list.is_empty(),
+            Bucket::Set(set) => set.is_empty(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let (list, set) = match self {
+            Bucket::List(list) => (Some(list.iter()), None),
+            Bucket::Set(set) => (None, Some(set.iter())),
+        };
+        list.into_iter()
+            .flatten()
+            .chain(set.into_iter().flatten())
+            .copied()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttrIndex {
-    ids: HashMap<Box<str>, Vec<NodeId>>,
-    names: HashMap<Box<str>, Vec<NodeId>>,
+    ids: HashMap<Box<str>, Bucket>,
+    names: HashMap<Box<str>, Bucket>,
     /// The element last handed out by `element_mut`, not in the maps.
     pending: Option<NodeId>,
 }
 
-fn add(map: &mut HashMap<Box<str>, Vec<NodeId>>, value: &str, id: NodeId) {
+fn add(map: &mut HashMap<Box<str>, Bucket>, value: &str, id: NodeId) {
     if value.is_empty() {
         return;
     }
     match map.get_mut(value) {
-        Some(list) => list.push(id),
+        Some(bucket) => bucket.insert(id),
         None => {
-            map.insert(value.into(), vec![id]);
+            map.insert(value.into(), Bucket::List(vec![id]));
         }
     }
 }
 
-fn remove(map: &mut HashMap<Box<str>, Vec<NodeId>>, value: &str, id: NodeId) {
-    let Some(list) = map.get_mut(value) else {
+fn remove(map: &mut HashMap<Box<str>, Bucket>, value: &str, id: NodeId) {
+    let Some(bucket) = map.get_mut(value) else {
         return;
     };
-    // Searching from the end: the element changed most recently is
-    // usually the one changing again.
-    if let Some(pos) = list.iter().rposition(|&n| n == id) {
-        list.swap_remove(pos);
-    }
-    if list.is_empty() {
+    bucket.remove(id);
+    if bucket.is_empty() {
         map.remove(value);
     }
 }
@@ -121,7 +179,7 @@ impl Document {
 
     fn indexed<'a>(
         &'a self,
-        list: Option<&'a Vec<NodeId>>,
+        list: Option<&'a Bucket>,
         local: &Atom,
         value: &str,
     ) -> impl Iterator<Item = NodeId> + use<'a> {
@@ -132,7 +190,7 @@ impl Document {
                     .and_then(|e| e.get_attr(local))
                     .is_some_and(|v| v == value)
         });
-        list.into_iter().flatten().copied().chain(pending)
+        list.into_iter().flat_map(Bucket::iter).chain(pending)
     }
 
     /// Every element in the arena (connected or not, any document) whose
@@ -209,6 +267,41 @@ mod tests {
         // Clones are indexed.
         let c = d.clone_node(a, false);
         assert_eq!(sorted(d.elements_with_name("h")), vec![a, c]);
+    }
+
+    #[test]
+    fn renaming_elements_sharing_a_value_scales_linearly() {
+        let mut d = Document::new();
+        let els: Vec<NodeId> = (0..100)
+            .map(|_| d.create_html_element("div", &[("id", "dup")]))
+            .collect();
+        assert_eq!(sorted(d.elements_with_id("dup")), els);
+        for (i, &e) in els.iter().enumerate() {
+            d.set_attribute(e, QualName::attr(atoms::ID), format!("u{i}"));
+        }
+        assert!(d.elements_with_id("dup").next().is_none());
+        assert_eq!(sorted(d.elements_with_id("u42")), vec![els[42]]);
+        // Renaming many elements that share an id, in creation order,
+        // costs about what renaming as many with distinct ids does (each
+        // removal used to scan the rest of the list: quadratic).
+        let n = 40_000;
+        let rename = |d: &mut Document, ids: &dyn Fn(usize) -> String| {
+            let els: Vec<NodeId> = (0..n)
+                .map(|i| d.create_html_element("div", &[("id", ids(i).as_str())]))
+                .collect();
+            let started = std::time::Instant::now();
+            for (i, &e) in els.iter().enumerate() {
+                d.set_attribute(e, QualName::attr(atoms::ID), format!("v{i}"));
+            }
+            started.elapsed()
+        };
+        let distinct = rename(&mut d, &|i| format!("d{i}"));
+        let shared = rename(&mut d, &|_| "same".to_string());
+        assert!(
+            shared < distinct * 4 + std::time::Duration::from_millis(50),
+            "distinct: {distinct:?}, shared: {shared:?}"
+        );
+        assert!(d.elements_with_id("same").next().is_none());
     }
 
     #[test]

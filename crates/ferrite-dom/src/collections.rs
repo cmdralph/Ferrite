@@ -3,9 +3,9 @@
 //! Each filter returns the matching descendants (exclusive) of a root in
 //! tree order, walking iteratively. A live `HTMLCollection` keeps a
 //! [`LiveList`] and recomputes only when the document changed in a way the
-//! filter can see ([`Document::generation`], or
-//! [`Document::tree_generation`] for filters over the tree and element
-//! names only).
+//! filter can see: the root's child list ([`Document::children_changed`])
+//! or the [`ChangeStamps`](crate::ChangeStamps) of the root's node
+//! document that the filter reads ([`Document::changes`]).
 //!
 //! "Is an HTML document" and the quirks-mode checks look at the root's node
 //! document, so collections over a document script created follow its
@@ -129,9 +129,10 @@ impl LiveList {
 
     /// The current list, recomputed with `compute` only when `key` differs
     /// from the key of the last computation. `key` must change whenever
-    /// the result can: [`Document::tree_generation`] for filters over the
-    /// tree and element names only (children, tag names),
-    /// [`Document::generation`] otherwise.
+    /// the result can: [`Document::children_changed`] of the root for its
+    /// child list, the [`Document::changes`] of the root's node document
+    /// that the filter reads (`tree` for tag names; `tree` and `class` for
+    /// class names; …), or [`Document::generation`].
     pub fn get_keyed(
         &mut self,
         key: u64,

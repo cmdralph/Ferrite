@@ -19,7 +19,9 @@ pub mod tokens;
 pub mod tree;
 
 pub use atom::{Atom, atoms};
-pub use document::{Ancestors, Children, Descendants, Document, DocumentKind, HierarchyError};
+pub use document::{
+    Ancestors, ChangeStamps, Children, Descendants, Document, DocumentKind, HierarchyError,
+};
 pub use mutation::{MAX_JOURNAL, Mutation, Mutations};
 pub use node::{
     Attribute, DoctypeData, ElementData, ElementState, Namespace, Node, NodeData, NodeFlags,

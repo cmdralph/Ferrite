@@ -9,8 +9,10 @@
 //! through an exact index ([`attr_index`]).
 
 mod attr_index;
+mod changes;
 mod owners;
 
+pub use changes::ChangeStamps;
 pub use owners::DocumentInfo;
 
 use std::num::NonZeroU32;
@@ -21,6 +23,11 @@ use crate::node::{
     Attribute, DoctypeData, ElementData, Namespace, Node, NodeData, NodeFlags, NodeId, QualName,
     QuirksMode,
 };
+
+/// Above this many elements with the id inside the root,
+/// [`Document::get_element_by_id`] walks the tree rather than ordering
+/// them (each comparison costs a walk to their common ancestor).
+const MAX_ID_CANDIDATES: usize = 8;
 
 /// A document and every node it owns (including detached nodes, `<template>`
 /// contents and fragments). Nodes are never freed individually; dropping the
@@ -62,6 +69,8 @@ pub struct Document {
     owners: owners::Owners,
     /// Elements by `id` and `name` attribute value ([`attr_index`]).
     attr_index: attr_index::AttrIndex,
+    /// What changed in which document ([`changes`]).
+    changes: changes::Changes,
 }
 
 /// DOM §4.5: a document's type is "xml" or "html".
@@ -108,6 +117,7 @@ impl Document {
             journal: Journal::default(),
             owners: owners::Owners::default(),
             attr_index: attr_index::AttrIndex::default(),
+            changes: changes::Changes::default(),
         };
         d.alloc(NodeData::Document);
         d
@@ -125,7 +135,7 @@ impl Document {
 
     pub fn set_quirks_mode(&mut self, mode: QuirksMode) {
         self.quirks_mode = mode;
-        self.bump();
+        self.record_document_change(self.root(), changes::Change::All);
     }
 
     pub fn generation(&self) -> u64 {
@@ -192,12 +202,15 @@ impl Document {
     }
 
     /// Create the template contents fragment of the template element `id`
-    /// (HTML §4.12.3: its host is the template).
+    /// (HTML §4.12.3: its host is the template, its node document the
+    /// template's node document's template contents owner document).
     fn attach_template_contents(&mut self, id: NodeId) -> NodeId {
         let frag = self.alloc(NodeData::DocumentFragment);
         if let Some(f) = self.nodes.get_mut(frag.index()) {
             f.host = Some(id);
         }
+        let owner = self.template_contents_owner(self.node_document(id));
+        self.set_subtree_owner(frag, owner);
         if let Some(e) = self
             .nodes
             .get_mut(id.index())
@@ -299,6 +312,7 @@ impl Document {
             return;
         }
         self.mark_dirty(id, NodeFlags::STYLE_DIRTY | NodeFlags::CONTENT_DIRTY);
+        self.record_change(id, changes::Change::Element);
         self.settle_attr_index();
         for attr in &attrs {
             if attr.name.ns == Namespace::None {
@@ -320,6 +334,9 @@ impl Document {
     /// lookup).
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut ElementData> {
         self.mark_dirty(id, NodeFlags::STYLE_DIRTY | NodeFlags::CONTENT_DIRTY);
+        if self.is_element(id) {
+            self.record_change(id, changes::Change::Element);
+        }
         self.settle_attr_index();
         let element = self
             .nodes
@@ -427,9 +444,10 @@ impl Document {
         false
     }
 
-    /// True if the node is connected to the document root.
+    /// True if the node is connected to the document root (its root is
+    /// the arena's root Document). O(1).
     pub fn is_connected(&self, id: NodeId) -> bool {
-        self.ancestors(id).last() == Some(self.root())
+        self.in_document_tree(id) && self.node_document(id) == self.root()
     }
 
     /// The `<html>` element (document element), if any.
@@ -469,12 +487,41 @@ impl Document {
         }
     }
 
-    /// First element in tree order with the given id attribute.
+    /// First element in tree order with the given id attribute among the
+    /// inclusive descendants of `root` (DOM §4.2.4 `getElementById()`).
+    ///
+    /// Answered from the attribute index: the elements with that id are
+    /// filtered by tree (O(1) each when `root` is a Document, else an
+    /// ancestor walk) and, when several remain, ordered. Past
+    /// [`MAX_ID_CANDIDATES`] of them it walks `root`'s subtree instead.
     pub fn get_element_by_id(&self, root: NodeId, id: &str) -> Option<NodeId> {
-        self.descendants(root).find(|&n| {
-            self.element(n)
-                .and_then(|e| e.id.as_ref())
-                .is_some_and(|i| i.as_str() == id)
+        let root_is_document = self.is_document(root);
+        let mut found: Vec<NodeId> = Vec::new();
+        for candidate in self.elements_with_id(id) {
+            let inside = if root_is_document {
+                self.in_document_tree(candidate) && self.node_document(candidate) == root
+            } else {
+                self.is_inclusive_ancestor(root, candidate)
+            };
+            if !inside {
+                continue;
+            }
+            if found.len() == MAX_ID_CANDIDATES {
+                return self.descendants(root).find(|&n| {
+                    self.element(n)
+                        .and_then(|e| e.id.as_ref())
+                        .is_some_and(|i| i.as_str() == id)
+                });
+            }
+            found.push(candidate);
+        }
+        found.into_iter().reduce(|first, other| {
+            let position = self.compare_document_position(first, other);
+            if position & crate::tree::DOCUMENT_POSITION_PRECEDING != 0 {
+                other
+            } else {
+                first
+            }
         })
     }
 
@@ -502,7 +549,7 @@ impl Document {
         let old = element.state;
         element.state = state;
         if old != state {
-            self.bump();
+            self.record_change(id, changes::Change::Element);
         }
         Some(old)
     }
@@ -607,6 +654,7 @@ impl Document {
         });
         self.detach_count = self.detach_count.wrapping_add(1);
         self.bump_tree();
+        self.record_child_list_change(parent);
         match prev {
             Some(p) => self.nodes[p.index()].next_sibling = next,
             None => self.nodes[parent.index()].first_child = next,
@@ -619,6 +667,9 @@ impl Document {
         c.parent = None;
         c.prev_sibling = None;
         c.next_sibling = None;
+        if c.in_document {
+            self.set_subtree_in_document(child, false);
+        }
         self.mark_dirty(parent, NodeFlags::CHILDREN_DIRTY | NodeFlags::STYLE_DIRTY);
     }
 
@@ -680,6 +731,11 @@ impl Document {
             next: reference,
         });
         self.bump_tree();
+        self.record_child_list_change(parent);
+        let connected = self.nodes[parent.index()].in_document;
+        if self.nodes[child.index()].in_document != connected {
+            self.set_subtree_in_document(child, connected);
+        }
         // DOM §4.2.3 "insert" step 7.1: the node (with its subtree) is
         // adopted into the parent's node document.
         let document = self.node_document(parent);
@@ -833,7 +889,7 @@ impl Document {
             self.attr_index
                 .attribute_changed(id, &name.local, old.as_deref(), new);
         }
-        self.bump();
+        self.record_change(id, changes::Change::Attribute(&name.ns, &name.local));
         if self.journal.accepts() {
             self.journal.push(Mutation::Attribute {
                 element: id,
@@ -866,7 +922,7 @@ impl Document {
             self.attr_index
                 .attribute_changed(id, local, old.as_deref(), None);
         }
-        self.bump();
+        self.record_change(id, changes::Change::Attribute(ns, local));
         if self.journal.accepts() {
             self.journal.push(Mutation::Attribute {
                 element: id,
@@ -965,10 +1021,18 @@ impl Document {
     /// ancestor.
     fn append_fresh(&mut self, parent: NodeId, child: NodeId) {
         let prev = self.nodes.get(parent.index()).and_then(|p| p.last_child);
+        let connected = self.in_document_tree(parent);
+        // The tree shares the parent's node document (template contents
+        // copied into a copy's contents belong to its inert document).
+        let document = self.node_document(parent);
+        if document != self.node_document(child) {
+            self.set_subtree_owner(child, document);
+        }
         if let Some(c) = self.nodes.get_mut(child.index()) {
             c.parent = Some(parent);
             c.prev_sibling = prev;
             c.next_sibling = None;
+            c.in_document = connected;
         }
         match prev.and_then(|p| self.nodes.get_mut(p.index())) {
             Some(p) => p.next_sibling = Some(child),
@@ -978,10 +1042,13 @@ impl Document {
                 }
             }
         }
+        self.bump_tree();
+        self.bump();
+        let at = self.generation;
         if let Some(p) = self.nodes.get_mut(parent.index()) {
             p.last_child = Some(child);
+            p.children_changed = at;
         }
-        self.bump_tree();
         self.mark_dirty(parent, NodeFlags::CHILDREN_DIRTY | NodeFlags::STYLE_DIRTY);
         self.mark_dirty(child, NodeFlags::STYLE_DIRTY | NodeFlags::LAYOUT_DIRTY);
     }
