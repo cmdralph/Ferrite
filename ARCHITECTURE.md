@@ -69,6 +69,7 @@ ferrite (bin) ─┬─ ferrite-ui ──────────┬─ ferrite-
                ├─ ferrite-engine ──────┼─ ferrite-script (boa) ─┐
                │   (Page/Tab, threads) ├─ ferrite-layout ───────┼─ ferrite-css ── ferrite-dom
                │                       ├─ ferrite-paint         │
+               │                       ├─ ferrite-xml ── ferrite-html (XHTML entity names), ferrite-dom
                │                       ├─ ferrite-html ─────────┴─ ferrite-dom
                │                       └─ ferrite-net (hyper, rustls, tokio)
                ├─ ferrite-config · ferrite-store (SQLite) · ferrite-blocker (adblock)
@@ -82,6 +83,7 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
 | `ferrite-gfx` | Shared vocabulary with no dependencies: geometry (`Rect`, `Transform2D`, `CornerRadii`), `Color`, the font interfaces (`TextMeasurer`, `GlyphRasterizer`, `FontId`, `GlyphId`), and the deterministic Ahem-style test font. Added so layout, paint and the compositors share types without depending on each other. |
 | `ferrite-net` | HTTP/1.1 + HTTP/2 (hyper + h2, ALPN), TLS (rustls + webpki-roots), connection pooling, redirects (Fetch §4.4), decompression (gzip/deflate/br), cookies (RFC 6265bis, stored per registrable domain), HTTP cache (RFC 9111 subset, keyed by credentials mode), `data:`/`file:`/`ferrite:` schemes, and a request interception hook for the blocker. Connection pools and TLS session caches are partitioned by top-level site; only requests with `Request::local_access` (browser-initiated, or from `file:`/app documents) may load `file:`/`ferrite:`. It owns the shared tokio runtime. |
 | `ferrite-html` | Tokenizer (§13.2.5) and tree builder (§13.2.6: every insertion mode, adoption agency, foster parenting, templates, foreign content), fragment parsing (§13.4), encoding sniffing (§13.2.3) and `parse_document_bytes` (meta-driven change-the-encoding restart, §13.2.3.4), and the serializer (§13.3). Hostile-input bounds: depth limit 512, a clone budget for formatting reconstruction / adoption agency / `selectedcontent` copies, capped error lists. |
+| `ferrite-xml` | XML 1.0 (Fifth Edition) and Namespaces 1.0 parser following HTML "Parsing XML documents": encoding detection (BOM, transport, Appendix F, declaration), namespaced names, the internal DTD subset (entities, attribute defaults and normalization, parameter entities, conditional sections), the XHTML named character references, and an iterative serializer. External entities are never loaded; expansion depth (64), an expansion budget (8 MiB + 8× input) and the DOM depth limit (512) bound hostile input. Builds a `ferrite-dom` `Document` with `DocumentKind::Xml`. |
 | `ferrite-dom` | Arena DOM. `Document` owns `Vec<Node>`; links are `NodeId`s. Interned `Atom` names. Dirty bits (`NodeFlags`). Mutation and traversal. Events arrive in M4. |
 | `ferrite-css` | Tokenizer and parser (CSS Syntax 3), selectors (Selectors 4, right-to-left matching, ancestor bloom filter), cascade (Cascade 5, including `@layer`), computed values, the UA stylesheet, media queries, custom properties, `calc()`, and style invalidation. |
 | `ferrite-layout` | Box tree generation and formatting contexts: block, inline, float, positioned, flex, grid and table. Line breaking (UAX #14 via `unicode-linebreak` plus our CSS Text rules), bidi (UAX #9 via `unicode-bidi`), and replaced elements. Incremental relayout. Text goes through `TextMeasurer`. |
@@ -166,8 +168,10 @@ bytes ─▶ ferrite-net (decompress) ─▶ encoding sniff (BOM → transport �
 
 The display list (`ferrite-paint::display_list`) is flat, balanced and
 serializable. It holds leaf items (rect, border, linear/radial/conic
-gradient, box shadow, glyph run, image) and structural pairs
-(clip, stacking context, scroll frame). Each item reports conservative
+gradient, box shadow, glyph run, image) and structural pairs: clips
+(`PushClip`, `PushClipPath`, `PushTextClip`, all closed by `PopClip`),
+stacking contexts (with `isolate` and `fixed` flags), scroll frames and
+sticky frames. Each item reports conservative
 `paint_bounds`. `DisplayList::diff_bounds` computes item-level damage.
 
 The `Compositor` trait is the primitive backend interface. A backend declares
@@ -191,13 +195,18 @@ implements the same trait with every capability set.
 | Multi-stop linear, radial, conic | fallback | software layer |
 | Outer and inset box shadows with blur | native | `paint_drop_shadows`, `paint_inset_shadows` (spread by inflating bounds) |
 | Glyph runs | native | `paint_glyph`; color glyphs via `paint_emoji` |
-| Images | native | `paint_image` with `RenderImage` (BGRA), cached per `ImageKey`. Uploads get a one-texel clamp border and alpha-bled transparent texels (GPUI's atlas sampling neither clamps nor premultiplies). `image-rendering: pixelated` (`pixelated_images`): an integer nearest-neighbour upscale on upload, then GPUI's bilinear sampling (CSS Images 3 §5.2) |
+| Images | native | `paint_image` with `RenderImage` (BGRA), cached per `ImageKey`. New images are converted on the UI thread up to a budget of 128×128 texels per frame (`SYNC_TEXELS_PER_FRAME`); larger images, and any beyond the budget, are converted on GPUI's background executor (`ImageResources::with_async_uploads`) and appear when done (GPUI's own atlas upload stays on the UI thread). Uploads get a one-texel clamp border and alpha-bled transparent texels (GPUI's atlas sampling neither clamps nor premultiplies). `image-rendering: pixelated` (`pixelated_images`): an integer nearest-neighbour upscale on upload, then GPUI's bilinear sampling (CSS Images 3 §5.2) |
 | Rectangular clips, scroll frames | native | `with_content_mask` plus an offset |
 | Rounded clips | fallback, except a rounded clip around a single filling image or fill, drawn as a rounded image/quad (`driver::fold_rounded_clip`) | software layer clipped by a mask |
+| Clip paths (`clip-path`, `PushClipPath`) | rectangle paths (`inset()` without `round`, rectangular `polygon()`) fold to ordinary clips and are native; rounded-rectangle paths (`circle()`, `ellipse()`, `inset(… round …)`) fold to rounded clips and follow the Rounded clips row (`driver/clip_path.rs`); other paths fall back (`Capabilities::path_clips` is false on GPUI) | software layer clipped to the anti-aliased path with its fill rule |
+| Text clips (`background-clip: text`, `PushTextClip`) | fallback (`Capabilities::text_clips` is false on GPUI) | the software backend draws the glyphs into a coverage mask (64 MiB budget for nested clips) and clips to it |
+| Sticky frames (`PushStickyFrame`) | native | the driver computes the offset (CSS Position 3 §3.4, `driver/sticky.rs`) from the scroller's current offset and translates the content; inside a fallback layer the frame is replaced by its current translation before rasterizing |
+| `background-attachment: fixed` | native | paint emits a clip of the painting area around a pass-through `fixed` stacking context holding the tiles in viewport coordinates; inside fallback ranges the driver pins it with the root scroll offset |
 | Fixed-position content (`StackingContext.fixed`) | native | `push_viewport_transform`: placed against the viewport, not moved by the root scroll |
 | Translation, axis-aligned scale | native | offset and scale folded into geometry |
 | Rotation, skew | fallback | layer rasterized in parent space |
-| Group opacity, blend modes, filters | fallback | layer, unless the group is a single leaf (opacity folded into its color) |
+| Group opacity, blend modes, filters | fallback | layer, unless the group is a single leaf (opacity folded into its color). A blended context's layer includes the backdrop of its enclosing isolated group (Compositing 1 §3.2, `driver/backdrop.rs`) when only translations, scroll and sticky offsets separate them |
+| Isolation (`StackingContext.isolate`) | native when nothing inside blends | paint sets `isolate` only on contexts with a blending child; the software backend gives such a group its own layer, and GPUI rasterizes the whole isolated context as one layer |
 | `<canvas>` | layer | canvas backing store is a tiny-skia pixmap drawn as an image |
 
 The **software backend** (`tiny-skia`) implements everything. It is used
@@ -244,7 +253,10 @@ Every layer keeps dirty state, so work is proportional to what changed:
    change marks only the elements whose matching could change: self,
    descendants for descendant combinators, and siblings for `+`/`~`.
    Restyle walks only the `DESCENDANT_STYLE_DIRTY` paths. Computed styles
-   are `Arc`-shared, and inherited-only changes short-circuit.
+   are `Arc`-shared, and inherited-only changes short-circuit. Each element
+   records whether its style used a viewport unit, so a viewport change
+   that flips no media query restyles only those elements and their
+   inheriting descendants.
 3. **Box tree.** Only subtrees under `CHILDREN_DIRTY` nodes, or nodes whose
    `display` changed, are rebuilt.
 4. **Layout.** Each box caches its last input (containing-block size,
@@ -282,24 +294,33 @@ Every layer keeps dirty state, so work is proportional to what changed:
 - **Reftests** (`tests/`): an HTML test and its reference are each rendered
   through the full pipeline into the software compositor with the Ahem font,
   then compared with a per-channel tolerance and a max-differing-pixels
-  threshold.
+  threshold. Ferrite's own suite (`tests/reftests/reftest.list`) also runs
+  vendored WPT documents by path (`/css/...`) and with a `#fragment`, which
+  navigates and scrolls before rendering; Acid1 and Acid2 run this way.
 - **WPT subset** (`tests/data/wpt`): css/CSS2, css-flexbox, css-grid, dom,
   html/syntax. Pass rates are tracked in `TESTING.md` and must never
   silently regress (the runner compares against a checked-in baseline).
-- **Fuzzing** (`fuzz/`, its own workspace, nightly + cargo-fuzz): targets
-  `html_tokenizer`, `html_tree_builder`, `html_encoding`, `net_data_url`,
-  `net_url`, `net_cookies` and `compositor_display_list`, each checking
-  invariants beyond "no panic" (chunked = whole parse, serialize round
-  trips, driver only uses declared capabilities, ...). The CSS parser target
-  arrives with the CSS parser in Milestone 2. `fuzz/tests/regressions.rs`
-  replays the seed corpora and every reproducer on stable Rust.
+- **Fuzzing** (`fuzz/`, its own workspace, nightly + cargo-fuzz): 12
+  targets, `html_tokenizer`, `html_tree_builder`, `html_encoding`,
+  `net_data_url`, `net_url`, `net_cookies`, `css_parser`,
+  `css_properties`, `css_cascade`, `xml_parser`, `compositor_display_list`
+  and `layout_flex_grid` (generated flex/grid/subgrid documents through
+  style, layout, paint and raster), each checking invariants beyond "no
+  panic" (chunked = whole parse, serialize round trips, finite geometry,
+  balanced display lists, driver only uses declared capabilities, a time
+  limit per input, ...). `fuzz/tests/regressions.rs` replays the seed
+  corpora and every reproducer on stable Rust.
 - **Hostile input**: `crates/ferrite-html/tests/hostile_input.rs` times 85
   pathological markup families at n and 4n and asserts linear scaling and
-  bounded amplification; `crates/ferrite-net/tests/adversarial.rs` and
+  bounded amplification; `crates/ferrite-xml/tests/hostile_input.rs` covers
+  entity expansion and deep documents; `tests/tests/hostile_layout.rs` runs
+  19 hostile layout documents (huge grids, spans and gaps, 100,000 flex and
+  grid items, deep nesting, huge blurs and polygons) through the whole
+  pipeline within a time budget; `crates/ferrite-net/tests/adversarial.rs` and
   `tls.rs` run a scripted malicious server (decompression bombs, smuggling,
   slowloris, header floods, bad certificates, ...).
 
-## 8a. Implementation map (Milestone 2)
+## 8a. Implementation map (Milestones 2 and 3)
 
 Each crate's `lib.rs` documents its internal architecture in detail; this
 is the overview.
@@ -328,30 +349,71 @@ is the overview.
   UAX #14 line breaking, UAX #9 bidi, shaping with an LRU cache,
   vertical-align, justification, `::first-line`/`::first-letter`), `table/`
   (CSS 2.1 §17 / Tables 3: anonymous objects, automatic and fixed layout,
-  separated and collapsed borders), and `generated/` (counters, quotes,
-  markers, `::before`/`::after`). Fragments are cached per box, keyed by
-  their inputs. Flex and grid containers are laid out as blocks until
-  Milestone 3 (reported to `ferrite://compat`).
+  separated and collapsed borders, `visibility: collapse`), and
+  `generated/` (counters, quotes, markers, `::before`/`::after`).
+  `Layouter::layout_independent` dispatches on the box's inner display to
+  `flex::layout_flex_container` (Flexbox 1 §9, with intrinsic sizes per
+  §9.9), `grid::layout_grid_container` (Grid 2: `template`, `placement` on
+  an interval occupancy map, `sizing` for the track sizing algorithm,
+  `subgrid`, `ratio`) or block layout. Flex and grid keep small per-item
+  multi-entry caches (`BoxCache::flex`, `BoxCache::grid_item`) so nested
+  containers stay linear. Collapsed table borders are resolved into an edge
+  grid and handed to paint as a `BoxFragmentKind::CollapsedBorders`
+  fragment, the first child of the table grid box. `unicode` holds a
+  General_Category table generated from the vendored `data/UnicodeData.txt`
+  (regenerated by an ignored test) for `::first-letter` and
+  `text-transform`. Fragments are cached per box, keyed by their inputs.
+  Vertical writing modes are still laid out horizontally and reported.
 - **ferrite-paint.** The builder walks the fragment tree in CSS 2.1
   Appendix E order and emits stacking contexts, clips, scroll frames,
   backgrounds (layers, gradients, tiling), borders, shadows, outlines, text
   with decorations, images and markers. Fixed-position boxes become
-  top-level `StackingContext { fixed: true }`.
+  top-level `StackingContext { fixed: true }`. Positioned boxes and
+  z-index layers paint in tree order (keyed by ancestor paths, Appendix E
+  steps 3, 8 and 9). `clip` and `clip-path` (`clip.rs`) open
+  `PushClip`/`PushClipPath` around a stacking context; sticky boxes emit
+  `PushStickyFrame` with their scrollport and constraint rectangles;
+  contexts with a blending child get `isolate: true`; `border_image.rs`
+  emits nine-patch pieces; `text_clip.rs` wraps `background-clip: text`
+  layers in a `PushTextClip` of the box's glyph runs; `table.rs` paints
+  collapsed borders after the table's backgrounds; fixed background layers
+  become a clip around a pass-through fixed context (`background.rs`).
+- **ferrite-compositor.** Besides the Milestone 2 driver, `driver/clip_path.rs`
+  folds rectangular clip paths into clips, `driver/sticky.rs` computes
+  sticky offsets, `resolve_range` (driver.rs) replaces sticky frames by
+  their translation and pins fixed contexts inside fallback ranges, and
+  `driver/backdrop.rs` gives blend-mode fallback layers their group's
+  backdrop. The software backend clips to paths and to text coverage, and
+  blurs huge shadows at reduced resolution.
+- **ferrite-xml.** `parser` (document, elements, namespaces), `dtd`
+  (internal subset, entities, attribute defaults), `encoding`, `chars`,
+  `cursor`, `serialize` and `pseudo` (processing-instruction pseudo
+  attributes for `xml-stylesheet`). The first well-formedness error stops
+  the parse and keeps the partial document with a line and column.
 - **ferrite-engine.** Each tab is a thread running an event loop over one
   channel, which receives commands, network completions and off-thread
   (rayon) image decodes. A `Page` owns the document, Stylist, StyleMap,
   LayoutTree and images, and coalesces restyle → layout → paint into at
   most one `Frame` per tick. Panics are caught per command and turn into
   `Crashed` plus a fresh page. `HeadlessPage` is the synchronous variant
-  used by reftests and `--screenshot`.
+  used by reftests and `--screenshot`. Responses are classified as
+  `ContentKind::{Html, Xml, Svg, Text, Image, Unsupported}`: XML types go
+  through ferrite-xml (an error shows the partial document under a banner;
+  unstyled XML shows its source), and `<?xml-stylesheet?>` loads style
+  sheets. `page/objects.rs` fetches `<object>` data and turns image objects
+  into replaced elements, rendering fallback content otherwise (HTML
+  §4.8.7). A fragment navigation scrolls the page and sets `:target`;
+  `HeadlessPage::scroll_position` exposes the scroll for screenshots and
+  reftests.
 - **ferrite-ui.** Thin GPUI views over pure, unit-tested models
   (`line_editor`, `tab_model`, `engine_bridge`). Engine events arrive
   through a non-blocking channel, with frames coalesced per tab.
 - **tests (ferrite-tests).** The WPT reftest runner (`wpt` binary) uses
   worker subprocesses (for timeout and crash isolation), fuzzy matching,
   baselines in `tests/baselines/`, and failure PNGs in `tests/output/`.
-  `.xht` files are converted to HTML by the harness until an XML parser
-  exists.
+  `.xht`, `.xhtml`, `.xml` and `.svg` documents load by URL through the
+  engine's XML path; ones with root-relative URLs are rewritten with an
+  XML-aware mapping and loaded as bytes with their XML content type.
 
 ## 9. Planned seams
 

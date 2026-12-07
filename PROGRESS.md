@@ -1,31 +1,27 @@
 # Ferrite progress
 
-**Current milestone:** 3 (Full CSS 2.1 and modern layout), in progress
-**Last updated:** 2026-12-06
+**Current milestone:** 4 (JavaScript and DOM APIs), not started
+**Last updated:** 2026-12-07
 
 ## Resume here
 
-**Status (2026-12-06):** Milestone 3 in progress. The eight build branches
-(XML parser, flexbox, grid, CSS 2.1 text/blocks/tables, effects, compositor)
-are merged on `main` (merge commits up to `946fca03`); all 1,433 workspace
-tests pass, clippy and fmt are clean. WPT reftests: 7,201 / 9,128 (interim
-baseline `d262cb38`; the 258 dropped passes are listed in that commit).
+**Status (2026-12-07):** Milestone 3 is done. The eight build branches and
+the six integration branches are merged on `main`; all 1,522 workspace
+tests pass, clippy and fmt are clean, and the fuzz workspace's regression
+replay passes. WPT reftests: 7,255 / 9,135 (baseline
+`tests/baselines/wpt-reftests.txt`); Acid1 and Acid2 pass with 0 differing
+pixels.
 
-An integration round runs as six worktree agents (branches
-`worktree-wf_2aef1ec6-177-*`): Acid1/Acid2 (fragment scrolling, `<object>`,
-`background-attachment: fixed`), live sites, paint order and clipping
-(+ `background-clip: text`), CSS/layout leftovers (subgrid names, safe
-alignment, form-control widths, tables as flex items), inline/float
-interactions, hardening (fuzzing, hostile input, performance, GPUI parity).
+Next: Milestone 4 (JavaScript and DOM APIs) per the master plan:
+`ScriptEngine` over Boa, DOM bindings, the event loop, and the
+script-dependent WPT reftests (546 NOTRUN today).
 
-Next:
-- Merge the six integration branches, fix cross-branch issues.
-- Re-check Acid1/Acid2 (`wpt run ferrite`) and live sites.
-- Re-baseline WPT (`wpt run`, `wpt update-baselines --last-run`,
-  `wpt update-testing-md`), then update TESTING.md, PROGRESS.md and
-  ARCHITECTURE.md (§5 rows from the compositor agent, §8a for XML, flex,
-  grid, collapsed borders, `CollapsedBorders` fragments), and commit.
-- Ask the user before removing the merged agent worktrees (about 30 GB).
+Housekeeping waiting on the owner:
+- The merged agent worktrees under `.claude/worktrees/` (Milestone 3 build
+  and integration rounds) and their per-agent build directories can be
+  removed; they take tens of GB.
+- The W3C XML Conformance Test Suite is not vendored (it is a download);
+  the runner `crates/ferrite-xml/tests/xmlconf.rs` is ready for it.
 
 ## Milestone status
 
@@ -33,7 +29,7 @@ Next:
 |---|---|---|
 | 1 | Foundations | **done** (Windows: type-checked only) |
 | 2 | Static CSS rendering | **done** (Windows: type-checked only) |
-| 3 | Full CSS 2.1 and modern layout | in progress |
+| 3 | Full CSS 2.1 and modern layout | **done** (Windows: type-checked only) |
 | 4 | JavaScript and DOM APIs | not started |
 | 5 | Forms and interaction | not started |
 | 6 | Browser features | not started |
@@ -113,6 +109,70 @@ in TESTING.md.
 - [x] **Fuzzing**: 10 targets (adds `css_parser`, `css_properties`,
   `css_cascade`); every finding fixed and kept as a regression.
 
+## Milestone 3: done
+
+"Full CSS 2.1 plus flexbox and grid; Acid1, aim for Acid2": met. Acid1
+(`css1/c5526c-display-000.xht`) and Acid2 (`acid2/test.html#top`) pass in
+Ferrite's reftest suite with 0 differing pixels, and Acid2 with real fonts
+is byte-identical to its reference screenshot. Pass rates, live-site
+results, fuzzing and timings are in TESTING.md.
+
+- [x] **XML** (new crate ferrite-xml): XML 1.0 Fifth Edition and
+  Namespaces 1.0 with the internal DTD subset, XHTML entity names and
+  hostile-input budgets; 212/212 spec-derived cases; all 10,653 vendored
+  WPT XML documents parse. The engine parses XHTML/XML/`+xml` types with
+  it, shows well-formedness errors like browsers do, loads
+  `<?xml-stylesheet?>`, and shows unstyled XML as source. The harness no
+  longer converts `.xht` to HTML.
+- [x] **Flexbox** (Flexbox 1): all directions and wrapping, order, the
+  full §9 algorithm with automatic minimum sizes and definite-size rules,
+  alignment including `safe`, gaps, baselines, collapsed items, abspos
+  static positions, intrinsic sizes (§9.9), per-item caches. css-flexbox:
+  780 PASS (from 255).
+- [x] **Grid** (Grid 2): templates with `repeat()`/auto-fill/auto-fit and
+  named lines and areas, auto-placement (sparse and dense) on an interval
+  occupancy map, the full track sizing algorithm, alignment and baselines,
+  abspos in grid areas, aspect ratios, and subgrid in both axes with line
+  names. css-grid: 712 PASS (from 537); outside masonry (`grid-lanes`) 608
+  (from 214 once the earlier count's accidental masonry passes are
+  removed); most remaining failures are masonry, which is out of scope.
+- [x] **CSS 2.1 conformance** (css/CSS2 5,730 PASS of 5,932 run, from
+  5,074):
+  - text and inline: `::first-letter` punctuation (Unicode
+    General_Category table), `::first-line` as a real box, small-caps
+    synthesis, bidi formatting characters, forced breaks, floats met in a
+    line, line boxes against floats over their whole height,
+    `box-decoration-break: clone`;
+  - blocks and positioning: the §10.3.7/§10.6.4 abspos solver,
+    over-constrained margins by the containing block's direction,
+    clearance, new formatting contexts beside floats, tree-order
+    positioned fragments, hit testing over the Appendix E structure;
+  - tables: collapsed borders painted once by the table, table-part
+    backgrounds, `visibility: collapse`, anonymous-object fixes, tables as
+    flex and grid items;
+  - lists and generated content: outside markers on the first line,
+    list-item and table-part pseudo-elements, flex/grid pseudo-elements.
+- [x] **Paint and effects:** `clip`, `clip-path` (basic shapes and
+  `path()`), `position: sticky`, isolation, `border-image`, underline
+  offset/position, `background-clip: text`, `background-attachment:
+  fixed`, tree-order painting, tiny repeated images, about:blank iframes
+  painted transparent.
+- [x] **Compositor:** clip paths (folded to clips where possible), sticky
+  frames, isolation groups, text clips, backdrops for blend-mode fallback
+  layers on GPUI, off-thread image conversion, reduced-resolution blur
+  for huge shadows.
+- [x] **Engine:** fragment scrolling used by screenshots and reftests,
+  `<object>` images with fallback content, `HeadlessPage::load_bytes`,
+  viewport-unit-aware restyle on resize.
+- [x] **Form controls:** natural widths from `size`/`cols`, text-input and
+  select baselines, `overflow: clip` inline-block baselines (found on
+  docs.rs and GitHub).
+- [x] **Hardening:** 12 fuzz targets (new `xml_parser`,
+  `layout_flex_grid`), 19 whole-pipeline hostile layout documents; fixed
+  grid auto-placement blow-ups and huge-blur shadow cost.
+- [x] **Reftests:** 7,255 / 9,135 (from 5,890); Ferrite's own suite runs
+  vendored WPT documents and `#fragment` URLs.
+
 ## Known issues and constraints
 
 - **Windows is unverified beyond type-checking.** The development host is
@@ -124,34 +184,50 @@ in TESTING.md.
   started from Explorer). Switching to the windows subsystem needs
   `AttachConsole` for the CLI modes; planned for Milestone 6.
 - **Layout:**
-  - Flex and grid containers are laid out as blocks (Milestone 3), so
-    modern site headers and multi-column layouts stack.
-  - `position: sticky` is laid out as relative.
-  - Vertical writing modes are unsupported.
+  - Vertical writing modes are unsupported (reported): flex containers in
+    a vertical writing mode are laid out as blocks, grid containers as
+    horizontal-tb grids.
+  - Masonry (`grid-lanes`), container queries (`@container`, `cq*` units)
+    and `flex-wrap: balance` are unsupported; GitHub's features section is
+    about 1,500 px too tall without container queries.
   - Floating `::first-letter` is laid out inline.
   - Thai/Lao/Khmer/Myanmar break only at spaces.
+  - Text inside text-entry controls (input values, placeholders,
+    textarea contents) and the selected option of a `<select>` is not
+    painted (button-type inputs do show their labels); `<select>` width is estimated from character
+    counts. Form controls arrive in Milestone 5.
+  - `<embed>` images and `<object>` documents (HTML, SVG) show their
+    placeholder or fallback; they need content navigables.
+  - `background-attachment: fixed` inside scroll containers, sticky boxes
+    or effect groups scrolls with the page (reported).
+  - `text-decoration-skip-ink` is not implemented (no per-glyph ink
+    bounds in `TextMeasurer`).
 - **Images and fonts:** SVG images and inline `<svg>` (Milestone 10) and
   `@font-face` web fonts (Milestone 10) are unsupported, so icon fonts show
   as boxes.
-- **Parsing:** XHTML (`.xht`, `application/xhtml+xml`) is parsed as HTML
-  until an XML parser exists (Milestone 3).
-- **Computed values missing for paint:** `clip`, `clip-path`,
-  `border-image`, `background-clip: text`,
-  `text-underline-offset/position`, the individual transform properties,
-  `box-decoration-break` (parsed or reported, not rendered).
+- **XML:** SVG documents are parsed but not rendered (Milestone 10);
+  external DTDs and entities are never loaded (by design).
 - **Scrolling and frames:**
   - A wheel over a nested scroll container can scroll both it and the page
     (no engine/UI arbitration yet).
-  - Large new images are converted and uploaded on the UI thread (3–4 ms
-    frame spikes on image-heavy pages).
+  - GPUI's atlas upload of a large new image (1.3–1.6 ms for 1.2
+    Mtexels) and first-time glyph draws stay on the UI thread; image
+    conversion itself is off-thread.
+  - On GPUI, `background-clip: text`, non-rectangular clip paths and
+    blend modes are software fallback layers; MDN scrolls at p95 16.5 ms
+    because of existing fallback layers.
 - **Performance:** first-load text shaping through CoreText dominates the
-  first layout of long pages (about 92 ms for the Falcon 9 list). A
-  viewport change restyles every element with new `Arc`s; layout tolerates
-  this by comparing values.
+  first layout of long pages (70 ms for the Falcon 9 list). Display-list
+  build is 2.9–3.9 ms on the Falcon 9 page against 2.4–2.6 ms in
+  Milestone 2 (2.5% more items).
+- **Flaky under load:** the wall-clock tests (`hostile_inputs_scale_linearly`
+  in ferrite-html and ferrite-xml, `hostile_sheets_scale_linearly`, and
+  ferrite-layout's perf time bounds and flex ratio) can fail when parallel
+  builds saturate the machine; they pass on rerun (see TESTING.md).
 - **Network:** `http://github.com` (port 80) is unreachable from the
   development network. HSTS, certificate revocation and CT, Private Network
   Access, and DNS-cache partitioning are not implemented yet.
-- Script-dependent reftests (545) and `reftest-wait` tests are NOTRUN until
+- Script-dependent reftests (546) and `reftest-wait` tests are NOTRUN until
   Milestone 4.
 
 ## Pinned versions
