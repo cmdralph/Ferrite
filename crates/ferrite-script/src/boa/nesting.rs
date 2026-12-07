@@ -28,37 +28,67 @@
 //! zero; in a comma *expression* each comma costs [`LIGHT`] plus the
 //! deepest element. A `;`, or a token that can only start a new statement
 //! (a name, number or string after a value and a line break — automatic
-//! semicolon insertion, ECMA-262 §12.10 — or after a `}`), resets the
-//! level.
+//! semicolon insertion, ECMA-262 §12.10 — or after a statement's `}`),
+//! resets the level's expression chain. Statement nesting (`if`, `else`,
+//! loops, `do`, labels) is a second chain, which a statement's `;` or `}`
+//! ends only if the next token does not continue the statement (`else`,
+//! the `while` of `do … while`, `catch`, `finally`): `if (a); else if (b);
+//! else …` nests ever deeper.
 //!
-//! # Lexing conservatively
+//! # Lexing like Boa
 //!
-//! The scanner approximates the ECMAScript lexer (ECMA-262 §12): it skips
-//! comments (including Annex B HTML-like comments), string literals,
-//! template text and regular expression literals. Its one hazard is getting
-//! out of step with the real lexer and treating code as a literal or
-//! comment, which would hide brackets. The only lexical ambiguity is
-//! whether `/` starts a regular expression or is division (§12 "goal
-//! symbols"), which depends on the syntactic context. The scanner decides
-//! it from the previous token, tracking whether each `(` follows a control
-//! keyword (after whose `)` a `/` starts a regular expression). Where the
-//! previous token leaves it undecided — after `}`, after `yield`/`await`/
-//! `of`, and for a `-->` that may or may not be an HTML-like comment — the
-//! scanner turns *pessimistic* until the end of the line: every opening
-//! bracket costs [`BRACKET`], every operator character [`HEAVY`], nothing is
-//! released and no literal or comment is entered. If that stretch contains
-//! something that could carry a literal or comment past the line end (a
-//! backtick, `/*`, a trailing `\`, or a `}` that may close a template
-//! substitution), it stays pessimistic to the end of the source.
+//! The scanner tokenizes as Boa's lexer does (ECMA-262 §12, with the Annex B
+//! §B.1.1 HTML-like comments of classic scripts): it skips comments, string
+//! literals, template text and regular expression literals, and tracks
+//! brackets, template substitutions and the previous token. What its tokens
+//! cannot always settle is whether `/` starts a regular expression or
+//! divides (§12 "goal symbols"), which depends on the parser's state. Boa's
+//! parser settles it like this:
 //!
-//! The same rule — when unsure, charge more — settles the syntactic
-//! guesses: a `{` counts as an object literal (whose commas separate
-//! siblings) only after an operator or an expression keyword on the same
-//! line, `[` and `(` count as lists only when what precedes them certainly
-//! is (or certainly is not) a value, and resets happen only before tokens
-//! that cannot continue an expression. Legitimate scripts are rejected only
-//! by genuinely extreme nesting (about 250 open brackets) or by combining
-//! an ambiguous `/` with deep nesting.
+//! - Where an expression must start (after an operator, `(`, a keyword
+//!   that takes an expression, the `)` of a control head, the `}` of a
+//!   statement or of an arrow function body), `/` starts a regular
+//!   expression: Boa re-lexes a division token as one there.
+//! - Right after an expression on the same line (a name, a literal, `)`,
+//!   `]`, the `}` of an object literal or a function expression), `/`
+//!   divides: were it lexed as a regular expression instead, two
+//!   expressions would be adjacent, a SyntaxError before anything after it
+//!   is parsed.
+//! - After an expression and a line break, Boa divides or — when it has
+//!   already peeked at the `/` with the regular expression goal, as it does
+//!   after `async` or `let` — ends the statement there and starts a regular
+//!   expression. After `yield`, `await` and `of` (keywords or names), and
+//!   after a `}` the scanner cannot classify, the scanner cannot tell
+//!   either.
+//!
+//! An undecided `/` forks the scan into two *tracks*, one reading a regular
+//! expression and one a division. The scan follows every live track, each
+//! with its own bracket levels and points, always advancing the one
+//! furthest behind, and keeps this invariant: until Boa's parse fails, its
+//! tokens so far are those of some live track, and that track's points
+//! bound the recursion Boa has reached. A fork keeps it. A track ends only
+//! where its own tokens are certainly a SyntaxError (an unterminated
+//! literal or comment, a `\` outside an identifier escape, a stray
+//! character, a closing bracket that does not match), where Boa, had it
+//! read the source that way, has stopped. Two tracks at the same offset in
+//! the same state merge, keeping the larger points. Every track checks the
+//! budget, so a source is rejected if any reading of it nests too deeply.
+//! (The last live track scans on past such errors, as a second line of
+//! defence.) The readings of ordinary code reconverge within a token or
+//! two; a source that keeps more than [`MAX_TRACKS`] of them apart is
+//! rejected. So is one whose undecided `/`s, each read ahead to the end of
+//! its regular expression (or line), add up to more than
+//! [`LOOKAHEAD_FACTOR`] times its length: that keeps the scan linear.
+//!
+//! Beyond `/`, guesses charge more when unsure: a `{` counts as an object
+//! literal (whose commas separate siblings) only after an operator or an
+//! expression keyword; `[` and `(` count as lists only when what precedes
+//! them certainly is (or certainly is not) a value; and a `}` claims to end
+//! a statement or an expression only when its `{` certainly opened a
+//! block, a body or an object literal (the scanner follows `function` and
+//! `class` keywords to their bodies), so that a `/` after any other `}`
+//! forks. Legitimate scripts are rejected only by genuinely extreme
+//! nesting (about 250 open brackets).
 
 /// Points of an open bracket.
 const BRACKET: u32 = 40;
@@ -68,6 +98,13 @@ const HEAVY: u32 = 4;
 const LIGHT: u32 = 1;
 /// The points a source may reach (about 7.5 MiB of Boa's stack).
 const BUDGET: u32 = 10_000;
+/// The most readings of a source scanned at once.
+const MAX_TRACKS: usize = 16;
+/// How far undecided `/`s may make the scan read ahead in all: this many
+/// times the source's length, plus [`LOOKAHEAD_SLACK`] code units.
+const LOOKAHEAD_FACTOR: usize = MAX_TRACKS;
+/// See [`LOOKAHEAD_FACTOR`].
+const LOOKAHEAD_SLACK: usize = 1 << 16;
 
 /// The SyntaxError message for source that nests too deeply.
 pub(crate) fn too_deep_message() -> &'static str {
@@ -105,7 +142,46 @@ impl TooDeep {
 
 /// Check that `src` stays within the recursion budget.
 pub(crate) fn check(src: &[u16]) -> Result<(), TooDeep> {
-    Scanner::new(src).run()
+    let mut first = Track::new(src);
+    // §12.5 Hashbang comment.
+    if first.starts_with("#!") {
+        first.skip_line();
+    }
+    let mut tracks = vec![first];
+    let mut lookahead = src
+        .len()
+        .saturating_mul(LOOKAHEAD_FACTOR)
+        .saturating_add(LOOKAHEAD_SLACK);
+    // Advance the track furthest behind, so that tracks meet at equal
+    // offsets.
+    while let Some(index) = (0..tracks.len()).min_by_key(|&i| tracks[i].pos) {
+        let step = tracks[index].step(&mut lookahead)?;
+        let track = tracks.swap_remove(index);
+        match step {
+            Step::Token => keep(&mut tracks, track)?,
+            Step::Fork(other) => {
+                keep(&mut tracks, track)?;
+                keep(&mut tracks, other)?;
+            }
+            // The last reading scans on (see the module documentation).
+            Step::Error if tracks.is_empty() => keep(&mut tracks, track)?,
+            Step::Error | Step::End => {}
+        }
+    }
+    Ok(())
+}
+
+/// Add `track` to the live tracks, merging it into one in the same state.
+fn keep<'a>(tracks: &mut Vec<Track<'a>>, track: Track<'a>) -> Result<(), TooDeep> {
+    if let Some(same) = tracks.iter_mut().find(|other| other.same_state(&track)) {
+        same.absorb(&track);
+        return Ok(());
+    }
+    if tracks.len() >= MAX_TRACKS {
+        return Err(TooDeep { offset: track.pos });
+    }
+    tracks.push(track);
+    Ok(())
 }
 
 const LF: u16 = 0x0A;
@@ -118,6 +194,11 @@ const fn ascii(c: u8) -> u16 {
 /// An ASCII digit.
 fn is_digit(c: u16) -> bool {
     (0x30..=0x39).contains(&c)
+}
+
+/// An ASCII hexadecimal digit.
+fn is_hex_digit(c: u16) -> bool {
+    is_digit(c) || (0x41..=0x46).contains(&c) || (0x61..=0x66).contains(&c)
 }
 
 /// ECMA-262 §12.3 LineTerminator.
@@ -158,31 +239,33 @@ const PUNCTUATORS: &[&str] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Prev {
     Start,
-    /// A name, literal, `)`, `]` or postfix `++`/`--`: an expression ended.
+    /// A name, literal, `)`, `]`, postfix `++`/`--`, or the `}` of an
+    /// object literal or a function or class expression: an expression
+    /// ended.
     Value,
-    /// `}` closing a block, object literal or function body.
-    CloseBrace,
+    /// The `}` of a statement (a block, a declaration's or method's body)
+    /// or of an arrow function's body.
+    CloseStatement,
+    /// A `}` that may close a statement or an expression.
+    CloseUnknown,
     /// `)` closing the head of `if`/`while`/`for`/`with`/`switch`/`catch`.
     CloseControl,
     /// `;`, a block's `{`, or a label/case `:`: a statement starts.
     Statement,
+    /// A statement or an expression starts (after a `{` or `:` that may
+    /// belong to a block or to an object literal).
+    Either,
     /// `=>`.
     Arrow,
     /// Any other punctuator: an expression continues.
     Operator,
-    /// `return`, `typeof`, `in`, … : an expression follows.
+    /// `return`, `typeof`, `in`, `extends`, … : an expression follows.
     ExpressionKeyword,
-    /// `else`, `do`, `var`, `function`, …
+    /// `else`, `do`, `function`, `class`, `try`, …
     OtherKeyword,
+    /// `var` or `const`: a binding pattern may follow.
+    Binding,
     /// `yield`, `await`, `of`: a keyword or a name, depending on context.
-    Ambiguous,
-}
-
-/// How a `/` after the previous token lexes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Slash {
-    Regex,
-    Divide,
     Ambiguous,
 }
 
@@ -191,16 +274,36 @@ enum Slash {
 enum Kind {
     /// The source's top level (statements).
     Top,
-    /// `(`; `control` for the head of a control statement.
+    /// `(`; `control` for the head of a control statement, `do_while` for
+    /// the condition of a `do … while` (which ends the statement).
     Paren {
         control: bool,
+        do_while: bool,
     },
     Bracket,
+    /// A `{` holding statements: a block, a body, a class body.
     Block,
+    /// An object literal or object binding pattern.
     Object,
+    /// A `{` that may be a block or an object literal.
+    Brace,
     /// `${` in a template literal.
     Substitution,
-    /// Opened while pessimistic.
+}
+
+/// What the `}` of a brace level ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Close {
+    /// A statement (a block, a declaration, a method body): a `/` after it
+    /// starts a regular expression.
+    Statement,
+    /// An arrow function's body: a `/` after it starts a regular expression
+    /// (after a line break) or is a SyntaxError, but the enclosing
+    /// statement goes on.
+    Body,
+    /// An expression (an object literal, a function or class expression).
+    Value,
+    /// Unknown.
     Unknown,
 }
 
@@ -210,6 +313,8 @@ struct Level {
     kind: Kind,
     /// Commas separate siblings (array literal, arguments, object literal).
     list: bool,
+    /// What the closing `}` ends (brace levels).
+    close: Close,
     /// Points of the levels outside this one.
     outer: u32,
     /// Points of the operators of the current element.
@@ -218,23 +323,42 @@ struct Level {
     ops_max: u32,
     /// Points of the commas of a comma expression.
     seq: u32,
+    /// Points of the statements the current statement is nested in.
+    stmt: u32,
+    /// A statement ended; the next token decides whether it continues.
+    stmt_end: bool,
+    /// `do` statements of the statement chain awaiting their `while`.
+    dos: u32,
     /// Unmatched `?`s.
     ternary: u32,
     /// A `case`/`default` awaits its `:`.
     case_pending: bool,
+    /// A `function` keyword awaits its body: what that body's `}` ends.
+    function_body: Option<Close>,
+    /// A `class` keyword awaits its body: what that body's `}` ends.
+    class_body: Option<Close>,
+    /// Class expressions in that class's heritage, awaiting their bodies.
+    inner_classes: u32,
 }
 
 impl Level {
-    fn new(kind: Kind, list: bool, outer: u32) -> Self {
+    fn new(kind: Kind, list: bool, close: Close, outer: u32) -> Self {
         Self {
             kind,
             list,
+            close,
             outer,
             ops: 0,
             ops_max: 0,
             seq: 0,
+            stmt: 0,
+            stmt_end: false,
+            dos: 0,
             ternary: 0,
             case_pending: false,
+            function_body: None,
+            class_body: None,
+            inner_classes: 0,
         }
     }
 
@@ -246,48 +370,107 @@ impl Level {
         } else {
             self.seq.saturating_add(self.ops_max.max(self.ops))
         };
-        own.saturating_add(chain)
+        own.saturating_add(self.stmt).saturating_add(chain)
     }
 
+    /// The expression chain ends (the statement chain is decided by the
+    /// next token).
     fn reset(&mut self) {
         self.ops = 0;
         self.ops_max = 0;
         self.seq = 0;
         self.ternary = 0;
         self.case_pending = false;
+        self.function_body = None;
+        self.class_body = None;
+        self.inner_classes = 0;
+    }
+
+    /// Everything but the points is the same.
+    fn same_shape(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.list == other.list
+            && self.close == other.close
+            && self.stmt_end == other.stmt_end
+            && self.dos == other.dos
+            && self.ternary == other.ternary
+            && self.case_pending == other.case_pending
+            && self.function_body == other.function_body
+            && self.class_body == other.class_body
+            && self.inner_classes == other.inner_classes
+    }
+
+    /// Take the larger points of `other`, a level of the same shape.
+    fn absorb(&mut self, other: &Self) {
+        self.outer = self.outer.max(other.outer);
+        self.ops = self.ops.max(other.ops);
+        self.ops_max = self.ops_max.max(other.ops_max);
+        self.seq = self.seq.max(other.seq);
+        self.stmt = self.stmt.max(other.stmt);
     }
 }
 
-/// The pessimistic mode (see the module documentation).
+/// What the scan knows about the previous token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pessimism {
-    Off,
-    /// Until the end of the line; `hazard` once something seen could carry
-    /// a literal or comment past it.
-    Line {
-        hazard: bool,
-    },
-    /// Until the end of the source.
-    Sticky,
+struct Context {
+    prev: Prev,
+    /// It was `.` or `?.`: a name is a property name, `(` calls and `[`
+    /// indexes.
+    dot: bool,
+    /// It was a control keyword (or `for await`).
+    control: bool,
+    /// It was the `while` of a `do` statement.
+    do_while: bool,
+    /// It was `return` or `throw` (whose operand may not follow a line
+    /// break).
+    restricted: bool,
+    /// A line terminator since it.
+    newline: bool,
+    /// It was a `)` closing a parenthesis other than a control head.
+    close_paren: bool,
+    /// It was the name `let` (a binding pattern may follow).
+    after_let: bool,
+    /// It was the name `async`: what the body of a `function` right after
+    /// it would end.
+    after_async: Option<Close>,
 }
 
-struct Scanner<'a> {
+impl Context {
+    fn after(prev: Prev) -> Self {
+        Self {
+            prev,
+            dot: false,
+            control: false,
+            do_while: false,
+            restricted: false,
+            newline: false,
+            close_paren: false,
+            after_let: false,
+            after_async: None,
+        }
+    }
+}
+
+/// The outcome of scanning one token.
+enum Step<'a> {
+    Token,
+    /// The token was an undecided `/`: this track divided, the other one
+    /// read a regular expression.
+    Fork(Track<'a>),
+    /// The token is a SyntaxError.
+    Error,
+    /// The source (or an unterminated comment) ended.
+    End,
+}
+
+/// One reading of the source.
+#[derive(Clone, Debug)]
+struct Track<'a> {
     src: &'a [u16],
     pos: usize,
     /// Never empty: the bottom level is [`Kind::Top`].
     levels: Vec<Level>,
-    prev: Prev,
-    /// The previous token was `.` or `?.` (so a keyword is a property
-    /// name).
-    after_dot: bool,
-    /// The previous token was a control keyword (or `for await`).
-    control_pending: bool,
-    /// The previous token was `return`/`throw`/… (for `{` after a line
-    /// break: `return` then a block, by automatic semicolon insertion).
-    restricted: bool,
-    /// A line terminator since the previous token.
-    newline_before: bool,
-    pessimism: Pessimism,
+    context: Context,
 }
 
 /// Keywords after which an expression (or a `(` head) follows.
@@ -296,13 +479,11 @@ const CONTROL_KEYWORDS: &[&str] = &["if", "while", "for", "with", "switch", "cat
 const PREFIX_KEYWORDS: &[&str] = &["typeof", "void", "delete", "new"];
 /// Keywords followed by an expression that do not nest by themselves.
 const EXPRESSION_KEYWORDS: &[&str] = &["return", "throw", "case", "default", "in", "instanceof"];
-/// Keywords that are not values.
-const OTHER_KEYWORDS: &[&str] = &[
-    "else", "do", "extends", "var", "const", "function", "class", "try", "finally", "break",
-    "continue", "debugger", "export",
-];
+/// Keywords that are neither values nor followed by an expression.
+const OTHER_KEYWORDS: &[&str] = &["try", "finally", "break", "continue", "debugger", "export"];
 /// Names that continue an expression or statement after a line break or
-/// `}`, so they never mark a statement boundary.
+/// `}`, so they never mark a statement boundary. (So does the `while` of a
+/// `do`; see [`Track::do_while`].)
 const CONTINUATIONS: &[&str] = &[
     "in",
     "instanceof",
@@ -310,21 +491,22 @@ const CONTINUATIONS: &[&str] = &[
     "else",
     "catch",
     "finally",
-    "while",
+    "extends",
 ];
+/// Names that continue a statement after its `;` or `}`. (So does the
+/// `while` of a `do`.)
+const STATEMENT_CONTINUATIONS: &[&str] = &["else", "catch", "finally"];
 
-impl<'a> Scanner<'a> {
+impl<'a> Track<'a> {
     fn new(src: &'a [u16]) -> Self {
         Self {
             src,
             pos: 0,
-            levels: vec![Level::new(Kind::Top, false, 0)],
-            prev: Prev::Start,
-            after_dot: false,
-            control_pending: false,
-            restricted: false,
-            newline_before: true,
-            pessimism: Pessimism::Off,
+            levels: vec![Level::new(Kind::Top, false, Close::Statement, 0)],
+            context: Context {
+                newline: true,
+                ..Context::after(Prev::Start)
+            },
         }
     }
 
@@ -342,17 +524,43 @@ impl<'a> Scanner<'a> {
             .all(|(i, b)| self.peek(i) == Some(ascii(b)))
     }
 
-    fn slash(&self) -> Slash {
-        match self.prev {
-            Prev::Value => Slash::Divide,
-            Prev::CloseBrace | Prev::Ambiguous => Slash::Ambiguous,
-            _ => Slash::Regex,
+    /// The name `word` (not a prefix of a longer name) is next.
+    fn at_word(&self, word: &str) -> bool {
+        self.starts_with(word)
+            && !self
+                .peek(word.len())
+                .is_some_and(|c| is_identifier_part(c) || c == ascii(b'\\'))
+    }
+
+    fn skip_while(&mut self, f: impl Fn(u16) -> bool) {
+        while self.peek(0).is_some_and(&f) {
+            self.pos += 1;
+        }
+    }
+
+    /// The same offset and state: the two readings go on alike.
+    fn same_state(&self, other: &Self) -> bool {
+        self.pos == other.pos
+            && self.context == other.context
+            && self.levels.len() == other.levels.len()
+            && self
+                .levels
+                .iter()
+                .zip(&other.levels)
+                .all(|(a, b)| a.same_shape(b))
+    }
+
+    /// Take the larger points of `other`, a track in the same state.
+    fn absorb(&mut self, other: &Self) {
+        for (level, theirs) in self.levels.iter_mut().zip(&other.levels) {
+            level.absorb(theirs);
         }
     }
 
     fn top(&mut self) -> &mut Level {
         if self.levels.is_empty() {
-            self.levels.push(Level::new(Kind::Top, false, 0));
+            self.levels
+                .push(Level::new(Kind::Top, false, Close::Statement, 0));
         }
         let last = self.levels.len() - 1;
         &mut self.levels[last]
@@ -372,116 +580,198 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// Charge `points` to the innermost level.
+    /// Charge `points` to the innermost level's expression chain.
     fn charge(&mut self, points: u32) -> Result<(), TooDeep> {
         let level = self.top();
         level.ops = level.ops.saturating_add(points);
         self.within_budget()
     }
 
-    fn push(&mut self, kind: Kind, list: bool) -> Result<(), TooDeep> {
-        let outer = self.total();
-        self.levels.push(Level::new(kind, list, outer));
+    /// Charge `points` to the innermost level's statement chain.
+    fn charge_statement(&mut self, points: u32) -> Result<(), TooDeep> {
+        let level = self.top();
+        level.stmt = level.stmt.saturating_add(points);
         self.within_budget()
     }
 
-    fn pop(&mut self) -> Option<Kind> {
-        if self.levels.len() > 1 {
-            self.levels.pop().map(|level| level.kind)
-        } else {
-            None
-        }
+    fn push(&mut self, kind: Kind, list: bool, close: Close) -> Result<(), TooDeep> {
+        let outer = self.total();
+        self.levels.push(Level::new(kind, list, close, outer));
+        self.within_budget()
     }
 
     /// Record the token just scanned.
     fn token(&mut self, prev: Prev) {
-        self.prev = prev;
-        self.after_dot = false;
-        self.control_pending = false;
-        self.restricted = false;
-        self.newline_before = false;
+        self.context = Context::after(prev);
     }
 
     /// Before a name, number or string: a statement boundary if the
     /// previous token ended a statement-able expression on an earlier line,
-    /// or closed a brace.
+    /// or closed a statement's (or an unknown) brace.
     fn statement_boundary(&mut self) {
-        let boundary = match self.prev {
-            Prev::Value => self.newline_before,
-            Prev::CloseBrace => true,
-            _ => false,
-        };
-        if boundary {
-            self.top().reset();
+        if self.after_statement() {
+            let level = self.top();
+            level.reset();
+            level.stmt = 0;
+            level.stmt_end = false;
+            level.dos = 0;
         }
     }
 
-    fn run(mut self) -> Result<(), TooDeep> {
-        // §12.5 Hashbang comment.
-        if self.starts_with("#!") {
-            self.skip_line();
+    /// The previous token ended a statement-able expression on an earlier
+    /// line, or closed a statement's (or an unknown) brace.
+    fn after_statement(&self) -> bool {
+        match self.context.prev {
+            Prev::Value => self.context.newline,
+            Prev::CloseStatement | Prev::CloseUnknown => true,
+            _ => false,
         }
-        while self.pos < self.src.len() {
-            if self.pessimism != Pessimism::Off {
-                self.pessimistic_step()?;
-                continue;
-            }
-            let c = self.src[self.pos];
+    }
+
+    /// The next token is the `while` of a `do` statement whose body just
+    /// ended (with a `;` or `}`, or by automatic semicolon insertion). The
+    /// body is one statement, so the first statement that ends on the
+    /// `do`'s level, and is not continued by `else`, `catch` or `finally`,
+    /// is the body; any other `while` starts a loop.
+    fn do_while(&self) -> bool {
+        self.levels
+            .last()
+            .is_some_and(|level| level.dos > 0 && (level.stmt_end || self.after_statement()))
+            && self.at_word("while")
+    }
+
+    /// After a statement's `;` or `}`: unless the next token continues the
+    /// statement, its statement chain ends.
+    fn continue_statement(&mut self, do_while: bool) {
+        if !self.levels.last().is_some_and(|level| level.stmt_end) {
+            return;
+        }
+        let continues = do_while || STATEMENT_CONTINUATIONS.iter().any(|w| self.at_word(w));
+        let level = self.top();
+        level.stmt_end = false;
+        if !continues {
+            level.stmt = 0;
+            level.dos = 0;
+        }
+    }
+
+    /// What the body of a `function` or `class` keyword here ends: a
+    /// declaration where a statement starts, an expression where an
+    /// expression does.
+    fn body_position(&self) -> Close {
+        let context = self.context;
+        if let Some(close) = context.after_async
+            && !context.newline
+        {
+            return close;
+        }
+        match context.prev {
+            Prev::Start
+            | Prev::Statement
+            | Prev::CloseStatement
+            | Prev::CloseUnknown
+            | Prev::CloseControl
+            | Prev::OtherKeyword => Close::Statement,
+            // Automatic semicolon insertion.
+            Prev::Value if context.newline => Close::Statement,
+            Prev::ExpressionKeyword if context.restricted && context.newline => Close::Statement,
+            Prev::Operator | Prev::ExpressionKeyword | Prev::Arrow => Close::Value,
+            Prev::Value | Prev::Binding | Prev::Ambiguous | Prev::Either => Close::Unknown,
+        }
+    }
+
+    /// Scan one token (and the white space and comments before it).
+    /// `lookahead` is what is left of the code units that undecided `/`s
+    /// may read ahead.
+    fn step(&mut self, lookahead: &mut usize) -> Result<Step<'a>, TooDeep> {
+        if !self.skip_space() {
+            return Ok(Step::End);
+        }
+        let do_while = self.do_while();
+        self.continue_statement(do_while);
+        let Some(c) = self.peek(0) else {
+            return Ok(Step::End);
+        };
+        if is_digit(c) || c == ascii(b'.') && self.peek(1).is_some_and(is_digit) {
+            self.statement_boundary();
+            self.number();
+            return Ok(Step::Token);
+        }
+        if c > 0x7F || c == ascii(b'\\') || c == ascii(b'#') || is_identifier_part(c) {
+            return self.word(do_while);
+        }
+        self.punctuation(c, lookahead)
+    }
+
+    /// Skip white space, line terminators and comments (§12.2–§12.4 and
+    /// Annex B §B.1.1); false at the end of the source or of an
+    /// unterminated comment.
+    fn skip_space(&mut self) -> bool {
+        while let Some(c) = self.peek(0) {
             if is_line_terminator(c) {
                 self.pos += 1;
-                self.newline_before = true;
-                continue;
-            }
-            if is_whitespace(c) {
+                self.context.newline = true;
+            } else if is_whitespace(c) {
                 self.pos += 1;
-                continue;
+            } else if c == ascii(b'/') && self.at(1, b'/') {
+                self.skip_line();
+            } else if c == ascii(b'/') && self.at(1, b'*') {
+                if !self.skip_block_comment() {
+                    return false;
+                }
+            } else if c == ascii(b'<') && self.starts_with("<!--") {
+                // SingleLineHTMLOpenComment.
+                self.skip_line();
+            } else if c == ascii(b'-') && self.context.newline && self.starts_with("-->") {
+                // SingleLineHTMLCloseComment. (Should Boa not take it for
+                // one, `--` then `>` is a SyntaxError.)
+                self.skip_line();
+            } else {
+                return true;
             }
-            if is_digit(c) || c == ascii(b'.') && self.peek(1).is_some_and(is_digit) {
-                self.statement_boundary();
-                self.number();
-                continue;
-            }
-            if c > 0x7F || c == ascii(b'\\') || c == ascii(b'#') || is_identifier_part(c) {
-                self.word()?;
-                continue;
-            }
-            self.punctuation(c)?;
         }
-        Ok(())
+        false
     }
 
     /// ASCII punctuation at `pos`.
-    fn punctuation(&mut self, c: u16) -> Result<(), TooDeep> {
+    fn punctuation(&mut self, c: u16, lookahead: &mut usize) -> Result<Step<'a>, TooDeep> {
         let ch = u8::try_from(c).unwrap_or(0);
         match ch {
-            b'/' if self.at(1, b'/') => self.skip_line(),
-            b'/' if self.at(1, b'*') => self.skip_block_comment(),
-            b'/' => match self.slash() {
-                Slash::Regex => self.regex(),
-                Slash::Divide => {
-                    // `/=` assigns (right-associative); `/` divides.
-                    let assign = self.at(1, b'=');
-                    self.pos += if assign { 2 } else { 1 };
-                    self.token(Prev::Operator);
-                    self.charge(if assign { HEAVY } else { LIGHT })?;
-                }
-                Slash::Ambiguous => self.pessimism = Pessimism::Line { hazard: false },
-            },
+            b'/' => return self.slash(lookahead),
             b'\'' | b'"' => {
                 self.statement_boundary();
-                self.string(c);
+                return Ok(if self.string(c) {
+                    Step::Token
+                } else {
+                    Step::Error
+                });
             }
             b'`' => {
-                if self.prev == Prev::Value {
+                if matches!(
+                    self.context.prev,
+                    Prev::Value | Prev::CloseUnknown | Prev::Ambiguous
+                ) {
+                    // A tagged template is a call.
                     self.charge(LIGHT)?;
                 }
                 self.pos += 1;
-                self.template()?;
+                return self.template();
             }
+            b')' | b']' | b'}' => return self.close(ch),
             b';' => {
                 self.pos += 1;
-                self.top().reset();
-                self.token(Prev::Statement);
+                let level = self.top();
+                level.reset();
+                let for_head = matches!(level.kind, Kind::Paren { .. });
+                if !for_head {
+                    level.stmt_end = true;
+                }
+                // In the head of a `for`, an expression follows.
+                self.token(if for_head {
+                    Prev::Operator
+                } else {
+                    Prev::Statement
+                });
             }
             b',' => {
                 self.pos += 1;
@@ -497,89 +787,188 @@ impl<'a> Scanner<'a> {
                 self.within_budget()?;
             }
             b'(' => {
-                let control = self.control_pending;
-                let call = self.prev == Prev::Value;
+                let control = self.context.control;
+                let do_while = self.context.do_while;
+                let call = !control && (self.context.dot || self.context.prev == Prev::Value);
                 if call {
                     self.charge(LIGHT)?;
                 }
                 self.pos += 1;
                 self.token(Prev::Operator);
-                self.push(Kind::Paren { control }, call && !control)?;
+                self.push(Kind::Paren { control, do_while }, call, Close::Value)?;
             }
             b'[' => {
-                let index = matches!(self.prev, Prev::Value | Prev::CloseBrace | Prev::Ambiguous);
+                let index = self.context.dot
+                    || matches!(
+                        self.context.prev,
+                        Prev::Value | Prev::CloseStatement | Prev::CloseUnknown | Prev::Ambiguous
+                    );
                 if index {
                     self.charge(LIGHT)?;
                 }
                 self.pos += 1;
                 self.token(Prev::Operator);
-                self.push(Kind::Bracket, !index)?;
+                self.push(Kind::Bracket, !index, Close::Value)?;
             }
-            b'{' => {
-                let object = match self.prev {
-                    Prev::Operator => true,
-                    Prev::ExpressionKeyword => !(self.restricted && self.newline_before),
-                    _ => false,
-                };
-                self.pos += 1;
-                if object {
-                    self.token(Prev::Operator);
-                    self.push(Kind::Object, true)?;
-                } else {
-                    self.token(Prev::Statement);
-                    self.push(Kind::Block, false)?;
-                }
-            }
-            b')' => {
-                let kind = self.pop();
-                self.pos += 1;
-                self.token(if kind == Some(Kind::Paren { control: true }) {
-                    Prev::CloseControl
-                } else {
-                    Prev::Value
-                });
-            }
-            b']' => {
-                self.pop();
-                self.pos += 1;
-                self.token(Prev::Value);
-            }
-            b'}' => {
-                let kind = self.pop();
-                self.pos += 1;
-                if kind == Some(Kind::Substitution) {
-                    self.template()?;
-                } else {
-                    self.token(Prev::CloseBrace);
-                }
-            }
-            // Annex B §B.1.1 SingleLineHTMLOpenComment.
-            b'<' if self.starts_with("<!--") => self.skip_line(),
-            // SingleLineHTMLCloseComment, or `--` then `>`: undecided.
-            b'-' if (self.newline_before || self.prev == Prev::Start)
-                && self.starts_with("-->") =>
-            {
-                self.pessimism = Pessimism::Line { hazard: false };
-            }
-            _ => self.operator()?,
+            b'{' => self.open_brace()?,
+            _ => return self.operator(),
         }
-        Ok(())
+        Ok(Step::Token)
+    }
+
+    /// `/` that is not a comment.
+    fn slash(&mut self, lookahead: &mut usize) -> Result<Step<'a>, TooDeep> {
+        match self.context.prev {
+            Prev::Value if !self.context.newline => {
+                self.divide()?;
+                Ok(Step::Token)
+            }
+            Prev::Value | Prev::CloseUnknown | Prev::Ambiguous => {
+                let (end, terminated) = self.scan_regex();
+                // Reading ahead for every undecided `/` of a long line would
+                // take quadratic time.
+                *lookahead = lookahead
+                    .checked_sub(end - self.pos)
+                    .ok_or(TooDeep { offset: self.pos })?;
+                let regex = terminated.then(|| {
+                    let mut regex = self.clone();
+                    regex.pos = end;
+                    regex.token(Prev::Value);
+                    regex
+                });
+                self.divide()?;
+                Ok(regex.map_or(Step::Token, Step::Fork))
+            }
+            _ => {
+                let (end, terminated) = self.scan_regex();
+                self.pos = end;
+                self.token(Prev::Value);
+                Ok(if terminated { Step::Token } else { Step::Error })
+            }
+        }
+    }
+
+    /// `/` or `/=` as an operator.
+    fn divide(&mut self) -> Result<(), TooDeep> {
+        // `/=` assigns (right-associative); `/` divides.
+        let assign = self.at(1, b'=');
+        self.pos += if assign { 2 } else { 1 };
+        self.token(Prev::Operator);
+        self.charge(if assign { HEAVY } else { LIGHT })
+    }
+
+    /// `{`: a block, a body, an object literal or binding pattern, or
+    /// unknown.
+    fn open_brace(&mut self) -> Result<(), TooDeep> {
+        let context = self.context;
+        let level = self.top();
+        // The body of a `function` (after its parameters) or a `class`
+        // (after its name or heritage) whose keyword is at this level.
+        let body = if context.close_paren && level.function_body.is_some() {
+            level.function_body.take()
+        } else if level.class_body.is_some()
+            && matches!(
+                context.prev,
+                Prev::Value
+                    | Prev::OtherKeyword
+                    | Prev::CloseStatement
+                    | Prev::CloseUnknown
+                    | Prev::Ambiguous
+            )
+        {
+            if level.inner_classes > 0 {
+                // A class expression in the heritage of the outer one.
+                level.inner_classes -= 1;
+                Some(Close::Value)
+            } else {
+                level.class_body.take()
+            }
+        } else {
+            None
+        };
+        let (kind, close) = match (body, context.prev) {
+            (Some(close), _) => (Kind::Block, close),
+            (None, Prev::Operator) => (Kind::Object, Close::Value),
+            // `return` then a line break: automatic semicolon insertion.
+            (None, Prev::ExpressionKeyword) if !(context.restricted && context.newline) => {
+                (Kind::Object, Close::Value)
+            }
+            (None, Prev::Binding) => (Kind::Object, Close::Unknown),
+            (None, Prev::Value) if context.after_let => (Kind::Object, Close::Unknown),
+            (None, Prev::Arrow) => (Kind::Block, Close::Body),
+            (None, Prev::Ambiguous | Prev::Either) => (Kind::Brace, Close::Unknown),
+            // A block, a method body, or a block after automatic semicolon
+            // insertion (anything else is a SyntaxError).
+            (None, _) => (Kind::Block, Close::Statement),
+        };
+        self.pos += 1;
+        self.token(match kind {
+            Kind::Object => Prev::Operator,
+            Kind::Block => Prev::Statement,
+            _ => Prev::Either,
+        });
+        self.push(kind, kind == Kind::Object, close)
+    }
+
+    /// `)`, `]` or `}`.
+    fn close(&mut self, ch: u8) -> Result<Step<'a>, TooDeep> {
+        self.pos += 1;
+        let popped = if self.levels.len() > 1 {
+            self.levels.pop()
+        } else {
+            None
+        };
+        let Some(level) = popped else {
+            // Nothing to close.
+            self.token(Prev::CloseUnknown);
+            return Ok(Step::Error);
+        };
+        let matched = matches!(
+            (ch, level.kind),
+            (b')', Kind::Paren { .. })
+                | (b']', Kind::Bracket)
+                | (
+                    b'}',
+                    Kind::Block | Kind::Object | Kind::Brace | Kind::Substitution
+                )
+        );
+        if !matched {
+            self.token(Prev::CloseUnknown);
+            return Ok(Step::Error);
+        }
+        match level.kind {
+            Kind::Substitution => return self.template(),
+            // The `do` statement ends here or at a `;` right after (which
+            // §12.10.1 inserts if missing).
+            Kind::Paren { do_while: true, .. } => self.token(Prev::CloseStatement),
+            Kind::Paren { control: true, .. } => self.token(Prev::CloseControl),
+            Kind::Paren { control: false, .. } => {
+                self.token(Prev::Value);
+                self.context.close_paren = true;
+            }
+            Kind::Bracket => self.token(Prev::Value),
+            _ => match level.close {
+                Close::Statement => {
+                    self.token(Prev::CloseStatement);
+                    self.top().stmt_end = true;
+                }
+                Close::Body => self.token(Prev::CloseStatement),
+                Close::Value => self.token(Prev::Value),
+                Close::Unknown => self.token(Prev::CloseUnknown),
+            },
+        }
+        Ok(Step::Token)
     }
 
     /// An operator punctuator (§12.8).
-    fn operator(&mut self) -> Result<(), TooDeep> {
-        let found = PUNCTUATORS
-            .iter()
-            .find(|p| self.starts_with(p))
-            .copied()
-            // Not a punctuator (`@`, a stray control character): Boa
-            // rejects it; skip it.
-            .unwrap_or("");
-        if found.is_empty() {
+    fn operator(&mut self) -> Result<Step<'a>, TooDeep> {
+        let Some(found) = PUNCTUATORS.iter().find(|p| self.starts_with(p)).copied() else {
+            // Not a punctuator (`@`, a control character): Boa's lexer
+            // rejects it.
             self.pos += 1;
             self.token(Prev::Operator);
-            return Ok(());
-        }
+            return Ok(Step::Error);
+        };
         // `?.` before a digit is `?` then a number (§12.8).
         let found = if found == "?." && self.peek(2).is_some_and(is_digit) {
             "?"
@@ -587,8 +976,10 @@ impl<'a> Scanner<'a> {
             found
         };
         self.pos += found.len();
-        let prefix_position = self.prev != Prev::Value;
+        let after_value = self.context.prev == Prev::Value;
+        let newline = self.context.newline;
         let mut prev = Prev::Operator;
+        let mut statement = false;
         let points = match found {
             "=>" => {
                 prev = Prev::Arrow;
@@ -596,10 +987,11 @@ impl<'a> Scanner<'a> {
             }
             "." | "?." => {
                 self.token(Prev::Operator);
-                self.after_dot = true;
-                return self.charge(LIGHT);
+                self.context.dot = true;
+                self.charge(LIGHT)?;
+                return Ok(Step::Token);
             }
-            "++" | "--" if !prefix_position && !self.newline_before => {
+            "++" | "--" if after_value && !newline => {
                 prev = Prev::Value;
                 0
             }
@@ -613,165 +1005,241 @@ impl<'a> Scanner<'a> {
                 if level.ternary > 0 {
                     level.ternary -= 1;
                     HEAVY
-                } else if level.case_pending {
-                    level.case_pending = false;
-                    prev = Prev::Statement;
-                    0
-                } else if level.kind == Kind::Object {
-                    0
                 } else {
-                    // A label.
-                    prev = Prev::Statement;
-                    HEAVY
+                    match level.kind {
+                        Kind::Object => 0,
+                        Kind::Top | Kind::Block if level.case_pending => {
+                            level.case_pending = false;
+                            prev = Prev::Statement;
+                            0
+                        }
+                        Kind::Top | Kind::Block => {
+                            // A label.
+                            statement = true;
+                            prev = Prev::Statement;
+                            HEAVY
+                        }
+                        _ => {
+                            // A label or a property name.
+                            statement = true;
+                            prev = Prev::Either;
+                            HEAVY
+                        }
+                    }
                 }
             }
-            "+" | "-" if !prefix_position => LIGHT,
+            "+" | "-" if after_value => LIGHT,
             "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | ">>>" | "&"
             | "|" | "^" | "&&" | "||" | "??" | "*" | "%" => LIGHT,
             // Prefix operators, assignments, `**`, `...`.
             _ => HEAVY,
         };
         self.token(prev);
-        self.charge(points)
+        if statement {
+            self.charge_statement(points)?;
+        } else {
+            self.charge(points)?;
+        }
+        Ok(Step::Token)
     }
 
-    /// A name, keyword or private name.
-    fn word(&mut self) -> Result<(), TooDeep> {
+    /// A name, keyword or private name; `do_while` if it is the `while` of
+    /// a `do` statement.
+    fn word(&mut self, do_while: bool) -> Result<Step<'a>, TooDeep> {
         let start = self.pos;
+        let mut escaped = false;
+        if self.at(0, b'#') {
+            self.pos += 1;
+        }
         while let Some(c) = self.peek(0) {
             if c == ascii(b'\\') {
-                // §12.7.1 identifier escapes: `\uXXXX` or `\u{…}`.
-                if self.at(1, b'u') && self.at(2, b'{') {
-                    while let Some(c) = self.peek(0) {
-                        self.pos += 1;
-                        if c == ascii(b'}') || is_line_terminator(c) {
-                            break;
-                        }
-                    }
-                } else {
-                    self.pos += 2;
+                // §12.7.1 identifier escapes: `\uXXXX` or `\u{…}`; any
+                // other `\` is a SyntaxError.
+                if !self.at(1, b'u') {
+                    self.pos += 1;
+                    self.token(Prev::Value);
+                    return Ok(Step::Error);
                 }
-            } else if c == ascii(b'#') || is_identifier_part(c) {
+                escaped = true;
+                self.pos += 2;
+                if self.at(0, b'{') {
+                    self.pos += 1;
+                    self.skip_while(is_hex_digit);
+                    if self.at(0, b'}') {
+                        self.pos += 1;
+                    }
+                }
+            } else if is_identifier_part(c) {
                 self.pos += 1;
             } else {
                 break;
             }
         }
-        self.pos = self.pos.min(self.src.len());
-        let word = &self.src[start..self.pos];
+        let src = self.src;
+        let word = src.get(start..self.pos).unwrap_or(&[]);
+        if matches!(word, [c] if *c == ascii(b'#')) {
+            // `#` not starting a private name.
+            self.token(Prev::Value);
+            return Ok(Step::Error);
+        }
+        if self.context.dot {
+            // A property name.
+            self.token(Prev::Value);
+            return Ok(Step::Token);
+        }
         let is = |keyword: &&str| word.iter().copied().eq(keyword.encode_utf16());
-        if self.after_dot {
-            self.token(Prev::Value);
-            return Ok(());
+        // Keywords are short, lower-case ASCII and unescaped (an escaped
+        // keyword is a name or a SyntaxError).
+        let maybe_keyword =
+            !escaped && word.len() <= 10 && word.iter().all(|c| (0x61..=0x7A).contains(c));
+        if !do_while && (!maybe_keyword || !CONTINUATIONS.iter().any(is)) {
+            self.statement_boundary();
         }
-        // Keywords are short and lower-case ASCII.
-        let maybe_keyword = word.len() <= 10 && word.iter().all(|c| (0x61..=0x7A).contains(c));
         if !maybe_keyword {
-            self.statement_boundary();
             self.token(Prev::Value);
-            return Ok(());
+            return Ok(Step::Token);
         }
-        if !CONTINUATIONS.iter().any(is) {
-            self.statement_boundary();
-        }
-        let control = self.control_pending;
+        let control = self.context.control;
         if CONTROL_KEYWORDS.iter().any(is) {
+            if do_while {
+                let level = self.top();
+                level.dos = level.dos.saturating_sub(1);
+            }
             self.token(Prev::OtherKeyword);
-            self.control_pending = true;
-            return self.charge(HEAVY);
-        }
-        if control && is(&"await") {
+            self.context.control = true;
+            self.context.do_while = do_while;
+            self.charge_statement(HEAVY)?;
+        } else if control && is(&"await") {
             // `for await (`.
             self.token(Prev::OtherKeyword);
-            self.control_pending = true;
-            return Ok(());
-        }
-        if ["yield", "await"].iter().any(is) {
+            self.context.control = true;
+        } else if is(&"yield") || is(&"await") {
             self.token(Prev::Ambiguous);
-            return self.charge(HEAVY);
-        }
-        if is(&"of") {
+            self.charge(HEAVY)?;
+        } else if is(&"of") {
             self.token(Prev::Ambiguous);
-            return self.charge(LIGHT);
-        }
-        if PREFIX_KEYWORDS.iter().any(is) {
+            self.charge(LIGHT)?;
+        } else if PREFIX_KEYWORDS.iter().any(is) {
             self.token(Prev::ExpressionKeyword);
-            return self.charge(HEAVY);
-        }
-        if EXPRESSION_KEYWORDS.iter().any(is) {
-            let restricted = ["return", "throw"].iter().any(is);
-            if ["case", "default"].iter().any(is) {
-                self.top().case_pending = true;
+            self.charge(HEAVY)?;
+        } else if is(&"extends") {
+            // `class extends class extends …` nests class expressions.
+            self.token(Prev::ExpressionKeyword);
+            self.charge(BRACKET)?;
+        } else if EXPRESSION_KEYWORDS.iter().any(is) {
+            let level = self.top();
+            if (is(&"case") || is(&"default")) && matches!(level.kind, Kind::Top | Kind::Block) {
+                level.case_pending = true;
             }
-            let points = if ["in", "instanceof"].iter().any(is) {
+            let points = if is(&"in") || is(&"instanceof") {
                 LIGHT
             } else {
                 0
             };
             self.token(Prev::ExpressionKeyword);
-            self.restricted = restricted;
-            return self.charge(points);
-        }
-        if OTHER_KEYWORDS.iter().any(is) {
-            let points = if is(&"extends") {
-                // `class extends class extends …` nests class expressions.
-                BRACKET
-            } else if ["else", "do"].iter().any(is) {
-                HEAVY
+            self.context.restricted = is(&"return") || is(&"throw");
+            self.charge(points)?;
+        } else if is(&"function") {
+            let close = self.body_position();
+            let level = self.top();
+            level.function_body = Some(if level.function_body.is_some() {
+                Close::Unknown
             } else {
-                0
-            };
+                close
+            });
             self.token(Prev::OtherKeyword);
-            return self.charge(points);
+        } else if is(&"class") {
+            let close = self.body_position();
+            let level = self.top();
+            if level.class_body.is_some() {
+                level.inner_classes = level.inner_classes.saturating_add(1);
+            } else {
+                level.class_body = Some(close);
+            }
+            self.token(Prev::OtherKeyword);
+        } else if is(&"var") || is(&"const") {
+            self.token(Prev::Binding);
+        } else if is(&"else") || is(&"do") {
+            if is(&"do") {
+                let level = self.top();
+                level.dos = level.dos.saturating_add(1);
+            }
+            self.token(Prev::OtherKeyword);
+            self.charge_statement(HEAVY)?;
+        } else if OTHER_KEYWORDS.iter().any(is) {
+            self.token(Prev::OtherKeyword);
+        } else if is(&"let") {
+            self.token(Prev::Value);
+            self.context.after_let = true;
+        } else if is(&"async") {
+            let close = self.body_position();
+            self.token(Prev::Value);
+            self.context.after_async = Some(close);
+        } else {
+            self.token(Prev::Value);
         }
-        self.token(Prev::Value);
-        Ok(())
+        Ok(Step::Token)
     }
 
-    /// A numeric literal (digits, letters, `_` and `.`, generously).
+    /// A numeric literal (§12.9.3).
     fn number(&mut self) {
-        while let Some(c) = self.peek(0) {
-            if c == ascii(b'.') || is_identifier_part(c) && c <= 0x7F {
+        let radix = self.at(0, b'0')
+            && self
+                .peek(1)
+                .is_some_and(|c| u8::try_from(c).is_ok_and(|b| b"xXoObB".contains(&b)));
+        let decimal = |c: u16| is_digit(c) || c == ascii(b'_');
+        if radix {
+            self.pos += 2;
+        } else {
+            self.skip_while(decimal);
+            if self.at(0, b'.') {
                 self.pos += 1;
-            } else {
-                break;
+                self.skip_while(decimal);
+            }
+            if self.at(0, b'e') || self.at(0, b'E') {
+                self.pos += 1;
+                if self.at(0, b'+') || self.at(0, b'-') {
+                    self.pos += 1;
+                }
             }
         }
+        // Digits, the BigInt suffix — and any name right after the number,
+        // a SyntaxError (but never a `.`, which may start a member access).
+        self.skip_while(|c| c <= 0x7F && is_identifier_part(c));
         self.token(Prev::Value);
     }
 
     /// Skip to (not past) the next line terminator.
     fn skip_line(&mut self) {
-        while let Some(c) = self.peek(0) {
-            if is_line_terminator(c) {
-                break;
-            }
-            self.pos += 1;
-        }
+        self.skip_while(|c| !is_line_terminator(c));
     }
 
     /// Skip a `/* … */` comment; one containing a line terminator counts as
-    /// one (§12.4).
-    fn skip_block_comment(&mut self) {
+    /// one (§12.4). False if it is unterminated.
+    fn skip_block_comment(&mut self) -> bool {
         self.pos += 2;
         while let Some(c) = self.peek(0) {
             if c == ascii(b'*') && self.at(1, b'/') {
                 self.pos += 2;
-                return;
+                return true;
             }
             if is_line_terminator(c) {
-                self.newline_before = true;
+                self.context.newline = true;
             }
             self.pos += 1;
         }
+        false
     }
 
-    /// A string literal (§12.9.4); an unescaped LF or CR ends it.
-    fn string(&mut self, quote: u16) {
+    /// A string literal (§12.9.4): an unescaped LF or CR ends it (LS and
+    /// PS do not); false if it is unterminated.
+    fn string(&mut self, quote: u16) -> bool {
         self.pos += 1;
+        let mut terminated = false;
         while let Some(c) = self.peek(0) {
             if c == quote {
                 self.pos += 1;
+                terminated = true;
                 break;
             }
             if c == LF || c == CR {
@@ -789,36 +1257,49 @@ impl<'a> Scanner<'a> {
         }
         self.pos = self.pos.min(self.src.len());
         self.token(Prev::Value);
+        terminated
     }
 
-    /// A regular expression literal (§12.9.5); classes may contain `/`.
-    /// (Its own nesting is bounded by the regular expression parser.)
-    fn regex(&mut self) {
-        self.pos += 1;
+    /// A regular expression literal (§12.9.5) starting at `pos`; classes
+    /// may contain `/`. (Its own nesting is bounded by the regular
+    /// expression parser.) Where it ends, and whether it is terminated.
+    fn scan_regex(&self) -> (usize, bool) {
+        let at = |i: usize| self.src.get(i).copied();
+        let mut i = self.pos + 1;
         let mut class = false;
-        while let Some(c) = self.peek(0) {
+        let terminated = loop {
+            let Some(c) = at(i) else {
+                break false;
+            };
             if is_line_terminator(c) {
-                break;
+                break false;
             }
-            self.pos += 1;
+            i += 1;
             if c == ascii(b'\\') {
-                if self.peek(0).is_some_and(|n| !is_line_terminator(n)) {
-                    self.pos += 1;
+                if at(i).is_none_or(is_line_terminator) {
+                    break false;
                 }
+                i += 1;
             } else if c == ascii(b'[') {
                 class = true;
             } else if c == ascii(b']') {
                 class = false;
             } else if c == ascii(b'/') && !class {
-                break;
+                break true;
+            }
+        };
+        if terminated {
+            // The flags.
+            while at(i).is_some_and(|c| u8::try_from(c).is_ok_and(|b| b.is_ascii_alphabetic())) {
+                i += 1;
             }
         }
-        self.token(Prev::Value);
+        (i.min(self.src.len()), terminated)
     }
 
     /// Template text (§12.9.6), from just after a backtick or the `}`
     /// closing a substitution, up to the closing backtick or the next `${`.
-    fn template(&mut self) -> Result<(), TooDeep> {
+    fn template(&mut self) -> Result<Step<'a>, TooDeep> {
         while let Some(c) = self.peek(0) {
             if c == ascii(b'\\') {
                 self.pos += 2;
@@ -827,61 +1308,20 @@ impl<'a> Scanner<'a> {
             if c == ascii(b'`') {
                 self.pos += 1;
                 self.token(Prev::Value);
-                return Ok(());
+                return Ok(Step::Token);
             }
             if c == ascii(b'$') && self.at(1, b'{') {
                 self.pos += 2;
                 self.token(Prev::Operator);
-                return self.push(Kind::Substitution, false);
+                self.push(Kind::Substitution, false, Close::Value)?;
+                return Ok(Step::Token);
             }
             self.pos += 1;
         }
-        self.pos = self.pos.min(self.src.len());
+        // Unterminated.
+        self.pos = self.src.len();
         self.token(Prev::Value);
-        Ok(())
-    }
-
-    /// One code unit in pessimistic mode.
-    fn pessimistic_step(&mut self) -> Result<(), TooDeep> {
-        let c = self.src[self.pos];
-        if is_line_terminator(c)
-            && let Pessimism::Line { hazard } = self.pessimism
-        {
-            if hazard {
-                self.pessimism = Pessimism::Sticky;
-            } else {
-                self.pessimism = Pessimism::Off;
-                self.pos += 1;
-                // Whatever the line held, the next `/` stays undecided.
-                self.token(Prev::Ambiguous);
-                self.newline_before = true;
-                return Ok(());
-            }
-        }
-        let mut hazard = false;
-        match u8::try_from(c).unwrap_or(0) {
-            b'(' | b'[' | b'{' => self.push(Kind::Unknown, false)?,
-            b'`' => hazard = true,
-            b'/' => {
-                hazard = self.at(1, b'*');
-                self.charge(HEAVY)?;
-            }
-            b'\\' => hazard = self.peek(1).is_some_and(is_line_terminator),
-            b'}' => {
-                hazard = self
-                    .levels
-                    .iter()
-                    .any(|level| level.kind == Kind::Substitution)
-            }
-            b'!' | b'%' | b'&' | b'*' | b'+' | b'-' | b',' | b'.' | b':' | b'<' | b'=' | b'>'
-            | b'?' | b'^' | b'|' | b'~' => self.charge(HEAVY)?,
-            _ => {}
-        }
-        if hazard && let Pessimism::Line { .. } = self.pessimism {
-            self.pessimism = Pessimism::Line { hazard: true };
-        }
-        self.pos += 1;
-        Ok(())
+        Ok(Step::Error)
     }
 }
 
@@ -896,6 +1336,11 @@ mod tests {
 
     fn nested(open: &str, close: &str, n: usize) -> String {
         format!("{}{}", open.repeat(n), close.repeat(n))
+    }
+
+    /// Parentheses nested far past the budget, closed.
+    fn deep() -> String {
+        format!("{}1{}", "(".repeat(3000), ")".repeat(3000))
     }
 
     #[test]
@@ -989,28 +1434,299 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_slashes_are_pessimistic() {
+    fn ambiguous_slashes_follow_both_readings() {
         let parens = "(".repeat(5000);
-        // `}` then `/`: whichever way it lexes, the parens are counted.
+        // After a block's `}`, `/` starts a regular expression.
         assert!(!ok(&format!("{{}} /'/; {parens}")));
-        assert!(!ok(&format!("x = {{}} /'/; {parens}'")));
-        // A backtick in the ambiguous stretch keeps the scan pessimistic.
-        assert!(!ok(&format!("{{}} /`/;\n'{parens}'")));
-        // Without hazards pessimism ends with the line.
+        // After an object literal's `}` it divides, so these parens are a
+        // string's (Boa reads the `/` the same way); after the block's `}`
+        // the regular expression ends before the backtick.
+        assert!(ok(&format!("x = {{}} /'/; {parens}'")));
+        assert!(ok(&format!("{{}} /`/;\n'{parens}'")));
+        // After a `}` that may close either, both readings are counted.
+        assert!(!ok(&format!(
+            "function* g() {{ yield {{}} /'/; {parens}' }}"
+        )));
+        assert!(!ok(&format!(
+            "function* g() {{ yield {{}} /'/; {parens} }}"
+        )));
         let closes = nested("(", ")", 200);
         assert!(ok(&format!("{{}} /x/;\n{closes}\n{closes}")));
     }
 
     #[test]
-    fn html_close_comment_is_pessimistic() {
+    fn html_close_comments() {
         let parens = "(".repeat(5000);
-        assert!(!ok(&format!("x\n--> '{parens}'")));
+        // At the start of a line `-->` is a comment (or, should Boa not take
+        // it for one, `--` then `>`: a SyntaxError).
+        assert!(ok(&format!("x\n--> '{parens}'")));
+        assert!(ok(&format!("x /*\n*/ --> {parens}")));
+        assert!(ok(&format!("--> {parens}")));
+        // Elsewhere it is `--` then `>`.
+        assert!(!ok(&format!("x --> {parens}")));
+        assert!(!ok(&format!("x /* */ --> {parens}")));
     }
 
     #[test]
     fn line_separators_end_comments() {
         let parens = "(".repeat(5000);
         assert!(!ok(&format!("// c\u{2028}{parens}")));
+        assert!(!ok(&format!("x\n--> c\u{2029}{parens}")));
+    }
+
+    #[test]
+    fn line_separators_do_not_end_strings() {
+        // ECMA-262 §12.9.4: LS and PS may appear in string literals.
+        let parens = deep();
+        for ls in ["\u{2028}", "\u{2029}"] {
+            assert!(!ok(&format!("x = {{}} / '{ls}' + {parens};")));
+            assert!(!ok(&format!(
+                "var await = 1; x = await / '{ls}' + {parens};"
+            )));
+            assert!(!ok(&format!("var of = 1; x = of / '{ls}' + {parens};")));
+            assert!(!ok(&format!(
+                "function* g() {{ yield {{}} / '{ls}' + {parens}; }}"
+            )));
+            assert!(ok(&format!("x = '{ls}((((' + '{ls}))';")));
+        }
+    }
+
+    #[test]
+    fn template_substitutions_stay_in_step() {
+        let parens = deep();
+        assert!(!ok(&format!(
+            "var of = 1;\nx = `${{ of / 1 + (0)\n}}` + {parens} + `\n`;"
+        )));
+        assert!(!ok(&format!(
+            "function* g() {{ x = `${{ yield / 1 + (0)\n}}` + {parens} + `\n`; }}"
+        )));
+        assert!(!ok(&format!(
+            "x = `${{ a\n/ 1 + (0)\n}}` + {parens} + `\n`;"
+        )));
+    }
+
+    #[test]
+    fn optional_chaining_indexes_and_calls() {
+        let ones = "1,".repeat(100_000);
+        // `a?.[…]` holds one comma expression, like `a[…]`.
+        assert!(!ok(&format!("var a = []; x = a?.[{ones}1];")));
+        assert!(!ok(&format!("var a = []; x = a[{ones}1];")));
+        // Arguments and array elements are siblings.
+        assert!(ok(&format!("x = a?.({ones}1);")));
+        assert!(ok(&format!("x = [{ones}1];")));
+    }
+
+    #[test]
+    fn numbers_end_before_member_accesses() {
+        let members = ".a".repeat(20_000);
+        assert!(!ok(&format!("x = 1..a{members};")));
+        assert!(!ok(&format!("x = 1.5{members};")));
+        assert!(!ok(&format!("x = .5{members};")));
+        assert!(!ok(&format!("x = 1e3{members};")));
+        assert!(!ok(&format!("x = 0x1F{members};")));
+        assert!(!ok(&format!("x = 1n{members};")));
+        assert!(ok(
+            "x = 1.5e3 + .5e-3 + 0x1F + 0b1_0n + 1_000 + 1..toString();"
+        ));
+    }
+
+    #[test]
+    fn class_heritage_survives_line_breaks() {
+        assert!(!ok(&format!(
+            "x = {}Object{};",
+            "class A\nextends ".repeat(3000),
+            " {}".repeat(3000)
+        )));
+    }
+
+    #[test]
+    fn else_chains_survive_semicolons() {
+        assert!(!ok(&format!("if (0);{}", "else if (0);".repeat(3000))));
+        assert!(!ok(&format!(
+            "if (0) x\n{}",
+            "else if (0) x\n".repeat(3000)
+        )));
+        assert!(!ok(&format!(
+            "if (0) x = 1;{}",
+            "else if (0) x = 1;".repeat(3000)
+        )));
+        assert!(!ok(&format!(
+            "{}x;{}",
+            "do ".repeat(3000),
+            " while (0);".repeat(3000)
+        )));
+        // The `while` of a `do` continues the statement; the `else` after
+        // it continues the `if`.
+        assert!(!ok(&format!(
+            "if (0) do x; while (0); {}",
+            "else if (0) do x; while (0); ".repeat(3000)
+        )));
+        assert!(!ok(&format!(
+            "if (0) do {{}} while (0) {}",
+            "else if (0) do {{}} while (0) ".repeat(3000)
+        )));
+        assert!(!ok(&format!(
+            "if (0) do x\nwhile (0)\n{}",
+            "else if (0) do x\nwhile (0)\n".repeat(3000)
+        )));
+        assert!(!ok(&format!(
+            "if (0) do do x; while (0) while (0) {}",
+            "else if (0) do do x; while (0) while (0) ".repeat(3000)
+        )));
+        // Sibling statements do not add up.
+        assert!(ok(&"if (a) b; else c;\n".repeat(50_000)));
+        assert!(ok(&"if (a) { b } else { c }\n".repeat(50_000)));
+        assert!(ok(&"while (a) b;\n".repeat(50_000)));
+        assert!(ok(&"while (a) b()\n".repeat(50_000)));
+        assert!(ok(&"while (a) { b() }\n".repeat(50_000)));
+        assert!(ok(&"do b; while (a);\n".repeat(50_000)));
+        assert!(ok(&"do b\nwhile (a)\n".repeat(50_000)));
+        assert!(ok(&"do { b() } while (a)\n".repeat(50_000)));
+        assert!(ok(&"do { b() } while (a) c()\n".repeat(50_000)));
+        assert!(ok(&"do while (a) b(); while (c);\n".repeat(50_000)));
+        assert!(ok(&"do{b()}while(a);".repeat(50_000)));
+    }
+
+    #[test]
+    fn colons_and_semicolons_inside_expressions() {
+        let parens = deep();
+        // Keywords as property names are not `case` labels.
+        assert!(!ok(&format!("x = {{default: {{}} / {parens} / 1}};")));
+        assert!(!ok(&format!("x = {{case: {{}} / {parens} / 1}};")));
+        // The `;`s of a `for` head do not start statements.
+        assert!(!ok(&format!("for (;{{}} / {parens} / 1;) break;")));
+        // A `:` that may be a label or a property name.
+        assert!(!ok(&format!(
+            "function* g() {{ yield {{a: {{}} / {parens} / 1}} }}"
+        )));
+    }
+
+    #[test]
+    fn follows_function_and_class_bodies() {
+        let parens = deep();
+        let regex = format!("/{}/", "(".repeat(5000));
+        // The `}` of an expression: `/` divides.
+        for expression in [
+            "function () {}",
+            "function* () {}",
+            "async function () {}",
+            "class {}",
+            "class A extends B {}",
+            "class A extends class B {} {}",
+            "class A extends class B extends class C {} {} {}",
+            "class A extends function () {} {}",
+            "class A extends (B) {}",
+            "{ m() {} }",
+        ] {
+            assert!(
+                !ok(&format!("x = {expression} / {parens} / 1;")),
+                "{expression}"
+            );
+        }
+        // The `}` of a statement or of an arrow function's body: a regular
+        // expression follows.
+        for statement in [
+            "{}",
+            "function f() {}",
+            "async function f() {}",
+            "class A {}",
+            "class A extends B {}",
+            "if (a) {}",
+            "label: {}",
+            "try {} finally {}",
+            "switch (a) {}",
+            "x = function () {}\nfunction f() {}",
+            "f = x => {}\n",
+            "f = async () => {}\n",
+        ] {
+            assert!(ok(&format!("{statement} {regex};")), "{statement}");
+        }
+    }
+
+    #[test]
+    fn slashes_after_line_breaks_follow_both_readings() {
+        let parens = deep();
+        // Boa may have peeked at the `/` with the regular expression goal.
+        assert!(!ok(&format!("async\n/'/;{parens}")));
+        assert!(!ok(&format!("let\n/'/;{parens}")));
+        assert!(!ok(&format!("x = a\n/'/;{parens}")));
+        assert!(!ok(&format!("x = a\n/ {parens} / 2")));
+        // Division across lines is fine.
+        assert!(ok(&"x = a\n  / b;\n".repeat(20_000)));
+        assert!(ok(&"x = a\n  / b / c;\n".repeat(20_000)));
+    }
+
+    #[test]
+    fn minified_code_is_not_rejected() {
+        let calls = "f(a,b);".repeat(5000);
+        for code in [
+            "if(a){b()}/x/.test(c)&&d();",
+            "x=function(){}/2;",
+            "x={}/2;",
+            "x=a?{}:/x/;",
+            "function*g(){yield/x/.test(c)}",
+            "async function h(){await/x/.test(c)}",
+            "for(const m of/x/g.exec(s))f(m);",
+            "x=y=>{}\n/x/.test(c);",
+            "o={m(){return/x/.test(c)}};",
+            "x=`${a}`/2;",
+            "x=a++/2;",
+            "x=(a)/2/(b);",
+            "x=[a]/2;",
+            "x=a\n/2;",
+        ] {
+            assert!(ok(&format!("{code}{calls}")), "{code}");
+            // One long line of them.
+            assert!(ok(&code.replace('\n', ";").repeat(3000)), "{code}");
+        }
+    }
+
+    #[test]
+    fn readings_are_bounded() {
+        // Each `of /(/` forks off a reading that never meets the others.
+        assert!(!ok(&"of /(/ ".repeat(40)));
+        // Readings that reconverge are fine, however many.
+        assert!(ok(&"x = of / 2 / 3;\n".repeat(20_000)));
+        assert!(ok(&"for (const x of /a/g.exec(s)) f(x);\n".repeat(20_000)));
+    }
+
+    #[test]
+    fn survives_hostile_input() {
+        let samples = [
+            "\\", "\\u", "\\u{", "#", "#!", "`${", "`\\", "/", "/[", "/\\", "'\\", "}", ")", "]",
+            "@", "\u{0}", "-->", "<!--", "/*", "?.", "1..", "0x", "1e", "a?.[", "${}", "}}}",
+            "of /", "{", "(", "class", "function", "yield {", "\n", "\u{2028}",
+        ];
+        for a in samples {
+            for b in samples {
+                for c in samples {
+                    let source = format!("{a}{b}{c}");
+                    let units: Vec<u16> = source.encode_utf16().collect();
+                    let _ = check(&units);
+                }
+            }
+        }
+        // Lone surrogates.
+        let _ = check(&[0xD800, ascii(b'/'), 0xDFFF, ascii(b'`')]);
+    }
+
+    #[test]
+    fn reading_ahead_is_bounded() {
+        // Every `of /` would read a regular expression to the end of the
+        // line (its class never closes): quadratic time, were it not
+        // bounded.
+        assert!(!ok(&"of/'['/1;".repeat(200_000)));
+        assert!(!ok(&"yield{}/'['/1;".repeat(200_000)));
+        // Forks into readings with long strings, templates and comments.
+        for (repeated, close) in [("of /'/;", "'"), ("of /`/;", "`"), ("of /'/*/;", "*/")] {
+            let source = format!("{repeated}{}{close}", repeated.repeat(1000)).repeat(200);
+            let units: Vec<u16> = source.encode_utf16().collect();
+            let _ = check(&units);
+        }
+        // Undecided `/`s that end soon read little.
+        assert!(ok(&"for (const m of /x/g.exec(s)) f(m);".repeat(50_000)));
+        assert!(ok(&"x = of / 2;".repeat(50_000)));
+        assert!(ok(&"x = a\n/ 2;".repeat(50_000)));
     }
 
     #[test]
