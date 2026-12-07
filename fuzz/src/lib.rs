@@ -16,6 +16,7 @@ pub mod css_properties;
 pub mod dom_check;
 pub mod html;
 pub mod known;
+pub mod layout;
 pub mod net;
 pub mod reader;
 pub mod xml;
@@ -36,6 +37,7 @@ pub const TARGETS: &[(&str, Harness)] = &[
     ("css_properties", css_properties::properties),
     ("css_cascade", css_cascade::cascade),
     ("xml_parser", xml::parser),
+    ("layout_flex_grid", layout::flex_grid),
 ];
 
 /// The harness for a cargo-fuzz target name.

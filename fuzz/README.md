@@ -44,6 +44,10 @@ on the pinned stable toolchain.
 | `net_cookies` | a sequence of `CookieJar` operations: `set_document_cookie` (full RFC 6265bis §5.6 parser + §5.7 storage model with `__Host-`/`__Secure-` prefixes, Domain/Path/Max-Age/Expires/SameSite), `document_cookie`, `cookies_for_url`, `all_cookies`, `clear_site`, `remove`, `end_session`, clock advances, `restore`, third-party blocking | `len()` consistency after every mutation, per-domain (180) and total (3300) limits, no expired/oversized/CTL-containing cookies, expiry ≤ 400 days, `restore` is idempotent |
 | `compositor_display_list` | a byte-driven generator producing every `DisplayItem` kind with arbitrary `f32` (NaN, ±inf, huge, raw bits), balanced or unbalanced push/pop, valid/missing/inconsistent images, filters and blend modes; rendered with `ferrite_compositor::software::render` at ≤128×128 CSS px, then composited through the `Driver` onto a backend with fuzzer-chosen `Capabilities` (fallback layers + layer cache, two frames) | surface ≤ `MAX_SURFACE_EDGE`/`MAX_SURFACE_PIXELS`, deterministic rendering, the driver only issues calls the capabilities allow (rounded clips, transforms, filters, blend modes), fallback layer buffers match their size, layer cache bounded, same list → same number of layers, a non-finite viewport draws nothing |
 | `css_parser` | the CSS tokenizer in both unicode-range modes, `parse_stylesheet`, `parse_declaration_list`, `parse_block_contents`, `parse_rule` / declaration / component value(s), comma-separated lists, An+B, unicode-range, `decode_stylesheet_bytes` with fuzzer-chosen transport and environment encodings | token-stream invariants (offsets, lines, bracket matching), tokenize and component-value round trips modulo merged whitespace, nesting ≤ `MAX_NESTING_DEPTH`, lowercase non-custom names, trimmed values, in-range lines, An+B serialize/re-parse, unicode-range validity |
+| `css_properties` | `properties::parse_declaration` on fuzzed declaration lists (every longhand and shorthand, `var()`, CSS-wide keywords, quirks) and `compute_style` on a root → parent → child chain with author and UA origins, `!important`, a flex parent, fuzzed viewport and DPR | longhand ids in the table, shorthands expand to their own longhands, computing twice gives equal styles (so no NaN computed value), a child without declarations inherits the inherited groups unchanged |
+| `css_cascade` | `Stylesheet::parse` of a fuzzed author and user sheet, then `Stylist::restyle` on a fixed document through up to 256 fuzzed DOM mutations (element state, classes, attributes, inserted/removed elements and text), device changes and incremental restyles, each followed by the matching `invalidate_*` call | after the last incremental restyle every element's (and pseudo-element's) computed style equals a fresh `Stylist`'s from scratch: no missed invalidation, no wrong style sharing, no NaN |
+| `xml_parser` | `ferrite_xml::parse_xml_document` with a fuzzer-chosen transport charset (UTF-8/16, Latin-1, Shift_JIS, bogus), then `serialize_document` and a re-parse | an XML, no-quirks document; 1-based error positions; arena consistency, depth ≤ `MAX_DOM_DEPTH`, no duplicate attributes, at most one doctype and one element at the top; serialize → parse gives the same tree and the same serialization |
+| `layout_flex_grid` | a generator (`src/layout.rs`) writing an HTML document plus a style sheet biased to flex and grid: nesting, `order`, `repeat()` counts up to a million, spans, named lines and areas, `subgrid`, `minmax()`/`fit-content()`, min/max sizes, percentages, gaps, alignment, up to 2,000 copies of an item, mixed with sticky, `clip-path`, `border-image`, isolation/blend modes, floats, tables and positioning; parsed, styled (`Stylist`), laid out (`LayoutTree`), painted (`build_display_list`) and rendered by the software compositor, then again after a viewport change (incremental restyle and relayout) | finite geometry everywhere: every fragment's rects, edges, baselines and glyph positions, the content size, and the display list (`validate()`: balanced, finite); bounded time (`slow/` reproducers are held to the replay budget). `--example layout_doc FILE` prints the generated document |
 
 Each harness documents its input layout in its doc comment (`src/*.rs`):
 most read a few control bytes first and treat the rest as the payload.
@@ -80,7 +84,10 @@ done
 Recommended flags: `-timeout=10` turns hangs and quadratic blow-ups into
 findings, `-rss_limit_mb=2048` turns runaway allocation into an OOM finding
 (the compositor caps surfaces at 128 MiB, so anything near 2 GiB is a bug).
-Use `-max_len=4096` for the `net_*` and compositor targets. Add
+Use `-max_len=4096` for the `net_*`, compositor and `layout_flex_grid`
+targets (the layout generator turns 4 KB into documents of up to 160
+elements plus copies; about 10 inputs/s instrumented, so a
+`-timeout=10` hit is worth a look with `--example layout_doc`). Add
 `-dict=fuzz/dicts/html.dict` for the `html_*` targets and
 `-dict=fuzz/dicts/net.dict` for the `net_*` targets. To hunt super-linear
 behaviour, also run the HTML targets with
@@ -160,3 +167,23 @@ Findings are listed in `regressions/README.md`.
 | `net_cookies` | 250 K (5.5 min) | `-max_len=4096` | clean |
 | `compositor_display_list` | 12 K (6 min) + 6.4 K (4 min) + 1.7 K (2.5 min) + 14.7 K (5.5 min, 2 workers) | `-max_len=4096`; last run `-fork=2 -ignore_timeouts=1` | one slow unit and two timeouts (the non-finite-viewport culling bug, two perf notes); no crashes and no OOM (peak RSS 591 MB against the 2048 MB limit) |
 | `css_parser` | 492 K (6 min) + 439 K (7 min) | `-max_len=16384` | one round-trip bug (`--` followed by `>` serialized as `-->`), fixed; second run clean |
+
+2026-12-06 (Milestone 3), macOS arm64, `-s none -a`, 8 minutes per target,
+three targets at a time, `-timeout=10 -rss_limit_mb=2048`, with the
+dictionaries and `-max_len` above, on a machine shared with other build
+jobs (load average 25–30, so exec/s are low).
+
+| Target | Runs (time) | Peak RSS | Result |
+|---|---|---|---|
+| `html_tokenizer` | 418 K (8 min) | 40 MB | clean |
+| `html_tree_builder` | 260 K (8 min) | 53 MB | clean |
+| `html_encoding` | 152 K (8 min) | 49 MB | clean |
+| `net_data_url` | 354 K (8 min) | 37 MB | clean |
+| `net_url` | 483 K (8 min) | 42 MB | clean |
+| `net_cookies` | 305 K (8 min) | 40 MB | clean |
+| `css_parser` | 232 K (8 min) | 42 MB | clean |
+| `css_properties` | 292 K (8 min) | 45 MB | clean |
+| `css_cascade` | 15 K (8 min) | 60 MB | clean |
+| `xml_parser` | 756 K (8 min) | 41 MB | clean |
+| `compositor_display_list` | 12 K (stopped at a timeout) + 14 K (8 min) | 76 MB | a timeout and a slow unit: full-resolution masks for huge box-shadow blurs (fixed); second run clean |
+| `layout_flex_grid` | 0.4 K (stopped at a timeout) + 2.3 K (8 min) | 353 MB | a timeout: the same huge-blur shadow cost through `box-shadow: … 200em` (fixed); second run clean. The hostile-input tests (`tests/tests/hostile_layout.rs`) found two grid placement blow-ups the fuzzer is too slow to reach (huge spans with auto placement, dense packing of 100k items), fixed in `ferrite-layout` |
