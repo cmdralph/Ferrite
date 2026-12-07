@@ -4,7 +4,7 @@ Pass rates per suite, updated after every milestone. A number here may only
 go down with an explanation in the same commit: suites with a floor
 (`PASS_FLOOR`, reftest baselines) fail `cargo test` on a silent regression.
 
-**Last updated:** 2026-12-02 (end of Milestone 2)
+**Last updated:** 2026-12-06 (Milestone 3: robustness, performance, backend comparison and live sites; end of Milestone 2 elsewhere unless noted)
 **Host:** macOS arm64, Rust 1.99.1. Windows is type-checked only (see
 `docs/BUILDING-WINDOWS.md`).
 
@@ -148,11 +148,33 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenera
 | Network: malicious server (decompression bombs, smuggling, slowloris, header floods, 1xx floods, framing errors) | 33 / 33 (`crates/ferrite-net/tests/adversarial.rs`) |
 | Network: TLS (h2 via ALPN, TLS 1.2-only servers, wrong name, untrusted CA, plain text on https, SNI for IP hosts) | 9 / 9 (`tls.rs`, local CA fixtures) |
 | Compositor robustness (hostile f32 values, unbalanced push/pop, missing images) | all pass (`crates/ferrite-compositor/tests/robustness.rs`) |
+| Layout hostile input, whole pipeline (Milestone 3): `repeat(1000000, 1px)` tracks, `span 100000` and line numbers in the millions, 100,000 grid items (also spanning and `dense`), 100,000 flex items (wrapping with `order`, and a column), 200-level nested flex / grid / subgrid / mixed containers, huge gaps and percentages, NaN-producing `calc()`, huge `border-image` slices, 1,000,000-point `clip-path` polygons, 2,000 huge-blur shadows, 200-level isolation/blend/clip-path/sticky nesting, 100,000 positioned boxes out of tree order, 100,000-deep XML and nested entity expansion | 19 / 19 within the 10 s budget (release; most under 100 ms, the 100,000-item documents 1–3 s on a loaded machine), no panics, finite geometry, balanced display lists (`tests/tests/hostile_layout.rs`). Clamps: grid lines at ±10,000 (CSS Grid 2 §5.4 "Limiting Large Grids": "UAs may clamp the possible size of the implicit grid to be within a UA-defined limit"; areas placed beyond it are clamped into it), `polygon()` at 65,536 points (larger ones are invalid and reported to the compat log), box-shadow σ at 400 device px |
 
 ## Fuzzing
 
-cargo-fuzz 0.13.2 on nightly 1.102.0 (2026-11-30), `-timeout=10 -rss_limit_mb=2048`.
-Each target ran for at least 5 minutes, most several times (10 targets):
+Milestone 3 campaign (2026-12-06): all 12 targets, 8 minutes each, three at
+a time, `-timeout=10 -rss_limit_mb=2048`, on a machine shared with build jobs
+(load 25–30, so executions are low; the per-target log with peak RSS is in
+`fuzz/README.md`). New target `layout_flex_grid`: generated flex/grid/
+subgrid documents through style, layout and paint, failing on a panic, more
+than 2 s per input, or non-finite geometry or display-list coordinates.
+
+| Target | Executions | Findings |
+|---|---|---|
+| `html_tokenizer`, `html_tree_builder`, `html_encoding` | 418 K, 260 K, 152 K | none |
+| `net_data_url`, `net_url`, `net_cookies` | 354 K, 483 K, 305 K | none |
+| `css_parser`, `css_properties`, `css_cascade` | 232 K, 292 K, 15 K | none |
+| `xml_parser` | 756 K | none |
+| `compositor_display_list` | 12 K + 14 K | huge box-shadow blurs blurred a full-resolution mask, about 65 ms per shadow (fixed: above σ 32 the mask is blurred at reduced resolution and sampled bilinearly, within 8/255) |
+| `layout_flex_grid` | 0.4 K + 2.3 K | the same blur cost through `box-shadow: … 200em` (fixed by the above) |
+
+The hostile-input tests (see Robustness) found two grid placement blow-ups
+the fuzzer is too slow to reach (huge spans with auto placement, dense
+packing of 100,000 items), fixed in `ferrite-layout`.
+
+Milestone 2 campaign: cargo-fuzz 0.13.2 on nightly 1.102.0 (2026-11-30),
+`-timeout=10 -rss_limit_mb=2048`. Each target ran for at least 5 minutes,
+most several times (10 targets):
 
 | Target | Approx. executions | Findings |
 |---|---|---|
@@ -181,15 +203,48 @@ the software glyph path applies GPUI's light-text dilation.
 Demo page (`crates/ferrite/tests/compare_backends.rs` runs it under
 `cargo test`; limits in `ferrite::backend_diff::DEFAULT_THRESHOLDS`):
 
-| Metric | Milestone 1 | Milestone 2 | Limit |
-|---|---|---|---|
-| Max channel delta | 95 | 64 | n/a |
-| Pixels differing by > 8 | 0.421% | 0.031% | 0.5% |
-| Pixels differing by > 32 | 0.054% | 0.002% | 0.05% |
-| Worst non-text region, > 32 | 0.26% | 0.074% | 2% |
-| Worst text region, > 32 | 11.35% | 0.000% | 2% |
+| Metric | Milestone 1 | Milestone 2 | Milestone 3 | Limit |
+|---|---|---|---|---|
+| Max channel delta | 95 | 64 | 64 | n/a |
+| Pixels differing by > 8 | 0.421% | 0.031% | 0.021% | 0.5% |
+| Pixels differing by > 32 | 0.054% | 0.002% | 0.001% | 0.05% |
+| Worst non-text region, > 32 | 0.26% | 0.074% | 0.066% | 2% |
+| Worst text region, > 32 | 11.35% | 0.000% | 0.000% | 2% |
 
-Real pages, first 4 viewports of a 1024×768 window (`--url`, `--viewports 4`):
+In Milestone 3 the comparison appends the Milestone 3 showcase
+(`ferrite::backend_diff::SHOWCASE_HTML`, laid out by the engine) below the
+demo: a sticky header over a flex nav, auto-fill and named-area grids,
+wrapping flex items with `order`, `clip-path` triangle/circle/inset/hexagon,
+`border-image` with gradient sources (round/space/stretch), and
+`mix-blend-mode: multiply` inside and outside an `isolation: isolate` group.
+It first FAILED (max delta 229, 0.102% of pixels > 32, one region at
+92.9%): GPUI has no blend modes, and the fallback layer for a
+`mix-blend-mode` context was rasterized alone, so it blended with
+transparent black instead of the page. Fallback layers for blended contexts
+now include the backdrop of the enclosing isolated group (Compositing 1
+§3.2), following scrolling, sticky offsets and translations
+(`crates/ferrite-compositor/tests/clip_paths_sticky_isolation.rs` compares
+them with a backend that has blend modes).
+
+Milestone 3 pages, first 4 viewports of a 1024×768 window:
+
+| Page | Max delta | > 2 | > 8 | > 32 | Verdict |
+|---|---|---|---|---|---|
+| Wikipedia (Rust article) | 18 | 0.032% | 0.031% | 0.000% | PASS |
+| GitHub (rust-lang/rust) | 26 | 0.006% | 0.001% | 0.000% | PASS |
+| MDN (CSS `position`) | 62 | 0.079% | 0.078% | 0.000% | PASS |
+| BBC News | 255 (44 pixels at an image edge) | 0.000% | 0.000% | 0.000% | PASS |
+| docs.rs (serde) | 3 | 0.000% | 0.000% | 0.000% | PASS |
+
+GUI scrolling, `--capture --frames 240 --scroll-by 40` (release, frame
+composite times): a 60-section page with sticky headers, grids and
+multiply-blended cards mean 1.07 ms, p95 3.21 ms, max 10.35 ms (182 fallback
+layers rasterized, 3044 reused; the backdrop layers re-rasterized every frame
+until empty sticky frames were left out of them: 16.8 ms mean); MDN mean
+1.98 ms, p95 16.5 ms, max 23.7 ms (87 fallback layers, unchanged from before
+the backdrop change); Wikipedia mean 0.49 ms, p95 0.83 ms, max 2.07 ms.
+
+Milestone 2 pages, same settings:
 
 | Site | Max delta | > 2 | > 8 | > 32 | Verdict |
 |---|---|---|---|---|---|
@@ -204,8 +259,9 @@ Thresholds are measured only on macOS at scale 2.
 
 ## Unit and integration tests
 
-`cargo test --workspace`: **1185 passed, 0 failed, 32 ignored** (the ignored
-tests are benchmarks or timing probes, or need the network or a local page).
+`cargo test --workspace`: **1466 passed, 0 failed, 36 ignored** (Milestone 3;
+1185 / 32 at the end of Milestone 2; the ignored tests are benchmarks or
+timing probes, or need the network or a local page).
 `cargo test --release --manifest-path fuzz/Cargo.toml` (fuzz regressions and
 seed corpora): pass. `cargo clippy --workspace --all-targets -- -D warnings`
 (also with `-p ferrite --features gpui-capture`) and
@@ -217,6 +273,27 @@ URL and Enter; title, URL and security state; hover status and cursor;
 clicking links (also after scrolling 3100 px); back/forward by keyboard;
 wheel and keyboard scrolling; zoom 200% with relayout; new/close tab; error
 pages. The platform cursor change itself is verified by inspection only.
+
+## Live sites (Milestone 3)
+
+Release build, `RUST_LOG=info ferrite --screenshot OUT.png --url URL --size
+1280x900`, macOS arm64, 2026-12-06, times in ms as in the Milestone 2 table
+below.
+
+| Site | Load | Parse | Restyle | Layout | Paint | Subresources requested/failed | What renders |
+|---|---|---|---|---|---|---|---|
+| Wikipedia, Rust article | 1387 | 15 | 12 | 85 | 1.5 | 33 / 9 (all SVG) | Header, search, tabs and the contents sidebar in their columns (flex/grid); infobox, references, code. |
+| Wikipedia, Main Page | 856 | 3 | 4 | 48 | 0.3 | 27 / 5 (SVG) | The two content columns side by side (flex), where Milestone 2 stacked them. |
+| Wikipedia, Falcon 9 launch list | 1513 | 20 | 23 | 70 | 3.9 | 22 / 7 (SVG) | Readable; 30,793 display items. |
+| Hacker News | 1225 | 0.6 | 7 | 10 | 0.1 | 4 / 2 (SVG) | Near pixel-correct. |
+| docs.rs | 366 | 0.2 | 12 | 22 | 0.1 | 3 / 0 | Menu bar in a row, centered search, release rows in columns; icon-font glyphs show as boxes (`@font-face` is Milestone 10). |
+| GitHub | 713 | 2.5 | 52 | 15 | 0.4 | 48 / 0 | Banner and navigation bar in a row; the hero is `opacity: 0` until JS runs. |
+| lobste.rs | 1168 | 0.6 | 2.4 | 13 | 0.1 | 30 / 1 (SVG) | Story list and header. |
+| BBC News | 210 | 1.8 | 2.7 | 19 | 0.3 | 21 / 0 | Both navigation rows centered; lead stories in a three-column grid with images. |
+| The Guardian | 945 | 7 | 33 | 12 | 1.5 | 111 / 2 (SVG) | Pillar navigation, story cards and the front grid in columns. |
+
+Layout is faster than in Milestone 2 on the Wikipedia pages (85 / 48 / 70
+against 107 / 58 / 92 ms) although flex and grid are now laid out.
 
 ## Live sites (Milestone 2)
 
@@ -243,15 +320,33 @@ times (release, 240 frames, 40 px per frame): Wikipedia mean 0.59 ms, p95
 
 ## Performance (release)
 
-| Measure | Result | Target |
-|---|---|---|
-| Full restyle, 52k elements, 3000 rules | 20.9 ms | < 100 ms |
-| Incremental restyle after one class change | 0.02 ms | < 2 ms |
-| Full layout, 51k-element article (Ahem) | 37.5 ms | < 50 ms |
-| Relayout after a window resize, Falcon 9 page | 12.9 ms | n/a |
-| Display list build, Falcon 9 page (31k items) | about 6 ms | < 20 ms |
-| HTML parse, 1.08 MB Wikipedia page | 16.6 ms | n/a |
-| CSS parse, Wikipedia vector-2022 CSS (194 KB) | 2.9 ms | n/a |
+The Milestone 2 probes, re-measured at the end of Milestone 3 against the
+Milestone 2 code (`ead48c38`) on the same machine, alternating between the
+two trees (best of three or more paired runs; ranges where runs spread).
+Pages are saved copies (Falcon 9 launch list with its 12 style sheets, the
+Wikipedia Rust article).
+
+| Measure | Milestone 2 (as reported) | Milestone 2 code, re-measured | Milestone 3 | Target |
+|---|---|---|---|---|
+| Full restyle, 52k elements, 3000 rules | 20.9 ms | 18.3 ms | 17.5 ms | < 100 ms |
+| Incremental restyle after one class change | 0.02 ms | 0.018 ms | 0.023 ms | < 2 ms |
+| Full layout, 51k-element article (Ahem) | 37.5 ms | 39.9–48 ms | 41.9–50 ms | < 50 ms |
+| Incremental layout after one text change, same article | n/a | 1.5–1.8 ms | 1.6–1.8 ms | n/a |
+| Relayout after a window resize, same article | n/a | 22.6–28 ms | 27.7–29 ms | n/a |
+| Relayout after a window resize, Falcon 9 page | 12.9 ms | 4–7 ms | 0.2–0.3 ms | n/a |
+| Display list build, Falcon 9 page | about 6 ms | 2.4–2.6 ms (31,470 items) | 2.9–3.9 ms (32,244 items); 4.9–5.2 ms before the fix below | < 20 ms |
+| HTML parse, 1.08 MB Wikipedia page | 16.6 ms | 9.1 ms | 8.4 ms | n/a |
+| CSS parse, Falcon 9 style sheets (230 KB in 12 sheets) | n/a | 4.0 ms | 4.5 ms | n/a |
+| Falcon 9 page in the engine: restyle / layout / paint | n/a | 17.2 / 20.7 / 3.9 ms | 14.1 / 22.5 / 4.0 ms | n/a |
+
+The Falcon 9 page lays out differently in Milestone 3 (flex, grid and table
+changes: canvas 130k px tall instead of 106k). The one regression found,
+display list build (+80%), came from painting positioned boxes in DOM tree
+order: every build numbered the whole document in preorder when any
+stacking context held an absolutely positioned box, which is nearly every
+real page. Paint now keys only the boxes being sorted by their ancestor
+paths, falling back to the document walk past a budget of twice the
+document size; the display lists are identical.
 
 ## Release build
 
