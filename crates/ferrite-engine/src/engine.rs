@@ -29,7 +29,9 @@ use crate::messages::{
     CursorKind, EngineCommand, EngineEvent, Frame, InputEvent, Modifiers, MouseButton,
     SecurityState, TabId,
 };
-use crate::page::{DocKind, Indicated, Page, PageEnv, PageInit};
+use crate::page::{DocKind, Indicated, Page, PageEnv, PageInit, PageRef};
+use crate::script::ScriptRuntime;
+use crate::script::parse::{ParserState, start_html_bytes, start_html_text};
 
 /// Minimum interval between frames while content keeps changing.
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -74,6 +76,10 @@ pub(crate) struct DocExtras {
     pub prefetched: Option<(Url, ferrite_net::Bytes)>,
     /// The document's character encoding (`None`: UTF-8).
     pub encoding: Option<&'static encoding_rs::Encoding>,
+    /// Scripting is enabled for the document ([`Engine::scripting_for`]).
+    pub scripting: bool,
+    /// The HTML parser of a document still being parsed (scripting only).
+    pub parser: Option<ParserState>,
 }
 
 /// What the engine needs besides the event sink.
@@ -87,6 +93,9 @@ pub(crate) struct EngineSetup {
     pub compat: CompatLog,
     /// Headless pages paint the whole canvas and never send frames.
     pub headless: bool,
+    /// The JavaScript engine (`None`: scripting is disabled and
+    /// `<noscript>` content renders).
+    pub script: Option<Arc<dyn ferrite_script::ScriptEngine>>,
 }
 
 /// How a navigation updates session history.
@@ -159,7 +168,11 @@ pub(crate) struct Engine {
     setup: EngineSetup,
     sink: Arc<dyn EventSink>,
     env: PageEnv,
-    pub(crate) page: Page,
+    /// The current document, shared with its script runtime.
+    pub(crate) page: PageRef,
+    /// The current document's JavaScript (scripting enabled only). Dropped
+    /// with the document.
+    script: Option<ScriptRuntime>,
     history: History,
     nav: Option<Navigation>,
     window_viewport: Size,
@@ -245,13 +258,14 @@ impl Engine {
             device_pixel_ratio: window_dpr,
             ..Device::default()
         };
-        let page = Self::blank_page(&env, &device);
+        let page = PageRef::new(Self::blank_page(&env, &device));
         Self {
             tab,
             setup,
             sink,
             env,
             page,
+            script: None,
             history: History::default(),
             nav: None,
             window_viewport,
@@ -288,6 +302,8 @@ impl Engine {
                 cache_mode: CacheMode::Default,
                 device: device.clone(),
                 encoding: encoding_rs::UTF_8,
+                scripting: false,
+                parser: None,
             },
             env.clone(),
         )
@@ -314,7 +330,7 @@ impl Engine {
     /// Handle one message inside the compat scope of the current document.
     pub(crate) fn handle(&mut self, msg: Msg) {
         let log = self.setup.compat.clone();
-        let url = self.page.url_arc();
+        let url = self.page.borrow().url_arc();
         log.scope(Some(url), || self.handle_inner(msg));
     }
 
@@ -341,11 +357,11 @@ impl Engine {
                         self.nav_done(nav, result);
                     }
                 } else {
-                    self.page.fetch_done(token, result);
+                    self.page.borrow_mut().fetch_done(token, result);
                 }
             }
             Msg::Decoded { token, output } => {
-                self.page.decoded(token, output);
+                self.page.borrow_mut().decoded(token, output);
             }
         }
     }
@@ -389,7 +405,7 @@ impl Engine {
                 {
                     c.cancel();
                 }
-                self.page.cancel_all();
+                self.page.borrow_mut().cancel_all();
             }
         }
     }
@@ -397,26 +413,28 @@ impl Engine {
     /// After a batch of messages: forward page events, progress and
     /// completion.
     pub(crate) fn after_messages(&mut self) {
+        self.run_scripts();
         self.flush_page_events();
         if let Some(nav) = &self.nav {
             let p = nav.progress;
             self.set_progress(p);
             return;
         }
-        if !self.page.is_loading() && !self.load_finished_sent {
+        if !self.page.borrow().is_loading() && !self.load_finished_sent {
             // Images referenced from style sheets (backgrounds, list
             // markers, `content`) are only discovered by a restyle: run it
             // now, so the load does not finish before they have started.
             let log = self.setup.compat.clone();
-            let url = self.page.url_arc();
-            log.scope(Some(url), || self.page.update_style());
+            let url = self.page.borrow().url_arc();
+            log.scope(Some(url), || self.page.borrow_mut().update_style());
             self.flush_page_events();
         }
-        if self.page.is_loading() {
-            let p = 0.5 + 0.5 * self.page.subresource_progress();
+        if self.page.borrow().is_loading() {
+            let p = 0.5 + 0.5 * self.page.borrow().subresource_progress();
             self.set_progress(p);
         } else if !self.load_finished_sent {
             self.load_finished_sent = true;
+            self.page.borrow_mut().mark_load_complete();
             self.progress = 1.0;
             self.send(EngineEvent::LoadProgress(1.0));
             self.send(EngineEvent::LoadFinished);
@@ -434,9 +452,109 @@ impl Engine {
     }
 
     fn flush_page_events(&mut self) {
-        for event in std::mem::take(&mut self.page.events) {
+        let events = std::mem::take(&mut self.page.borrow_mut().events);
+        for event in events {
             self.send(event);
         }
+        if self.page.borrow_mut().take_title_changed() {
+            let title = self.display_title();
+            if let Some(e) = self.history.current_mut() {
+                e.title = title.clone();
+            }
+            self.send(EngineEvent::TitleChanged(title));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Scripts
+    // ------------------------------------------------------------------
+
+    /// Whether documents at `url` of `kind` run script: a script engine is
+    /// configured and the document is a web document (HTML or XML from
+    /// `http(s):`, `file:`, `data:`, `blob:`, or `about:blank`); internal
+    /// pages, error pages, text and image documents never run script.
+    fn scripting_for(&self, url: &Url, kind: DocKind) -> bool {
+        self.setup.script.is_some()
+            && matches!(kind, DocKind::Html | DocKind::Blank)
+            && (matches!(url.scheme(), "http" | "https" | "file" | "data" | "blob")
+                || (url.scheme() == "about" && url.path() == "blank"))
+    }
+
+    /// Run the document's ready script work (parsing included), then
+    /// commit it again if a late `<meta>` changed its encoding.
+    fn run_scripts(&mut self) {
+        let Some(runtime) = self.script.as_mut() else {
+            return;
+        };
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        log.scope(Some(url), || runtime.process());
+        let restart = self.page.borrow_mut().take_restart();
+        if let Some((bytes, encoding)) = restart {
+            self.restart_with_encoding(bytes, encoding);
+        }
+    }
+
+    /// Enable (or disable) scripting for the documents committed from now
+    /// on.
+    pub(crate) fn set_script(&mut self, engine: Option<Arc<dyn ferrite_script::ScriptEngine>>) {
+        self.setup.script = engine;
+    }
+
+    /// Script work is left over from the last turn (the engine wakes up
+    /// again at once).
+    pub(crate) fn has_script_work(&self) -> bool {
+        self.script
+            .as_ref()
+            .is_some_and(ScriptRuntime::has_more_work)
+    }
+
+    /// HTML §13.2.3.4 "change the encoding" step 6 after scripts ran:
+    /// commit the document again from its bytes in `encoding` (confidence
+    /// certain), replacing the session history entry.
+    fn restart_with_encoding(&mut self, bytes: Vec<u8>, encoding: &'static encoding_rs::Encoding) {
+        let (url, security, policy, cache_mode) = {
+            let page = self.page.borrow();
+            (
+                page.url.clone(),
+                page.security.clone(),
+                page.header_policy(),
+                page.cache_mode(),
+            )
+        };
+        let req = NavRequest {
+            url: url.clone(),
+            fallback: None,
+            kind: NavKind::Replace,
+            initiator: Initiator::Browser,
+            cache_mode,
+            user_activated: false,
+            restore_scroll: None,
+        };
+        let (doc, parser, encoding) = start_html_bytes(bytes, None, Some(encoding));
+        let extras = DocExtras {
+            policy,
+            encoding: Some(encoding),
+            scripting: true,
+            parser: Some(parser),
+            ..DocExtras::default()
+        };
+        self.commit_page(req, doc, url, DocKind::Html, security, extras);
+    }
+
+    /// Evaluate `source` as a classic script of the current document
+    /// (headless API). False without scripting.
+    pub(crate) fn evaluate_script(&mut self, source: &str) -> bool {
+        let Some(runtime) = self.script.as_mut() else {
+            return false;
+        };
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        log.scope(Some(url), || {
+            runtime.evaluate(source);
+        });
+        self.run_scripts();
+        true
     }
 
     // ------------------------------------------------------------------
@@ -475,6 +593,12 @@ impl Engine {
     /// Commit an already parsed HTML document at `url` (headless
     /// `load_html`).
     pub(crate) fn commit_parsed_html(&mut self, doc: ferrite_dom::Document, url: Url) {
+        self.commit_html(doc, None, url);
+    }
+
+    /// Commit an HTML document at `url` (headless `load_html`); `parser`:
+    /// still being parsed, with scripting.
+    fn commit_html(&mut self, doc: ferrite_dom::Document, parser: Option<ParserState>, url: Url) {
         self.cancel_navigation();
         let security = security_for(&url, None);
         let req = NavRequest {
@@ -487,7 +611,30 @@ impl Engine {
             restore_scroll: None,
         };
         self.load_finished_sent = false;
-        self.commit_page(req, doc, url, DocKind::Html, security, DocExtras::default());
+        let extras = DocExtras {
+            scripting: parser.is_some(),
+            parser,
+            ..DocExtras::default()
+        };
+        self.commit_page(req, doc, url, DocKind::Html, security, extras);
+    }
+
+    /// Parse (with scripting, when it applies) and commit an HTML string as
+    /// the document at `url` (headless `load_html`).
+    pub(crate) fn load_html_document(&mut self, html: &str, url: Url) {
+        let log = self.compat().clone();
+        log.scope(Some(Arc::from(url.as_str())), || {
+            if self.scripting_for(&url, DocKind::Html) {
+                let (doc, parser) = start_html_text(html);
+                self.commit_html(doc, Some(parser), url);
+                return;
+            }
+            let start = Instant::now();
+            let doc = ferrite_html::parse_document(html, &crate::documents::parse_options());
+            let parse = start.elapsed();
+            self.commit_parsed_html(doc, url);
+            self.page.borrow_mut().timings.parse = parse;
+        });
     }
 
     /// Build and commit the document for a synthetic `200 OK` response at
@@ -525,15 +672,18 @@ impl Engine {
         }
         // HTML §7.4.2.2 "navigate": history handling "auto" becomes
         // "replace" when the URL equals the active document's URL.
-        if req.kind == NavKind::Push && url == self.page.url && self.page.kind != DocKind::Blank {
+        if req.kind == NavKind::Push
+            && url == self.page.borrow().url
+            && self.page.borrow().kind != DocKind::Blank
+        {
             req.kind = NavKind::Replace;
         }
         // HTML §7.4.2.2 "navigate" step: same document with a fragment →
         // "navigate to a fragment" (not for reloads and traversals).
         if matches!(req.kind, NavKind::Push | NavKind::Replace)
             && url.fragment().is_some()
-            && self.page.kind != DocKind::Error
-            && equal_except_fragment(&url, &self.page.url)
+            && self.page.borrow().kind != DocKind::Error
+            && equal_except_fragment(&url, &self.page.borrow().url)
         {
             self.cancel_navigation();
             self.navigate_to_fragment(url, req.kind);
@@ -776,13 +926,27 @@ impl Engine {
                     title: loaded.title,
                     policy,
                     encoding: Some(loaded.encoding),
+                    scripting: self.scripting_for(&url, DocKind::Html),
                     ..DocExtras::default()
                 };
                 // XML documents are web documents like HTML ones (the
                 // Document's own `kind` says XML).
                 self.commit_page(req, loaded.doc, url, DocKind::Html, security, extras);
-                self.page.timings.parse = parse;
-                self.page.timings.network = network;
+                self.page.borrow_mut().timings.parse = parse;
+                self.page.borrow_mut().timings.network = network;
+            }
+            ContentKind::Html if self.scripting_for(&url, DocKind::Html) => {
+                let (doc, parser, encoding) =
+                    start_html_bytes(response.body.to_vec(), charset.as_deref(), None);
+                let extras = DocExtras {
+                    policy,
+                    encoding: Some(encoding),
+                    scripting: true,
+                    parser: Some(parser),
+                    ..DocExtras::default()
+                };
+                self.commit_page(req, doc, url, DocKind::Html, security, extras);
+                self.page.borrow_mut().timings.network = network;
             }
             ContentKind::Html => {
                 let start = Instant::now();
@@ -794,8 +958,8 @@ impl Engine {
                     ..DocExtras::default()
                 };
                 self.commit_page(req, doc, url, DocKind::Html, security, extras);
-                self.page.timings.parse = parse;
-                self.page.timings.network = network;
+                self.page.borrow_mut().timings.parse = parse;
+                self.page.borrow_mut().timings.network = network;
             }
             ContentKind::Text => {
                 let (doc, encoding) = text_document(&response.body, charset.as_deref());
@@ -806,7 +970,7 @@ impl Engine {
                     ..DocExtras::default()
                 };
                 self.commit_page(req, doc, url, DocKind::Text, security, extras);
-                self.page.timings.network = network;
+                self.page.borrow_mut().timings.network = network;
             }
             ContentKind::Image => {
                 let doc = image_document(&url);
@@ -817,7 +981,7 @@ impl Engine {
                     ..DocExtras::default()
                 };
                 self.commit_page(req, doc, url, DocKind::Image, security, extras);
-                self.page.timings.network = network;
+                self.page.borrow_mut().timings.network = network;
             }
             ContentKind::Unsupported(essence) => {
                 self.commit_unsupported(req, &url, &essence);
@@ -920,18 +1084,27 @@ impl Engine {
             cache_mode: req.cache_mode,
             device: self.device.clone(),
             encoding: extras.encoding.unwrap_or(encoding_rs::UTF_8),
+            scripting: extras.scripting,
+            parser: extras.parser,
         };
-        let page = Page::new(init, self.env.clone());
-        let mut old = std::mem::replace(&mut self.page, page);
-        old.cancel_all();
+        // The old document's realm goes first (its host holds the page).
+        self.script = None;
+        let page = PageRef::new(Page::new(init, self.env.clone()));
+        let old = std::mem::replace(&mut self.page, page);
+        old.borrow_mut().cancel_all();
         drop(old);
+        if extras.scripting
+            && let Some(engine) = &self.setup.script
+        {
+            self.script = Some(ScriptRuntime::new(&**engine, self.page.clone()));
+        }
         self.reset_document_state();
         let title = self.display_title();
         let entry = HistoryEntry {
             url: url.clone(),
             title: title.clone(),
             scroll: Point::ZERO,
-            doc_id: self.page.id,
+            doc_id: self.page.borrow().id,
         };
         let previous_scroll = self.history.current().map(|e| e.scroll);
         match req.kind {
@@ -959,7 +1132,7 @@ impl Engine {
         {
             self.pending_scroll = Some(PendingScroll::Fragment(f.to_string()));
         }
-        self.history.retain_doc(self.page.id);
+        self.history.retain_doc(self.page.borrow().id);
         self.load_finished_sent = false;
         self.send(EngineEvent::Committed {
             url: url.to_string(),
@@ -969,6 +1142,9 @@ impl Engine {
         self.send(EngineEvent::Favicon(None));
         self.send_history();
         self.set_progress(0.5);
+        self.page.borrow_mut().take_title_changed();
+        // Parse the rest and run the scripts that are ready.
+        self.run_scripts();
     }
 
     fn reset_document_state(&mut self) {
@@ -992,10 +1168,10 @@ impl Engine {
 
     /// The title shown for the current page.
     fn display_title(&self) -> String {
-        let title = match &self.page.title {
+        let title = match &self.page.borrow().title {
             Some(t) => t.clone(),
-            None if self.page.kind == DocKind::Blank => String::new(),
-            None => self.page.url.to_string(),
+            None if self.page.borrow().kind == DocKind::Blank => String::new(),
+            None => self.page.borrow().url.to_string(),
         };
         ellipsize(&title, MAX_TITLE_LEN)
     }
@@ -1011,12 +1187,12 @@ impl Engine {
     /// session history entry, scroll to the indicated part, update
     /// `:target`.
     fn navigate_to_fragment(&mut self, url: Url, kind: NavKind) {
-        self.page.set_url(url.clone());
+        self.page.borrow_mut().set_url(url.clone());
         let entry = HistoryEntry {
             url: url.clone(),
             title: self.display_title(),
             scroll: self.scroll,
-            doc_id: self.page.id,
+            doc_id: self.page.borrow().id,
         };
         if kind == NavKind::Replace {
             self.history.replace(entry);
@@ -1028,7 +1204,7 @@ impl Engine {
         self.scroll_to_fragment(&fragment);
         self.send(EngineEvent::Committed {
             url: url.to_string(),
-            security: self.page.security.clone(),
+            security: self.page.borrow().security.clone(),
         });
         self.send_history();
     }
@@ -1036,15 +1212,17 @@ impl Engine {
     /// Scroll to the indicated part of the document and set `:target`.
     /// Returns false when the target has no box yet.
     fn scroll_to_fragment(&mut self, fragment: &str) -> bool {
-        match self.page.indicated_part(fragment) {
+        let indicated = self.page.borrow().indicated_part(fragment);
+        match indicated {
             Indicated::Top => {
-                self.page.set_target(None);
+                self.page.borrow_mut().set_target(None);
                 self.scroll_root_to(Point::ZERO);
                 true
             }
             Indicated::Element(node) => {
-                self.page.set_target(Some(node));
-                match self.page.scroll_position_for(node, self.scroll) {
+                self.page.borrow_mut().set_target(Some(node));
+                let position = self.page.borrow().scroll_position_for(node, self.scroll);
+                match position {
                     Some(p) => {
                         self.scroll_root_to(p);
                         true
@@ -1053,7 +1231,7 @@ impl Engine {
                 }
             }
             Indicated::Nothing => {
-                self.page.set_target(None);
+                self.page.borrow_mut().set_target(None);
                 false
             }
         }
@@ -1064,7 +1242,7 @@ impl Engine {
             .history
             .current()
             .map(|e| e.url.clone())
-            .unwrap_or_else(|| self.page.url.clone());
+            .unwrap_or_else(|| self.page.borrow().url.clone());
         self.begin_navigation(NavRequest {
             url,
             fallback: None,
@@ -1083,7 +1261,7 @@ impl Engine {
 
     fn stop(&mut self) {
         self.cancel_navigation();
-        self.page.cancel_all();
+        self.page.borrow_mut().cancel_all();
         if !self.load_finished_sent {
             self.load_finished_sent = true;
             self.send(EngineEvent::LoadFinished);
@@ -1098,20 +1276,21 @@ impl Engine {
         let Some(entry) = self.history.get(target).cloned() else {
             return;
         };
-        if entry.doc_id == self.page.id && entry.doc_id != 0 {
+        if entry.doc_id == self.page.borrow().id && entry.doc_id != 0 {
             // Same document: a fragment traversal.
             self.cancel_navigation();
             self.history.set_index(target);
-            self.page.set_url(entry.url.clone());
+            self.page.borrow_mut().set_url(entry.url.clone());
             let fragment = entry.url.fragment().unwrap_or("").to_string();
-            match self.page.indicated_part(&fragment) {
-                Indicated::Element(n) => self.page.set_target(Some(n)),
-                _ => self.page.set_target(None),
+            let indicated = self.page.borrow().indicated_part(&fragment);
+            match indicated {
+                Indicated::Element(n) => self.page.borrow_mut().set_target(Some(n)),
+                _ => self.page.borrow_mut().set_target(None),
             }
             self.scroll_root_to(entry.scroll);
             self.send(EngineEvent::Committed {
                 url: entry.url.to_string(),
-                security: self.page.security.clone(),
+                security: self.page.borrow().security.clone(),
             });
             self.send_history();
             return;
@@ -1150,12 +1329,12 @@ impl Engine {
         };
         if device != self.device {
             self.device = device.clone();
-            self.page.set_device(device);
+            self.page.borrow_mut().set_device(device);
         }
     }
 
     fn ui_scrolled(&mut self, p: Point) {
-        let p = self.page.clamp_scroll(p);
+        let p = self.page.borrow().clamp_scroll(p);
         if self.last_emitted_scroll != Some(p) {
             // The user scrolled: stop restoring scroll positions.
             self.pending_scroll = None;
@@ -1171,13 +1350,13 @@ impl Engine {
         if let Some(region) = self.frame.painted_region
             && !self.region_covers(region)
         {
-            self.page.invalidate_paint();
+            self.page.borrow_mut().invalidate_paint();
         }
     }
 
     /// Scroll the root from the engine side and tell the UI.
     fn scroll_root_to(&mut self, p: Point) {
-        let p = self.page.clamp_scroll(p);
+        let p = self.page.borrow().clamp_scroll(p);
         self.set_scroll(p);
         self.last_emitted_scroll = Some(p);
         self.send(EngineEvent::ScrolledTo(p));
@@ -1186,7 +1365,7 @@ impl Engine {
     /// The region to paint: the whole canvas for headless pages, else the
     /// viewport plus margins.
     fn paint_region(&self) -> Rect {
-        let content = self.page.content_size();
+        let content = self.page.borrow().content_size();
         let vp = self.device.viewport;
         let width = content.width.max(vp.width);
         if self.setup.headless {
@@ -1201,7 +1380,7 @@ impl Engine {
     /// margin (or the whole canvas).
     fn region_covers(&self, region: Rect) -> bool {
         let vh = self.device.viewport.height;
-        let content_h = self.page.content_size().height;
+        let content_h = self.page.borrow().content_size().height;
         let need_top = (self.scroll.y - vh).max(0.0);
         let need_bottom = (self.scroll.y + 2.0 * vh).min(content_h.max(vh));
         region.min_y() <= need_top && region.max_y() >= need_bottom
@@ -1212,7 +1391,7 @@ impl Engine {
     /// subresources load (content may grow or move) until the user
     /// scrolls.
     fn apply_pending_scroll(&mut self) {
-        let layouts = self.page.layout_count();
+        let layouts = self.page.borrow().layout_count();
         if layouts == self.layouts_seen {
             return;
         }
@@ -1222,12 +1401,12 @@ impl Engine {
         };
         match pending {
             PendingScroll::Restore(p) => {
-                let clamped = self.page.clamp_scroll(p);
+                let clamped = self.page.borrow().clamp_scroll(p);
                 if clamped != self.scroll || self.last_emitted_scroll.is_none() {
                     self.scroll_root_to(clamped);
                 }
                 // Keep restoring while content grows towards the target.
-                if clamped == p || !self.page.is_loading() {
+                if clamped == p || !self.page.borrow().is_loading() {
                     self.pending_scroll = None;
                 }
             }
@@ -1235,7 +1414,7 @@ impl Engine {
                 let before = self.scroll;
                 let emitted = self.last_emitted_scroll;
                 self.scroll_to_fragment_quiet(&f, before, emitted);
-                if !self.page.is_loading() {
+                if !self.page.borrow().is_loading() {
                     self.pending_scroll = None;
                 }
             }
@@ -1245,19 +1424,20 @@ impl Engine {
     /// Like [`Engine::scroll_to_fragment`], without re-sending an
     /// unchanged position.
     fn scroll_to_fragment_quiet(&mut self, fragment: &str, before: Point, emitted: Option<Point>) {
-        let target = match self.page.indicated_part(fragment) {
+        let indicated = self.page.borrow().indicated_part(fragment);
+        let target = match indicated {
             Indicated::Top => {
-                self.page.set_target(None);
+                self.page.borrow_mut().set_target(None);
                 Some(Point::ZERO)
             }
             Indicated::Element(node) => {
-                self.page.set_target(Some(node));
-                self.page.scroll_position_for(node, before)
+                self.page.borrow_mut().set_target(Some(node));
+                self.page.borrow().scroll_position_for(node, before)
             }
             Indicated::Nothing => None,
         };
         if let Some(p) = target {
-            let p = self.page.clamp_scroll(p);
+            let p = self.page.borrow().clamp_scroll(p);
             if p != before || emitted.is_none() {
                 self.scroll_root_to(p);
             }
@@ -1269,16 +1449,19 @@ impl Engine {
     // ------------------------------------------------------------------
 
     fn wants_frame(&self) -> bool {
-        self.page.needs_update() || self.frame.page_id != self.page.id
+        self.page.borrow().needs_update() || self.frame.page_id != self.page.borrow().id
     }
 
     /// When the engine thread must wake up next without a message.
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.has_script_work() {
+            return Some(now);
+        }
         if !self.visible || self.setup.headless || !self.wants_frame() {
             return None;
         }
-        if self.page.render_blocked(now) {
-            return self.page.render_block_deadline();
+        if self.page.borrow().render_blocked(now) {
+            return self.page.borrow().render_block_deadline();
         }
         Some(match self.frame.last_at {
             Some(t) => (t + FRAME_INTERVAL).max(now),
@@ -1291,7 +1474,7 @@ impl Engine {
         if !self.visible || self.setup.headless || !self.wants_frame() {
             return;
         }
-        if self.page.render_blocked(now) {
+        if self.page.borrow().render_blocked(now) {
             return;
         }
         if let Some(t) = self.frame.last_at
@@ -1300,24 +1483,24 @@ impl Engine {
             return;
         }
         let log = self.setup.compat.clone();
-        let url = self.page.url_arc();
+        let url = self.page.borrow().url_arc();
         log.scope(Some(url), || self.produce_frame(now));
     }
 
     fn produce_frame(&mut self, now: Instant) {
-        let new_document = self.frame.page_id != self.page.id;
-        self.page.update_style();
-        self.page.update_layout();
+        let new_document = self.frame.page_id != self.page.borrow().id;
+        self.page.borrow_mut().update_style();
+        self.page.borrow_mut().update_layout();
         self.apply_pending_scroll();
         self.flush_page_events();
-        if !new_document && !self.page.needs_paint() {
+        if !new_document && !self.page.borrow().needs_paint() {
             return;
         }
         let region = self.paint_region();
-        let list = Arc::new(self.page.paint(region));
+        let list = Arc::new(self.page.borrow_mut().paint(region));
         self.frame.painted_region = Some(region);
         self.frame.last_at = Some(now);
-        self.frame.page_id = self.page.id;
+        self.frame.page_id = self.page.borrow().id;
         let damage = match (&self.frame.last, new_document) {
             (Some(prev), false) => match list.diff_bounds(prev) {
                 None => {
@@ -1341,16 +1524,16 @@ impl Engine {
     /// Headless rendering: the full update, the whole canvas.
     pub(crate) fn render_now(&mut self) -> Arc<DisplayList> {
         let log = self.setup.compat.clone();
-        let url = self.page.url_arc();
+        let url = self.page.borrow().url_arc();
         log.scope(Some(url), || {
-            self.page.update_style();
-            self.page.update_layout();
+            self.page.borrow_mut().update_style();
+            self.page.borrow_mut().update_layout();
             self.apply_pending_scroll();
             self.flush_page_events();
             let region = self.paint_region();
-            let list = Arc::new(self.page.paint(region));
+            let list = Arc::new(self.page.borrow_mut().paint(region));
             self.frame.last = Some(list.clone());
-            self.frame.page_id = self.page.id;
+            self.frame.page_id = self.page.borrow().id;
             list
         })
     }
@@ -1358,8 +1541,8 @@ impl Engine {
     /// Restyle so CSS images are discovered (headless loading).
     pub(crate) fn discover_css_images(&mut self) {
         let log = self.setup.compat.clone();
-        let url = self.page.url_arc();
-        log.scope(Some(url), || self.page.update_style());
+        let url = self.page.borrow().url_arc();
+        log.scope(Some(url), || self.page.borrow_mut().update_style());
     }
 
     // ------------------------------------------------------------------
@@ -1387,22 +1570,27 @@ impl Engine {
     }
 
     fn mouse_move(&mut self, position: Point) {
-        let hit = self.page.hit_test(position);
-        let element = hit.as_ref().and_then(|h| self.page.hit_element(h));
-        let chain = self.page.element_chain(element);
+        let hit = self.page.borrow().hit_test(position);
+        let element = hit.as_ref().and_then(|h| self.page.borrow().hit_element(h));
+        let chain = self.page.borrow().element_chain(element);
         if chain != self.hover {
             let old = std::mem::take(&mut self.hover);
-            self.page.move_state(&old, &chain, ElementState::HOVER);
+            self.page
+                .borrow_mut()
+                .move_state(&old, &chain, ElementState::HOVER);
             self.hover = chain;
         }
-        let link = element.and_then(|e| self.page.link_for(e));
+        let link = element.and_then(|e| self.page.borrow().link_for(e));
         let link_url = link.as_ref().map(|(_, u)| u.to_string());
         if link_url != self.hovered_link {
             self.hovered_link = link_url.clone();
             self.send(EngineEvent::HoveredLink(link_url));
         }
         let over_text = hit.as_ref().is_some_and(|h| h.text_offset.is_some());
-        let cursor = self.page.cursor_for(element, over_text, link.is_some());
+        let cursor = self
+            .page
+            .borrow()
+            .cursor_for(element, over_text, link.is_some());
         if cursor != self.cursor {
             self.cursor = cursor;
             self.send(EngineEvent::CursorChanged(cursor));
@@ -1411,7 +1599,9 @@ impl Engine {
 
     fn mouse_leave(&mut self) {
         let old = std::mem::take(&mut self.hover);
-        self.page.move_state(&old, &[], ElementState::HOVER);
+        self.page
+            .borrow_mut()
+            .move_state(&old, &[], ElementState::HOVER);
         if self.hovered_link.take().is_some() {
             self.send(EngineEvent::HoveredLink(None));
         }
@@ -1428,23 +1618,27 @@ impl Engine {
             MouseButton::Right => return,
             MouseButton::Left | MouseButton::Middle => {}
         }
-        let hit = self.page.hit_test(position);
-        let element = hit.as_ref().and_then(|h| self.page.hit_element(h));
+        let hit = self.page.borrow().hit_test(position);
+        let element = hit.as_ref().and_then(|h| self.page.borrow().hit_element(h));
         if button == MouseButton::Left {
-            let chain = self.page.element_chain(element);
+            let chain = self.page.borrow().element_chain(element);
             let old = std::mem::take(&mut self.active);
-            self.page.move_state(&old, &chain, ElementState::ACTIVE);
+            self.page
+                .borrow_mut()
+                .move_state(&old, &chain, ElementState::ACTIVE);
             self.active = chain;
         }
         self.pressed_link = element
-            .and_then(|e| self.page.link_for(e))
+            .and_then(|e| self.page.borrow().link_for(e))
             .map(|(n, _)| (n, button));
     }
 
     fn mouse_up(&mut self, position: Point, button: MouseButton, modifiers: Modifiers) {
         if button == MouseButton::Left {
             let old = std::mem::take(&mut self.active);
-            self.page.move_state(&old, &[], ElementState::ACTIVE);
+            self.page
+                .borrow_mut()
+                .move_state(&old, &[], ElementState::ACTIVE);
         }
         let Some((pressed, pressed_button)) = self.pressed_link.take() else {
             return;
@@ -1452,9 +1646,9 @@ impl Engine {
         if pressed_button != button {
             return;
         }
-        let hit = self.page.hit_test(position);
-        let element = hit.as_ref().and_then(|h| self.page.hit_element(h));
-        let Some((link, url)) = element.and_then(|e| self.page.link_for(e)) else {
+        let hit = self.page.borrow().hit_test(position);
+        let element = hit.as_ref().and_then(|h| self.page.borrow().hit_element(h));
+        let Some((link, url)) = element.and_then(|e| self.page.borrow().link_for(e)) else {
             return;
         };
         if link != pressed {
@@ -1471,7 +1665,8 @@ impl Engine {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        if let Some(target) = self.page.link_target(link) {
+        let link_target = self.page.borrow().link_target(link);
+        if let Some(target) = link_target {
             let t = target.trim().to_ascii_lowercase();
             if !matches!(t.as_str(), "_self" | "_top" | "_parent") {
                 report(
@@ -1492,33 +1687,35 @@ impl Engine {
                 "",
             );
         }
-        if self
+        let download = self
             .page
+            .borrow()
             .doc
             .element(link)
-            .is_some_and(|e| e.has_attr(&ferrite_dom::Atom::from("download")))
-        {
+            .is_some_and(|e| e.has_attr(&ferrite_dom::Atom::from("download")));
+        if download {
             report(
                 CompatArea::Html,
                 "download attribute (navigated instead; downloads arrive in Milestone 6)",
                 "",
             );
         }
-        let noreferrer = self.page.link_has_rel(link, "noreferrer");
+        let noreferrer = self.page.borrow().link_has_rel(link, "noreferrer");
         let policy = self
             .page
+            .borrow()
             .doc
             .element(link)
             .and_then(|e| e.get_attr(&ferrite_dom::atoms::REFERRERPOLICY))
             .and_then(ReferrerPolicy::parse)
-            .unwrap_or(self.page.referrer_policy());
-        let privileged = self.page.kind == DocKind::Internal
-            || matches!(self.page.url.scheme(), "file" | "data" | "ferrite");
+            .unwrap_or(self.page.borrow().referrer_policy());
+        let privileged = self.page.borrow().kind == DocKind::Internal
+            || matches!(self.page.borrow().url.scheme(), "file" | "data" | "ferrite");
         let initiator = Initiator::Content {
-            origin: self.page.url.origin(),
-            referrer: (!noreferrer).then(|| self.page.url.clone()),
+            origin: self.page.borrow().url.origin(),
+            referrer: (!noreferrer).then(|| self.page.borrow().url.clone()),
             policy,
-            local_access: self.page.local_access(),
+            local_access: self.page.borrow().local_access(),
             privileged,
         };
         self.begin_navigation(NavRequest {
@@ -1546,11 +1743,11 @@ impl Engine {
         if remaining == Point::ZERO {
             return;
         }
-        let containers = self.page.scroll_containers().to_vec();
+        let containers = self.page.borrow_mut().scroll_containers().to_vec();
         if containers.is_empty() {
             return;
         }
-        let offsets = self.page.scroll_offsets.clone();
+        let offsets = self.page.borrow().scroll_offsets.clone();
         let shift_of = |ids: &[u64]| {
             ids.iter().fold(Point::ZERO, |acc, id| {
                 let o = offsets.get(id).copied().unwrap_or(Point::ZERO);
@@ -1569,6 +1766,7 @@ impl Engine {
         for c in hits {
             let current = self
                 .page
+                .borrow()
                 .scroll_offsets
                 .get(&c.id)
                 .copied()
@@ -1583,7 +1781,7 @@ impl Engine {
                 remaining.y -= next.y - current.y;
             }
             if next != current {
-                self.page.scroll_offsets.insert(c.id, next);
+                self.page.borrow_mut().scroll_offsets.insert(c.id, next);
                 changed = true;
             }
             if remaining.x.abs() < 0.01 && remaining.y.abs() < 0.01 {
@@ -1591,7 +1789,7 @@ impl Engine {
             }
         }
         if changed {
-            self.page.invalidate_paint();
+            self.page.borrow_mut().invalidate_paint();
         }
     }
 
@@ -1616,7 +1814,7 @@ impl Engine {
             "End" => Point::new(s.x, f32::MAX),
             _ => return,
         };
-        let target = self.page.clamp_scroll(target);
+        let target = self.page.borrow().clamp_scroll(target);
         if target != self.scroll {
             self.pending_scroll = None;
             self.scroll_root_to(target);
@@ -1635,7 +1833,7 @@ impl Engine {
         {
             c.cancel();
         }
-        self.page.cancel_all();
+        self.page.borrow_mut().cancel_all();
         self.send(EngineEvent::Crashed {
             reason: reason.to_string(),
         });
@@ -1643,7 +1841,7 @@ impl Engine {
             .history
             .current()
             .map(|e| e.url.clone())
-            .unwrap_or_else(|| self.page.url.clone());
+            .unwrap_or_else(|| self.page.borrow().url.clone());
         let html = internal_pages::crash_page(Some(url.as_str()), reason);
         let init = PageInit {
             doc: internal_document(&html),
@@ -1656,10 +1854,13 @@ impl Engine {
             cache_mode: CacheMode::Default,
             device: self.device.clone(),
             encoding: encoding_rs::UTF_8,
+            scripting: false,
+            parser: None,
         };
-        self.page = Page::new(init, self.env.clone());
+        self.script = None;
+        self.page = PageRef::new(Page::new(init, self.env.clone()));
         self.reset_document_state();
-        self.history.retain_doc(self.page.id);
+        self.history.retain_doc(self.page.borrow().id);
         self.send(EngineEvent::TitleChanged(self.display_title()));
         if !self.load_finished_sent {
             // End the UI's loading indicator.

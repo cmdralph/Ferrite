@@ -120,6 +120,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<BrowserWindow>, &mut VisualTestConte
         viewport: Size::new(1000.0, 600.0),
         device_pixel_ratio: 1.0,
         compat: CompatLog::new(),
+        script: None,
     };
     let text = Arc::new(GpuiTextSystem::new(Arc::new(NoopTextSystem::new())));
     let (view, cx) = cx.add_window_view(|window, cx| {

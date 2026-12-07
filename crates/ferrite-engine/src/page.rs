@@ -5,8 +5,17 @@
 //! Everything here runs on the engine thread. Fetches and decodes are
 //! started through the [`Loader`] and their completions come back through
 //! [`Page::fetch_done`] and [`Page::decoded`].
+//!
+//! The page is shared single-threaded state ([`PageRef`]): the engine and
+//! the document's script runtime both reach it. Every change to the
+//! document after the first discovery pass arrives through the DOM's
+//! mutation journal and is applied by [`Page::apply_mutations`]
+//! (`mutations`): style invalidation and resource discovery are
+//! incremental.
 
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -29,11 +38,16 @@ use url::Url;
 
 use crate::images::{DecodeError, Decoded, image_key_for_url};
 use crate::loader::{
-    DecodeOutput, Loader, MAX_FAVICON_BYTES, MAX_IMAGE_BYTES, MAX_STYLESHEET_BYTES, SinkMode,
+    DecodeOutput, Loader, MAX_FAVICON_BYTES, MAX_IMAGE_BYTES, MAX_SCRIPT_BYTES,
+    MAX_STYLESHEET_BYTES, SinkMode,
 };
 use crate::messages::{CursorKind, EngineEvent, SecurityState};
+use crate::script::Console;
+use crate::script::loading::ScriptState;
+use crate::script::parse::{LoadPhase, ParserState};
 use crate::srcset::select_image_source;
 
+mod mutations;
 mod objects;
 pub(crate) use objects::ObjectState;
 
@@ -97,6 +111,58 @@ pub(crate) struct PageInit {
     /// The document's character encoding (HTML "document's character
     /// encoding"): the environment encoding of its style sheets.
     pub encoding: &'static Encoding,
+    /// Scripting is enabled for the document (HTML §8.1.3.? "scripting is
+    /// enabled"): the engine has a script engine and the document may run
+    /// script.
+    pub scripting: bool,
+    /// The HTML parser, when the document is still being parsed (only with
+    /// scripting: without it, documents are parsed completely before the
+    /// page is created).
+    pub parser: Option<ParserState>,
+}
+
+/// The page shared between the engine and the document's script runtime:
+/// script natives reach the page synchronously from inside JavaScript
+/// calls, and they only receive the realm, so the page is shared
+/// single-threaded state.
+///
+/// Invariant: a borrow of the page is never held across a call into
+/// JavaScript. JavaScript is entered only from code that holds no borrow
+/// (the script runtime takes what it needs, releases the borrow, runs the
+/// script, then borrows again), so [`PageRef::borrow_mut`] cannot fail in
+/// engine code, and natives use [`PageRef::try_borrow_mut`] and throw if
+/// the invariant were ever broken.
+#[derive(Clone)]
+pub(crate) struct PageRef(Rc<RefCell<Page>>);
+
+impl PageRef {
+    pub(crate) fn new(page: Page) -> Self {
+        Self(Rc::new(RefCell::new(page)))
+    }
+
+    /// Shared access. Panics if the page is mutably borrowed, which the
+    /// invariant above rules out.
+    pub(crate) fn borrow(&self) -> Ref<'_, Page> {
+        self.0.borrow()
+    }
+
+    /// Exclusive access. Panics if the page is borrowed, which the
+    /// invariant above rules out.
+    pub(crate) fn borrow_mut(&self) -> RefMut<'_, Page> {
+        self.0.borrow_mut()
+    }
+
+    /// Shared access, or `None` while the page is mutably borrowed (for
+    /// natives).
+    pub(crate) fn try_borrow(&self) -> Option<Ref<'_, Page>> {
+        self.0.try_borrow().ok()
+    }
+
+    /// Exclusive access, or `None` while the page is borrowed (for
+    /// natives).
+    pub(crate) fn try_borrow_mut(&self) -> Option<RefMut<'_, Page>> {
+        self.0.try_borrow_mut().ok()
+    }
 }
 
 #[derive(Debug)]
@@ -105,9 +171,15 @@ enum SheetSource {
     Linked { url: Arc<str> },
 }
 
-/// One `<style>` or `<link rel=stylesheet>`, in document order.
+/// One `<style>`, `<link rel=stylesheet>` or `xml-stylesheet` processing
+/// instruction, kept in tree order.
 #[derive(Debug)]
 struct SheetSlot {
+    /// Stable id (pending fetches refer to it; slots come and go as the
+    /// document changes).
+    id: u64,
+    /// The owner node.
+    node: NodeId,
     source: SheetSource,
     /// The owner's `media` attribute. The sheet carries it too
     /// ([`Stylesheet::set_media`]), so the stylist re-evaluates it on
@@ -144,20 +216,40 @@ struct ImgBinding {
     density: f32,
 }
 
+/// How a pending style sheet blocks the document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SheetBlocking {
+    /// Render-blocking (HTML §4.2.4 "implicitly potentially
+    /// render-blocking": parser-inserted, before `<body>`).
+    render: bool,
+    /// HTML §4.2.4? "contributes a script-blocking style sheet":
+    /// parser-inserted, enabled and matching its media when inserted.
+    scripts: bool,
+}
+
 #[derive(Debug)]
 enum Pending {
     Sheet {
-        slot: usize,
-        blocking: bool,
+        /// [`SheetSlot::id`].
+        slot: u64,
+        blocking: SheetBlocking,
     },
     Import {
         url: Arc<str>,
         depth: u32,
         chain: Vec<Arc<str>>,
-        blocking: bool,
+        blocking: SheetBlocking,
         /// The importing sheet's encoding (the imported sheet's
         /// environment encoding, CSS Syntax 3 §3.2).
         environment: &'static Encoding,
+    },
+    /// The source of a classic script (`crate::script::loading`).
+    Script {
+        node: NodeId,
+        url: Arc<str>,
+        /// The fallback encoding: the `charset` attribute's, else the
+        /// document's.
+        encoding: &'static Encoding,
     },
     Image {
         url: Arc<str>,
@@ -219,12 +311,24 @@ pub struct PageTimings {
     pub layout_total: Duration,
     pub paint_total: Duration,
     pub elements_styled: u32,
+    /// Elements styled by every restyle so far (incremental restyles
+    /// add only what they restyled).
+    pub elements_styled_total: u64,
     pub boxes_laid_out: u32,
     pub display_items: usize,
     /// Subresource loads started (favicons excluded).
     pub subresources_requested: u32,
     /// Subresources that failed (see [`FailedLoad`]).
     pub subresources_failed: u32,
+    /// From the commit to the DOMContentLoaded point of HTML §13.2.7 "the
+    /// end" (parsing finished and deferred scripts ran).
+    pub dom_content_loaded: Duration,
+    /// From the commit to the load point (readiness "complete").
+    pub load: Duration,
+    /// Running scripts (classic scripts, microtask checkpoints included).
+    pub script: Duration,
+    /// Scripts executed.
+    pub scripts_run: u32,
 }
 
 /// A subresource that could not be used, and why.
@@ -263,11 +367,18 @@ pub(crate) struct Page {
     pub base_target: Option<String>,
 
     sheets: Vec<SheetSlot>,
+    next_sheet_id: u64,
+    /// `sheets` must be put back into tree order before the next refresh.
+    sheets_unsorted: bool,
+    /// CSSOM §6.2 "preferred CSS style sheet set name".
+    preferred_set: Option<String>,
     active_sheets: Vec<Arc<Stylesheet>>,
     imports: HashMap<Arc<str>, bool>,
     images: HashMap<Arc<str>, ImageEntry>,
     key_owner: HashMap<ImageKey, Arc<str>>,
+    /// `<img>` elements in the document, in discovery order.
     img_elements: Vec<NodeId>,
+    img_set: HashSet<NodeId>,
     img_bindings: HashMap<NodeId, ImgBinding>,
     /// What each `<object>` represents (HTML §4.8.7, [`objects`]).
     objects: HashMap<NodeId, ObjectState>,
@@ -282,8 +393,27 @@ pub(crate) struct Page {
     loads_total: u32,
     loads_done: u32,
     blocking_pending: u32,
+    /// Pending script-blocking style sheets (HTML "has a style sheet that
+    /// is blocking scripts").
+    script_blocking_pending: u32,
     render_block_deadline: Instant,
+    /// The favicon was chosen (once parsing finished); icon link changes
+    /// after that choose again.
+    favicon_requested: bool,
 
+    /// Title for documents without `<title>` (text and image documents).
+    title_override: Option<String>,
+    /// `<title>` elements decide the title.
+    title_from_document: bool,
+    /// The title changed since the engine last looked.
+    title_changed: bool,
+    /// The `Referrer-Policy` header's policy (it beats `<meta
+    /// name=referrer>`).
+    header_policy: Option<ReferrerPolicy>,
+
+    /// A restyle ran since the commit (before that, the first restyle is a
+    /// full one and journal records need no style invalidation).
+    styled: bool,
     full_restyle: bool,
     layout_forced: bool,
     repaint: bool,
@@ -298,6 +428,15 @@ pub(crate) struct Page {
     pub timings: PageTimings,
     created: Instant,
     failed: Vec<FailedLoad>,
+
+    /// The document's script elements and their execution queues.
+    pub(crate) scripts: ScriptState,
+    /// The HTML parser while the document is being parsed.
+    pub(crate) parser: Option<ParserState>,
+    /// Where the document is in HTML §13.2.7 "the end".
+    pub(crate) phase: LoadPhase,
+    /// Console messages and reported exceptions (bounded).
+    pub(crate) console: Console,
 }
 
 /// HTML "child text content": the concatenated data of Text children.
@@ -394,7 +533,7 @@ fn stylesheet_response_ok(response: &Response, doc_url: &Url, quirks: bool) -> R
 }
 
 /// `HTTP 404 Not Found`.
-fn http_status_reason(response: &Response) -> String {
+pub(crate) fn http_status_reason(response: &Response) -> String {
     let status = response.head.status;
     format!(
         "HTTP {} {}",
@@ -420,11 +559,15 @@ impl Page {
             cache_mode,
             device,
             encoding,
+            scripting,
+            parser,
         } = init;
         let url_arc: Arc<str> = Arc::from(url.as_str());
         doc.url = Some(url_arc.clone());
         doc.base_url = Some(url_arc.clone());
         let quirks = doc.quirks_mode() == ferrite_dom::QuirksMode::Quirks;
+        let title_from_document =
+            title_override.is_none() || matches!(kind, DocKind::Html | DocKind::Internal);
         let mut page = Self {
             id: NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
             doc,
@@ -433,7 +576,7 @@ impl Page {
             url_arc,
             kind,
             security,
-            title: title_override,
+            title: title_override.clone(),
             quirks,
             encoding,
             stylist: Stylist::new(device.clone()),
@@ -445,11 +588,15 @@ impl Page {
             base_target: None,
             env,
             sheets: Vec::new(),
+            next_sheet_id: 1,
+            sheets_unsorted: false,
+            preferred_set: None,
             active_sheets: Vec::new(),
             imports: HashMap::new(),
             images: HashMap::new(),
             key_owner: HashMap::new(),
             img_elements: Vec::new(),
+            img_set: HashSet::new(),
             img_bindings: HashMap::new(),
             objects: HashMap::new(),
             decoded: BTreeMap::new(),
@@ -462,7 +609,14 @@ impl Page {
             loads_total: 0,
             loads_done: 0,
             blocking_pending: 0,
+            script_blocking_pending: 0,
             render_block_deadline: Instant::now() + RENDER_BLOCK_TIMEOUT,
+            favicon_requested: false,
+            title_override,
+            title_from_document,
+            title_changed: false,
+            header_policy: referrer_policy,
+            styled: false,
             full_restyle: true,
             layout_forced: true,
             repaint: true,
@@ -476,17 +630,56 @@ impl Page {
             timings: PageTimings::default(),
             created: Instant::now(),
             failed: Vec::new(),
+            scripts: ScriptState::new(scripting),
+            parser,
+            phase: LoadPhase::Parsing,
+            console: Console::default(),
         };
         let start = Instant::now();
-        let has_explicit_policy = referrer_policy.is_some();
-        page.discover(has_explicit_policy);
+        page.discover();
         page.refresh_author_sheets();
         page.timings.discover = start.elapsed();
+        // From here on every change arrives through the mutation journal
+        // (`apply_mutations`).
+        page.doc.set_recording(true);
+        page.title_changed = false;
+        let parsed = match &page.parser {
+            Some(parser) => {
+                page.timings.parse = parser.elapsed();
+                parser.is_done()
+            }
+            None => true,
+        };
+        // A prebuilt document with scripts finishes "parsing" once they
+        // have been prepared (`crate::script::loading`).
+        if parsed && page.scripts.prebuilt_is_empty() {
+            page.parsing_finished();
+        }
         page
     }
 
     pub(crate) fn url_arc(&self) -> Arc<str> {
         self.url_arc.clone()
+    }
+
+    /// The document's character encoding.
+    pub(crate) fn encoding(&self) -> &'static Encoding {
+        self.encoding
+    }
+
+    /// The `Referrer-Policy` header's policy.
+    pub(crate) fn header_policy(&self) -> Option<ReferrerPolicy> {
+        self.header_policy
+    }
+
+    /// The cache mode the document was loaded with.
+    pub(crate) fn cache_mode(&self) -> CacheMode {
+        self.cache_mode
+    }
+
+    /// Time since the page was created (load timings).
+    pub(crate) fn since_created(&self) -> Duration {
+        self.created.elapsed()
     }
 
     pub(crate) fn layout_tree(&self) -> &LayoutTree {
@@ -572,18 +765,34 @@ impl Page {
     /// `base` element with an `href` (§4.2.3 "set the frozen base URL":
     /// parsed against the fallback base URL; failures and `data:` /
     /// `javascript:` results fall back), else the fallback base URL (the
-    /// document URL; `about:blank` has no creator base URL here).
+    /// document URL; `about:blank` has no creator base URL here). Also the
+    /// first `base` element's `target` (HTML §4.2.3 "the document's base
+    /// target").
     fn update_base_url(&mut self) {
         let fallback = self.url.clone();
         let mut base = fallback.clone();
-        let first_base = self.doc.descendants(self.doc.root()).find(|&n| {
-            self.doc.is_html_element(n, &atoms::BASE)
-                && self
-                    .doc
-                    .element(n)
-                    .is_some_and(|e| e.has_attr(&atoms::HREF))
-        });
-        if let Some(node) = first_base
+        let mut first_href = None;
+        let mut target = None;
+        for n in self.doc.descendants(self.doc.root()) {
+            if !self.doc.is_html_element(n, &atoms::BASE) {
+                continue;
+            }
+            let Some(el) = self.doc.element(n) else {
+                continue;
+            };
+            if first_href.is_none() && el.has_attr(&atoms::HREF) {
+                first_href = Some(n);
+            }
+            if target.is_none()
+                && let Some(t) = el.get_attr(&atoms::TARGET)
+            {
+                target = Some(t.to_string());
+            }
+            if first_href.is_some() && target.is_some() {
+                break;
+            }
+        }
+        if let Some(node) = first_href
             && let Some(href) = self
                 .doc
                 .element(node)
@@ -595,6 +804,7 @@ impl Page {
         }
         self.doc.base_url = Some(Arc::from(base.as_str()));
         self.base_url = base;
+        self.base_target = target;
     }
 
     /// Resolve a URL attribute against the document base URL (HTML §2.4.2
@@ -604,165 +814,64 @@ impl Page {
         self.base_url.join(href).ok()
     }
 
-    /// One tree-order pass over the document: base URL, title, referrer
-    /// policy, style sheets, images and icons.
-    fn discover(&mut self, has_explicit_policy: bool) {
+    /// The first discovery pass over a new document: everything in it is
+    /// treated as inserted (base URL, title, referrer policy, style sheets,
+    /// images, objects, scripts). Later changes arrive through the
+    /// mutation journal and take the same path for the nodes they insert
+    /// (`mutations`).
+    fn discover(&mut self) {
         self.update_base_url();
-        let body = self.doc.body();
-        let mut seen_body = false;
-        let mut title_node = None;
-        let mut preferred_set: Option<String> = None;
-        let mut style_nodes: Vec<(NodeId, bool)> = Vec::new();
-        let mut icons: Vec<NodeId> = Vec::new();
-        let mut base_target = None;
-        let mut meta_policy = None;
-        let mut objects: Vec<NodeId> = Vec::new();
-        // CSSOM §6.3.2: `xml-stylesheet` processing instructions in the
-        // prolog of an XML document come first in tree order.
-        if self.doc.kind == ferrite_dom::DocumentKind::Xml {
-            let root = self.doc.root();
-            for n in self.doc.children(root) {
-                if self.doc.is_element(n) {
-                    break;
-                }
-                if crate::documents::xml_stylesheet(&self.doc, n).is_some() {
-                    style_nodes.push((n, true));
-                }
-            }
-        }
-        let ids: Vec<NodeId> = self.doc.descendants(self.doc.root()).collect();
-        for &n in &ids {
-            if Some(n) == body {
-                seen_body = true;
-            }
-            let Some(el) = self.doc.element(n) else {
-                continue;
-            };
-            let local = el.local_name().clone();
-            match el.name.ns {
-                Namespace::Html => {}
-                Namespace::Svg if local == atoms::STYLE => {
-                    style_nodes.push((n, !seen_body));
-                    continue;
-                }
-                _ => continue,
-            }
-            if local == atoms::TITLE {
-                title_node.get_or_insert(n);
-            } else if local == atoms::STYLE || local == atoms::LINK {
-                style_nodes.push((n, !seen_body));
-                if local == atoms::LINK {
-                    let rel = el.get_attr(&atoms::REL).map(rel_tokens).unwrap_or_default();
-                    if rel.iter().any(|t| t == "icon") {
-                        icons.push(n);
-                    }
-                }
-            } else if local == atoms::IMG {
-                self.img_elements.push(n);
-            } else if local == atoms::BASE {
-                if base_target.is_none()
-                    && let Some(t) = el.get_attr(&atoms::TARGET)
-                {
-                    base_target = Some(t.to_string());
-                }
-            } else if local == atoms::META {
-                let name = el.get_attr(&atoms::NAME).map(str::to_ascii_lowercase);
-                let equiv = el.get_attr(&atoms::HTTP_EQUIV).map(str::to_ascii_lowercase);
-                let content = el.get_attr(&atoms::CONTENT).unwrap_or("");
-                if name.as_deref() == Some("referrer") {
-                    if let Some(p) = meta_referrer_policy(content) {
-                        meta_policy = Some(p);
-                    }
-                } else if equiv.as_deref() == Some("default-style") && preferred_set.is_none() {
-                    if !content.trim().is_empty() {
-                        preferred_set = Some(content.trim().to_string());
-                    }
-                } else if equiv.as_deref() == Some("refresh") {
-                    report(
-                        CompatArea::Html,
-                        "<meta http-equiv=refresh> (ignored)",
-                        content,
-                    );
-                }
-            } else if local == atoms::SCRIPT {
-                report(
-                    CompatArea::Script,
-                    "script (not executed before Milestone 4)",
-                    el.get_attr(&atoms::SRC).unwrap_or("inline"),
-                );
-            } else if local == atoms::OBJECT {
-                objects.push(n);
-            } else if matches!(local.as_str(), "iframe" | "frame" | "embed") {
-                report(
-                    CompatArea::Html,
-                    "embedded content (iframe/object/embed) not rendered",
-                    local.as_str(),
-                );
-            }
-        }
-        self.base_target = base_target;
-        if !has_explicit_policy && let Some(p) = meta_policy {
-            self.referrer_policy = p;
-        }
-        // HTML §3.1.? `document.title`: the first `title` element's child
-        // text content, ASCII whitespace stripped and collapsed.
-        if (self.title.is_none() || matches!(self.kind, DocKind::Html | DocKind::Internal))
-            && let Some(t) = title_node
-        {
-            let title = collapse_whitespace(&child_text_content(&self.doc, t));
-            if !title.is_empty() {
-                self.title = Some(title);
-            }
-        }
-        // The preferred style sheet set name (CSSOM §6.2 "preferred CSS
-        // style sheet set name"): `<meta http-equiv=default-style>` or the
-        // first titled, non-alternate sheet.
-        if preferred_set.is_none() {
-            for &(n, _) in &style_nodes {
-                let Some(el) = self.doc.element(n) else {
-                    if let Some(pi) = crate::documents::xml_stylesheet(&self.doc, n)
-                        && !pi.title.trim().is_empty()
-                        && !pi.alternate
-                    {
-                        preferred_set = Some(pi.title.trim().to_string());
-                        break;
-                    }
-                    continue;
-                };
-                let title = el.get_attr(&atoms::TITLE).unwrap_or("").trim();
-                if title.is_empty() {
-                    continue;
-                }
-                let is_style = el.local_name() == &atoms::STYLE;
-                let rel = el.get_attr(&atoms::REL).map(rel_tokens).unwrap_or_default();
-                let is_sheet_link = rel.iter().any(|t| t == "stylesheet");
-                let alternate = rel.iter().any(|t| t == "alternate");
-                if is_style || (is_sheet_link && !alternate) {
-                    preferred_set = Some(title.to_string());
-                    break;
-                }
-            }
-        }
-        for (n, before_body) in style_nodes {
-            if self.sheets.len() >= MAX_SHEETS {
-                report(CompatArea::Css, "too many style sheets (rest ignored)", "");
-                break;
-            }
-            self.add_sheet(n, before_body, preferred_set.as_deref());
-        }
-        let imgs = self.img_elements.clone();
-        for img in imgs {
-            self.bind_img(img);
-        }
-        self.start_objects(objects);
-        self.request_favicon(&icons);
+        let root = self.doc.root();
+        // The parser created everything that is in the document now.
+        self.scan_inserted(&[root], true);
+        // A tree-order walk registers sheets in tree order.
+        self.sheets_unsorted = false;
+        self.update_title();
     }
 
-    /// Register a `<style>` or `<link rel=stylesheet>` and start fetching
-    /// a linked sheet.
-    fn add_sheet(&mut self, node: NodeId, before_body: bool, preferred_set: Option<&str>) {
+    /// HTML §3.1.? `document.title`: the first `title` element's child text
+    /// content, ASCII whitespace stripped and collapsed; documents without
+    /// one (or with an empty one) keep their fallback title.
+    fn update_title(&mut self) {
+        if !self.title_from_document {
+            return;
+        }
+        let root = self.doc.root();
+        let first = self
+            .doc
+            .descendants(root)
+            .find(|&n| self.doc.is_html_element(n, &atoms::TITLE));
+        let title = first
+            .map(|t| collapse_whitespace(&child_text_content(&self.doc, t)))
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.title_override.clone());
+        if title != self.title {
+            self.title = title;
+            self.title_changed = true;
+        }
+    }
+
+    /// Whether the title changed since the last call (the engine tells the
+    /// UI).
+    pub(crate) fn take_title_changed(&mut self) -> bool {
+        std::mem::take(&mut self.title_changed)
+    }
+
+    /// Register a `<style>` or `<link rel=stylesheet>` (unless already
+    /// registered) and start fetching a linked sheet. `blocking` says how a
+    /// parser-inserted sheet blocks rendering and scripts.
+    fn add_sheet(&mut self, node: NodeId, blocking: SheetBlocking) {
+        if self.sheets.iter().any(|s| s.node == node) {
+            return;
+        }
+        if self.sheets.len() >= MAX_SHEETS {
+            report(CompatArea::Css, "too many style sheets (rest ignored)", "");
+            return;
+        }
+        let preferred_set = self.preferred_set.clone();
+        let preferred_set = preferred_set.as_deref();
         let Some(el) = self.doc.element(node) else {
-            self.add_xml_stylesheet(node, before_body, preferred_set);
+            self.add_xml_stylesheet(node, blocking, preferred_set);
             return;
         };
         let is_link = el.local_name() == &atoms::LINK;
@@ -811,12 +920,17 @@ impl Page {
             }
             SheetSource::Inline
         };
-        self.register_sheet(node, source, media, enabled, before_body);
+        self.register_sheet(node, source, media, enabled, blocking);
     }
 
     /// CSSOM §6.3.2 "The xml-stylesheet processing instruction": a linked
     /// sheet like `<link rel=stylesheet>`.
-    fn add_xml_stylesheet(&mut self, node: NodeId, before_body: bool, preferred_set: Option<&str>) {
+    fn add_xml_stylesheet(
+        &mut self,
+        node: NodeId,
+        blocking: SheetBlocking,
+        preferred_set: Option<&str>,
+    ) {
         let Some(pi) = crate::documents::xml_stylesheet(&self.doc, node) else {
             return;
         };
@@ -836,53 +950,50 @@ impl Page {
         let source = SheetSource::Linked {
             url: Arc::from(url.as_str()),
         };
-        self.register_sheet(node, source, media, enabled, before_body);
+        self.register_sheet(node, source, media, enabled, blocking);
     }
 
     /// Add a style sheet slot: parse an inline sheet, or start fetching a
-    /// linked one.
+    /// linked one. Blocking applies only to sheets that are enabled and
+    /// match their media now.
     fn register_sheet(
         &mut self,
         node: NodeId,
         source: SheetSource,
         media: Option<MediaList>,
         enabled: bool,
-        before_body: bool,
+        blocking: SheetBlocking,
     ) {
         let media_matches = media.as_ref().is_none_or(|m| m.evaluate(&self.device));
-        let slot_index = self.sheets.len();
+        let applies = media_matches && enabled;
+        let blocking = SheetBlocking {
+            render: blocking.render && applies,
+            scripts: blocking.scripts && applies,
+        };
+        let id = self.next_sheet_id;
+        self.next_sheet_id += 1;
+        // Insertions may land anywhere in tree order (the first discovery
+        // pass, a tree-order walk, clears this again).
+        self.sheets_unsorted |= !self.sheets.is_empty();
         match &source {
             SheetSource::Inline => {
-                let text = child_text_content(&self.doc, node);
-                // CSSOM §6.1: an inline sheet has no location; its `url()`
-                // values and `@import`s resolve against the document base
-                // URL.
-                let start = Instant::now();
-                let mut sheet = Stylesheet::parse_with_base(
-                    &text,
-                    None,
-                    Some(self.base_url.as_str()),
-                    Origin::Author,
-                    self.quirks,
-                );
-                self.timings.stylesheet_parse += start.elapsed();
-                if let Some(m) = &media {
-                    sheet.set_media(m.clone());
-                }
-                let sheet = Arc::new(sheet);
+                let sheet = Arc::new(self.parse_inline_sheet(node, media.as_ref()));
                 self.sheets.push(SheetSlot {
+                    id,
+                    node,
                     source,
                     media,
                     enabled,
                     sheet: Some(sheet.clone()),
                 });
-                let blocking = before_body && media_matches && enabled;
                 let encoding = self.encoding;
                 self.request_imports(&sheet, None, &[], 0, blocking, encoding);
             }
             SheetSource::Linked { url } => {
                 let url_str = url.clone();
                 self.sheets.push(SheetSlot {
+                    id,
+                    node,
                     source,
                     media,
                     enabled,
@@ -891,22 +1002,67 @@ impl Page {
                 let Ok(parsed) = Url::parse(&url_str) else {
                     return;
                 };
-                // HTML: parser-inserted sheets before <body> that apply
-                // block rendering (§4.2.4 "implicitly potentially
-                // render-blocking"; "allows adding render-blocking
-                // elements" requires a null body element).
-                let blocking = before_body && media_matches && enabled;
                 let request = self.subresource_request(parsed, Destination::Style, None);
                 self.start_fetch(
                     request,
-                    Pending::Sheet {
-                        slot: slot_index,
-                        blocking,
-                    },
+                    Pending::Sheet { slot: id, blocking },
                     MAX_STYLESHEET_BYTES,
                     blocking,
                 );
             }
+        }
+    }
+
+    /// Parse the child text of a `<style>` element. CSSOM §6.1: an inline
+    /// sheet has no location; its `url()` values and `@import`s resolve
+    /// against the document base URL.
+    fn parse_inline_sheet(&mut self, node: NodeId, media: Option<&MediaList>) -> Stylesheet {
+        let text = child_text_content(&self.doc, node);
+        let start = Instant::now();
+        let mut sheet = Stylesheet::parse_with_base(
+            &text,
+            None,
+            Some(self.base_url.as_str()),
+            Origin::Author,
+            self.quirks,
+        );
+        self.timings.stylesheet_parse += start.elapsed();
+        if let Some(m) = media {
+            sheet.set_media(m.clone());
+        }
+        sheet
+    }
+
+    /// Remove the style sheet owned by `node`, if any. A pending fetch for
+    /// it stops blocking rendering and scripts; its completion is ignored.
+    fn remove_sheet(&mut self, node: NodeId) {
+        let Some(index) = self.sheets.iter().position(|s| s.node == node) else {
+            return;
+        };
+        let slot = self.sheets.remove(index);
+        for pending in self.pending.values_mut() {
+            if let Pending::Sheet { slot: id, blocking } = pending
+                && *id == slot.id
+            {
+                let was = std::mem::take(blocking);
+                if was.render {
+                    self.blocking_pending = self.blocking_pending.saturating_sub(1);
+                }
+                if was.scripts {
+                    self.script_blocking_pending = self.script_blocking_pending.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// Re-process the sheet of a `<style>`, `<link>` or `xml-stylesheet`
+    /// processing instruction after its text or attributes changed (HTML
+    /// §4.2.6 "update a style block", §4.6.7.? "process the linked
+    /// resource"). Not parser-inserted any more: nothing blocks.
+    fn resync_sheet(&mut self, node: NodeId) {
+        self.remove_sheet(node);
+        if self.doc.is_connected(node) {
+            self.add_sheet(node, SheetBlocking::default());
         }
     }
 
@@ -919,7 +1075,7 @@ impl Page {
         parent: Option<&Url>,
         chain: &[Arc<str>],
         depth: u32,
-        blocking: bool,
+        blocking: SheetBlocking,
         environment: &'static Encoding,
     ) {
         let urls = sheet.import_urls();
@@ -969,6 +1125,9 @@ impl Page {
     /// not match are included: the stylist evaluates their media lists
     /// for the current device (and again after device changes).
     fn refresh_author_sheets(&mut self) {
+        if std::mem::take(&mut self.sheets_unsorted) {
+            self.sort_sheets();
+        }
         let active: Vec<Arc<Stylesheet>> = self
             .sheets
             .iter()
@@ -985,6 +1144,22 @@ impl Page {
             self.active_sheets = active;
             self.full_restyle = true;
         }
+    }
+
+    /// Put the sheet slots in tree order of their owners (CSSOM §6.2
+    /// "document or shadow root CSS style sheets": tree order).
+    fn sort_sheets(&mut self) {
+        let owners: HashSet<NodeId> = self.sheets.iter().map(|s| s.node).collect();
+        let root = self.doc.root();
+        let order: HashMap<NodeId, usize> = self
+            .doc
+            .descendants(root)
+            .filter(|n| owners.contains(n))
+            .enumerate()
+            .map(|(i, n)| (n, i))
+            .collect();
+        self.sheets
+            .sort_by_key(|s| order.get(&s.node).copied().unwrap_or(usize::MAX));
     }
 
     /// Build a subresource request with this document's origin, referrer
@@ -1009,7 +1184,13 @@ impl Page {
         request
     }
 
-    fn start_fetch(&mut self, request: Request, pending: Pending, max: usize, blocking: bool) {
+    fn start_fetch(
+        &mut self,
+        request: Request,
+        pending: Pending,
+        max: usize,
+        blocking: SheetBlocking,
+    ) {
         let counts = !matches!(pending, Pending::Favicon);
         let (token, canceller) = self.env.loader.fetch(request, SinkMode::Subresource, max);
         self.pending.insert(token, pending);
@@ -1020,9 +1201,35 @@ impl Page {
             self.loads_total += 1;
             self.timings.subresources_requested += 1;
         }
-        if blocking {
+        if blocking.render {
             self.blocking_pending += 1;
         }
+        if blocking.scripts {
+            self.script_blocking_pending += 1;
+        }
+    }
+
+    /// HTML "has a style sheet that is blocking scripts".
+    pub(crate) fn has_script_blocking_sheets(&self) -> bool {
+        self.script_blocking_pending > 0
+    }
+
+    /// Start fetching the source of an external classic script (HTML
+    /// §8.1.3.? "fetch a classic script": destination "script", no-cors);
+    /// `encoding` is the fallback encoding.
+    pub(crate) fn fetch_script(&mut self, node: NodeId, url: Url, encoding: &'static Encoding) {
+        let url_arc: Arc<str> = Arc::from(url.as_str());
+        let request = self.subresource_request(url, Destination::Script, None);
+        self.start_fetch(
+            request,
+            Pending::Script {
+                node,
+                url: url_arc,
+                encoding,
+            },
+            MAX_SCRIPT_BYTES,
+            SheetBlocking::default(),
+        );
     }
 
     // ------------------------------------------------------------------
@@ -1168,7 +1375,7 @@ impl Page {
                 request,
                 Pending::Image { url: url.clone() },
                 MAX_IMAGE_BYTES,
-                false,
+                SheetBlocking::default(),
             );
             ImageState::Fetching
         };
@@ -1217,15 +1424,35 @@ impl Page {
         }
     }
 
+    /// An HTML `<link>` whose `rel` has the `icon` keyword.
+    fn is_icon_link(&self, node: NodeId) -> bool {
+        self.doc.is_html_element(node, &atoms::LINK)
+            && self
+                .doc
+                .element(node)
+                .and_then(|e| e.get_attr(&atoms::REL))
+                .is_some_and(|r| rel_tokens(r).iter().any(|t| t == "icon"))
+    }
+
     /// The best `<link rel=icon>` (HTML §4.6.7.8 "link type icon": the UA
     /// picks by type and sizes; we skip SVG and prefer 32px-ish icons),
     /// else `/favicon.ico` for HTTP(S) documents.
-    fn request_favicon(&mut self, icons: &[NodeId]) {
+    ///
+    /// Chosen once parsing has finished, and again when icon links change
+    /// later.
+    pub(crate) fn request_favicon(&mut self) {
+        self.favicon_requested = true;
         if !matches!(self.kind, DocKind::Html | DocKind::Text | DocKind::Image) {
             return;
         }
+        let root = self.doc.root();
+        let icons: Vec<NodeId> = self
+            .doc
+            .descendants(root)
+            .filter(|&n| self.is_icon_link(n))
+            .collect();
         let mut best: Option<(u32, Url)> = None;
-        for &n in icons {
+        for &n in &icons {
             let Some(el) = self.doc.element(n) else {
                 continue;
             };
@@ -1264,7 +1491,12 @@ impl Page {
             None => return,
         };
         let request = self.subresource_request(url, Destination::Image, None);
-        self.start_fetch(request, Pending::Favicon, MAX_FAVICON_BYTES, false);
+        self.start_fetch(
+            request,
+            Pending::Favicon,
+            MAX_FAVICON_BYTES,
+            SheetBlocking::default(),
+        );
     }
 
     // ------------------------------------------------------------------
@@ -1284,9 +1516,7 @@ impl Page {
         match pending {
             Pending::Sheet { slot, blocking } => {
                 self.loads_done += 1;
-                if blocking {
-                    self.blocking_pending = self.blocking_pending.saturating_sub(1);
-                }
+                self.unblock(blocking);
                 self.sheet_loaded(slot, blocking, result);
             }
             Pending::Import {
@@ -1297,10 +1527,16 @@ impl Page {
                 environment,
             } => {
                 self.loads_done += 1;
-                if blocking {
-                    self.blocking_pending = self.blocking_pending.saturating_sub(1);
-                }
+                self.unblock(blocking);
                 self.import_loaded(url, depth, chain, blocking, environment, result);
+            }
+            Pending::Script {
+                node,
+                url,
+                encoding,
+            } => {
+                self.loads_done += 1;
+                self.script_fetched(node, &url, encoding, result);
             }
             Pending::Image { url } => match result {
                 Ok(response) if response.head.ok() && !response.body.is_empty() => {
@@ -1344,7 +1580,7 @@ impl Page {
     }
 
     /// Record a failed subresource (bounded) for diagnostics.
-    fn load_failed(&mut self, url: &str, reason: String) {
+    pub(crate) fn load_failed(&mut self, url: &str, reason: String) {
         self.timings.subresources_failed += 1;
         tracing::debug!(url = %crate::internal_pages::ellipsize(url, 300), %reason, "subresource failed");
         if self.failed.len() < MAX_FAILED {
@@ -1367,12 +1603,27 @@ impl Page {
         }
     }
 
+    /// A pending sheet finished: it no longer blocks.
+    fn unblock(&mut self, blocking: SheetBlocking) {
+        if blocking.render {
+            self.blocking_pending = self.blocking_pending.saturating_sub(1);
+        }
+        if blocking.scripts {
+            self.script_blocking_pending = self.script_blocking_pending.saturating_sub(1);
+        }
+    }
+
     fn sheet_loaded(
         &mut self,
-        slot: usize,
-        blocking: bool,
+        slot_id: u64,
+        blocking: SheetBlocking,
         result: Result<Box<Response>, NetError>,
     ) {
+        // The owner was removed (or re-processed) meanwhile: nothing to
+        // apply.
+        let Some(slot) = self.sheets.iter().position(|s| s.id == slot_id) else {
+            return;
+        };
         let requested_url = match self.sheets.get(slot).map(|s| &s.source) {
             Some(SheetSource::Linked { url }) => url.to_string(),
             _ => String::new(),
@@ -1410,7 +1661,7 @@ impl Page {
         url: Arc<str>,
         depth: u32,
         chain: Vec<Arc<str>>,
-        blocking: bool,
+        blocking: SheetBlocking,
         environment: &'static Encoding,
         result: Result<Box<Response>, NetError>,
     ) {
@@ -1579,9 +1830,12 @@ impl Page {
     // Loading state
     // ------------------------------------------------------------------
 
-    /// Subresources still loading (style sheets, imports, images).
+    /// Subresources still loading (style sheets, imports, images,
+    /// scripts), or the document has not reached the load point of HTML
+    /// §13.2.7 "the end" (still parsing, or deferred or async scripts not
+    /// yet run).
     pub(crate) fn is_loading(&self) -> bool {
-        self.loads_done < self.loads_total
+        self.loads_done < self.loads_total || self.phase < LoadPhase::Load
     }
 
     /// Whether any fetch or decode is outstanding (favicon included).
@@ -1621,13 +1875,14 @@ impl Page {
                     if let Some(SheetSlot {
                         source: SheetSource::Linked { url },
                         ..
-                    }) = self.sheets.get(*slot)
+                    }) = self.sheets.iter().find(|s| s.id == *slot)
                     {
                         cancelled.push(url.to_string());
                     }
                 }
                 Pending::Import { url, .. }
                 | Pending::Image { url }
+                | Pending::Script { url, .. }
                 | Pending::Object { url, .. } => {
                     cancelled.push(url.to_string());
                 }
@@ -1646,7 +1901,11 @@ impl Page {
         self.pending.clear();
         self.decoding.clear();
         self.blocking_pending = 0;
+        self.script_blocking_pending = 0;
         self.loads_done = self.loads_total;
+        // HTML §7.? "stop document loading" aborts the parser; scripts
+        // waiting for their source never run.
+        self.abort_parser();
         if dropped > 0 {
             self.repaint = true;
         }
@@ -1701,9 +1960,11 @@ impl Page {
             || self.painted_generation != Some(self.doc.generation())
     }
 
-    /// Restyle what is dirty, then collect CSS image URLs from the new
-    /// styles and start loading them.
+    /// Apply pending document changes (the mutation journal), restyle what
+    /// is dirty, then collect CSS image URLs from the new styles and start
+    /// loading them.
     pub(crate) fn update_style(&mut self) {
+        self.apply_mutations();
         let flags = self.root_flags();
         if !self.full_restyle
             && !flags.intersects(NodeFlags::STYLE_DIRTY | NodeFlags::DESCENDANT_STYLE_DIRTY)
@@ -1722,6 +1983,8 @@ impl Page {
         self.timings.restyle = start.elapsed();
         self.timings.restyle_total += self.timings.restyle;
         self.timings.elements_styled = stats.elements_styled;
+        self.timings.elements_styled_total += u64::from(stats.elements_styled);
+        self.styled = true;
         if self.full_restyle || stats.elements_styled > 0 {
             // Fragments carry the computed styles paint reads, and a
             // paint-only change (`:hover` colours, say) marks its element
