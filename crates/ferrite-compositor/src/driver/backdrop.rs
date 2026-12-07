@@ -81,6 +81,10 @@ struct Level {
     context: bool,
     /// The pop that closes it.
     close: DisplayItem,
+    /// Length of the output before its push: an earlier frame that kept
+    /// nothing is dropped whole, so a sticky frame elsewhere on the page
+    /// does not change the layer (and force a new raster) as it moves.
+    start: usize,
 }
 
 /// The items to rasterize for the blending stacking context `items[i]`
@@ -142,7 +146,11 @@ pub(super) fn backdrop_range(
                         if level.scroll {
                             inner.pop();
                         }
-                        out.push(item.clone());
+                        if out.len() > level.start + 1 {
+                            out.push(item.clone());
+                        } else {
+                            out.truncate(level.start);
+                        }
                     }
                 }
                 leaf => {
@@ -235,6 +243,7 @@ pub(super) fn backdrop_range(
                 DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_)
             ),
             close,
+            start: out.len(),
         });
         out.push(item.clone());
         j += 1;

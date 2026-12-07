@@ -650,3 +650,47 @@ fn blend_mode_backdrops_hold_stuck_and_fixed_content() {
         );
     }
 }
+
+/// A sticky frame painted earlier but elsewhere on the page moves every
+/// frame while scrolling; it must not enter a blending context's backdrop
+/// layer, or the layer changes (and is rasterized again) every frame (the
+/// scrolling cost went from about 1 ms to 17 ms per frame on a page of
+/// blended thumbnails beside a sticky sidebar).
+#[test]
+fn blend_mode_backdrops_ignore_sticky_content_elsewhere() {
+    let mut dl = list(100.0, 1000.0);
+    dl.push(rect(Rect::new(0.0, 0.0, 100.0, 1000.0), BLUE));
+    let side = Rect::new(0.0, 0.0, 30.0, 20.0);
+    dl.push(sticky_header(None, side, Rect::new(0.0, 0.0, 30.0, 1000.0)));
+    dl.push(rect(side, YELLOW));
+    dl.push(DisplayItem::PopStickyFrame);
+    dl.push(group(
+        Rect::new(50.0, 0.0, 40.0, 1000.0),
+        1.0,
+        BlendMode::Multiply,
+        vec![],
+    ));
+    dl.push(rect(Rect::new(50.0, 0.0, 40.0, 1000.0), RED));
+    dl.push(DisplayItem::PopStackingContext);
+    let shared = Arc::new(dl);
+    let mut driver = Driver::new();
+    let mut gpui = Limited(SoftwareCompositor::new(Arc::new(AhemFont)), GPUI_LIKE);
+    let mut raster = SoftwareRasterizer::new(Arc::new(AhemFont));
+    let mut rasterized = Vec::new();
+    for y in [0.0, 10.0, 20.0, 30.0] {
+        let p = FrameParams {
+            viewport: Rect::new(0.0, y, 100.0, 100.0),
+            ..params(100.0, 100.0)
+        };
+        let stats = driver.composite_shared(&shared, &p, &HashMap::new(), &mut gpui, &mut raster);
+        rasterized.push(stats.layers_rasterized);
+        let layered = gpui
+            .0
+            .pixmap()
+            .map(Rgba8Image::from_pixmap)
+            .unwrap_or_else(|| Rgba8Image::new(1, 1));
+        assert_px(&layered, 70, 50, BLACK, 0);
+        assert_px(&layered, 10, 10, YELLOW, 0);
+    }
+    assert_eq!(rasterized, vec![1, 0, 0, 0]);
+}
