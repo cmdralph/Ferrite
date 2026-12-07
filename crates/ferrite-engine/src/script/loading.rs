@@ -261,7 +261,7 @@ impl Page {
                 .unwrap_or("inline");
             report(
                 CompatArea::Script,
-                "script (not executed: scripting is disabled)",
+                "script (not executed before Milestone 4)",
                 src,
             );
             return;

@@ -727,7 +727,7 @@ fn scripting_disabled_leaves_documents_unchanged() {
             .compat()
             .entries()
             .iter()
-            .any(|e| e.feature.contains("scripting is disabled"))
+            .any(|e| e.feature.contains("script (not executed"))
     );
 
     let (mut page, _) = scripted(false);
