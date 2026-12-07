@@ -375,6 +375,7 @@ impl Engine {
             }
             EngineCommand::ScrollTo(p) => self.ui_scrolled(p),
             EngineCommand::Input(event) => self.input(event),
+            EngineCommand::AnimationFrame => {}
             EngineCommand::SetVisible(visible) => {
                 self.visible = visible;
                 if visible {

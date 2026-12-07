@@ -34,6 +34,15 @@
 //!   scrollable nested box may scroll both.
 //! - **Frames** are coalesced to at most one per ~16 ms while things change,
 //!   and none are sent while the tab is hidden ([`EngineCommand::SetVisible`]).
+//! - **Animation frames** (HTML §8.1.7.3 "update the rendering", §8.10
+//!   `requestAnimationFrame`) are paced by the display: when the page has
+//!   animation frame callbacks waiting, the engine sends
+//!   [`EngineEvent::AnimationFrameRequested`] once (it does not repeat it
+//!   until the request has been answered). The UI answers with exactly one
+//!   [`EngineCommand::AnimationFrame`] from the next GPUI frame callback of
+//!   the window showing the tab; several requests before that frame get one
+//!   answer. Hidden tabs get no animation frames: the UI keeps the request
+//!   pending and answers it at the first frame after the tab is shown.
 
 use std::sync::Arc;
 
@@ -138,6 +147,13 @@ pub enum EngineCommand {
     Input(InputEvent),
     /// Tab became visible/hidden (hidden tabs throttle timers and rendering).
     SetVisible(bool),
+    /// A display-synchronized rendering opportunity, answering
+    /// [`EngineEvent::AnimationFrameRequested`]: the window showing the tab
+    /// is drawing a frame (sent from GPUI's next-frame callback). The engine
+    /// timestamps it on receipt and runs "update the rendering" (HTML
+    /// §8.1.7.3): the animation frame callbacks with that timestamp, then
+    /// style, layout and paint. See the module docs.
+    AnimationFrame,
     Shutdown,
 }
 
@@ -229,4 +245,9 @@ pub enum EngineEvent {
     Crashed {
         reason: String,
     },
+    /// The page has animation frame callbacks (`requestAnimationFrame`)
+    /// waiting: answer with one [`EngineCommand::AnimationFrame`] at the
+    /// next frame of the window showing the tab (not while it is hidden).
+    /// Sent once per outstanding request. See the module docs.
+    AnimationFrameRequested,
 }
