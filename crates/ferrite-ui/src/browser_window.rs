@@ -18,6 +18,12 @@
 //! position with `EngineCommand::ScrollTo`, and forwards every wheel event
 //! as `InputEvent::Wheel` so the engine can scroll nested scroll
 //! containers.
+//!
+//! Animation frames (`requestAnimationFrame`) are paced by GPUI: when the
+//! active tab's engine sends `EngineEvent::AnimationFrameRequested`, the
+//! window registers one `on_next_frame` callback, which sends that tab one
+//! `EngineCommand::AnimationFrame` (see `ferrite_engine::messages`). Hidden
+//! tabs keep their request until they are shown again.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -134,6 +140,9 @@ pub struct BrowserWindow {
     renders: u64,
     /// Favicon textures to drop from GPUI's atlas once no frame shows them.
     retired_images: Vec<(u64, Arc<RenderImage>)>,
+    /// A GPUI next-frame callback that answers the active tab's animation
+    /// frame request is registered ([`BrowserWindow::schedule_animation_frame`]).
+    animation_frame_scheduled: bool,
     _events: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -307,6 +316,7 @@ impl BrowserWindow {
             pointer: None,
             renders: 0,
             retired_images: Vec::new(),
+            animation_frame_scheduled: false,
             _events: events,
             _subscriptions: vec![address_events],
         };
@@ -590,6 +600,8 @@ impl BrowserWindow {
         } else {
             window.focus(&self.content_focus, cx);
         }
+        // A request made while the tab was hidden is answered now.
+        self.schedule_animation_frame(window, cx);
         cx.notify();
     }
 
@@ -666,7 +678,7 @@ impl BrowserWindow {
     fn apply_engine_events(
         &mut self,
         batch: Vec<(TabId, EngineEvent)>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.last_engine_event = Instant::now();
@@ -688,8 +700,47 @@ impl BrowserWindow {
         if address_bar {
             self.update_address_bar(cx);
         }
+        self.schedule_animation_frame(window, cx);
         if notify {
             cx.notify();
+        }
+    }
+
+    /// If the active tab's engine is waiting for an animation frame, have
+    /// GPUI call [`BrowserWindow::animation_frame`] at the window's next
+    /// frame (at most one such callback is registered at a time, so
+    /// requests coalesce). Background tabs are not ticked.
+    fn schedule_animation_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.animation_frame_scheduled {
+            return;
+        }
+        let waiting = self
+            .tabs
+            .active()
+            .is_some_and(|t| t.page.animation_frame_requested);
+        if waiting {
+            self.animation_frame_scheduled = true;
+            cx.on_next_frame(window, |this, _window, cx| this.animation_frame(cx));
+        }
+    }
+
+    /// GPUI's next-frame callback: answer the active tab's animation frame
+    /// request with exactly one `EngineCommand::AnimationFrame`.
+    fn animation_frame(&mut self, cx: &mut Context<Self>) {
+        self.animation_frame_scheduled = false;
+        let Some(index) = self.tabs.active_index() else {
+            return;
+        };
+        let requested = self
+            .tabs
+            .get_mut(index)
+            .is_some_and(|t| t.page.take_animation_frame_request());
+        if requested {
+            self.send(index, EngineCommand::AnimationFrame);
+            if self.tabs.get(index).is_some_and(|t| t.engine.is_none()) {
+                // The engine was gone: `send` showed the crash overlay.
+                cx.notify();
+            }
         }
     }
 

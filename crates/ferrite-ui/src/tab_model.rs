@@ -249,6 +249,11 @@ pub struct PageState {
     pub load_error: Option<LoadError>,
     /// Why the engine crashed, while the crash overlay is shown.
     pub crashed: Option<String>,
+    /// The engine asked for an animation frame
+    /// ([`EngineEvent::AnimationFrameRequested`]) that has not been sent
+    /// yet. Several requests coalesce into one; it stays set while the tab
+    /// is hidden. Taken with [`PageState::take_animation_frame_request`].
+    pub animation_frame_requested: bool,
 }
 
 impl Default for PageState {
@@ -270,6 +275,7 @@ impl Default for PageState {
             frame_after_load: false,
             load_error: None,
             crashed: None,
+            animation_frame_requested: false,
         }
     }
 }
@@ -428,14 +434,29 @@ impl PageState {
             }
             EngineEvent::Crashed { reason } => {
                 self.loading = false;
+                self.animation_frame_requested = false;
                 self.hovered_link = None;
                 self.cursor = CursorKind::Default;
                 self.crashed = Some(sanitize_title(&reason));
                 changes.crashed = true;
                 changes.chrome = true;
             }
+            EngineEvent::AnimationFrameRequested => {
+                // Nothing to redraw: the window answers at its next frame
+                // (see `animation_frame_requested`).
+                if self.crashed.is_none() {
+                    self.animation_frame_requested = true;
+                }
+            }
         }
         changes
+    }
+
+    /// Whether an animation frame is owed to the engine, clearing the
+    /// request: the window calls this from its GPUI frame callback and
+    /// sends one `EngineCommand::AnimationFrame` if it returns true.
+    pub fn take_animation_frame_request(&mut self) -> bool {
+        std::mem::take(&mut self.animation_frame_requested)
     }
 }
 
@@ -769,6 +790,25 @@ mod tests {
         assert!(c.crashed);
         assert_eq!(p.crashed.as_deref(), Some("panic"));
         assert!(!p.loading);
+    }
+
+    #[test]
+    fn animation_frame_requests_coalesce_until_taken() {
+        let mut p = PageState::new("https://a.test/");
+        assert!(!p.take_animation_frame_request());
+        let c = p.apply(EngineEvent::AnimationFrameRequested);
+        assert!(!c.any(), "a request redraws nothing by itself");
+        p.apply(EngineEvent::AnimationFrameRequested);
+        assert!(p.take_animation_frame_request());
+        assert!(!p.take_animation_frame_request());
+        // A crash drops the request, and a crashed tab asks for nothing.
+        p.apply(EngineEvent::AnimationFrameRequested);
+        p.apply(EngineEvent::Crashed {
+            reason: "panic".into(),
+        });
+        assert!(!p.take_animation_frame_request());
+        p.apply(EngineEvent::AnimationFrameRequested);
+        assert!(!p.animation_frame_requested);
     }
 
     #[test]

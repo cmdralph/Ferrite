@@ -164,7 +164,8 @@ impl DemoPage {
                 EngineCommand::SetZoom(_)
                 | EngineCommand::ScrollTo(_)
                 | EngineCommand::Input(_)
-                | EngineCommand::SetVisible(_) => {}
+                | EngineCommand::SetVisible(_)
+                | EngineCommand::AnimationFrame => {}
             }
         }
     }

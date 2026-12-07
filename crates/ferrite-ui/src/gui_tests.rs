@@ -293,6 +293,69 @@ fn address_edits_are_kept_per_tab() {
     assert!(bar_focused(&view, cx));
 }
 
+/// Deliver the window's next GPUI frame (the test platform has no frame
+/// loop): runs the `on_next_frame` callbacks.
+fn next_frame(cx: &mut VisualTestContext) {
+    cx.update(|window, app| {
+        window.simulate_next_frame(app);
+    });
+    cx.run_until_parked();
+}
+
+fn animation_frames(commands: &[EngineCommand]) -> usize {
+    commands
+        .iter()
+        .filter(|c| matches!(c, EngineCommand::AnimationFrame))
+        .count()
+}
+
+#[test]
+fn animation_frame_requests_are_answered_once_at_the_next_frame() {
+    let mut cx = TestAppContext::single();
+    let (_view, cx, log) = open(&mut cx, &["a.test", "b.test"]);
+    let (a, b) = (tab_id(&log, 0), tab_id(&log, 1));
+    next_frame(cx);
+    drain(&log, a);
+    drain(&log, b);
+
+    // Two requests before the frame: one answer, sent only at the frame.
+    send(&log, a, EngineEvent::AnimationFrameRequested, cx);
+    send(&log, a, EngineEvent::AnimationFrameRequested, cx);
+    assert_eq!(animation_frames(&drain(&log, a)), 0);
+    next_frame(cx);
+    assert_eq!(drain(&log, a), [EngineCommand::AnimationFrame]);
+    // Nothing more without a new request.
+    next_frame(cx);
+    assert_eq!(animation_frames(&drain(&log, a)), 0);
+    // A new request gets a new answer.
+    send(&log, a, EngineEvent::AnimationFrameRequested, cx);
+    next_frame(cx);
+    assert_eq!(drain(&log, a), [EngineCommand::AnimationFrame]);
+
+    // The background tab is not ticked while hidden...
+    send(&log, b, EngineEvent::AnimationFrameRequested, cx);
+    next_frame(cx);
+    next_frame(cx);
+    assert_eq!(animation_frames(&drain(&log, b)), 0);
+    // ...and gets its one frame once shown.
+    cx.simulate_keystrokes(&format!("{P}-2"));
+    assert!(drain(&log, b).contains(&EngineCommand::SetVisible(true)));
+    next_frame(cx);
+    assert_eq!(drain(&log, b), [EngineCommand::AnimationFrame]);
+    next_frame(cx);
+    assert_eq!(animation_frames(&drain(&log, b)), 0);
+
+    // A request pending when its tab is hidden waits for the tab.
+    send(&log, b, EngineEvent::AnimationFrameRequested, cx);
+    cx.simulate_keystrokes(&format!("{P}-1"));
+    next_frame(cx);
+    assert_eq!(animation_frames(&drain(&log, b)), 0);
+    assert_eq!(animation_frames(&drain(&log, a)), 0);
+    cx.simulate_keystrokes(&format!("{P}-2"));
+    next_frame(cx);
+    assert_eq!(animation_frames(&drain(&log, b)), 1);
+}
+
 #[test]
 fn engine_events_update_the_chrome() {
     let mut cx = TestAppContext::single();
