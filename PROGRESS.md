@@ -187,6 +187,15 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   discovery and invalidation, streaming parsing and classic script loading
   in `ferrite-engine`; the event loop's queues and the GPUI frame protocol
   for `requestAnimationFrame`.
+  *Done.* Tier 3: fmt, workspace clippy (macOS, Windows x64 and ARM64)
+  and tests clean; WPT 7255 (baseline). The pass review found three ways
+  for deeply nested source to slip past the nesting pre-scan and overflow
+  the stack (fixed: the scanner now follows both readings of every
+  undecided `/` and was hardened against six further bypasses), an
+  unbounded journal (old values now capped at 64 MiB per drain) and a
+  quadratic copy when appending text with recording on (fixed); dynamic
+  scripts inserted and removed in one script (jQuery's `globalEval`) are
+  now prepared synchronously (`bindings::post_insert`).
 - **Pass 2 (bindings):** `Window`, `Document`, `Node`/`Element`/`Text`/…,
   HTML element interfaces with reflected attributes, `querySelector*`,
   events (`EventTarget`, `Event`, `CustomEvent`, `MouseEvent`, `KeyboardEvent`,
@@ -203,6 +212,15 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   sites, hostile-script tests, tab hang handling, docs.
 
 ## Known issues and constraints
+
+- **JavaScript runs inside the browser process, so a native stack overflow
+  in Boa ends every tab.** Boa's parser, compiler and several built-ins
+  (`JSON.stringify` of deeply nested arrays, long prototype or proxy
+  chains, `Array.prototype.flat(Infinity)`) recurse on the native stack.
+  Deep source nesting is rejected by a pre-scan, but runtime structures
+  built in a loop can still overflow the 16 MiB tab stack. Scripting stays
+  off in the shipped binary until this is resolved (options under
+  consideration: out-of-process tabs, depth guards in Boa, or both).
 
 - **Windows is unverified beyond type-checking.** The development host is
   macOS arm64. GPUI (at this pin) compiles HLSL only when the build machine
