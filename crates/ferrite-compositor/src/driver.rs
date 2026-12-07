@@ -21,7 +21,9 @@
 //!   to glyph coverage),
 //! - isolation (`StackingContext::isolate`, CSS Compositing 1 §3.4): an
 //!   isolated context with a blend mode inside becomes a compositing group
-//!   (or a fallback layer, on backends without blend modes),
+//!   (or a fallback layer, on backends without blend modes), and on those
+//!   backends a context with a blend mode gets a layer that also holds
+//!   the backdrop it blends with ([`backdrop`]),
 //! - deciding, per item / per structural range, whether the backend can draw it
 //!   natively or whether it must be rasterized by the software backend into a
 //!   cached [`RasterLayer`] (the "GPUI-native vs software-fallback split"),
@@ -46,9 +48,11 @@ use ferrite_paint::{
 
 use crate::backend::{Capabilities, Compositor, FallbackRasterizer, FrameParams, RasterLayer};
 
+mod backdrop;
 mod clip_path;
 mod sticky;
 
+use backdrop::Group;
 pub use clip_path::clip_path_as_rounded_rect;
 pub use sticky::sticky_offset;
 use sticky::{OpenScroll, Shift, StickyEnv};
@@ -1113,6 +1117,14 @@ impl Driver {
         // frames measure against them).
         let mut scrolls: Vec<OpenScroll> = Vec::new();
         let mut seen: HashMap<ScrollId, OpenScroll> = HashMap::new();
+        // Compositing groups open on the backend, the page first: what a
+        // blend mode the backend cannot do blends with (see `backdrop`).
+        let mut groups: Vec<Group> = vec![Group {
+            first: 0,
+            space: root,
+            scrolls: 0,
+            root: true,
+        }];
 
         let mut i = 0usize;
         while i < items.len() {
@@ -1284,10 +1296,21 @@ impl Driver {
                             fixed_scroll: None,
                             ..env
                         };
-                        self.draw_fallback(
-                            items, i, end, extent, &outer, scale, images, backend, fallback, &env,
-                            info, &mut stats,
-                        );
+                        let with_backdrop = !fixed
+                            && sc.blend_mode != BlendMode::Normal
+                            && !caps.blend_modes
+                            && groups.last().is_some_and(|group| {
+                                self.draw_with_backdrop(
+                                    items, structure, i, end, extent, &outer, group, params, scale,
+                                    images, backend, fallback, &env, &mut stats,
+                                )
+                            });
+                        if !with_backdrop {
+                            self.draw_fallback(
+                                items, i, end, extent, &outer, scale, images, backend, fallback,
+                                &env, info, &mut stats,
+                            );
+                        }
                         if fixed {
                             backend.pop_transform();
                         }
@@ -1319,6 +1342,12 @@ impl Driver {
                             &sc.filters,
                         );
                         o.group = true;
+                        groups.push(Group {
+                            first: i + 1,
+                            space: *spaces.last().unwrap_or(&root),
+                            scrolls: scrolls.len(),
+                            root: false,
+                        });
                     }
                     opened.push(o);
                     contexts_open += 1;
@@ -1377,6 +1406,9 @@ impl Driver {
                 | DisplayItem::PopScrollFrame
                 | DisplayItem::PopStickyFrame => {
                     if let Some(o) = opened.pop() {
+                        if o.group && groups.len() > 1 {
+                            groups.pop();
+                        }
                         Self::close(o, backend, &mut spaces, &mut contexts_open, &mut scrolls);
                     }
                 }
@@ -1515,6 +1547,117 @@ impl Driver {
         // fallback rasterizer knows nothing of the page's scroll position).
         let range = resolve_range(range, env, info.sticky);
         let range = range.as_ref();
+        let stable_id = match range.first() {
+            Some(DisplayItem::PushStackingContext(sc)) => sc.id,
+            _ => start as u64,
+        };
+        let layer_id = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (stable_id, start).hash(&mut h);
+            h.finish()
+        };
+        self.draw_layer(
+            range, stable_id, layer_id, extent, space, scale, images, backend, fallback, stats,
+        );
+    }
+
+    /// The layer for the blending stacking context `items[start]` (ending
+    /// at `end`, with `extent` in `outer`) on a backend without blend
+    /// modes, rasterized with its backdrop: the current `group`'s content
+    /// under it ([`backdrop::backdrop_range`]). `false` when that cannot
+    /// be built (the caller then rasterizes the context alone).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with_backdrop<C: Compositor + ?Sized, F: FallbackRasterizer + ?Sized>(
+        &mut self,
+        items: &[DisplayItem],
+        structure: &Structure,
+        start: usize,
+        end: usize,
+        extent: Rect,
+        outer: &Space,
+        group: &Group,
+        params: &FrameParams,
+        scale: f32,
+        images: &BTreeMap<ImageKey, Arc<ImageData>>,
+        backend: &mut C,
+        fallback: &mut F,
+        env: &StickyEnv<'_>,
+        stats: &mut CompositeStats,
+    ) -> bool {
+        let Some(to_group) = backdrop::to_group(outer, &group.space) else {
+            return false;
+        };
+        let extent = to_group.outer_rect(&extent);
+        // Sticky frames and scroll frames as they are this frame, measured
+        // from outside the group (the range reopens the frames in between).
+        let env = StickyEnv {
+            root_scroll: group.space.sticky_scroll,
+            open: env.open.get(..group.scrolls).unwrap_or(env.open),
+            ..*env
+        };
+        let Some(range) = backdrop::backdrop_range(
+            items,
+            structure,
+            start,
+            end,
+            group,
+            &extent,
+            params.clear_color,
+            &env,
+        ) else {
+            return false;
+        };
+        let range = resolve_range(&range, &env, true);
+        let stable_id = match items.get(start) {
+            Some(DisplayItem::PushStackingContext(sc)) => sc.id,
+            _ => start as u64,
+        };
+        let layer_id = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (stable_id, start, "backdrop").hash(&mut h);
+            h.finish()
+        };
+        // The layer is in the group's space: undo the translations between.
+        let back = Transform2D::translation(-to_group.e, -to_group.f);
+        let moved = !back.is_identity();
+        if moved {
+            backend.push_transform(&back);
+        }
+        self.draw_layer(
+            range.as_ref(),
+            stable_id,
+            layer_id,
+            extent,
+            &group.space,
+            scale,
+            images,
+            backend,
+            fallback,
+            stats,
+        );
+        if moved {
+            backend.pop_transform();
+        }
+        true
+    }
+
+    /// Rasterize `range` (in `space`, already resolved for this frame) into
+    /// the layer `layer_id`, cached across frames, covering `extent ∩
+    /// viewport` (grown to [`LAYER_GRID`]), and draw it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_layer<C: Compositor + ?Sized, F: FallbackRasterizer + ?Sized>(
+        &mut self,
+        range: &[DisplayItem],
+        stable_id: u64,
+        layer_id: u64,
+        extent: Rect,
+        space: &Space,
+        scale: f32,
+        images: &BTreeMap<ImageKey, Arc<ImageData>>,
+        backend: &mut C,
+        fallback: &mut F,
+        stats: &mut CompositeStats,
+    ) {
         // Device scale of the current space: CSS scale × any axis-aligned
         // scale already pushed on the backend.
         let current = space.to_root;
@@ -1530,10 +1673,6 @@ impl Driver {
         if !(layer_scale.is_finite() && layer_scale > 0.0) {
             return;
         }
-        let stable_id = match range.first() {
-            Some(DisplayItem::PushStackingContext(sc)) => sc.id,
-            _ => start as u64,
-        };
         let bits = |r: &Rect| {
             [
                 r.origin.x.to_bits() as u64,
@@ -1554,11 +1693,6 @@ impl Driver {
                 stable_id,
             ],
         );
-        let layer_id = {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (stable_id, start).hash(&mut h);
-            h.finish()
-        };
         let frame = self.cache.frame;
         let reuse = self
             .cache

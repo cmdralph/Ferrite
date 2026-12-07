@@ -218,6 +218,7 @@ dependencies = [
  "ferrite-dom",
  "ferrite-gfx",
  "ferrite-html",
+ "ferrite-layout",
  "ferrite-net",
  "ferrite-paint",
  "ferrite-xml",

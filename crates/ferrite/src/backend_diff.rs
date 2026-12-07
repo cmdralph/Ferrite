@@ -24,8 +24,8 @@ use ferrite_gfx::{Color, CornerRadii, Point, Rect, Size, Transform2D};
 use ferrite_paint::demo::{CHECKER_IMAGE, GRADIENT_IMAGE, SPOT_IMAGE};
 use ferrite_paint::display_list::{ClipPath, FillRule, PathVerb, StickyFrame};
 use ferrite_paint::{
-    BlendMode, Border, BorderSide, BorderStyle, DisplayItem, DisplayList, ImageRendering, ScrollId,
-    StackingContext,
+    BlendMode, Border, BorderSide, BorderStyle, DisplayItem, DisplayList, ImageKey, ImageRendering,
+    ScrollId, StackingContext,
 };
 
 /// Per-channel tolerances the statistics count pixels beyond.
@@ -1033,6 +1033,156 @@ pub fn append_compositor_checks(list: &mut DisplayList) {
     list.canvas_size = Size::new(width, bottom);
 }
 
+/// The Milestone 3 showcase page (`showcase.html`): a sticky header over a
+/// flex navigation bar, grid cards and named areas, wrapping flex items,
+/// `clip-path` basic shapes, `border-image` with gradient sources and an
+/// isolated group with `mix-blend-mode`. `--compare-backends` lays it out
+/// with the engine and appends it below the demo ([`append_page`]), so the
+/// default comparison covers what the engine paints for these features.
+pub const SHOWCASE_HTML: &str = include_str!("showcase.html");
+
+/// Moves every item of `items` by `(dx, dy)` in page space, so a display
+/// list built for a page at the origin can be drawn further down another
+/// page. Geometry in page space moves (rects, glyph origins, gradient
+/// lines and centers, clip paths, scroll frame clips, sticky frame rects);
+/// a stacking context's transform is conjugated with the translation (its
+/// children and bounds move, so the transform must map moved points to
+/// moved points). Content of top-level fixed-position contexts
+/// (`StackingContext::fixed`) is placed against the viewport, not the
+/// page, and stays where it is.
+pub fn translate_items(items: &mut [DisplayItem], dx: f32, dy: f32) {
+    let d = Transform2D::translation(dx, dy);
+    let back = Transform2D::translation(-dx, -dy);
+    let p = |q: &mut Point| *q = Point::new(q.x + dx, q.y + dy);
+    // Stacking-context depth, and the depth at which a fixed context
+    // started (its content is not moved).
+    let mut depth = 0usize;
+    let mut fixed_at: Option<usize> = None;
+    for item in items {
+        let moving = fixed_at.is_none();
+        match item {
+            DisplayItem::PushStackingContext(sc) => {
+                if depth == 0 && sc.fixed && fixed_at.is_none() {
+                    fixed_at = Some(depth);
+                } else if moving {
+                    sc.bounds = sc.bounds.translate(dx, dy);
+                    sc.transform = back.then(&sc.transform).then(&d);
+                }
+                depth += 1;
+                continue;
+            }
+            DisplayItem::PopStackingContext => {
+                depth = depth.saturating_sub(1);
+                if fixed_at == Some(depth) {
+                    fixed_at = None;
+                }
+                continue;
+            }
+            _ if !moving => continue,
+            DisplayItem::Rect { rect, .. } => *rect = rect.translate(dx, dy),
+            DisplayItem::Border(b) => b.rect = b.rect.translate(dx, dy),
+            DisplayItem::LinearGradient(g) => {
+                g.rect = g.rect.translate(dx, dy);
+                p(&mut g.start);
+                p(&mut g.end);
+            }
+            DisplayItem::RadialGradient(g) => {
+                g.rect = g.rect.translate(dx, dy);
+                p(&mut g.center);
+            }
+            DisplayItem::ConicGradient(g) => {
+                g.rect = g.rect.translate(dx, dy);
+                p(&mut g.center);
+            }
+            DisplayItem::BoxShadow(s) => s.rect = s.rect.translate(dx, dy),
+            DisplayItem::Text(run) => {
+                run.bounds = run.bounds.translate(dx, dy);
+                for g in &mut run.glyphs {
+                    p(&mut g.origin);
+                }
+            }
+            DisplayItem::Image { rect, clip, .. } => {
+                *rect = rect.translate(dx, dy);
+                *clip = clip.translate(dx, dy);
+            }
+            DisplayItem::PushClip { rect, .. } => *rect = rect.translate(dx, dy),
+            DisplayItem::PushClipPath(c) => {
+                c.bounds = c.bounds.translate(dx, dy);
+                for v in &mut c.verbs {
+                    match v {
+                        PathVerb::MoveTo(a) | PathVerb::LineTo(a) => p(a),
+                        PathVerb::QuadTo(a, b) => {
+                            p(a);
+                            p(b);
+                        }
+                        PathVerb::CubicTo(a, b, c) => {
+                            p(a);
+                            p(b);
+                            p(c);
+                        }
+                        PathVerb::Close => {}
+                    }
+                }
+            }
+            DisplayItem::PushScrollFrame { clip, .. } => *clip = clip.translate(dx, dy),
+            DisplayItem::PushStickyFrame(sf) => {
+                sf.sticky_rect = sf.sticky_rect.translate(dx, dy);
+                sf.containing_rect = sf.containing_rect.translate(dx, dy);
+                if let Some(port) = &mut sf.scrollport {
+                    *port = port.translate(dx, dy);
+                }
+            }
+            DisplayItem::PopClip | DisplayItem::PopScrollFrame | DisplayItem::PopStickyFrame => {}
+        }
+    }
+}
+
+/// Appends `page` (a display list laid out for a page at the origin) below
+/// `list`'s content: its canvas color fills the new strip, its items move
+/// down by the old canvas height (rounded up to a whole CSS px, so edges
+/// stay on the pixel grid; see [`translate_items`]), its images join the
+/// image table, and the canvas grows by `page`'s height. Scroll frame and
+/// stacking context ids are offset so they cannot collide with `list`'s.
+pub fn append_page(list: &mut DisplayList, page: &DisplayList) {
+    let top = list.canvas_size.height.ceil();
+    let width = list.canvas_size.width.max(page.canvas_size.width);
+    let height = page.canvas_size.height.ceil();
+    if !(top.is_finite() && height.is_finite() && height > 0.0) {
+        return;
+    }
+    list.push(DisplayItem::Rect {
+        rect: Rect::new(0.0, top, width, height),
+        radii: CornerRadii::ZERO,
+        color: page.canvas_color,
+    });
+    let mut items = page.items.clone();
+    translate_items(&mut items, 0.0, top);
+    // Ids and image keys only need to be distinct within a list: move the
+    // page's into a range the demo and the checks do not use.
+    const ID_OFFSET: u64 = 1 << 40;
+    let scroll = |id: &mut ScrollId| *id = ScrollId(id.0.wrapping_add(ID_OFFSET));
+    for item in &mut items {
+        match item {
+            DisplayItem::PushStackingContext(sc) => sc.id = sc.id.wrapping_add(ID_OFFSET),
+            DisplayItem::PushScrollFrame { id, .. } => scroll(id),
+            DisplayItem::PushStickyFrame(sf) => {
+                sf.id = sf.id.wrapping_add(ID_OFFSET);
+                if let Some(id) = &mut sf.scroll {
+                    scroll(id);
+                }
+            }
+            DisplayItem::Image { image, .. } => *image = ImageKey(image.0.wrapping_add(ID_OFFSET)),
+            _ => {}
+        }
+    }
+    list.items.extend(items);
+    for (key, image) in &page.images {
+        list.images
+            .insert(ImageKey(key.0.wrapping_add(ID_OFFSET)), image.clone());
+    }
+    list.canvas_size = Size::new(width, top + height);
+}
+
 /// Device-pixel span `[lo, hi)` of `lo..hi` CSS px at `scale`, grown by one
 /// pixel for anti-aliased edges and clamped to `0..=limit`.
 fn device_span(lo: f32, hi: f32, scale: f32, limit: u32) -> (usize, usize) {
@@ -1655,6 +1805,158 @@ mod tests {
                 "no footer at {at:?}: {r:#?}"
             );
         }
+    }
+
+    /// The demo and the compositor checks (every item kind: text, images,
+    /// gradients, shadows, rotated and fixed contexts, clips, clip paths,
+    /// scroll frames, sticky frames), with the Ahem font.
+    fn every_item_kind() -> DisplayList {
+        use ferrite_gfx::test_font::AhemFont;
+        let mut list = ferrite_paint::demo::demo_display_list(&AhemFont, 800.0);
+        append_compositor_checks(&mut list);
+        list
+    }
+
+    fn software_render(list: &DisplayList, y: f32) -> Rgba8Image {
+        use ferrite_compositor::FrameParams;
+        use ferrite_compositor::software;
+        use ferrite_gfx::test_font::AhemFont;
+        let params = FrameParams {
+            viewport: Rect::new(0.0, y, 800.0, 600.0),
+            scale: 1.0,
+            clear_color: Color::WHITE,
+        };
+        software::render(list, &params, std::sync::Arc::new(AhemFont))
+    }
+
+    #[test]
+    fn translated_items_render_like_the_original_further_down() {
+        let list = every_item_kind();
+        assert_eq!(list.validate(), Ok(()));
+        let dy = 1000.0;
+        let mut moved = list.clone();
+        translate_items(&mut moved.items, 0.0, dy);
+        moved.canvas_size.height += dy;
+        assert_eq!(moved.validate(), Ok(()));
+        // Every viewport of the original (the last one includes the sticky
+        // footer pulled up to the viewport bottom) matches the moved list's
+        // viewport `dy` further down, fixed badge included.
+        let mut y = 0.0;
+        while y < list.canvas_size.height {
+            let a = software_render(&list, y);
+            let b = software_render(&moved, y + dy);
+            assert_eq!(a.width, b.width);
+            let differing = a
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.data.as_chunks::<4>().0)
+                .filter(|(p, q)| pixel_delta(p, q) > 0)
+                .count();
+            assert_eq!(
+                differing, 0,
+                "viewport at y = {y} differs in {differing} px"
+            );
+            y += 600.0;
+        }
+    }
+
+    /// The showcase lays out (offline, Ahem) into what `--compare-backends`
+    /// is meant to cover: a sticky header, basic-shape clip paths,
+    /// border-image gradients, a blending context outside any isolated
+    /// group and one inside an isolated one; appended below the demo it
+    /// keeps the list valid.
+    #[test]
+    fn showcase_page_exercises_the_milestone_3_features() {
+        use ferrite_gfx::test_font::AhemFont;
+        let showcase = std::thread::Builder::new()
+            .stack_size(ferrite_engine::TAB_STACK_SIZE)
+            .spawn(|| {
+                let mut page = ferrite_engine::HeadlessPage::new(
+                    std::sync::Arc::new(AhemFont),
+                    None,
+                    Size::new(1024.0, 768.0),
+                );
+                page.load_html(SHOWCASE_HTML, "about:blank");
+                (*page.render()).clone()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(showcase.validate(), Ok(()));
+        let count =
+            |f: &dyn Fn(&DisplayItem) -> bool| showcase.items.iter().filter(|i| f(i)).count();
+        assert_eq!(count(&|i| matches!(i, DisplayItem::PushStickyFrame(_))), 1);
+        // Triangle and hexagon (the circle and the rounded inset may be
+        // expressed as rounded clips).
+        assert!(count(&|i| matches!(i, DisplayItem::PushClipPath(_))) >= 2);
+        assert!(count(&|i| matches!(i, DisplayItem::LinearGradient(_))) >= 8);
+        let blends = |isolate: bool| {
+            count(&|i| {
+                matches!(i, DisplayItem::PushStackingContext(sc)
+                    if sc.blend_mode == BlendMode::Multiply && sc.isolate == isolate)
+            })
+        };
+        assert_eq!(blends(false), 2);
+        assert_eq!(
+            count(&|i| matches!(i, DisplayItem::PushStackingContext(sc) if sc.isolate)),
+            1
+        );
+        let mut list = every_item_kind();
+        let top = list.canvas_size.height.ceil();
+        append_page(&mut list, &showcase);
+        append_compositor_checks(&mut list);
+        assert_eq!(list.validate(), Ok(()));
+        assert!(list.canvas_size.height >= top + showcase.canvas_size.height);
+    }
+
+    #[test]
+    fn appended_pages_move_below_and_keep_ids_apart() {
+        let mut list = DisplayList::new(Size::new(800.0, 99.5), Color::WHITE);
+        list.images.insert(
+            CHECKER_IMAGE,
+            std::sync::Arc::new(ferrite_paint::ImageData::new(1, 1, vec![255; 4]).unwrap()),
+        );
+        let mut page = DisplayList::new(Size::new(600.0, 50.0), Color::from_hex_rgb(0x123456));
+        page.images.insert(
+            CHECKER_IMAGE,
+            std::sync::Arc::new(ferrite_paint::ImageData::new(1, 1, vec![0; 4]).unwrap()),
+        );
+        page.push(DisplayItem::PushScrollFrame {
+            id: ScrollId(1),
+            clip: Rect::new(0.0, 0.0, 10.0, 10.0),
+            content_size: Size::new(10.0, 100.0),
+            offset: Point::new(0.0, 0.0),
+        });
+        page.push(DisplayItem::Image {
+            rect: Rect::new(0.0, 5.0, 10.0, 10.0),
+            clip: Rect::new(0.0, 5.0, 10.0, 10.0),
+            radii: CornerRadii::ZERO,
+            image: CHECKER_IMAGE,
+            rendering: ImageRendering::Auto,
+        });
+        page.push(DisplayItem::PopScrollFrame);
+        append_page(&mut list, &page);
+        assert_eq!(list.validate(), Ok(()));
+        assert_eq!(list.canvas_size, Size::new(800.0, 150.0));
+        // The page's canvas color fills its strip, starting on a whole px.
+        assert!(matches!(
+            list.items.first(),
+            Some(DisplayItem::Rect { rect, .. }) if *rect == Rect::new(0.0, 100.0, 800.0, 50.0)
+        ));
+        let Some(DisplayItem::Image { rect, image, .. }) = list.items.get(2) else {
+            panic!("{:?}", list.items);
+        };
+        assert_eq!(*rect, Rect::new(0.0, 105.0, 10.0, 10.0));
+        // The page's image did not replace the list's image with the same key.
+        assert_ne!(*image, CHECKER_IMAGE);
+        assert_eq!(list.images.len(), 2);
+        assert_eq!(list.images[&CHECKER_IMAGE].rgba[0], 255);
+        // Non-finite heights append nothing.
+        let mut bad = DisplayList::new(Size::new(10.0, f32::NAN), Color::WHITE);
+        append_page(&mut bad, &page);
+        assert!(bad.items.is_empty());
     }
 
     #[test]

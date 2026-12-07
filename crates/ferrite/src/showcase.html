@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<!--
+  The Milestone 3 showcase that `ferrite --compare-backends` lays out with
+  the engine (HeadlessPage and the GPUI text system) and appends below the
+  demo (ferrite::backend_diff::SHOWCASE_HTML): a sticky header over a flex
+  navigation bar, grid cards (auto-fill tracks, named areas, spans), a flex
+  row with wrapping and alignment, clip-path basic shapes, border-image
+  with gradient sources, and an isolated group with mix-blend-mode. Box
+  edges sit on whole CSS px, so both backends see the same edges.
+-->
+<html>
+<head>
+<title>Ferrite showcase</title>
+<style>
+  html, body { margin: 0; background: #ffffff; color: #1d2b44; font: 14px/20px sans-serif; }
+  section { padding: 0 32px 24px; }
+  h2 { margin: 20px 0 8px; font: bold 16px/24px sans-serif; }
+  /* CSS Position 3 §3.4: the header sticks to the viewport top while the
+     section scrolls past. */
+  header {
+    position: sticky; top: 0; z-index: 1;
+    display: flex; align-items: center; gap: 16px;
+    height: 40px; padding: 0 16px;
+    background: #1d2b44; color: #ffffff;
+  }
+  header .logo { width: 24px; height: 24px; border-radius: 6px; background: #ffc53d; }
+  header nav { display: flex; gap: 8px; margin-left: auto; }
+  header nav span { padding: 2px 10px; border-radius: 4px; background: #2f4166; }
+  /* CSS Grid 2: auto-fill tracks, gaps, spans. */
+  .cards {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 16px;
+  }
+  .card {
+    display: flex; flex-direction: column; gap: 8px; padding: 12px;
+    border-radius: 8px; background: #f5f6f8; border: 1px solid #c8ccd1;
+  }
+  .card.wide { grid-column: span 2; }
+  .thumb { height: 40px; border-radius: 4px; }
+  .t1 { background: linear-gradient(90deg, #8e4ec6, #0090ff); }
+  .t2 { background: #46a758; }
+  .t3 { background: linear-gradient(#ffc53d, #f76b15); }
+  .t4 { background: #e5484d; }
+  /* Named areas. */
+  .areas {
+    display: grid; grid-template-areas: "a a b" "c d b";
+    grid-template-columns: 1fr 2fr 1fr; grid-auto-rows: 32px; gap: 8px;
+  }
+  .areas div { border-radius: 4px; }
+  .areas .a { grid-area: a; background: #0090ff; }
+  .areas .b { grid-area: b; background: #8e4ec6; }
+  .areas .c { grid-area: c; background: #46a758; }
+  .areas .d { grid-area: d; background: #ffc53d; }
+  /* CSS Flexbox 1: wrapping, growth, alignment, order. */
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pills span { padding: 4px 12px; border-radius: 14px; background: #eaecf0; }
+  .pills .grow { flex: 1; text-align: center; background: #d5e8ff; }
+  .pills .first { order: -1; background: #ffe4b5; }
+  /* CSS Masking 1 §5: basic shapes. */
+  .shapes { display: flex; gap: 24px; }
+  .shape { width: 96px; height: 96px; background: linear-gradient(#8e4ec6, #0090ff); }
+  .tri { clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+  .circle { clip-path: circle(40%); background: #46a758; }
+  .inset { clip-path: inset(12px round 16px); background: #f76b15; }
+  .hex { clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%); }
+  /* CSS Backgrounds 3 §6: border-image with gradient sources. */
+  .frames { display: flex; gap: 24px; }
+  .frame { width: 120px; height: 48px; border: 16px solid #000000; }
+  .f1 { border-image: linear-gradient(45deg, #e5484d, #ffc53d) 16 / 16px round; }
+  .f2 { border-image: repeating-linear-gradient(90deg, #46a758 0 8px, #ffffff 8px 16px) 16 fill / 16px space; }
+  .f3 { border-image: linear-gradient(#0090ff, #1d2b44) 30% / 12px stretch; }
+  /* CSS Compositing 1: multiply inside an isolated group. */
+  .blend { display: flex; gap: 24px; }
+  .backdrop { width: 200px; height: 64px; padding: 8px; background: #0090ff; }
+  .group { display: flex; isolation: isolate; background: #ffffff; width: 120px; }
+  .group div { width: 64px; height: 48px; mix-blend-mode: multiply; background: #e5484d; border-radius: 12px; }
+  .open div { width: 64px; height: 48px; mix-blend-mode: multiply; background: #e5484d; border-radius: 12px; }
+</style>
+</head>
+<body>
+<section>
+  <header><div class="logo"></div><b>Ferrite</b><nav><span>Flex</span><span>Grid</span><span>Effects</span></nav></header>
+  <h2>Grid cards</h2>
+  <div class="cards">
+    <div class="card"><div class="thumb t1"></div>Linear</div>
+    <div class="card wide"><div class="thumb t2"></div>Spans two columns</div>
+    <div class="card"><div class="thumb t3"></div>Gradient</div>
+    <div class="card"><div class="thumb t4"></div>Solid</div>
+  </div>
+  <h2>Grid areas and flex</h2>
+  <div class="areas"><div class="a"></div><div class="b"></div><div class="c"></div><div class="d"></div></div>
+  <p class="pills"><span>one</span><span class="grow">grows</span><span>three</span><span class="first">first</span></p>
+  <h2>Clip paths</h2>
+  <div class="shapes"><div class="shape tri"></div><div class="shape circle"></div><div class="shape inset"></div><div class="shape hex"></div></div>
+  <h2>Border images</h2>
+  <div class="frames"><div class="frame f1"></div><div class="frame f2"></div><div class="frame f3"></div></div>
+  <h2>Isolation and blending</h2>
+  <div class="blend">
+    <div class="backdrop"><div class="group"><div></div></div></div>
+    <div class="backdrop open"><div></div></div>
+  </div>
+</section>
+</body>
+</html>

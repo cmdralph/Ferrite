@@ -22,7 +22,8 @@ use crate::values::{
 
 /// Most commands one `path()` may hold (hostile pages).
 pub(crate) const MAX_PATH_COMMANDS: usize = 65_536;
-/// Most vertices one `polygon()` may hold.
+/// Most vertices one `polygon()` may hold (hostile pages; a longer one is
+/// invalid and reported to the compat log).
 const MAX_POLYGON_POINTS: usize = 65_536;
 
 /// `round` radii of `inset()`: (horizontal, vertical) per corner.
@@ -303,6 +304,13 @@ fn parse_polygon(a: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<SpecShape> {
         let y = parse_length_percentage(a, cx, Range::All)?;
         points.push((x, y));
         if points.len() > MAX_POLYGON_POINTS {
+            // A resource limit (CSS Shapes 1 sets none): the declaration is
+            // dropped, which the page can see, so it is reported.
+            report(
+                CompatArea::Css,
+                "polygon() with more than 65,536 points",
+                "the declaration is dropped",
+            );
             return Err(ParseError);
         }
         if !a.try_comma() {
