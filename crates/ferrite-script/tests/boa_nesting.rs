@@ -92,8 +92,81 @@ fn hostile_sources() -> Vec<(&'static str, String)> {
             "class expression heritage",
             format!("x = class A extends class B {{}} {{}} / {parens} / 1;"),
         ),
+        // After `of`, `yield` or `await` as a name, `++` and `--` are
+        // postfix: a division follows, not a regular expression.
+        (
+            "division after a postfix increment of `of`",
+            format!("var of = 0; of++ /{parens}/1;"),
+        ),
+        (
+            "division after a postfix decrement of `yield`",
+            format!("var yield = 0; yield-- /{parens}/1;"),
+        ),
+        (
+            "division after a postfix increment of `await`",
+            format!("var await = 0; await++ /{parens}/1;"),
+        ),
+        (
+            "labels after a postfix increment of `of`",
+            format!("var of = 0; of++\n{{{}0}}", "a:".repeat(20_000)),
+        ),
+        // `let` as a name, then a line break: a semicolon is inserted and
+        // the `{` opens a block.
+        (
+            "labels in a block after `let`",
+            format!("x = let\n{{{}0}}", "a:".repeat(20_000)),
+        ),
+        (
+            "comma expression in a block after `let`",
+            format!("x = let\n{{1{}}}", ",1".repeat(60_000)),
+        ),
+        (
+            "labels in a block after `let` in an if statement",
+            format!("if (1) let\n{{{}0}}", "a:".repeat(20_000)),
+        ),
+        // Boa parses the right operand of `||` by recursing.
+        ("`||` chain", format!("x = a{}", "||a".repeat(8_500))),
+        // Boa copies parenthesized expressions, `var` initializers,
+        // function declarations, assignment targets and destructuring
+        // defaults: a left-associative chain there costs twice as much.
+        (
+            "parenthesized member accesses",
+            format!("x = (a{})", ".b".repeat(8_200)),
+        ),
+        (
+            "parenthesized additions",
+            format!("x = (a{})", "+a".repeat(9_500)),
+        ),
+        (
+            "additions in a parenthesized function",
+            format!("(function () {{ x = a{} }})()", "+a".repeat(9_500)),
+        ),
+        (
+            "additions in a function declaration",
+            format!("function f() {{ x = a{} }}", "+a".repeat(9_500)),
+        ),
+        (
+            "additions in a var initializer",
+            format!("var x = a{}", "+a".repeat(9_500)),
+        ),
+        (
+            "member accesses assigned to",
+            format!("a{} = 1", ".b".repeat(9_500)),
+        ),
+        (
+            "additions in a destructuring default",
+            format!("[x = a{}] = []", "+a".repeat(9_500)),
+        ),
     ]);
     sources
+}
+
+/// `count` declarators `{prefix}0 = !a, {prefix}1 = !a, …`.
+fn declarators(prefix: &str, count: usize) -> String {
+    (0..count)
+        .map(|i| format!("{prefix}{i} = !a"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `s` as a JavaScript string literal.
@@ -187,6 +260,20 @@ fn ordinary_code_runs() {
             format!("{prelude}{}", "do b()\nwhile (a)\n".repeat(20_000)),
             format!("{prelude}{}", "do { b() } while (a)\n".repeat(20_000)),
             format!("{prelude}{}", "if (a) b()\nelse d()\n".repeat(20_000)),
+            // Declarators are siblings, however many (§14.3).
+            format!("{prelude}var {};", declarators("v", 12_000)),
+            format!("{prelude}let {};", declarators("l", 12_000)),
+            format!("{prelude}const {};", declarators("k", 12_000)),
+            format!("{prelude}for (var {}; a; ) b();", declarators("i", 12_000)),
+            // A long top-level comma expression, as bundlers emit for
+            // exports.
+            format!(
+                "{prelude}var e = {{}};\n{};",
+                (0..9000)
+                    .map(|i| format!("e.a{i} = b"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
         ];
         for source in sources {
             let src = format!("{source}\n'ok'");
@@ -226,10 +313,19 @@ fn reentrant_natives_compile_at_the_budget() {
             "'x={' + 'a:{'.repeat(248) + '}'.repeat(249)",
             "'(function(){'.repeat(124) + '})'.repeat(124)",
             "'`${'.repeat(250) + '1' + '}`'.repeat(250)",
+            "'0' + '||0'.repeat(2500)",
+            "'(o' + '.o'.repeat(3320) + ')'",
+            "'(1' + '+1'.repeat(3320) + ')'",
+            "'(function () { return 1' + '+1'.repeat(3306) + ' })()'",
+            "'var v = 1' + '+1'.repeat(3332)",
+            "'o' + '.o'.repeat(3331) + '.p = 1'",
+            "'1' + '+1'.repeat(10000)",
+            "'1' + ',1'.repeat(10000)",
         ];
         for deep in deep_sources {
             let src = format!(
-                "var deep = {deep};
+                "var o = {{}}; o.o = o;
+                var deep = {deep};
                 function f(n) {{
                     return n ? callBack(function () {{ return f(n - 1); }}) : eval(deep);
                 }}
@@ -241,5 +337,67 @@ fn reentrant_natives_compile_at_the_budget() {
             assert_eq!(eval_str(realm.as_mut(), &src), "ok", "{deep}");
         }
         assert_eq!(eval(realm.as_mut(), "1 + 1").as_number(), Some(2.0));
+    });
+}
+
+/// Scripts at the scanner's budget compile and run on a tab thread's stack.
+/// They are parsed by the copy of Boa's parser compiled into this crate, so
+/// this also holds in a `--profile dev` build (see the workspace
+/// Cargo.toml).
+#[test]
+fn scripts_compile_at_the_budget() {
+    on_tab_thread(|| {
+        let mut realm = realm();
+        eval(realm.as_mut(), "var o = {}; o.o = o;");
+        let sources = [
+            format!("{}1{}", "(".repeat(250), ")".repeat(250)),
+            format!("{}1", "!".repeat(2500)),
+            format!("{}1", "x=>".repeat(2490)),
+            format!("x={{{}{}}}", "a:{".repeat(248), "}".repeat(248)),
+            format!("{}{}", "(function(){".repeat(124), "})".repeat(124)),
+            format!("{}1{}", "`${".repeat(250), "}`".repeat(250)),
+            format!("{}1;", "if (1) ".repeat(2490)),
+            format!("0{}", "||0".repeat(2500)),
+            format!("(o{})", ".o".repeat(3320)),
+            format!("(1{})", "+1".repeat(3320)),
+            format!("(function () {{ return 1{} }})()", "+1".repeat(3306)),
+            format!("var v = 1{}", "+1".repeat(3332)),
+            format!("o{}.p = 1", ".o".repeat(3331)),
+            format!("1{}", "+1".repeat(10_000)),
+            format!("1{}", ",1".repeat(10_000)),
+        ];
+        for source in sources {
+            if let Err(thrown) = realm.eval_script(&source, &ScriptOrigin::new("deep.js")) {
+                panic!(
+                    "{:?} from {:.60}",
+                    realm.error_report(&thrown).message,
+                    source
+                );
+            }
+        }
+        assert_alive(realm.as_mut());
+    });
+}
+
+/// Regular expression literals whose groups nest deeper than regress
+/// allows are rejected before regress spends time on them.
+#[test]
+fn deep_regular_expression_groups_throw() {
+    on_tab_thread(|| {
+        let mut realm = realm();
+        let groups = format!("{}{}", "(".repeat(300), ")".repeat(300));
+        let source = format!("x = /{groups}/;");
+        assert_too_deep("script", &outcome(realm.as_mut(), &source));
+        let literal = js_string(&source);
+        for call in [format!("eval({literal})"), format!("Function({literal})")] {
+            let src =
+                format!("try {{ {call}; 'accepted' }} catch (e) {{ e.name + ': ' + e.message }}");
+            assert_too_deep(&call, &outcome(realm.as_mut(), &src));
+        }
+        let shallow = format!("{}{}", "(".repeat(255), ")".repeat(255));
+        assert_eq!(
+            eval_str(realm.as_mut(), &format!("/{shallow}/.test('') + ''")),
+            "true"
+        );
     });
 }
