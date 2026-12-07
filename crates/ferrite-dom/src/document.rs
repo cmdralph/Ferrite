@@ -664,7 +664,7 @@ impl Document {
         if let Some(prev) = before
             && matches!(self.nodes[prev.index()].data, NodeData::Text(_))
         {
-            if self.journal.recording {
+            if self.journal.wants_character_data(prev) {
                 let old = self.character_data(prev).unwrap_or_default().to_string();
                 self.journal
                     .push(Mutation::CharacterData { node: prev, old });
@@ -686,7 +686,7 @@ impl Document {
 
     /// Replace the data of a Text/Comment/PI node.
     pub fn set_character_data(&mut self, id: NodeId, value: String) {
-        if self.journal.recording
+        if self.journal.wants_character_data(id)
             && let Some(old) = self.character_data(id)
         {
             let old = old.to_string();
@@ -744,11 +744,13 @@ impl Document {
             element.set_attr_ns(name.clone(), value)
         };
         self.bump();
-        self.journal.push(Mutation::Attribute {
-            element: id,
-            name,
-            old: old.clone(),
-        });
+        if self.journal.accepts() {
+            self.journal.push(Mutation::Attribute {
+                element: id,
+                name,
+                old: old.clone(),
+            });
+        }
         old
     }
 
@@ -770,11 +772,13 @@ impl Document {
             Some(element.attrs.remove(pos).value)
         };
         self.bump();
-        self.journal.push(Mutation::Attribute {
-            element: id,
-            name,
-            old: old.clone(),
-        });
+        if self.journal.accepts() {
+            self.journal.push(Mutation::Attribute {
+                element: id,
+                name,
+                old: old.clone(),
+            });
+        }
         old
     }
 

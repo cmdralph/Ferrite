@@ -698,7 +698,7 @@ impl Document {
         }
         let count = count.min(length - offset);
         let new = splice_utf16(old, offset, count, data);
-        let old = self.is_recording().then(|| old.to_owned());
+        let old = self.journal.accepts().then(|| old.to_owned());
         self.without_recording(|d| d.set_character_data(node, new));
         if let Some(old) = old {
             self.record_exact(Mutation::CharacterData { node, old });

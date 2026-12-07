@@ -15,9 +15,13 @@
 //! text run by run) coalesce into one record that keeps the oldest value, so
 //! parsing a large text node stays linear.
 //!
-//! The journal is bounded: past [`MAX_JOURNAL`] records it stops recording
-//! and reports [`Mutations::overflowed`]; consumers then treat the whole
-//! document as changed.
+//! The journal is bounded: past [`MAX_JOURNAL`] records, or past
+//! [`MAX_JOURNAL_BYTES`] of old values, it stops recording and reports
+//! [`Mutations::overflowed`]; consumers then treat the whole document as
+//! changed. Callers ask [`Journal::accepts`] (or
+//! [`Journal::wants_character_data`]) before copying an old value, so a
+//! script that keeps growing a large text node or attribute costs no
+//! copies once the journal has given up or would coalesce the record.
 
 use crate::document::Document;
 use crate::node::{NodeData, NodeId, QualName};
@@ -25,6 +29,10 @@ use crate::node::{NodeData, NodeId, QualName};
 /// Records kept between drains before the journal gives up and reports
 /// overflow.
 pub const MAX_JOURNAL: usize = 1 << 20;
+
+/// Bytes of old values (character data, attribute values) kept between
+/// drains before the journal gives up and reports overflow.
+pub const MAX_JOURNAL_BYTES: usize = 64 << 20;
 
 /// One change to the document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,16 +73,30 @@ pub(crate) struct Journal {
     pub(crate) recording: bool,
     pub(crate) records: Vec<Mutation>,
     pub(crate) overflowed: bool,
+    /// Old-value bytes held by `records`.
+    pub(crate) bytes: usize,
 }
 
 impl Journal {
+    /// Whether a record pushed now would be kept (recording, and not
+    /// overflowed). Check before copying an old value.
+    pub(crate) fn accepts(&self) -> bool {
+        self.recording && !self.overflowed
+    }
+
+    /// Whether [`Journal::push`] would keep a CharacterData record for
+    /// `node` (it coalesces into a preceding record for the same node).
+    pub(crate) fn wants_character_data(&self, node: NodeId) -> bool {
+        self.accepts()
+            && !matches!(
+                self.records.last(),
+                Some(Mutation::CharacterData { node: last, .. }) if *last == node
+            )
+    }
+
     pub(crate) fn push(&mut self, m: Mutation) {
-        if !self.recording || self.overflowed {
-            return;
-        }
         if let Mutation::CharacterData { node, .. } = &m
-            && let Some(Mutation::CharacterData { node: last, .. }) = self.records.last()
-            && last == node
+            && !self.wants_character_data(*node)
         {
             return;
         }
@@ -84,15 +106,28 @@ impl Journal {
     /// Append without coalescing, for the spec-level CharacterData
     /// algorithms (DOM §4.10 "replace data" queues one record per call).
     pub(crate) fn push_exact(&mut self, m: Mutation) {
-        if !self.recording || self.overflowed {
+        if !self.accepts() {
             return;
         }
-        if self.records.len() >= MAX_JOURNAL {
+        let bytes = match &m {
+            Mutation::ChildList { .. } => 0,
+            Mutation::Attribute { old, .. } => old.as_ref().map_or(0, String::len),
+            Mutation::CharacterData { old, .. } => old.len(),
+        };
+        if self.records.len() >= MAX_JOURNAL || self.bytes + bytes > MAX_JOURNAL_BYTES {
             self.overflowed = true;
-            self.records.clear();
+            self.records = Vec::new();
+            self.bytes = 0;
             return;
         }
+        self.bytes += bytes;
         self.records.push(m);
+    }
+
+    fn clear(&mut self) {
+        self.records = Vec::new();
+        self.bytes = 0;
+        self.overflowed = false;
     }
 }
 
@@ -102,8 +137,7 @@ impl Document {
     pub fn set_recording(&mut self, on: bool) {
         self.journal.recording = on;
         if !on {
-            self.journal.records.clear();
-            self.journal.overflowed = false;
+            self.journal.clear();
         }
     }
 
@@ -118,10 +152,12 @@ impl Document {
 
     /// Drain the journal (recording stays on).
     pub fn take_mutations(&mut self) -> Mutations {
-        Mutations {
+        let mutations = Mutations {
             records: std::mem::take(&mut self.journal.records),
-            overflowed: std::mem::replace(&mut self.journal.overflowed, false),
-        }
+            overflowed: self.journal.overflowed,
+        };
+        self.journal.clear();
+        mutations
     }
 
     /// Append a record (no-op while not recording). For the mutation
@@ -160,6 +196,30 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_values_are_bounded_and_not_copied_after_overflow() {
+        let mut d = Document::new();
+        let root = d.root();
+        let p = d.create_html_element("p", &[]);
+        d.append_child(root, p).unwrap();
+        let t = d.append_text(p, "").unwrap();
+        let small = d.create_text("s");
+        d.append_child(p, small).unwrap();
+        d.set_recording(true);
+        // Each appendData records the whole previous value: 1 + 2 + … + 12
+        // MiB passes the 64 MiB bound.
+        let chunk = "x".repeat(1 << 20);
+        for _ in 0..12 {
+            d.append_data(t, &chunk).unwrap();
+        }
+        assert!(d.journal.overflowed && d.journal.bytes == 0);
+        let m = d.take_mutations();
+        assert!(m.overflowed, "64 MiB of old values overflow the journal");
+        assert!(m.records.is_empty());
+        d.append_data(small, "y").unwrap();
+        assert_eq!(d.take_mutations().records.len(), 1, "recording resumes");
+    }
     use crate::atom::Atom;
     use crate::node::Namespace;
 
