@@ -34,6 +34,12 @@ pub struct Document {
     /// matching and the HTML-only rendering rules apply their HTML-document
     /// behaviour only to HTML documents.
     pub kind: DocumentKind,
+    /// The document's content type (DOM §4.5 "content type"), set by the
+    /// engine. `None` means the default for [`Self::kind`]: `text/html` for
+    /// HTML documents, `application/xml` for XML documents. Only
+    /// `application/xhtml+xml` changes DOM behaviour (`createElement`
+    /// creates HTML-namespace elements in it, DOM §4.5).
+    pub content_type: Option<std::sync::Arc<str>>,
     /// The mutation journal (see [`crate::mutation`]).
     pub(crate) journal: Journal,
 }
@@ -77,6 +83,7 @@ impl Document {
             url: None,
             base_url: None,
             kind: DocumentKind::Html,
+            content_type: None,
             journal: Journal::default(),
         };
         d.alloc(NodeData::Document);
@@ -808,12 +815,24 @@ impl Document {
         }
     }
 
-    /// Clone one node (no children). A cloned HTML template gets its own,
-    /// empty, template contents.
+    /// Clone one node (no children): DOM §4.4 "clone a node" steps 2–4.
+    /// Elements copy namespace, prefix, local name and the attribute list
+    /// in order; doctypes their name, public and system ids; text,
+    /// comments and processing instructions their data (and target).
+    /// Parser-only bookkeeping (form owner, integration-point flag) is not
+    /// copied. A cloned HTML template gets its own, empty, template
+    /// contents (HTML §4.12.3 "cloning steps" fill it for deep clones), and
+    /// a cloned `<input>` keeps its checkedness and dirty value flag (HTML
+    /// §4.10.5 "cloning steps").
     fn clone_one(&mut self, id: NodeId) -> NodeId {
         let data = match &self.node(id).data {
             NodeData::Element(e) => {
-                NodeData::Element(ElementData::new(e.name.clone(), e.attrs.clone()))
+                let mut copy = ElementData::new(e.name.clone(), e.attrs.clone());
+                if e.name.is_html(&atoms::INPUT) {
+                    let keep = crate::ElementState::CHECKED | crate::ElementState::DIRTY_VALUE;
+                    copy.state = crate::ElementState(e.state.0 & keep.0);
+                }
+                NodeData::Element(copy)
             }
             other => other.clone(),
         };
