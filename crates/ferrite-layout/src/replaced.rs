@@ -5,13 +5,14 @@
 use std::sync::Arc;
 
 use ferrite_css::values::{ObjectFit, Size};
+use ferrite_dom::atoms;
 use ferrite_gfx::{Point, Rect};
 
 use crate::box_tree::{BoxId, Replaced};
 use crate::flow::{BoxOutput, Cb, IntrinsicSizes, Layouter, WidthMode, relative_offset};
 use crate::fragment::{BoxFragment, BoxFragmentKind, ReplacedContent};
 use crate::style::{
-    border, lp, lp_opt, margins_zero_auto, non_neg, padding, pb_h, pb_v, to_content,
+    border, clamp_len, lp, lp_opt, margins_zero_auto, non_neg, padding, pb_h, pb_v, to_content,
 };
 
 /// The preferred aspect ratio (width / height): `aspect-ratio` wins unless
@@ -240,10 +241,20 @@ pub(crate) fn layout_replaced(
         }
         other => other.clone(),
     };
+    let (node, pseudo) = (b.node, b.pseudo);
+    let baseline = match (&r.content, node, pseudo) {
+        (ReplacedContent::FormControl, Some(n), None) => {
+            one_line_widget(layouter.doc, n).map(|centre| {
+                let (_, m, line_height, _) = layouter.font_info(&st);
+                text_line_baseline(bd.top + pd.top, h, line_height, &m, centre)
+            })
+        }
+        _ => None,
+    };
     let border_box = Rect::new(0.0, 0.0, w + pbh, h + pbv);
     let frag = BoxFragment {
-        node: b.node,
-        pseudo: b.pseudo,
+        node,
+        pseudo,
         style: st.clone(),
         kind: BoxFragmentKind::Replaced(content),
         border_box,
@@ -257,7 +268,7 @@ pub(crate) fn layout_replaced(
             w + pd.left + pd.right,
             h + pd.top + pd.bottom,
         ),
-        baseline: None,
+        baseline,
         scroll_id: None,
     };
     BoxOutput {
@@ -265,8 +276,73 @@ pub(crate) fn layout_replaced(
         margin: margins_zero_auto(&st, cb.width),
         hoisted: Vec::new(),
         rel: relative_offset(&st, cb),
-        last_baseline: None,
+        last_baseline: baseline,
     }
+}
+
+/// How a widget that shows one line of text centres that line in its
+/// content box, or `None` for other controls.
+///
+/// HTML §15.5.6 renders a text entry widget (an `input` in the Text,
+/// Search, Telephone, URL, Email or Password state, which also covers
+/// missing and unknown types), §15.5.7 the domain-specific widgets (date
+/// and time, Number) and §15.5.11 a file upload control as `inline-block`
+/// boxes, and §15.5.16 renders a `select` without `multiple` and with a
+/// display size of 1 as an "inline-block one-line drop-down box". As
+/// inline-blocks their baseline is that line's (CSS 2.1 §10.8.1), not the
+/// bottom margin edge of a replaced element. The UA sheet (§15.3.10)
+/// centres their content with `align-content: unsafe center` (inputs) and
+/// `align-content: center` (selects); `Some(true)` means the line stays
+/// centred when it overflows, `Some(false)` that it then starts at the
+/// top. Textareas and list boxes are scroll containers and keep the
+/// replaced-element baseline, as in current browsers.
+fn one_line_widget(doc: &ferrite_dom::Document, node: ferrite_dom::NodeId) -> Option<bool> {
+    let el = doc.element(node)?;
+    if el.is_html(&atoms::INPUT) {
+        let ty = el.get_attr(&atoms::TYPE).unwrap_or("").trim();
+        let other = [
+            "hidden", "checkbox", "radio", "range", "color", "image", "submit", "reset", "button",
+        ];
+        return (!other.iter().any(|o| ty.eq_ignore_ascii_case(o))).then_some(true);
+    }
+    // HTML §4.10.7: the display size is the `size` attribute when it
+    // parses as a non-negative integer, else 4 with `multiple` and 1
+    // without; browsers treat `size=0` as absent.
+    let size = el
+        .get_attr(&atoms::SIZE)
+        .and_then(parse_non_negative_integer)
+        .filter(|s| *s > 0);
+    let drop_down = el.get_attr(&atoms::MULTIPLE).is_none() && size.is_none_or(|s| s == 1);
+    (el.is_html(&atoms::SELECT) && drop_down).then_some(false)
+}
+
+/// HTML §2.3.4.1 rules for parsing non-negative integers (leading ASCII
+/// white space, an optional `+`, then digits; trailing garbage is
+/// ignored).
+fn parse_non_negative_integer(s: &str) -> Option<u64> {
+    let s = s.trim_start_matches(['\t', '\n', '\x0C', '\r', ' ']);
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    s.get(..end)?.parse().ok()
+}
+
+/// Baseline, from the border-box top, of one line box of `line_height`
+/// with font metrics `m`, centred in a content box `content_h` tall that
+/// starts `top` below the border-box top (CSS Align 3 §5.1 `align-content:
+/// center` on a block container). Its baseline lies a half-leading plus
+/// the ascent below the line box's top (CSS 2.1 §10.8.1). An overflowing
+/// line starts at the top unless `unsafe_centre` (CSS Align 3 §4.4).
+fn text_line_baseline(
+    top: f32,
+    content_h: f32,
+    line_height: f32,
+    m: &ferrite_gfx::FontMetrics,
+    unsafe_centre: bool,
+) -> f32 {
+    let free = content_h - line_height;
+    let offset = (if unsafe_centre { free } else { free.max(0.0) }) / 2.0;
+    let half_leading = (line_height - (m.ascent + m.descent)) / 2.0;
+    clamp_len(top + offset + half_leading + m.ascent)
 }
 
 /// `object-fit` / `object-position` (CSS Images 3 §5.5, §5.6): the image's
