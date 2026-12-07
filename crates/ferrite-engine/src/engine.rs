@@ -558,6 +558,21 @@ impl Engine {
         true
     }
 
+    /// Like [`Self::evaluate_script`], returning the completion value
+    /// converted with ECMA-262 ToString; `None` when scripting is
+    /// disabled, the script threw, or the conversion threw.
+    pub(crate) fn evaluate_script_to_string(&mut self, source: &str) -> Option<String> {
+        let runtime = self.script.as_mut()?;
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        let text = log.scope(Some(url), || {
+            let value = runtime.evaluate(source)?;
+            runtime.realm.to_string(&value).ok()
+        });
+        self.run_scripts();
+        text
+    }
+
     // ------------------------------------------------------------------
     // Navigation
     // ------------------------------------------------------------------

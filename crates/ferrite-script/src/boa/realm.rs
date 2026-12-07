@@ -17,8 +17,8 @@ use boa_engine::property::PropertyDescriptor;
 use boa_engine::{Context, JsObject, JsSymbol, JsValue, Script, Source, js_string};
 
 use crate::api::{
-    Deferred, ErrorKind, ErrorReport, HostData, InterfaceDef, Microtask, NativeFn, Object,
-    PropertyDef, Realm, ScriptOrigin, Throw, Value,
+    Deferred, ErrorKind, ErrorReport, HostData, InterfaceDef, LegacyHooks, Microtask, NativeFn,
+    Object, PropertyDef, Realm, ScriptOrigin, Throw, Value,
 };
 
 use super::convert::{
@@ -469,6 +469,31 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
 
     fn host_data(&self, obj: &Object) -> Option<HostData> {
         interfaces::host_data(obj)
+    }
+
+    fn new_legacy_platform_object(
+        &mut self,
+        name: &str,
+        _data: HostData,
+        _hooks: &'static LegacyHooks,
+    ) -> Result<Object, Throw> {
+        // CONTRACT STUB (M4 pass 2): replaced by worker P2-A before merge.
+        let message = format!("legacy platform object '{name}' is not implemented");
+        Err(new_error(ErrorKind::TypeError, &message, self.cx()))
+    }
+
+    fn new_legacy_platform_object_with_proto(
+        &mut self,
+        _proto: &Object,
+        _data: HostData,
+        _hooks: &'static LegacyHooks,
+    ) -> Object {
+        // CONTRACT STUB (M4 pass 2): replaced by worker P2-A before merge.
+        self.new_object()
+    }
+
+    fn define_indexed_iteration(&mut self, name: &str, value_iterator: bool) -> Result<(), Throw> {
+        interfaces::define_indexed_iteration(self.cx(), name, value_iterator)
     }
 
     // ----- errors -----

@@ -1,9 +1,11 @@
 //! Scripting: the per-document script runtime, script loading and the event loop.
 
+pub(crate) mod bindings;
 pub(crate) mod event_loop;
 
 pub(crate) mod loading;
 pub(crate) mod parse;
+pub(crate) mod scheduler;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -17,6 +19,7 @@ pub use loading::DocumentWriteError;
 pub use parse::DocumentReadyState;
 
 use crate::page::PageRef;
+use event_loop::EventLoop;
 
 /// Console entries kept per page; older ones are dropped.
 pub const MAX_CONSOLE_ENTRIES: usize = 1000;
@@ -89,6 +92,9 @@ pub struct ScriptHost {
     preparing: Cell<bool>,
     /// Scripts run in the current [`ScriptRuntime::process`] turn.
     executed: Cell<u32>,
+    /// The DOM and Web API bindings' state: wrappers, listeners, the
+    /// event loop.
+    pub(crate) bindings: bindings::State,
 }
 
 impl ScriptHost {
@@ -99,6 +105,7 @@ impl ScriptHost {
             in_checkpoint: Cell::new(false),
             preparing: Cell::new(false),
             executed: Cell::new(0),
+            bindings: bindings::State::new(EventLoop::new(Instant::now())),
         }
     }
 
@@ -308,6 +315,16 @@ impl ScriptRuntime {
         let mut realm = engine.new_realm(&RealmOptions::default());
         let host = Rc::new(ScriptHost::new(page));
         realm.set_embedder_data(host.clone());
+        // A backend that cannot define the interfaces still runs scripts
+        // (they see only the language); the failure is a backend bug.
+        if let Err(thrown) = bindings::install(&mut *realm) {
+            let report = realm.error_report(&thrown);
+            tracing::error!(
+                engine = engine.name(),
+                message = %report.message,
+                "installing the DOM bindings failed"
+            );
+        }
         Self { realm, host }
     }
 

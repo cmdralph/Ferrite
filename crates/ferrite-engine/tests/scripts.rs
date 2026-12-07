@@ -36,8 +36,8 @@ use ferrite_engine::{ConsoleLevel, DocumentReadyState, HeadlessPage};
 use ferrite_gfx::Size;
 use ferrite_gfx::test_font::AhemFont;
 use ferrite_script::{
-    Deferred, ErrorKind, ErrorReport, Handle, HostData, InterfaceDef, Microtask, NativeFn, Object,
-    PropertyDef, Realm, RealmOptions, ScriptEngine, ScriptOrigin, Throw, Value,
+    Deferred, ErrorKind, ErrorReport, Handle, HostData, InterfaceDef, LegacyHooks, Microtask,
+    NativeFn, Object, PropertyDef, Realm, RealmOptions, ScriptEngine, ScriptOrigin, Throw, Value,
 };
 
 type Log = Arc<Mutex<Vec<(String, Instant)>>>;
@@ -306,6 +306,29 @@ impl Realm for FakeRealm {
     }
     fn host_data(&self, _obj: &Object) -> Option<HostData> {
         None
+    }
+    fn new_legacy_platform_object(
+        &mut self,
+        _name: &str,
+        _data: HostData,
+        _hooks: &'static LegacyHooks,
+    ) -> Result<Object, Throw> {
+        fail()
+    }
+    fn new_legacy_platform_object_with_proto(
+        &mut self,
+        _proto: &Object,
+        _data: HostData,
+        _hooks: &'static LegacyHooks,
+    ) -> Object {
+        object()
+    }
+    fn define_indexed_iteration(
+        &mut self,
+        _name: &str,
+        _value_iterator: bool,
+    ) -> Result<(), Throw> {
+        fail()
     }
     fn new_error(&mut self, _kind: ErrorKind, message: &str) -> Throw {
         Throw(Value::from(message))

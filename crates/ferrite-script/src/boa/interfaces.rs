@@ -389,3 +389,52 @@ pub(crate) fn host_data(o: &Object) -> Option<HostData> {
     let platform = object.downcast_ref::<PlatformData>()?;
     platform.slot.borrow().clone()
 }
+
+/// `Realm::define_indexed_iteration`: `@@iterator` (non-enumerable, WebIDL
+/// §3.7.9) and, for value iterators, `entries`, `keys`, `values` and
+/// `forEach` (enumerable, like operations, §3.7.10) — all
+/// %Array.prototype%'s own functions, read before any page script runs.
+pub(crate) fn define_indexed_iteration(
+    context: &mut Context,
+    name: &str,
+    value_iterator: bool,
+) -> Result<(), Throw> {
+    let Some(entry) = shared(context).interface(name) else {
+        return Err(new_error(
+            ErrorKind::TypeError,
+            &format!("unknown interface '{name}'"),
+            context,
+        ));
+    };
+    let array_prototype = context.intrinsics().constructors().array().prototype();
+    let get = |key: &str, context: &mut Context| {
+        array_prototype
+            .get(js_string(key), context)
+            .map_err(|e| js_to_throw(e, context))
+    };
+    let values = get("values", context)?;
+    define(
+        &entry.prototype,
+        JsSymbol::iterator(),
+        data(values.clone(), true, false, true),
+        context,
+    )?;
+    if value_iterator {
+        for key in ["entries", "keys", "forEach"] {
+            let f = get(key, context)?;
+            define(
+                &entry.prototype,
+                js_string(key),
+                data(f, true, true, true),
+                context,
+            )?;
+        }
+        define(
+            &entry.prototype,
+            js_string("values"),
+            data(values, true, true, true),
+            context,
+        )?;
+    }
+    Ok(())
+}

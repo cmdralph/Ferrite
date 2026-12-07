@@ -293,6 +293,20 @@ impl HeadlessPage {
         ran
     }
 
+    /// Run `source` like [`Self::evaluate_script`] and return its
+    /// completion value as a string (ECMA-262 ToString); `None` when
+    /// scripting is disabled or the script threw (the exception is in
+    /// [`Self::console`]).
+    pub fn evaluate_to_string(&mut self, source: &str) -> Option<String> {
+        let source = source.to_string();
+        let mut text = None;
+        guarded(&mut self.engine, |e| {
+            text = e.evaluate_script_to_string(&source)
+        });
+        self.wait_until_loaded();
+        text
+    }
+
     /// Console messages and uncaught exceptions of the document (the last
     /// [`crate::MAX_CONSOLE_ENTRIES`]).
     pub fn console(&self) -> Vec<ConsoleEntry> {

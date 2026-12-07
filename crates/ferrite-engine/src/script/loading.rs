@@ -683,6 +683,20 @@ pub(crate) fn prepare_dynamic(realm: &mut dyn Realm, host: &ScriptHost) -> bool 
     progressed
 }
 
+/// Post-connection steps for nodes script inserted
+/// ([`super::bindings::post_insert`]): turn the pending mutations into
+/// script-element notifications now, then prepare the script elements that
+/// became connected.
+pub(crate) fn post_insert(realm: &mut dyn Realm, host: &ScriptHost, nodes: &[NodeId]) {
+    if nodes.is_empty() {
+        return;
+    }
+    if let Some(mut page) = host.page().try_borrow_mut() {
+        page.apply_mutations();
+    }
+    prepare_dynamic(realm, host);
+}
+
 /// Prepare the script elements of a prebuilt (XML) document in tree
 /// order, each waiting for the previous parsing-blocking one, then finish
 /// "parsing".

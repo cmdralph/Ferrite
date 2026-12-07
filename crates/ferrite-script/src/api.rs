@@ -329,6 +329,56 @@ pub struct InterfaceDef {
     pub global: bool,
 }
 
+/// Indexed property getter of a legacy platform object: the value at
+/// `index`, or `None` exactly when `index` is not a supported property
+/// index.
+pub type IndexedGetter = fn(&mut dyn Realm, &HostData, u32) -> Result<Option<Value>, Throw>;
+/// Indexed property setter.
+pub type IndexedSetter = fn(&mut dyn Realm, &HostData, u32, &Value) -> Result<(), Throw>;
+/// Named property getter: the value of `name`, or `None` exactly when
+/// `name` is not a supported property name. Called on property lookups,
+/// so it must be cheap (no tree walk per call).
+pub type NamedGetter = fn(&mut dyn Realm, &HostData, &str) -> Result<Option<Value>, Throw>;
+/// Named property setter.
+pub type NamedSetter = fn(&mut dyn Realm, &HostData, &str, &Value) -> Result<(), Throw>;
+/// Named property deleter: `false` when the property cannot be deleted.
+pub type NamedDeleter = fn(&mut dyn Realm, &HostData, &str) -> Result<bool, Throw>;
+/// The number of supported property indices (they are `0..n`).
+pub type IndexCount = fn(&mut dyn Realm, &HostData) -> Result<u32, Throw>;
+/// The supported property names, in order.
+pub type PropertyNames = fn(&mut dyn Realm, &HostData) -> Result<Vec<String>, Throw>;
+
+/// The indexed and named properties of a legacy platform object (WebIDL
+/// §3.9: `NodeList`, `HTMLCollection`, `DOMTokenList`, `DOMStringMap`,
+/// `Storage`, …).
+///
+/// The backend implements the object's [[GetOwnProperty]], [[Set]],
+/// [[DefineOwnProperty]], [[Delete]], [[PreventExtensions]] and
+/// [[OwnPropertyKeys]] as WebIDL §3.9.1–§3.9.7 describe, calling these
+/// hooks with the object's [`HostData`]. Everything else — the prototype,
+/// expando properties, brand checks through [`Realm::host_data`] — behaves
+/// as for any platform object.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LegacyHooks {
+    /// With `index_get`: the object supports indexed properties.
+    pub index_count: Option<IndexCount>,
+    pub index_get: Option<IndexedGetter>,
+    /// `None`: assigning an index fails (TypeError in strict code) and
+    /// defining one returns false.
+    pub index_set: Option<IndexedSetter>,
+    /// With `named_get`: the object supports named properties.
+    pub names: Option<PropertyNames>,
+    pub named_get: Option<NamedGetter>,
+    pub named_set: Option<NamedSetter>,
+    pub named_delete: Option<NamedDeleter>,
+    /// `[LegacyOverrideBuiltIns]`: named properties shadow the prototype
+    /// chain (`DOMStringMap`, `HTMLFormElement`, `Document`).
+    pub override_builtins: bool,
+    /// `[LegacyUnenumerableNamedProperties]` (`HTMLCollection`,
+    /// `NamedNodeMap`, `Window`'s named properties object, …).
+    pub unenumerable_names: bool,
+}
+
 /// A property to define with [`Realm::define_property`].
 #[derive(Clone, Debug)]
 pub enum PropertyDef {
@@ -497,7 +547,33 @@ pub trait Realm {
     /// NewTarget: `class X extends Event {}`), carrying `data`.
     fn new_platform_object_with_proto(&mut self, proto: &Object, data: HostData) -> Object;
     /// The host data of a platform object (`None` for any other value).
+    /// Legacy platform objects are platform objects; an object the page
+    /// builds around one (`new Proxy(list, {})`) is not.
     fn host_data(&self, obj: &Object) -> Option<HostData>;
+    /// A legacy platform object (WebIDL §3.9) implementing interface
+    /// `name`, carrying `data`, whose indexed and named properties come
+    /// from `hooks`.
+    fn new_legacy_platform_object(
+        &mut self,
+        name: &str,
+        data: HostData,
+        hooks: &'static LegacyHooks,
+    ) -> Result<Object, Throw>;
+    /// A legacy platform object with an explicit prototype (the named
+    /// properties object between `Window.prototype` and
+    /// `EventTarget.prototype`, WebIDL §3.7.4).
+    fn new_legacy_platform_object_with_proto(
+        &mut self,
+        proto: &Object,
+        data: HostData,
+        hooks: &'static LegacyHooks,
+    ) -> Object;
+    /// Give interface `name`'s prototype the iteration members WebIDL
+    /// derives from an indexed property getter: `@@iterator` is
+    /// %Array.prototype.values% (§3.7.9). With `value_iterator` (an
+    /// `iterable<V>` declaration, §3.7.10) `entries`, `keys`, `values` and
+    /// `forEach` are %Array.prototype%'s too.
+    fn define_indexed_iteration(&mut self, name: &str, value_iterator: bool) -> Result<(), Throw>;
 
     // ----- errors -----
 
