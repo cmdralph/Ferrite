@@ -9,14 +9,18 @@ use ferrite_script::{CallArgs, InterfaceDef, Realm, Throw, Value};
 
 use super::super::dom_exception::dom_exception;
 use super::super::{host, post_insert, webidl, with_doc};
-use super::reflect::{self, read_attr, set_attr, this_element};
 use super::interface;
+use super::reflect::{self, read_attr, set_attr, this_element};
 
 /// HTML §16.3 "Requirements for implementations", obsolete `align` on headings, paragraphs and divs.
 macro_rules! align_only {
     ($const:ident, $name:literal) => {
-        pub(crate) const $const: InterfaceDef =
-            interface($name, "HTMLElement", &[string!($name, "align", "align")], &[]);
+        pub(crate) const $const: InterfaceDef = interface(
+            $name,
+            "HTMLElement",
+            &[string!($name, "align", "align")],
+            &[],
+        );
     };
 }
 
@@ -300,7 +304,12 @@ fn marquee_loop_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
     let element = this_element(realm, args, MARQUEE_I)?;
     let value = read_attr(realm, element, "loop")?;
     let parsed = reflect::long_value(value.as_deref(), -1);
-    Ok((if parsed == -1 || parsed > 0 { parsed } else { -1 }).into())
+    Ok((if parsed == -1 || parsed > 0 {
+        parsed
+    } else {
+        -1
+    })
+    .into())
 }
 
 /// HTML §16.2 `marquee.loop` setter: IndexSizeError unless −1 or positive.

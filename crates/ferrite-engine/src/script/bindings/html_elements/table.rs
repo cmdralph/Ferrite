@@ -8,8 +8,8 @@ use ferrite_script::{CallArgs, ErrorKind, InterfaceDef, Realm, Throw, Value};
 use super::super::collections::{self, Filter};
 use super::super::dom_exception::{dom_exception, throw_dom_error};
 use super::super::{node, post_insert, webidl, with_doc, wrap};
-use super::reflect::{Enumerated, implements, this_element};
 use super::interface;
+use super::reflect::{Enumerated, implements, this_element};
 
 const TABLE_I: &str = "HTMLTableElement";
 const SECTION_I: &str = "HTMLTableSectionElement";
@@ -472,7 +472,10 @@ fn table_insert_row(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
     let table = this_element(realm, args, TABLE_I)?;
     let index = index_arg(realm, args, 0)?;
     let (rows, last_body) = with_doc(realm, |doc| {
-        (table_rows(doc, table), table_bodies(doc, table).last().copied())
+        (
+            table_rows(doc, table),
+            table_bodies(doc, table).last().copied(),
+        )
     })?;
     let count = rows.len();
     if index < -1 || usize::try_from(index).is_ok_and(|i| i > count) {
@@ -494,7 +497,9 @@ fn table_insert_row(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
         let parent = with_doc(realm, |doc| rows.last().and_then(|&r| doc.parent(r)))?;
         insert(realm, row, parent.unwrap_or(table), None)?;
     } else {
-        let reference = usize::try_from(index).ok().and_then(|i| rows.get(i).copied());
+        let reference = usize::try_from(index)
+            .ok()
+            .and_then(|i| rows.get(i).copied());
         let parent = with_doc(realm, |doc| reference.and_then(|r| doc.parent(r)))?;
         insert(realm, row, parent.unwrap_or(table), reference)?;
     }
@@ -540,7 +545,9 @@ fn insert_at(
         return Err(index_size_error(realm));
     }
     let new = create(realm, local)?;
-    let reference = usize::try_from(index).ok().and_then(|i| items.get(i).copied());
+    let reference = usize::try_from(index)
+        .ok()
+        .and_then(|i| items.get(i).copied());
     insert(realm, new, parent, reference)?;
     wrap::node_object(realm, new).map(Value::Object)
 }

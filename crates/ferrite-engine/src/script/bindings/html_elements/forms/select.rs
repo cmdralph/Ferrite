@@ -13,7 +13,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use ferrite_dom::{Document, NodeData, NodeId, atoms};
-use ferrite_script::{CallArgs, ErrorKind, HostData, InterfaceDef, LegacyHooks, Realm, Throw, Value};
+use ferrite_script::{
+    CallArgs, ErrorKind, HostData, InterfaceDef, LegacyHooks, Realm, Throw, Value,
+};
 
 use super::super::super::collections::Filter;
 use super::super::super::dom_exception::dom_exception;
@@ -49,7 +51,11 @@ pub(crate) const SELECT: InterfaceDef = interface(
         readonly!("type", select_type),
         readonly!("options", select_options),
         accessor!("length", select_length_get, select_length_set),
-        accessor!("selectedIndex", select_selected_index_get, select_selected_index_set),
+        accessor!(
+            "selectedIndex",
+            select_selected_index_get,
+            select_selected_index_set
+        ),
         accessor!("value", select_value_get, select_value_set),
     ],
     &[
@@ -116,7 +122,8 @@ pub(crate) const OPTION: InterfaceDef = interface(
 
 /// WebIDL §3.7.2 legacy factory function `Option(text, value,
 /// defaultSelected, selected)`.
-pub(crate) const OPTION_FACTORY: InterfaceDef = factory("Option", "HTMLOptionElement", new_option, 0);
+pub(crate) const OPTION_FACTORY: InterfaceDef =
+    factory("Option", "HTMLOptionElement", new_option, 0);
 
 /// `HTMLSelectElement`'s indexed properties (its options).
 pub(crate) static SELECT_HOOKS: LegacyHooks = LegacyHooks {
@@ -207,9 +214,18 @@ fn selection(realm: &mut dyn Realm, select: NodeId) -> Result<Selection, Throw> 
     let options = with_doc(realm, |doc| list_of_options(doc, select))?;
     let stored: Vec<Option<bool>> = {
         let map = host.bindings.html.selectedness.borrow();
-        options.iter().map(|o| map.get(o).map(|&(s, _)| s)).collect()
+        options
+            .iter()
+            .map(|o| map.get(o).map(|&(s, _)| s))
+            .collect()
     };
-    let none = host.bindings.html.no_selection.borrow().get(&select).copied();
+    let none = host
+        .bindings
+        .html
+        .no_selection
+        .borrow()
+        .get(&select)
+        .copied();
     with_doc(realm, |doc| {
         let mut selected: Vec<bool> = options
             .iter()
@@ -235,7 +251,12 @@ fn selection(realm: &mut dyn Realm, select: NodeId) -> Result<Selection, Throw> 
 }
 
 /// Set the selectedness of `option` (and its dirtiness if `dirty`).
-fn store_selectedness(realm: &mut dyn Realm, option: NodeId, selected: bool, dirty: bool) -> Result<(), Throw> {
+fn store_selectedness(
+    realm: &mut dyn Realm,
+    option: NodeId,
+    selected: bool,
+    dirty: bool,
+) -> Result<(), Throw> {
     let host = host(realm)?;
     let mut map = host.bindings.html.selectedness.borrow_mut();
     let was_dirty = map.get(&option).is_some_and(|&(_, d)| d);
@@ -270,7 +291,12 @@ fn set_option_selected(realm: &mut dyn Realm, option: NodeId, selected: bool) ->
     let Some(select) = select else {
         return Ok(());
     };
-    host(realm)?.bindings.html.no_selection.borrow_mut().remove(&select);
+    host(realm)?
+        .bindings
+        .html
+        .no_selection
+        .borrow_mut()
+        .remove(&select);
     let multiple = with_doc(realm, |doc| has_attr(doc, select, "multiple"))?;
     if selected && !multiple {
         let options = with_doc(realm, |doc| list_of_options(doc, select))?;
@@ -283,7 +309,10 @@ fn set_option_selected(realm: &mut dyn Realm, option: NodeId, selected: bool) ->
 
 /// The `selected` attribute changed: options without dirtiness follow it
 /// (and a newly selected option deselects the others of a single select).
-pub(crate) fn selected_attribute_changed(realm: &mut dyn Realm, option: NodeId) -> Result<(), Throw> {
+pub(crate) fn selected_attribute_changed(
+    realm: &mut dyn Realm,
+    option: NodeId,
+) -> Result<(), Throw> {
     if !with_doc(realm, |doc| doc.is_html_element(option, &atoms::OPTION))? {
         return Ok(());
     }
@@ -300,12 +329,18 @@ pub(crate) fn selected_attribute_changed(realm: &mut dyn Realm, option: NodeId) 
     }
     host.bindings.html.selectedness.borrow_mut().remove(&option);
     let (selected, select) = with_doc(realm, |doc| {
-        (has_attr(doc, option, "selected"), option_select(doc, option))
+        (
+            has_attr(doc, option, "selected"),
+            option_select(doc, option),
+        )
     })?;
     if selected && let Some(select) = select {
         host.bindings.html.no_selection.borrow_mut().remove(&select);
         let (multiple, options) = with_doc(realm, |doc| {
-            (has_attr(doc, select, "multiple"), list_of_options(doc, select))
+            (
+                has_attr(doc, select, "multiple"),
+                list_of_options(doc, select),
+            )
         })?;
         if !multiple {
             for other in options.into_iter().filter(|&o| o != option) {
@@ -421,7 +456,9 @@ fn append_blank_options(realm: &mut dyn Realm, select: NodeId, count: usize) -> 
     node::adopt_into(realm, fragment, select)?;
     let result = with_doc(realm, |doc| doc.pre_insert(fragment, select, None))?;
     if let Err(e) = result {
-        return Err(super::super::super::dom_exception::throw_dom_error(realm, &e));
+        return Err(super::super::super::dom_exception::throw_dom_error(
+            realm, &e,
+        ));
     }
     post_insert(realm, &created)
 }
@@ -490,14 +527,18 @@ fn select_named_item(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value
     wrap::node_value(realm, option)
 }
 
-fn named_option(realm: &mut dyn Realm, select: NodeId, name: &str) -> Result<Option<NodeId>, Throw> {
+fn named_option(
+    realm: &mut dyn Realm,
+    select: NodeId,
+    name: &str,
+) -> Result<Option<NodeId>, Throw> {
     if name.is_empty() {
         return Ok(None);
     }
     with_doc(realm, |doc| {
-        list_of_options(doc, select).into_iter().find(|&o| {
-            attr(doc, o, "id") == Some(name) || attr(doc, o, "name") == Some(name)
-        })
+        list_of_options(doc, select)
+            .into_iter()
+            .find(|&o| attr(doc, o, "id") == Some(name) || attr(doc, o, "name") == Some(name))
     })
 }
 
@@ -681,7 +722,9 @@ fn select_index_set(
             node::adopt_into(realm, option, parent)?;
             let result = with_doc(realm, |doc| doc.replace_child_checked(old, option, parent))?;
             if let Err(e) = result {
-                return Err(super::super::super::dom_exception::throw_dom_error(realm, &e));
+                return Err(super::super::super::dom_exception::throw_dom_error(
+                    realm, &e,
+                ));
             }
             post_insert(realm, &[option])?;
         }
@@ -772,10 +815,14 @@ fn option_text(doc: &Document, option: NodeId) -> String {
         let NodeData::Text(t) = &doc.node(n).data else {
             continue;
         };
-        let in_script = doc.ancestors(n).skip(1).take_while(|&a| a != option).any(|a| {
-            doc.is_html_element(a, &atoms::SCRIPT)
-                || doc.is_element_named(a, &ferrite_dom::Namespace::Svg, &atoms::SCRIPT)
-        });
+        let in_script = doc
+            .ancestors(n)
+            .skip(1)
+            .take_while(|&a| a != option)
+            .any(|a| {
+                doc.is_html_element(a, &atoms::SCRIPT)
+                    || doc.is_element_named(a, &ferrite_dom::Namespace::Svg, &atoms::SCRIPT)
+            });
         if !in_script {
             raw.push_str(t);
         }

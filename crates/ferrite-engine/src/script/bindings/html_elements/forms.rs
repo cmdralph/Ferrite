@@ -202,7 +202,11 @@ const CONTROLS_COLLECTION: InterfaceDef = interface(
 const RADIO_NODE_LIST: InterfaceDef = interface(
     "RadioNodeList",
     "NodeList",
-    &[accessor!("value", radio_list_value_get, radio_list_value_set)],
+    &[accessor!(
+        "value",
+        radio_list_value_get,
+        radio_list_value_set
+    )],
     &[],
 );
 
@@ -639,9 +643,9 @@ fn radio_list_value_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Va
     let value = webidl::dom_string(realm, args.arg(0))?;
     let nodes = list_nodes(realm, &list)?;
     let target = with_doc(realm, |doc| {
-        radio_buttons(doc, &nodes).into_iter().find(|&r| {
-            attr(doc, r, "value").unwrap_or("on") == value
-        })
+        radio_buttons(doc, &nodes)
+            .into_iter()
+            .find(|&r| attr(doc, r, "value").unwrap_or("on") == value)
     })?;
     if let Some(radio) = target {
         controls::set_checkedness(realm, radio, true, true)?;
@@ -817,8 +821,7 @@ fn progress_max(realm: &mut dyn Realm, element: NodeId) -> Result<f64, Throw> {
 fn progress_value_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let element = this_element(realm, args, PROGRESS_I)?;
     let max = progress_max(realm, element)?;
-    let value = float_attr(realm, element, "value")?
-        .map_or(0.0, |v| v.clamp(0.0, max));
+    let value = float_attr(realm, element, "value")?.map_or(0.0, |v| v.clamp(0.0, max));
     Ok(value.into())
 }
 

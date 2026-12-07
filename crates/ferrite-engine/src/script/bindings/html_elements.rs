@@ -445,11 +445,11 @@ pub(crate) fn interface_name(local: &Atom) -> &'static str {
         // Step 3.
         "listing" | "xmp" | "pre" => "HTMLPreElement",
         // Step 4: the interfaces HTML §4 and §16 define.
-        "abbr" | "address" | "article" | "aside" | "b" | "bdi" | "bdo" | "cite" | "code"
-        | "dd" | "dfn" | "dt" | "em" | "figcaption" | "figure" | "footer" | "header"
-        | "hgroup" | "i" | "kbd" | "main" | "mark" | "nav" | "noscript" | "rp" | "rt"
-        | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strong" | "sub"
-        | "summary" | "sup" | "u" | "var" | "wbr" => "HTMLElement",
+        "abbr" | "address" | "article" | "aside" | "b" | "bdi" | "bdo" | "cite" | "code" | "dd"
+        | "dfn" | "dt" | "em" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "i"
+        | "kbd" | "main" | "mark" | "nav" | "noscript" | "rp" | "rt" | "ruby" | "s" | "samp"
+        | "search" | "section" | "small" | "strong" | "sub" | "summary" | "sup" | "u" | "var"
+        | "wbr" => "HTMLElement",
         "a" => "HTMLAnchorElement",
         "area" => "HTMLAreaElement",
         "audio" => "HTMLAudioElement",

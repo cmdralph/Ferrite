@@ -261,7 +261,11 @@ fn interface_names_follow_the_element_interface_steps() {
         ("annotation-xml", "HTMLUnknownElement"),
         ("frob", "HTMLUnknownElement"),
     ] {
-        assert_eq!(interface_name(&ferrite_dom::Atom::from(local)), iface, "{local}");
+        assert_eq!(
+            interface_name(&ferrite_dom::Atom::from(local)),
+            iface,
+            "{local}"
+        );
     }
     assert!(is_valid_custom_element_name("x-a"));
     assert!(is_valid_custom_element_name("math-ü"));
@@ -284,8 +288,14 @@ fn wrappers_have_the_element_interfaces() {
                 ("$('a') instanceof HTMLAnchorElement", "true"),
                 ("$('a') instanceof HTMLElement", "true"),
                 ("$('a') instanceof Element", "true"),
-                ("Object.prototype.toString.call($('f'))", "[object HTMLUnknownElement]"),
-                ("Object.getPrototypeOf($('c')) === HTMLElement.prototype", "true"),
+                (
+                    "Object.prototype.toString.call($('f'))",
+                    "[object HTMLUnknownElement]",
+                ),
+                (
+                    "Object.getPrototypeOf($('c')) === HTMLElement.prototype",
+                    "true",
+                ),
                 ("$('s') instanceof SVGElement", "true"),
                 ("$('m') instanceof MathMLElement", "true"),
                 ("$('d') instanceof HTMLTableCellElement", "true"),
@@ -305,7 +315,9 @@ fn wrappers_have_the_element_interfaces() {
             "TypeError"
         );
         assert_eq!(
-            h.throws("Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'title').get.call({})"),
+            h.throws(
+                "Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'title').get.call({})"
+            ),
             "TypeError"
         );
         assert_eq!(
@@ -478,7 +490,10 @@ fn enumerated_and_url_reflection() {
         assert_eq!(h.attr("j", "src").as_deref(), Some("pic.png"));
         assert_eq!(h.eval("$('j').src"), "https://base.test/b/pic.png");
         h.eval("$('f').action = ''");
-        assert_eq!(h.eval("$('f').action"), "https://example.test/dir/page.html");
+        assert_eq!(
+            h.eval("$('f').action"),
+            "https://example.test/dir/page.html"
+        );
     });
 }
 
@@ -666,8 +681,10 @@ fn checkedness_and_radio_groups() {
         h.eval("$('c').defaultChecked = true");
         assert_eq!(h.eval("$('c').checked"), "true");
         // Dirty: it does not.
-        h.eval("$('c').checked = false; $('c').defaultChecked = false; \
-                $('c').defaultChecked = true");
+        h.eval(
+            "$('c').checked = false; $('c').defaultChecked = false; \
+                $('c').defaultChecked = true",
+        );
         assert_eq!(h.eval("$('c').checked"), "false");
         h.eval("$('c').indeterminate = true");
         assert_eq!(h.eval("$('c').indeterminate"), "true");
@@ -740,7 +757,10 @@ fn select_and_options() {
         h.eval("$('s').remove(0)");
         assert_eq!(h.eval("$('s').length"), "3");
         assert_eq!(h.throws("$('s').add($('s'))"), "TypeError");
-        assert_eq!(h.throws("$('s').add(new Option(), $('x'))"), "NotFoundError");
+        assert_eq!(
+            h.throws("$('s').add(new Option(), $('x'))"),
+            "NotFoundError"
+        );
     });
 }
 
@@ -767,7 +787,10 @@ fn tables() {
         assert_eq!(h.eval("$('t').createTHead() === $('t').tHead"), "true");
         h.eval("$('t').createCaption()");
         assert_eq!(h.eval("$kids($('t'))[0] === $('t').caption"), "true");
-        assert_eq!(h.eval("$kids($('t')).map($tag).join()"), "caption,thead,tbody");
+        assert_eq!(
+            h.eval("$kids($('t')).map($tag).join()"),
+            "caption,thead,tbody"
+        );
         // A section that is not a thead; a cell is not a section at all.
         assert_eq!(
             h.throws("$('t').tHead = $('t').createTBody()"),
@@ -779,7 +802,10 @@ fn tables() {
         assert_eq!(h.throws("$('t').insertRow(-2)"), "IndexSizeError");
         assert_eq!(h.throws("$('t').deleteRow(10)"), "IndexSizeError");
         assert_eq!(h.throws("$('r1').insertCell(5)"), "IndexSizeError");
-        assert_eq!(h.throws("globalThis.c2 = $('c2'); $('r1').deleteCell(-1)"), "none");
+        assert_eq!(
+            h.throws("globalThis.c2 = $('c2'); $('r1').deleteCell(-1)"),
+            "none"
+        );
         assert_eq!(h.eval("$('c1').cellIndex"), "0");
         assert_eq!(h.eval("c2.cellIndex"), "-1");
         // An empty table gets a tbody for its first row.
@@ -789,7 +815,10 @@ fn tables() {
         h.eval("$('e').deleteRow(-1)");
         assert_eq!(h.eval("$kids($kids($('e'))[0]).length"), "0");
         h.eval("$('t').deleteTHead(); $('t').deleteCaption()");
-        assert_eq!(h.eval("$('t').tHead === null && $('t').caption === null"), "true");
+        assert_eq!(
+            h.eval("$('t').tHead === null && $('t').caption === null"),
+            "true"
+        );
         assert_eq!(h.eval("$('r1').rowIndex"), "0");
     });
 }
@@ -841,9 +870,7 @@ fn images_report_their_state() {
         );
         h.pump();
         super::settle_image_decodes(h.realm()).unwrap();
-        h.runtime
-            .host
-            .microtask_checkpoint(&mut *h.runtime.realm);
+        h.runtime.host.microtask_checkpoint(&mut *h.runtime.realm);
         assert_eq!(
             h.eval("log.slice().sort().join()"),
             "b:EncodingError,e:EncodingError,ok:undefined"
@@ -914,7 +941,10 @@ fn element_specific_members() {
         assert_eq!(h.attr("sc", "async").as_deref(), Some(""));
         assert_eq!(h.throws("$('mq').loop = 0"), "IndexSizeError");
         h.eval("$('ou').value = 'set'");
-        assert_eq!(h.eval("$('ou').value + '/' + $('ou').defaultValue"), "set/o");
+        assert_eq!(
+            h.eval("$('ou').value + '/' + $('ou').defaultValue"),
+            "set/o"
+        );
         h.eval("$('a').text = 'z'");
         assert_eq!(h.eval("$('a').text"), "z");
     });

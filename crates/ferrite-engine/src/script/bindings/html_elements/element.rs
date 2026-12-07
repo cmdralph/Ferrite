@@ -94,10 +94,22 @@ pub(crate) const HTML_ELEMENT: InterfaceDef = interface(
         accessor!("spellcheck", spellcheck_get, spellcheck_set),
         accessor!("autocapitalize", autocapitalize_get, autocapitalize_set),
         accessor!("autocorrect", autocorrect_get, autocorrect_set),
-        accessor!("innerText", inner_text::inner_text_get, inner_text::inner_text_set),
-        accessor!("outerText", inner_text::inner_text_get, inner_text::outer_text_set),
+        accessor!(
+            "innerText",
+            inner_text::inner_text_get,
+            inner_text::inner_text_set
+        ),
+        accessor!(
+            "outerText",
+            inner_text::inner_text_get,
+            inner_text::outer_text_set
+        ),
         nullable_enumerated!(I, "popover", "popover", &POPOVER),
-        accessor!("contentEditable", content_editable_get, content_editable_set),
+        accessor!(
+            "contentEditable",
+            content_editable_get,
+            content_editable_set
+        ),
         enumerated!(I, "enterKeyHint", "enterkeyhint", &ENTER_KEY_HINT),
         readonly!("isContentEditable", is_content_editable),
         enumerated!(I, "inputMode", "inputmode", &INPUT_MODE),
@@ -136,7 +148,9 @@ fn nonce_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw>
     if let Some(slot) = host.bindings.html.nonces.borrow().get(&element) {
         return Ok(slot.clone().into());
     }
-    Ok(read_attr(realm, element, "nonce")?.unwrap_or_default().into())
+    Ok(read_attr(realm, element, "nonce")?
+        .unwrap_or_default()
+        .into())
 }
 
 fn nonce_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -406,7 +420,9 @@ fn autocorrect_state(value: Option<&str>) -> Option<bool> {
 /// HTML §6.8.7 "used autocorrection state".
 fn used_autocorrection(doc: &Document, element: NodeId) -> bool {
     if doc.is_html_element(element, &ferrite_dom::atoms::INPUT) {
-        let kind = attr(doc, element, "type").unwrap_or("").to_ascii_lowercase();
+        let kind = attr(doc, element, "type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if matches!(kind.as_str(), "url" | "email" | "password") {
             return false;
         }

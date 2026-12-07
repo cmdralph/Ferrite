@@ -67,7 +67,11 @@ const FORM_METHOD: Enumerated = Enumerated {
 
 /// HTML §4.10.6 button `type`.
 const BUTTON_TYPE: Enumerated = Enumerated {
-    keywords: &[("submit", "submit"), ("reset", "reset"), ("button", "button")],
+    keywords: &[
+        ("submit", "submit"),
+        ("reset", "reset"),
+        ("button", "button"),
+    ],
     missing: Some("submit"),
     invalid: Some("submit"),
     empty: None,
@@ -161,11 +165,7 @@ pub(crate) const BUTTON: InterfaceDef = interface(
     &[
         boolean!(BUTTON_I, "disabled", "disabled"),
         readonly!("form", button_form),
-        accessor!(
-            "formAction",
-            button_form_action_get,
-            button_form_action_set
-        ),
+        accessor!("formAction", button_form_action_get, button_form_action_set),
         enumerated!(BUTTON_I, "formEnctype", "formenctype", &FORM_ENCTYPE),
         enumerated!(BUTTON_I, "formMethod", "formmethod", &FORM_METHOD),
         boolean!(BUTTON_I, "formNoValidate", "formnovalidate"),
@@ -183,9 +183,7 @@ pub(crate) const BUTTON: InterfaceDef = interface(
 
 /// The canonical `type` of an input.
 fn input_type(doc: &Document, input: NodeId) -> &'static str {
-    INPUT_TYPE
-        .state(attr(doc, input, "type"))
-        .unwrap_or("text")
+    INPUT_TYPE.state(attr(doc, input, "type")).unwrap_or("text")
 }
 
 /// HTML §4.10.5 "value mode" of the `value` IDL attribute.
@@ -267,7 +265,9 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        _ if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        _ if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => {
+            29
+        }
         _ => 28,
     }
 }
@@ -340,9 +340,8 @@ fn is_valid_time(value: &str) -> bool {
         None => (seconds, None),
     };
     digits(whole, 2).is_some_and(|s| s <= 59)
-        && fraction.is_none_or(|f| {
-            (1..=3).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit())
-        })
+        && fraction
+            .is_none_or(|f| (1..=3).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// HTML §2.3.5.5 "valid normalized local date and time string" of a valid

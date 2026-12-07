@@ -102,7 +102,12 @@ pub(crate) const IFRAME: InterfaceDef = interface(
         boolean!(IFRAME_I, "allowFullscreen", "allowfullscreen"),
         string!(IFRAME_I, "width", "width"),
         string!(IFRAME_I, "height", "height"),
-        enumerated!(IFRAME_I, "referrerPolicy", "referrerpolicy", &REFERRER_POLICY),
+        enumerated!(
+            IFRAME_I,
+            "referrerPolicy",
+            "referrerpolicy",
+            &REFERRER_POLICY
+        ),
         enumerated!(IFRAME_I, "loading", "loading", &LOADING),
         readonly!("contentDocument", null_frame_get),
         readonly!("contentWindow", null_frame_get),
@@ -499,7 +504,11 @@ fn rendered_size(page: &mut Page, image: NodeId) -> Option<(f32, f32)> {
 
 /// HTML §4.8.4.1 `width`/`height`: the rendered size when being rendered,
 /// else the natural size when available, else 0.
-fn image_dimension(realm: &mut dyn Realm, args: &CallArgs<'_>, horizontal: bool) -> Result<Value, Throw> {
+fn image_dimension(
+    realm: &mut dyn Realm,
+    args: &CallArgs<'_>,
+    horizontal: bool,
+) -> Result<Value, Throw> {
     let image = this_element(realm, args, IMG)?;
     let value = with_page(realm, |page| {
         if let Some((w, h)) = rendered_size(page, image) {
@@ -543,7 +552,12 @@ fn image_height_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
 const MAX_PENDING_DECODES: usize = 4096;
 
 fn encoding_error(realm: &mut dyn Realm) -> Value {
-    dom_exception(realm, "EncodingError", "The source image cannot be decoded.").0
+    dom_exception(
+        realm,
+        "EncodingError",
+        "The source image cannot be decoded.",
+    )
+    .0
 }
 
 /// HTML §4.8.4.1 `decode()`: a promise resolved once the image is

@@ -145,9 +145,9 @@ impl Collector<'_> {
         self.collect_children(node);
         // Steps 2 and 3: invisible or unrendered elements add nothing of
         // their own (their children's items stay).
-        let visible = style
-            .as_ref()
-            .map_or(select_box, |s| s.inherited.visibility == Visibility::Visible);
+        let visible = style.as_ref().map_or(select_box, |s| {
+            s.inherited.visibility == Visibility::Visible
+        });
         if !visible || !rendered {
             return;
         }
@@ -215,16 +215,17 @@ impl Collector<'_> {
         let style = self.styles.get(parent).cloned();
         // Text in an `option` box inside `select` is rendered whatever the
         // option's computed `display`.
-        let in_option_box = self.select_depth > 0 && self.doc.is_html_element(parent, &atoms::OPTION);
+        let in_option_box =
+            self.select_depth > 0 && self.doc.is_html_element(parent, &atoms::OPTION);
         match &style {
             Some(s) if s.inherited.visibility != Visibility::Visible => return,
             Some(s) if s.display().is_none() && !in_option_box => return,
             None if !in_option_box => return,
             _ => {}
         }
-        let mode = style
-            .as_ref()
-            .map_or(WhiteSpaceCollapse::Collapse, |s| s.inherited.white_space_collapse);
+        let mode = style.as_ref().map_or(WhiteSpaceCollapse::Collapse, |s| {
+            s.inherited.white_space_collapse
+        });
         let mut out = String::with_capacity(text.len());
         // The last code point pushed is a space produced by collapsing.
         let mut collapsed_end = false;
@@ -307,8 +308,9 @@ impl Collector<'_> {
     /// Whether the row is the last `table-row` box of its table: no later
     /// row among its siblings or in the following row groups.
     fn last_row(&self, row: NodeId) -> bool {
-        let is_row =
-            |c: &Collector<'_>, n| c.display(n) == Some(Display::Internal(DisplayInternal::TableRow));
+        let is_row = |c: &Collector<'_>, n| {
+            c.display(n) == Some(Display::Internal(DisplayInternal::TableRow))
+        };
         let mut next = self.doc.next_sibling(row);
         while let Some(n) = next {
             if is_row(self, n) {
@@ -535,7 +537,10 @@ pub(crate) fn outer_text_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Resu
 }
 
 /// HTML "merge with the next text node".
-fn merge_with_next_text(doc: &mut Document, node: NodeId) -> Result<(), ferrite_dom::error::DomError> {
+fn merge_with_next_text(
+    doc: &mut Document,
+    node: NodeId,
+) -> Result<(), ferrite_dom::error::DomError> {
     if doc.text(node).is_none() {
         return Ok(());
     }
@@ -570,8 +575,14 @@ mod tests {
 
     #[test]
     fn text_transform() {
-        assert_eq!(transform("hello world", TextTransform::Capitalize), "Hello World");
+        assert_eq!(
+            transform("hello world", TextTransform::Capitalize),
+            "Hello World"
+        );
         assert_eq!(transform("ab", TextTransform::Uppercase), "AB");
-        assert_eq!(transform("A!", TextTransform::FullWidth), "\u{FF21}\u{FF01}");
+        assert_eq!(
+            transform("A!", TextTransform::FullWidth),
+            "\u{FF21}\u{FF01}"
+        );
     }
 }

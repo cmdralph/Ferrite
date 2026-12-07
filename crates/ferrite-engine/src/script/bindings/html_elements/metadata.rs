@@ -98,7 +98,12 @@ pub(crate) const SCRIPT: InterfaceDef = InterfaceDef {
             nullable_enumerated!(SCRIPT_I, "crossOrigin", "crossorigin", &CROSS_ORIGIN),
             accessor!("text", script_text_get, script_text_set),
             string!(SCRIPT_I, "integrity", "integrity"),
-            enumerated!(SCRIPT_I, "referrerPolicy", "referrerpolicy", &REFERRER_POLICY),
+            enumerated!(
+                SCRIPT_I,
+                "referrerPolicy",
+                "referrerpolicy",
+                &REFERRER_POLICY
+            ),
             tokens!(SCRIPT_I, "blocking", "blocking", Some(BLOCKING_SUPPORTED)),
             enumerated!(SCRIPT_I, "fetchPriority", "fetchpriority", &FETCH_PRIORITY),
             // HTML §16.3.
@@ -126,7 +131,12 @@ pub(crate) const TEMPLATE: InterfaceDef = interface(
     "HTMLElement",
     &[
         readonly!("content", template_content),
-        enumerated!(TEMPLATE_I, "shadowRootMode", "shadowrootmode", &SHADOW_ROOT_MODE),
+        enumerated!(
+            TEMPLATE_I,
+            "shadowRootMode",
+            "shadowrootmode",
+            &SHADOW_ROOT_MODE
+        ),
         boolean!(
             TEMPLATE_I,
             "shadowRootDelegatesFocus",
