@@ -5,21 +5,42 @@
 
 ## Resume here
 
-**Status (2026-12-07):** Milestone 3 is done. The eight build branches and
-the six integration branches are merged on `main`; all 1,522 workspace
-tests pass, clippy and fmt are clean, and the fuzz workspace's regression
-replay passes. WPT reftests: 7,255 / 9,135 (baseline
-`tests/baselines/wpt-reftests.txt`); Acid1 and Acid2 pass with 0 differing
-pixels.
+**Status (2026-12-07):** Milestone 4 pass 2 (bindings) is integrated on
+branch `m4-pass2-integration` and its review fixes are merged there, but
+the merged result is **not yet built or tested**: the disk filled up
+during the fix round (1 GB free).
 
-Next: Milestone 4 (JavaScript and DOM APIs) per the master plan:
-`ScriptEngine` over Boa, DOM bindings, the event loop, and the
-script-dependent WPT reftests (546 NOTRUN today).
+- Integration commit `e8e51af6`: fmt, workspace clippy (macOS, Windows
+  x64 and ARM64) and all workspace tests clean; WPT 7,255 / 9,135
+  (baseline unchanged; script tests stay NOTRUN until pass 4).
+- The Tier 3 review confirmed about 50 defects. Five fixers fixed all of
+  them on their own branches (Tier 1 clean on each), merged as
+  `8c6bb785`..`8b53500f`.
+- A re-attack of the fixed nesting pre-scan confirmed r2-1..r2-8 closed.
+  It found two new items for the scanner and one runtime item:
+  - Regex literals with about 105k–260k alternatives abort in regress
+    (right-nested alternation). Fix: cap `|` per literal (10,000) and
+    groups per literal in `scan_regex`.
+  - Declarator lists are still charged as comma chains after an
+    unparenthesized `in` or a name `of` in an initializer, or after `let`
+    and a line break. Clear `declarators` on `in`/`of` only in a `for`
+    head.
+  - `new RegExp(s)` / `s.match(…)` with about 110k alternatives aborts at
+    run time; no pre-scan sees it. See Known issues.
+
+Next:
+1. Free disk.
+2. Build and run fmt, workspace clippy (plus Windows), all workspace
+   tests and WPT on the merged branch.
+3. Make the two scanner fixes above.
+4. Fast-forward `main`.
+5. Pass 3 (Web APIs).
 
 Housekeeping waiting on the owner:
-- The merged agent worktrees under `.claude/worktrees/` (Milestone 3 build
-  and integration rounds) and their per-agent build directories can be
-  removed; they take tens of GB.
+- The merged agent worktrees under `.claude/worktrees/` (Milestone 3 and
+  4 build, integration and fix rounds; 30 worktrees, about 118 GB, every
+  branch merged) can be removed. The session scratchpad also holds about
+  6 GB of probe build caches.
 - The W3C XML Conformance Test Suite is not vendored (it is a download);
   the runner `crates/ferrite-xml/tests/xmlconf.rs` is ready for it.
 
@@ -218,9 +239,20 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   (`JSON.stringify` of deeply nested arrays, long prototype or proxy
   chains, `Array.prototype.flat(Infinity)`) recurse on the native stack.
   Deep source nesting is rejected by a pre-scan, but runtime structures
-  built in a loop can still overflow the 16 MiB tab stack. Scripting stays
-  off in the shipped binary until this is resolved (options under
-  consideration: out-of-process tabs, depth guards in Boa, or both).
+  built in a loop can still overflow the 16 MiB tab stack. So can one
+  `new RegExp(s)` (or `s.match(p)`) whose pattern string has about 110k
+  alternatives: regress builds and walks alternation as a right-nested
+  chain. Scripting stays off in the shipped binary until this is resolved
+  (options under consideration: out-of-process tabs, depth guards in Boa,
+  or both).
+- **Boa's VM operand stack after failed calls.** When a call fails before
+  the callee runs (class constructor, revoked proxy) or hits a runtime
+  limit, Boa 0.22 leaves values on its VM stack. Ferrite runs every
+  host-to-JS entry inside a JS guard frame, so the leftovers are cleared
+  when that frame returns. The one residual case is an entry that Boa
+  refuses at the recursion limit before the guard frame itself runs. The
+  root fix is a few lines in Boa's `JsObject::call`/`construct` and
+  `Script::evaluate`. It belongs to the same decision as patching Boa.
 
 - **Windows is unverified beyond type-checking.** The development host is
   macOS arm64. GPUI (at this pin) compiles HLSL only when the build machine
