@@ -114,6 +114,7 @@ pub mod matching;
 pub mod media;
 pub mod parser;
 pub mod properties;
+pub mod query;
 pub mod quotes;
 pub mod rules;
 pub mod selectors;

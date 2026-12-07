@@ -31,6 +31,7 @@ mod images;
 mod internal_pages;
 mod loader;
 mod page;
+mod script;
 mod srcset;
 mod tab;
 
