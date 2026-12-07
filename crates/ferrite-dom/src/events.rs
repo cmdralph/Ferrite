@@ -491,6 +491,7 @@ impl<C: Clone + PartialEq> ListenerRegistry<C> {
         };
         let listener = entry.list.remove(pos);
         listener.removed.set(true);
+        self.prune(target);
         true
     }
 
@@ -503,6 +504,25 @@ impl<C: Clone + PartialEq> ListenerRegistry<C> {
             entry.list.retain(|l| !Rc::ptr_eq(l, listener));
             entry.handlers.retain(|(_, l)| !Rc::ptr_eq(l, listener));
         }
+        self.prune(target);
+    }
+
+    /// Forget `target`'s entry once its list is empty, so a target that
+    /// had listeners once costs nothing afterwards.
+    fn prune(&mut self, target: EventTarget) {
+        if self.targets.get(&target).is_some_and(|e| e.list.is_empty()) {
+            self.targets.remove(&target);
+        }
+    }
+
+    /// True if `target` has any event listener or active event handler.
+    pub fn has_any(&self, target: EventTarget) -> bool {
+        self.targets.contains_key(&target)
+    }
+
+    /// The number of targets with listeners or active event handlers.
+    pub fn target_count(&self) -> usize {
+        self.targets.len()
     }
 
     /// DOM §2.7 "remove all event listeners", also clearing the target's
@@ -1030,6 +1050,31 @@ mod tests {
         assert_eq!(r.listeners(t).len(), 2);
         r.remove_all(t);
         assert!(r.listeners(t).is_empty());
+        assert!(!r.has_any(t));
+    }
+
+    #[test]
+    fn registry_forgets_targets_without_listeners() {
+        let mut r: ListenerRegistry<u32> = ListenerRegistry::new();
+        let t = EventTarget::Object(7);
+        let opts = ListenerOptions::default();
+        let l = r.add_event_listener(None, t, "x", 1, opts);
+        r.add_event_listener(None, t, "y", 2, opts);
+        assert!(r.has_any(t));
+        assert!(r.remove_event_listener(t, "y", &2, false));
+        assert!(r.has_any(t));
+        if let Some(l) = l {
+            r.remove_listener(t, &l);
+        }
+        assert!(!r.has_any(t));
+        assert_eq!(r.target_count(), 0);
+
+        r.set_event_handler(None, t, "x", Some(3));
+        assert!(r.has_any(t));
+        assert_eq!(r.event_handler(t, "x"), Some(3));
+        r.set_event_handler(None, t, "x", None);
+        assert!(!r.has_any(t));
+        assert_eq!(r.event_handler(t, "x"), None);
     }
 
     #[test]

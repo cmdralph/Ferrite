@@ -7,18 +7,22 @@ pub(crate) mod loading;
 pub(crate) mod parse;
 pub(crate) mod scheduler;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Instant;
 
+use ferrite_dom::events::EventTarget;
 use ferrite_dom::{Document, NodeId};
-use ferrite_script::{ErrorReport, Realm, RealmOptions, ScriptEngine, ScriptOrigin, Throw, Value};
+use ferrite_script::{
+    ErrorReport, Object, Realm, RealmOptions, ScriptEngine, ScriptOrigin, Throw, Value,
+};
 
 pub use loading::DocumentWriteError;
 pub use parse::DocumentReadyState;
 
 use crate::page::PageRef;
+use bindings::events::{EventInit, Flags};
 use event_loop::EventLoop;
 
 /// Console entries kept per page; older ones are dropped.
@@ -28,6 +32,22 @@ pub const MAX_CONSOLE_ENTRIES: usize = 1000;
 /// engine yields to its message loop (a script that keeps inserting
 /// scripts must not starve navigation and input).
 const MAX_SCRIPTS_PER_TURN: u32 = 4096;
+
+/// Rejected promises remembered for `rejectionhandled` (HTML "outstanding
+/// rejected promises weak set"); older ones are forgotten.
+const MAX_OUTSTANDING_REJECTIONS: usize = 1024;
+
+/// Rejections waiting for their `unhandledrejection` or
+/// `rejectionhandled` event; more are logged without an event.
+const MAX_PENDING_REJECTIONS: usize = 4096;
+
+/// Rounds of promise rejection notification per microtask checkpoint
+/// (listeners that reject new promises are notified in the next round).
+const MAX_REJECTION_ROUNDS: u32 = 64;
+
+/// Rounds of microtasks per checkpoint whose exceptions were reported
+/// (error listeners may queue more microtasks).
+const MAX_MICROTASK_ROUNDS: u32 = 64;
 
 /// The severity of a console entry (Console Standard §2 "logger" levels).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,6 +112,20 @@ pub struct ScriptHost {
     preparing: Cell<bool>,
     /// Scripts run in the current [`ScriptRuntime::process`] turn.
     executed: Cell<u32>,
+    /// HTML §8.1.4.7 the global's "in error reporting mode": an exception
+    /// reported while the `error` event is being fired is only logged.
+    error_reporting: Cell<bool>,
+    /// Promise rejections and handled rejections whose events are being
+    /// fired (nested checkpoints leave theirs to the outer loop).
+    notifying: Cell<bool>,
+    /// Rejected promises nobody handled, waiting for `unhandledrejection`.
+    unhandled: RefCell<VecDeque<(Object, Value)>>,
+    /// HTML "outstanding rejected promises weak set": promises reported
+    /// unhandled, for `rejectionhandled` (bounded, oldest forgotten).
+    outstanding: RefCell<VecDeque<(Object, Value)>>,
+    /// Outstanding rejected promises that got a handler, waiting for
+    /// `rejectionhandled`.
+    handled: RefCell<VecDeque<(Object, Value)>>,
     /// The DOM and Web API bindings' state: wrappers, listeners, the
     /// event loop.
     pub(crate) bindings: bindings::State,
@@ -105,6 +139,11 @@ impl ScriptHost {
             in_checkpoint: Cell::new(false),
             preparing: Cell::new(false),
             executed: Cell::new(0),
+            error_reporting: Cell::new(false),
+            notifying: Cell::new(false),
+            unhandled: RefCell::new(VecDeque::new()),
+            outstanding: RefCell::new(VecDeque::new()),
+            handled: RefCell::new(VecDeque::new()),
             bindings: bindings::State::new(EventLoop::new(Instant::now())),
         }
     }
@@ -234,47 +273,193 @@ impl ScriptHost {
         }
     }
 
+    /// Call a callback (an event listener, a timer or animation frame
+    /// callback) the way WebIDL invokes callbacks: script runs inside `f`,
+    /// then "clean up after running a callback" (HTML §8.1.4.4) applies
+    /// its DOM changes, prepares the scripts it inserted, and performs a
+    /// microtask checkpoint when the JavaScript execution context stack is
+    /// empty. Exceptions are the caller's to report, after this returns.
+    pub(crate) fn run_callback<R>(
+        &self,
+        realm: &mut dyn Realm,
+        f: impl FnOnce(&mut dyn Realm) -> R,
+    ) -> R {
+        self.depth.set(self.depth.get() + 1);
+        let result = f(realm);
+        self.depth.set(self.depth.get().saturating_sub(1));
+        self.after_script(realm);
+        result
+    }
+
     /// HTML §8.1.4.4 "perform a microtask checkpoint": run the realm's
-    /// microtasks, report the exceptions that escaped them and the promise
-    /// rejections nobody handled (HTML §8.1.4.7 "notify about rejected
-    /// promises", reported as "Uncaught (in promise) …").
+    /// microtasks and report the exceptions that escaped them (again while
+    /// the reports' `error` listeners queue more), then notify about the
+    /// promise rejections nobody handled.
     pub(crate) fn microtask_checkpoint(&self, realm: &mut dyn Realm) {
         if self.in_checkpoint.replace(true) {
             return;
         }
-        self.depth.set(self.depth.get() + 1);
-        let errors = realm.run_microtasks();
-        self.depth.set(self.depth.get().saturating_sub(1));
-        for thrown in &errors {
-            self.report_exception(realm, thrown, false);
+        for _ in 0..MAX_MICROTASK_ROUNDS {
+            self.depth.set(self.depth.get() + 1);
+            let errors = realm.run_microtasks();
+            self.depth.set(self.depth.get().saturating_sub(1));
+            if errors.is_empty() {
+                break;
+            }
+            for thrown in &errors {
+                self.report_exception(realm, thrown, false);
+            }
         }
-        for (_, reason) in realm.take_unhandled_rejections() {
-            let report = realm.error_report(&Throw(reason));
-            self.report(ErrorReport {
-                message: format!("(in promise) {}", report.message),
-                ..report
-            });
+        let mut overflow = Vec::new();
+        {
+            let mut unhandled = self.unhandled.borrow_mut();
+            for (promise, reason) in realm.take_unhandled_rejections() {
+                if unhandled.len() < MAX_PENDING_REJECTIONS {
+                    unhandled.push_back((promise, reason));
+                } else {
+                    overflow.push(reason);
+                }
+            }
+        }
+        for reason in overflow {
+            self.log_rejection(realm, reason);
         }
         if let Some(mut page) = self.page.try_borrow_mut() {
             page.apply_mutations();
         }
         self.in_checkpoint.set(false);
+        self.notify_rejected_promises(realm);
         loading::prepare_dynamic(realm, self);
     }
 
-    /// HTML §8.1.4.7 "report an exception": log it and add it to the
-    /// console. Muted errors (cross-origin classic scripts, HTML §8.1.4.1)
-    /// are reported as "Script error." without details.
+    /// HTML "notify about rejected promises": fire a cancelable
+    /// `unhandledrejection` at the Window for each rejected promise nobody
+    /// handled, logging "Uncaught (in promise) …" unless it was canceled,
+    /// and `rejectionhandled` for reported ones that got a handler since.
+    /// The spec queues a task for this; Ferrite fires the events right
+    /// after the checkpoint, outside it, so the listeners' own microtasks
+    /// run after each of them.
+    fn notify_rejected_promises(&self, realm: &mut dyn Realm) {
+        if self.notifying.replace(true) {
+            return;
+        }
+        for _ in 0..MAX_REJECTION_ROUNDS {
+            let unhandled = std::mem::take(&mut *self.unhandled.borrow_mut());
+            let handled = std::mem::take(&mut *self.handled.borrow_mut());
+            if unhandled.is_empty() && handled.is_empty() {
+                break;
+            }
+            for (promise, reason) in unhandled {
+                let init = EventInit::PromiseRejectionEvent {
+                    promise: promise.clone(),
+                    reason: reason.clone(),
+                };
+                let flags = Flags {
+                    cancelable: true,
+                    ..Flags::default()
+                };
+                let target = EventTarget::Window;
+                let not_canceled =
+                    bindings::events::fire(realm, target, "unhandledrejection", flags, init)
+                        .unwrap_or(true);
+                if not_canceled {
+                    self.log_rejection(realm, reason.clone());
+                }
+                let mut outstanding = self.outstanding.borrow_mut();
+                if outstanding.len() >= MAX_OUTSTANDING_REJECTIONS {
+                    outstanding.pop_front();
+                }
+                outstanding.push_back((promise, reason));
+            }
+            for (promise, reason) in handled {
+                let init = EventInit::PromiseRejectionEvent { promise, reason };
+                let target = EventTarget::Window;
+                if let Err(thrown) = bindings::events::fire(
+                    realm,
+                    target,
+                    "rejectionhandled",
+                    Flags::default(),
+                    init,
+                ) {
+                    self.report_exception(realm, &thrown, false);
+                }
+            }
+        }
+        self.notifying.set(false);
+    }
+
+    /// Log an unhandled rejection as "Uncaught (in promise) …".
+    fn log_rejection(&self, realm: &mut dyn Realm, reason: Value) {
+        let report = realm.error_report(&Throw(reason));
+        self.report(ErrorReport {
+            message: format!("(in promise) {}", report.message),
+            ..report
+        });
+    }
+
+    /// HTML HostPromiseRejectionTracker's "handle" operation for a promise
+    /// the realm reported as unhandled at an earlier checkpoint:
+    /// if it is still in the outstanding rejected promises set, a
+    /// `rejectionhandled` event is fired for it after the next microtask
+    /// checkpoint. A script backend calls this when such a promise gets
+    /// its first handler.
+    pub fn rejection_handled(&self, promise: &Object) {
+        let mut outstanding = self.outstanding.borrow_mut();
+        let Some(index) = outstanding.iter().position(|(p, _)| p == promise) else {
+            return;
+        };
+        let Some(entry) = outstanding.remove(index) else {
+            return;
+        };
+        let mut handled = self.handled.borrow_mut();
+        if handled.len() < MAX_PENDING_REJECTIONS {
+            handled.push_back(entry);
+        }
+    }
+
+    /// HTML §8.1.4.7 "report an exception": fire a cancelable `ErrorEvent`
+    /// named `error` at the Window and, unless a listener canceled it, log
+    /// the exception to the console. Muted errors (cross-origin classic
+    /// scripts, HTML §8.1.4.1) are reported as "Script error." with no
+    /// position and a null `error`. An exception reported while the
+    /// `error` event is being fired (one thrown by an `error` listener) is
+    /// only logged.
     pub(crate) fn report_exception(&self, realm: &mut dyn Realm, thrown: &Throw, muted: bool) {
-        let report = if muted {
-            ErrorReport {
+        let (report, message, error) = if muted {
+            let report = ErrorReport {
                 message: "Script error.".to_string(),
                 ..ErrorReport::default()
-            }
+            };
+            let message = report.message.clone();
+            (report, message, Value::Null)
         } else {
-            realm.error_report(thrown)
+            let report = realm.error_report(thrown);
+            let message = format!("Uncaught {}", report.message);
+            (report, message, thrown.0.clone())
         };
-        self.report(report);
+        let mut not_handled = true;
+        if !self.error_reporting.replace(true) {
+            let init = EventInit::ErrorEvent {
+                message,
+                filename: report.filename.clone(),
+                lineno: report.line,
+                colno: report.column,
+                error,
+            };
+            let flags = Flags {
+                cancelable: true,
+                ..Flags::default()
+            };
+            if let Ok(not_canceled) =
+                bindings::events::fire(realm, EventTarget::Window, "error", flags, init)
+            {
+                not_handled = not_canceled;
+            }
+            self.error_reporting.set(false);
+        }
+        if not_handled {
+            self.report(report);
+        }
     }
 
     fn report(&self, report: ErrorReport) {
