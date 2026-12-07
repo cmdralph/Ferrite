@@ -77,6 +77,9 @@ pub struct MatchingContext<'a> {
     /// Quirks mode: class and id selectors match ASCII case-insensitively
     /// (HTML §4.16.2, Selectors 4 §6.6/§6.7).
     pub quirks: bool,
+    /// The elements matched are in an HTML document (the HTML case rules,
+    /// [`html_case_rules`]).
+    pub html_document: bool,
     /// The `:scope` element (`None`: the root element).
     pub scope: Option<NodeId>,
     /// Match `.0` as if its state were `.1` (state invalidation compares
@@ -87,16 +90,29 @@ pub struct MatchingContext<'a> {
 }
 
 impl<'a> MatchingContext<'a> {
+    /// A context for matching elements of the document `doc` was loaded
+    /// as (its root).
     pub fn new(doc: &'a Document, caches: &'a mut MatchCaches) -> Self {
         let quirks = doc.quirks_mode() == ferrite_dom::QuirksMode::Quirks;
         Self {
             doc,
             quirks,
+            html_document: doc.kind == DocumentKind::Html,
             scope: None,
             state_override: None,
             has_anchor: None,
             caches,
         }
+    }
+
+    /// A context for matching elements of `node`'s tree, which may belong
+    /// to a document script created (its type and mode apply; every node
+    /// of a tree shares one node document).
+    pub fn for_tree(doc: &'a Document, node: NodeId, caches: &'a mut MatchCaches) -> Self {
+        let mut cx = Self::new(doc, caches);
+        cx.quirks = doc.quirks_mode_of(node) == ferrite_dom::QuirksMode::Quirks;
+        cx.html_document = doc.kind_of(node) == DocumentKind::Html;
+        cx
     }
 }
 
@@ -222,7 +238,7 @@ fn is_html(data: &ElementData) -> bool {
 /// list of case-insensitive attribute values does not apply.
 #[inline]
 fn html_case_rules(data: &ElementData, cx: &MatchingContext<'_>) -> bool {
-    is_html(data) && cx.doc.kind == DocumentKind::Html
+    is_html(data) && cx.html_document
 }
 
 fn matches_simple(s: &Simple, e: NodeId, data: &ElementData, cx: &mut MatchingContext<'_>) -> bool {

@@ -23,7 +23,7 @@
 //!
 //! Every reflected setter goes through the mutation journal
 //! (`Document::set_attribute`/`remove_attribute`) and then
-//! [`super::events::attribute_changed`].
+//! [`super::attribute_changed`].
 
 /// A read-write IDL attribute reflecting a content attribute with one of
 /// the [`reflect`] algorithms: `reflect!(get_fn, set_fn, "Interface",
@@ -283,8 +283,8 @@ use std::collections::HashMap;
 
 use ferrite_dom::{Atom, NodeId};
 use ferrite_script::{
-    AttributeDef, ConstantDef, Deferred, InterfaceDef, LegacyHooks, MethodDef, NativeFn, Object,
-    Realm, Throw,
+    AttributeDef, ConstantDef, Deferred, InterfaceDef, LegacyHooks, MethodDef, NativeFn, Realm,
+    Throw,
 };
 
 /// An interface with no constructor, defined as a global property.
@@ -321,26 +321,35 @@ pub(crate) const fn interface_with_constants(
     }
 }
 
-/// A legacy factory function (WebIDL §3.7.2: `Image`, `Option`, `Audio`)
-/// defined as an interface whose constructor creates the element.
+/// A legacy factory function (WebIDL §3.7.2: `Image`, `Option`, `Audio`):
+/// `name` constructs an element implementing `interface`.
+pub(crate) struct Factory {
+    pub name: &'static str,
+    pub interface: &'static str,
+    pub constructor: NativeFn,
+    pub length: u32,
+}
+
 pub(crate) const fn factory(
     name: &'static str,
-    parent: &'static str,
+    interface: &'static str,
     constructor: NativeFn,
     length: u32,
-) -> InterfaceDef {
-    InterfaceDef {
+) -> Factory {
+    Factory {
         name,
-        parent: Some(parent),
-        constructor: Some(constructor),
-        constructor_length: length,
-        methods: &[],
-        attributes: &[],
-        constants: &[],
-        static_methods: &[],
-        global: true,
+        interface,
+        constructor,
+        length,
     }
 }
+
+/// The legacy factory functions, defined after [`INTERFACES`].
+const FACTORIES: &[Factory] = &[
+    embedded::IMAGE_FACTORY,
+    embedded::AUDIO_FACTORY,
+    forms::OPTION_FACTORY,
+];
 
 /// Every element interface, in definition order (parents first).
 pub(crate) const INTERFACES: &[InterfaceDef] = &[
@@ -424,9 +433,6 @@ pub(crate) const INTERFACES: &[InterfaceDef] = &[
     forms::FIELDSET,
     forms::LEGEND,
     // Legacy factory functions (WebIDL §3.7.2).
-    embedded::IMAGE_FACTORY,
-    embedded::AUDIO_FACTORY,
-    forms::OPTION_FACTORY,
 ];
 
 /// The interface of an HTML element with local name `local`: HTML §3.2.2
@@ -585,6 +591,9 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     for def in INTERFACES {
         realm.define_interface(def)?;
     }
+    for f in FACTORIES {
+        realm.define_legacy_factory(f.name, f.interface, f.constructor, f.length)?;
+    }
     element::install(realm)?;
     hyperlink::install(realm)?;
     forms::install(realm)?;
@@ -599,17 +608,6 @@ pub(crate) struct PendingDecode {
     /// source rejects the promise.
     pub url: Option<String>,
     pub deferred: Deferred,
-}
-
-/// What an HTML collection object this area created stands for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CollectionKind {
-    /// `form.elements` (`HTMLFormControlsCollection`).
-    FormControls,
-    /// `fieldset.elements`.
-    FieldSetControls,
-    /// `select.options` (`HTMLOptionsCollection`).
-    Options,
 }
 
 /// This area's per-realm state ([`super::State`]). Every map is keyed by
@@ -641,9 +639,6 @@ pub(crate) struct HtmlState {
     pub nonces: RefCell<HashMap<NodeId, String>>,
     /// HTML §4.11.4 `dialog.returnValue`.
     pub return_values: RefCell<HashMap<NodeId, String>>,
-    /// Collections this area created, with their root (the reverse of the
-    /// collections area's per-root cache).
-    pub collections: RefCell<Vec<(Object, NodeId, CollectionKind)>>,
     /// Form controls by form, memoized per document generation (the named
     /// property getter of `HTMLFormElement` runs on every property access).
     pub form_controls: RefCell<HashMap<NodeId, (u64, Vec<NodeId>)>>,
@@ -664,7 +659,8 @@ pub(crate) fn legacy_hooks(local: &Atom) -> Option<&'static LegacyHooks> {
 /// Settle the `HTMLImageElement.decode()` promises whose image became
 /// available (resolve) or broken, or whose source changed (reject with an
 /// `EncodingError`). The engine calls this after image loads finish.
-pub(crate) fn settle_image_decodes(realm: &mut dyn Realm) -> Result<(), Throw> {
+/// Returns whether any promise was settled (its reactions are queued).
+pub(crate) fn settle_image_decodes(realm: &mut dyn Realm) -> Result<bool, Throw> {
     embedded::settle_decodes(realm)
 }
 

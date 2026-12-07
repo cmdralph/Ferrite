@@ -435,6 +435,7 @@ impl Engine {
     pub(crate) fn after_messages(&mut self) {
         self.sync_script_view();
         self.run_scripts();
+        self.settle_image_decodes();
         self.flush_page_events();
         if let Some(nav) = &self.nav {
             let p = nav.progress;
@@ -513,7 +514,10 @@ impl Engine {
         let restart = self.page.borrow_mut().take_restart();
         if let Some((bytes, encoding)) = restart {
             self.restart_with_encoding(bytes, encoding);
+            return;
         }
+        // A script's `a.click()` (or a dispatched click event) on a link.
+        self.follow_activations();
     }
 
     /// Enable (or disable) scripting for the documents committed from now
@@ -566,6 +570,7 @@ impl Engine {
     /// Evaluate `source` as a classic script of the current document
     /// (headless API). False without scripting.
     pub(crate) fn evaluate_script(&mut self, source: &str) -> bool {
+        self.sync_script_view();
         let Some(runtime) = self.script.as_mut() else {
             return false;
         };
@@ -582,6 +587,7 @@ impl Engine {
     /// converted with ECMA-262 ToString; `None` when scripting is
     /// disabled, the script threw, or the conversion threw.
     pub(crate) fn evaluate_script_to_string(&mut self, source: &str) -> Option<String> {
+        self.sync_script_view();
         let runtime = self.script.as_mut()?;
         let log = self.setup.compat.clone();
         let url = self.page.borrow().url_arc();
@@ -743,6 +749,7 @@ impl Engine {
                 return;
             }
         }
+        self.fire_before_unload();
         self.cancel_navigation();
         self.send(EngineEvent::NavigationStarted {
             url: url.to_string(),
@@ -1126,8 +1133,9 @@ impl Engine {
             scripting: extras.scripting,
             parser: extras.parser,
         };
-        // The old document's realm goes first (its host holds the page).
-        self.script = None;
+        // The old document is unloaded and its realm goes first (its host
+        // holds the page).
+        self.unload_document();
         let page = PageRef::new(Page::new(init, self.env.clone()));
         let old = std::mem::replace(&mut self.page, page);
         old.borrow_mut().cancel_all();
@@ -1370,6 +1378,7 @@ impl Engine {
         if device != self.device {
             self.device = device.clone();
             self.page.borrow_mut().set_device(device);
+            self.sync_script_view();
         }
     }
 
@@ -1384,6 +1393,7 @@ impl Engine {
 
     fn set_scroll(&mut self, p: Point) {
         self.scroll = p;
+        self.sync_script_view();
         if let Some(e) = self.history.current_mut() {
             e.scroll = p;
         }
@@ -1605,11 +1615,68 @@ impl Engine {
         self.sync_script_view();
     }
 
+    /// Settle the `img.decode()` promises whose image finished loading
+    /// (or failed) in this batch of messages, and run their reactions.
+    fn settle_image_decodes(&mut self) {
+        let Some(runtime) = self.script.as_mut() else {
+            return;
+        };
+        let realm = &mut *runtime.realm;
+        match crate::script::bindings::html_elements::settle_image_decodes(realm) {
+            Ok(true) => runtime.host.microtask_checkpoint(realm),
+            Ok(false) => {}
+            Err(thrown) => {
+                let report = realm.error_report(&thrown);
+                tracing::warn!(message = %report.message, "settling image decodes failed");
+            }
+        }
+    }
+
+    /// HTML "checking if unloading is canceled" before a cross-document
+    /// navigation: `beforeunload` at the current document. A cancel would
+    /// ask the user to confirm; there is no prompt, so it is logged and the
+    /// navigation goes ahead.
+    fn fire_before_unload(&mut self) {
+        let Some(runtime) = self.script.as_mut() else {
+            return;
+        };
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        let proceed = log.scope(Some(url), || {
+            crate::script::loading::before_unload(&mut *runtime.realm, &runtime.host)
+        });
+        if !proceed {
+            report(
+                CompatArea::Script,
+                "beforeunload confirmation prompt (navigated without asking)",
+                "",
+            );
+        }
+    }
+
+    /// HTML "unload a document" for the document being replaced: its
+    /// `pagehide` and `unload` listeners run, then its realm is dropped.
+    fn unload_document(&mut self) {
+        let Some(mut runtime) = self.script.take() else {
+            return;
+        };
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        log.scope(Some(url), || {
+            crate::script::loading::unload(&mut *runtime.realm, &runtime.host);
+        });
+    }
+
     /// Tell the document's window the current viewport and scroll
     /// position (`innerWidth`, `scrollY`, …).
     pub(crate) fn sync_script_view(&self) {
         if let Some(runtime) = &self.script {
             runtime.set_view(&self.device, self.scroll);
+            crate::script::bindings::events::set_root_scroll(
+                &runtime.host,
+                f64::from(self.scroll.x),
+                f64::from(self.scroll.y),
+            );
         }
     }
 
@@ -1626,7 +1693,9 @@ impl Engine {
         let Some(runtime) = self.script.as_mut() else {
             return false;
         };
-        log.scope(Some(url), || runtime.run_turn())
+        let more = log.scope(Some(url), || runtime.run_turn());
+        self.follow_activations();
+        more
     }
 
     /// Animation frame callbacks wait for a rendering opportunity.
@@ -1691,6 +1760,7 @@ impl Engine {
             log.scope(Some(url), || runtime.run_animation_frame_callbacks());
         }
         self.flush_page_events();
+        self.follow_activations();
     }
 
     /// Switch documents (the current one and later ones) to a virtual
@@ -1835,38 +1905,34 @@ impl Engine {
         page.hit_element(&hit)
     }
 
-    /// Follow the hyperlinks whose activation behaviour ran during the
-    /// events just dispatched (a click, or `click()` from a listener), in
-    /// order, while the document stays the same (HTML §4.6.4 "follow the
-    /// hyperlink"; each navigation replaces the one before). Returns
-    /// whether any was followed. Engine code that runs script outside input
-    /// (tasks, timers) calls this afterwards too.
-    pub(crate) fn follow_activations(&mut self, modifiers: Modifiers) -> bool {
+    /// Follow the hyperlink whose activation behaviour ran during the
+    /// events just dispatched (a click, or `click()` from a listener; HTML
+    /// §4.6.4 "follow the hyperlink", with the activating event's button
+    /// and modifier keys). A later activation replaced earlier ones, as a
+    /// later navigation cancels an earlier one. Returns whether one was
+    /// followed. Engine code that runs script outside input (scripts,
+    /// tasks, timers, animation frames) calls this afterwards too.
+    pub(crate) fn follow_activations(&mut self) -> bool {
         let Some(runtime) = self.script.as_ref() else {
             return false;
         };
-        let pending =
-            crate::script::bindings::interaction::take_hyperlink_activations(&runtime.host);
-        let page_id = self.page.borrow().id;
-        let mut followed = false;
-        for activation in pending {
-            if self.page.borrow().id != page_id {
-                break;
-            }
-            let link = self.page.borrow().link_for(activation.link);
-            let Some((link, url)) = link.filter(|(n, _)| *n == activation.link) else {
-                continue;
-            };
-            self.follow_link_with(
-                link,
-                url,
-                MouseButton::Left,
-                modifiers,
-                activation.user_involved,
-            );
-            followed = true;
-        }
-        followed
+        let Some(activation) = crate::script::bindings::events::take_link_activation(&runtime.host)
+        else {
+            return false;
+        };
+        let button = if activation.button == 1 {
+            MouseButton::Middle
+        } else {
+            MouseButton::Left
+        };
+        self.follow_link_with(
+            activation.link,
+            activation.url,
+            button,
+            activation.modifiers,
+            activation.user_activated,
+        );
+        true
     }
 
     fn mouse_move(&mut self, position: Point, modifiers: Modifiers) {
@@ -1904,7 +1970,7 @@ impl Engine {
                     &pointer,
                 );
             }
-            self.follow_activations(modifiers);
+            self.follow_activations();
         }
     }
 
@@ -1922,7 +1988,7 @@ impl Engine {
         }
         if let Some(rt) = self.script.as_mut() {
             crate::script::bindings::interaction::input::pointer_leave(&mut *rt.realm, &rt.host);
-            self.follow_activations(Modifiers::default());
+            self.follow_activations();
         }
     }
 
@@ -1961,7 +2027,7 @@ impl Engine {
                     );
                 }
             }
-            self.follow_activations(modifiers);
+            self.follow_activations();
             if self.page.borrow().id != page_id {
                 return;
             }
@@ -2008,13 +2074,18 @@ impl Engine {
             }
             // A hyperlink's activation behaviour asked to be followed: that
             // is the click's default action, done.
-            if self.follow_activations(modifiers) || self.page.borrow().id != page_id {
+            if self.follow_activations() || self.page.borrow().id != page_id {
                 return;
             }
-            // A canceled `click` (or `auxclick`) follows nothing (DOM §2.9
-            // "dispatch": activation behaviour runs only if not canceled).
-            if release.click == Some(false) {
-                return;
+            // A canceled `click` or `auxclick` has no default action. A
+            // dispatched `click` ran the target's activation behaviour
+            // (DOM §2.9 "dispatch"), so it decided. The middle button's
+            // link opening is the browser's own default action, below, as
+            // is following the pressed link when no click could be fired.
+            match release.click {
+                Some(false) => return,
+                Some(true) if button == MouseButton::Left => return,
+                _ => {}
             }
         }
         let Some((pressed, pressed_button)) = pressed_link else {
@@ -2147,7 +2218,7 @@ impl Engine {
                     remaining,
                 );
             }
-            self.follow_activations(modifiers);
+            self.follow_activations();
             if not_canceled == Some(false) || self.page.borrow().id != page_id {
                 return;
             }
@@ -2218,7 +2289,7 @@ impl Engine {
                     repeat,
                 );
             }
-            self.follow_activations(modifiers);
+            self.follow_activations();
             if not_canceled == Some(false) || self.page.borrow().id != page_id {
                 return;
             }
@@ -2258,7 +2329,7 @@ impl Engine {
                 key,
                 modifiers,
             );
-            self.follow_activations(modifiers);
+            self.follow_activations();
         }
     }
 

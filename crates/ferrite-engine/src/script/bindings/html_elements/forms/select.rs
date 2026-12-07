@@ -17,14 +17,14 @@ use ferrite_script::{
     CallArgs, ErrorKind, HostData, InterfaceDef, LegacyHooks, Realm, Throw, Value,
 };
 
-use super::super::super::collections::Filter;
+use super::super::super::collections::{self, Filter, Subclass};
 use super::super::super::dom_exception::dom_exception;
 use super::super::super::wrap::NodeRef;
 use super::super::super::{host, node, post_insert, webidl, with_doc, wrap};
 use super::super::reflect::{self, attr, has_attr, this_element};
 use super::super::table::{insert, remove};
-use super::super::{CollectionKind, factory, interface, text};
-use super::{collection_root, form_owner, form_value, subclass_collection};
+use super::super::{Factory, factory, interface, text};
+use super::{collection_root, form_owner, form_value};
 use crate::ConsoleLevel;
 
 const SELECT_I: &str = "HTMLSelectElement";
@@ -122,8 +122,7 @@ pub(crate) const OPTION: InterfaceDef = interface(
 
 /// WebIDL §3.7.2 legacy factory function `Option(text, value,
 /// defaultSelected, selected)`.
-pub(crate) const OPTION_FACTORY: InterfaceDef =
-    factory("Option", "HTMLOptionElement", new_option, 0);
+pub(crate) const OPTION_FACTORY: Factory = factory("Option", "HTMLOptionElement", new_option, 0);
 
 /// `HTMLSelectElement`'s indexed properties (its options).
 pub(crate) static SELECT_HOOKS: LegacyHooks = LegacyHooks {
@@ -379,19 +378,23 @@ fn select_type(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
     }))
 }
 
+/// `select.options`.
+static OPTIONS: Subclass = Subclass {
+    interface: "HTMLOptionsCollection",
+    compute: list_of_options,
+    hooks: &OPTIONS_HOOKS,
+};
+
+/// `HTMLOptionsCollection`'s indexed and named properties: an
+/// `HTMLCollection`'s with an indexed setter.
+static OPTIONS_HOOKS: LegacyHooks = LegacyHooks {
+    index_set: Some(options_index_set),
+    ..collections::HTML_COLLECTION_HOOKS
+};
+
 /// `select.options`: the select's `HTMLOptionsCollection`.
 fn options_collection(realm: &mut dyn Realm, select: NodeId) -> Result<Value, Throw> {
-    subclass_collection(
-        realm,
-        select,
-        CollectionKind::Options,
-        Filter::Custom {
-            name: "options",
-            compute: list_of_options,
-        },
-        "HTMLOptionsCollection",
-    )
-    .map(Value::Object)
+    collections::subclass_collection(realm, select, &OPTIONS).map(Value::Object)
 }
 
 fn select_options(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -678,17 +681,41 @@ fn select_index_get(
     }
 }
 
-/// HTML "The HTMLOptionsCollection interface", the `HTMLOptionsCollection` indexed setter, which
-/// `select[index] = option` uses too.
+/// `select[index] = option`: as `select.options[index] = option`.
 fn select_index_set(
     realm: &mut dyn Realm,
     data: &HostData,
     index: u32,
     value: &Value,
 ) -> Result<(), Throw> {
-    let Some(select) = select_ref(data) else {
-        return Ok(());
-    };
+    match select_ref(data) {
+        Some(select) => set_option_at(realm, select, index, value),
+        None => Ok(()),
+    }
+}
+
+/// `options[index] = option`.
+fn options_index_set(
+    realm: &mut dyn Realm,
+    data: &HostData,
+    index: u32,
+    value: &Value,
+) -> Result<(), Throw> {
+    match collections::subclass_data_root(data, &OPTIONS) {
+        Some(select) => set_option_at(realm, select, index, value),
+        None => Ok(()),
+    }
+}
+
+/// HTML §4.10.7 the `HTMLOptionsCollection` indexed setter, on the
+/// options of `select`: null removes the option at `index`; past the end,
+/// blank options pad the list up to `index`.
+fn set_option_at(
+    realm: &mut dyn Realm,
+    select: NodeId,
+    index: u32,
+    value: &Value,
+) -> Result<(), Throw> {
     if value.is_nullish() {
         remove_option_at(realm, select, i32::try_from(index).unwrap_or(i32::MAX))?;
         return Ok(());
@@ -737,7 +764,7 @@ fn select_index_set(
 // ----------------------------------------------------------------------
 
 fn options_root(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<NodeId, Throw> {
-    collection_root(realm, args.this, CollectionKind::Options)
+    collection_root(realm, args.this, &OPTIONS)
 }
 
 fn options_length_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {

@@ -288,6 +288,33 @@ impl Document {
         self.node(id).as_element()
     }
 
+    /// Add `attrs` to element `id`, none of which it has yet (the HTML
+    /// tree builder's "add the attribute if it is not already present" for
+    /// `html` and `body` start tags). Unlike [`Self::element_mut`], the
+    /// `id`/`name` index is updated from `attrs` alone, so the cost does not
+    /// grow with the element's attribute count: a hostile document that
+    /// merges attributes onto one element thousands of times stays linear.
+    pub fn append_new_attributes(&mut self, id: NodeId, attrs: Vec<Attribute>) {
+        if attrs.is_empty() || !self.is_element(id) {
+            return;
+        }
+        self.mark_dirty(id, NodeFlags::STYLE_DIRTY | NodeFlags::CONTENT_DIRTY);
+        self.settle_attr_index();
+        for attr in &attrs {
+            if attr.name.ns == Namespace::None {
+                self.attr_index
+                    .attribute_changed(id, &attr.name.local, None, Some(&attr.value));
+            }
+        }
+        if let Some(element) = self
+            .nodes
+            .get_mut(id.index())
+            .and_then(Node::as_element_mut)
+        {
+            element.append_new_attrs(attrs);
+        }
+    }
+
     /// Mutable element access; marks the node style-dirty (attributes may
     /// change, so the element is re-indexed by `id` and `name` on the next
     /// lookup).

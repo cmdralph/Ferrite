@@ -259,6 +259,13 @@ enum ScriptType {
     ImportMap,
 }
 
+/// Whether a script element with these `type` and `language` attribute
+/// values is a classic, module or import map script, the types "prepare
+/// the script element" goes on to start (steps 8–9).
+pub(crate) fn is_startable_type(type_attr: Option<&str>, language: Option<&str>) -> bool {
+    script_type(type_attr, language).is_some()
+}
+
 fn script_type(type_attr: Option<&str>, language: Option<&str>) -> Option<ScriptType> {
     let block_type = match (type_attr, language) {
         (Some(""), _) => "text/javascript".to_string(),
@@ -319,6 +326,13 @@ impl Page {
     /// the running script returns.
     pub(crate) fn script_inserted(&mut self, node: NodeId, parser: bool) {
         if !self.scripts.enabled {
+            // The parser created it all the same: force async false.
+            if parser {
+                self.scripts
+                    .elements
+                    .entry(node)
+                    .or_insert_with(ScriptElement::parser);
+            }
             let src = self
                 .doc
                 .element(node)
@@ -412,6 +426,27 @@ impl Page {
             .entry(node)
             .or_insert_with(ScriptElement::dynamic)
             .already_started = true;
+    }
+
+    /// A script element the fragment parsing algorithm created (`innerHTML`,
+    /// `insertAdjacentHTML`, …): already started, and force async false
+    /// like every script element a parser creates (HTML §13.2.6.4.4).
+    pub(crate) fn mark_fragment_script(&mut self, node: NodeId) {
+        self.scripts
+            .elements
+            .entry(node)
+            .or_insert_with(ScriptElement::parser)
+            .already_started = true;
+    }
+
+    /// A script element's "force async" (HTML §4.12.1, read by the `async`
+    /// getter): true for an element created by script until its `async` is
+    /// set or the parser prepares it, as preparation leaves it after that.
+    pub(crate) fn script_force_async(&self, node: NodeId) -> bool {
+        self.scripts
+            .elements
+            .get(&node)
+            .is_none_or(|e| e.force_async)
     }
 
     /// The `async` IDL attribute setter's first step: set force async to
@@ -1060,6 +1095,57 @@ fn fire_load(realm: &mut dyn Realm, host: &ScriptHost, document: NodeId) {
             composed: false,
         },
         EventInit::PageTransitionEvent { persisted: false },
+    );
+}
+
+/// HTML §7.4.2.3 "checking if unloading is canceled" for a navigation
+/// away from the document: fire `beforeunload` (a cancelable
+/// `BeforeUnloadEvent`) at the window. Returns false when a listener
+/// canceled it or set `returnValue`, which is when a browser would ask the
+/// user to confirm; there is no such prompt here (the specification lets
+/// the user agent skip it), so the caller logs that and navigates.
+pub(crate) fn before_unload(realm: &mut dyn Realm, host: &ScriptHost) -> bool {
+    fire_event(
+        realm,
+        host,
+        EventTarget::Window,
+        "beforeunload",
+        Flags {
+            bubbles: false,
+            cancelable: true,
+            composed: false,
+        },
+        EventInit::BeforeUnloadEvent,
+    )
+    .unwrap_or(true)
+}
+
+/// HTML §7.4.6.3 "unload a document" for a document being replaced:
+/// `pagehide` (a page transition event with `persisted` false, fired only
+/// if the document was shown: its load completed) and then `unload`, both
+/// at the window with the document as their target.
+pub(crate) fn unload(realm: &mut dyn Realm, host: &ScriptHost) {
+    if host.ready_state() == DocumentReadyState::Complete {
+        fire_event(
+            realm,
+            host,
+            EventTarget::Window,
+            "pagehide",
+            Flags {
+                bubbles: true,
+                cancelable: true,
+                composed: false,
+            },
+            EventInit::PageTransitionEvent { persisted: false },
+        );
+    }
+    fire_event(
+        realm,
+        host,
+        EventTarget::Window,
+        "unload",
+        Flags::default(),
+        EventInit::Plain,
     );
 }
 

@@ -41,7 +41,7 @@ use super::{adjacent_position, doc_try, this_element};
 /// The fragment serializing algorithm for `node`'s children (`outer`:
 /// for `node` itself, as `outerHTML` serializes a fictional parent).
 fn serialize(doc: &Document, node: NodeId, outer: bool) -> String {
-    match (doc.kind, outer) {
+    match (doc.kind_of(node), outer) {
         (DocumentKind::Html, false) => ferrite_html::serialize_children(doc, node),
         (DocumentKind::Html, true) => ferrite_html::serialize_node(doc, node),
         (DocumentKind::Xml, false) => ferrite_xml::serialize_children(doc, node),
@@ -73,7 +73,7 @@ fn script_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
 /// that is not well-formed in an XML document.
 fn parse_fragment(realm: &mut dyn Realm, context: NodeId, markup: &str) -> Result<NodeId, Throw> {
     let parsed = with_page(realm, |page| {
-        let fragment = match page.doc.kind {
+        let fragment = match page.doc.kind_of(context) {
             DocumentKind::Html => page.doc.without_recording(|d| {
                 ferrite_html::parse_fragment(d, context, markup, &ParseOptions::default())
             }),
@@ -82,7 +82,7 @@ fn parse_fragment(realm: &mut dyn Realm, context: NodeId, markup: &str) -> Resul
                 .without_recording(|d| parse_xml_fragment(d, context, markup))?,
         };
         for script in script_elements(&page.doc, fragment) {
-            page.mark_script_already_started(script);
+            page.mark_fragment_script(script);
         }
         Some(fragment)
     })?;
@@ -340,7 +340,7 @@ pub(super) fn insert_adjacent_html(
         // Step 3: a context that is not an element, or the root `html`
         // element of an HTML document, parses as `body`.
         let needs_body = !d.is_element(parent)
-            || (d.kind == DocumentKind::Html && d.is_html_element(parent, &atoms::HTML));
+            || (d.kind_of(parent) == DocumentKind::Html && d.is_html_element(parent, &atoms::HTML));
         let context = if needs_body { new_body(d) } else { parent };
         Ok((parent, context))
     })?;

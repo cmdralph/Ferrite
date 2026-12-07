@@ -2138,7 +2138,7 @@ impl Page {
         self.repaint = true;
     }
 
-    #[cfg(test)]
+    /// The device the page is styled for (media queries, `srcset`).
     pub(crate) fn device(&self) -> &Device {
         &self.device
     }

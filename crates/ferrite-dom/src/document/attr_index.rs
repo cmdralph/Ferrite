@@ -210,4 +210,30 @@ mod tests {
         let c = d.clone_node(a, false);
         assert_eq!(sorted(d.elements_with_name("h")), vec![a, c]);
     }
+
+    #[test]
+    fn appended_attributes_are_indexed() {
+        use crate::node::Attribute;
+        let mut d = Document::new();
+        let a = d.create_html_element("html", &[("lang", "en")]);
+        let b = d.create_html_element("form", &[]);
+        // A pending element is settled first.
+        if let Some(e) = d.element_mut(b) {
+            e.set_attr(atoms::NAME, "f");
+        }
+        d.append_new_attributes(
+            a,
+            vec![
+                Attribute::new(QualName::attr(atoms::ID), "root"),
+                Attribute::new(QualName::attr(atoms::NAME), "f"),
+                Attribute::new(QualName::attr(Atom::from("x")), "1"),
+            ],
+        );
+        assert_eq!(sorted(d.elements_with_id("root")), vec![a]);
+        assert_eq!(sorted(d.elements_with_name("f")), vec![a, b]);
+        assert_eq!(
+            d.element(a).and_then(|e| e.get_attr(&atoms::ID)),
+            Some("root")
+        );
+    }
 }

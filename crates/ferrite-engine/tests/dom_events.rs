@@ -656,6 +656,32 @@ fn abort_signal_timeout_enforces_its_range() {
 }
 
 #[test]
+fn abort_signal_timeout_aborts_with_a_timeout_error() {
+    js::on_tab_thread(|| {
+        let mut page = js::scripted_page();
+        page.enable_virtual_time();
+        page.load_html("<!doctype html><title>timeout</title>", js::URL);
+        js::run_clean(
+            &mut page,
+            "globalThis.seen = []; const s = AbortSignal.timeout(50); \
+             s.onabort = (e) => seen.push(e.type, s.reason.name, s.reason instanceof DOMException);",
+        );
+        page.advance_time(std::time::Duration::from_millis(49));
+        assert_eq!(js::eval(&mut page, "seen.join()"), "");
+        page.advance_time(std::time::Duration::from_millis(1));
+        assert_eq!(
+            js::eval(&mut page, "seen.join()"),
+            "abort,TimeoutError,true"
+        );
+        // Event time stamps use the same clock as `performance.now()`.
+        assert_eq!(
+            js::eval(&mut page, "new Event('x').timeStamp === performance.now()"),
+            "true"
+        );
+    });
+}
+
+#[test]
 fn abort_signal_any_follows_its_sources_in_order() {
     js::on_tab_thread(|| {
         let mut page = page();
@@ -1147,5 +1173,108 @@ fn hostile_listener_options_types_and_counts() {
              [s.aborted, s.reason, fired, many.aborted].join()",
             "true,x,1,false",
         );
+    });
+}
+
+#[test]
+fn listeners_that_cannot_be_called_leave_the_caller_intact() {
+    // A class constructor, a revoked proxy and a proxy whose `apply` trap
+    // getter throws all fail before their code runs; the dispatch reports
+    // them and goes on, and the script that dispatched keeps its values.
+    js::on_tab_thread(|| {
+        let mut page = page();
+        check(
+            &mut page,
+            "const o = [];
+             const t = new EventTarget();
+             const revoked = Proxy.revocable(function () {}, {});
+             revoked.revoke();
+             const trap = new Proxy(function () {}, { get apply() { throw new Error('trap'); } });
+             t.addEventListener('x', class {});
+             t.addEventListener('x', () => o.push(2));
+             t.addEventListener('x', revoked.proxy);
+             t.addEventListener('x', trap);
+             t.addEventListener('x', () => o.push(3));
+             function f(a, b) {
+                 const c = a + b;
+                 const r = t.dispatchEvent(new Event('x'));
+                 return [a, b, c, r].join('-');
+             }
+             o.push(t.dispatchEvent(new Event('x')));
+             [f(1, 2), f(4, 5), o.join()].join(' ')",
+            "1-2-3-true 4-5-9-true 2,3,true,2,3,2,3",
+        );
+        assert_eq!(js::errors(&page).len(), 9, "{:?}", js::errors(&page));
+        check(&mut page, "[1, 2, 3].map(x => x * 2).join()", "2,4,6");
+    });
+}
+
+#[test]
+fn dispatch_at_the_recursion_limit_leaves_the_caller_intact() {
+    // Recursing to every depth near the realm's limit, then dispatching:
+    // where the listener can no longer be called, the dispatch reports
+    // that and returns, and the deepest frame's values are intact.
+    js::on_tab_thread(|| {
+        let mut page = page();
+        js::run_clean(
+            &mut page,
+            "globalThis.bad = 0;
+             globalThis.heard = 0;
+             globalThis.t = new EventTarget();
+             t.addEventListener('x', () => heard++);
+             globalThis.down = function (n) {
+                 if (n === 0) {
+                     const a = 1, b = 2;
+                     const box = [];
+                     try {
+                         box.push(t.dispatchEvent(new Event('x')));
+                     } catch (e) {
+                         if (e instanceof TypeError) bad++;
+                     }
+                     if (a + b !== 3 || box.length !== 1 || box[0] !== true) bad++;
+                     return;
+                 }
+                 const keep = n;
+                 down(n - 1);
+                 if (keep !== n) bad++;
+             };",
+        );
+        for n in 2030..2050 {
+            page.evaluate_script(&format!("down({n});"));
+            assert_eq!(
+                js::eval(&mut page, "bad"),
+                "0",
+                "after down({n}): {:?}",
+                js::errors(&page)
+            );
+        }
+        assert_ne!(js::eval(&mut page, "heard"), "0");
+        check(&mut page, "[1, 2, 3].map(x => x * 2).join()", "2,4,6");
+    });
+}
+
+#[test]
+fn a_late_handler_fires_rejectionhandled() {
+    js::on_tab_thread(|| {
+        let mut page = page();
+        js::run_clean(
+            &mut page,
+            "globalThis.seen = [];
+             addEventListener('unhandledrejection', e => {
+                 seen.push('unhandled:' + e.reason);
+                 e.preventDefault();
+             });
+             addEventListener('rejectionhandled', e => {
+                 seen.push('handled:' + (e.promise === late) + ':' + e.reason);
+             });
+             globalThis.late = Promise.reject('r1');
+             Promise.reject('r2').catch(() => {});",
+        );
+        check(&mut page, "seen.join()", "unhandled:r1");
+        js::run_clean(&mut page, "late.catch(() => {});");
+        check(&mut page, "seen.join()", "unhandled:r1,handled:true:r1");
+        // Handling it again is not news.
+        js::run_clean(&mut page, "late.then(() => {}, () => {});");
+        check(&mut page, "seen.join()", "unhandled:r1,handled:true:r1");
     });
 }

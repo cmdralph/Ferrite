@@ -77,16 +77,6 @@ pub(crate) fn unsigned_short(realm: &mut dyn Realm, v: &Value) -> Result<u16, Th
     Ok(integer_part(realm.to_number(v)?) as u16)
 }
 
-/// `long long` (WebIDL §3.2.4.6).
-pub(crate) fn long_long(realm: &mut dyn Realm, v: &Value) -> Result<i64, Throw> {
-    Ok(integer_part(realm.to_number(v)?) as i64)
-}
-
-/// `unsigned long long` (WebIDL §3.2.4.7).
-pub(crate) fn unsigned_long_long(realm: &mut dyn Realm, v: &Value) -> Result<u64, Throw> {
-    Ok(integer_part(realm.to_number(v)?) as u64)
-}
-
 /// `double` (WebIDL §3.2.6): TypeError for NaN and infinities.
 pub(crate) fn double(realm: &mut dyn Realm, v: &Value) -> Result<f64, Throw> {
     let x = realm.to_number(v)?;
@@ -100,11 +90,6 @@ pub(crate) fn double(realm: &mut dyn Realm, v: &Value) -> Result<f64, Throw> {
     }
 }
 
-/// `unrestricted double` (WebIDL §3.2.7): ToNumber.
-pub(crate) fn unrestricted_double(realm: &mut dyn Realm, v: &Value) -> Result<f64, Throw> {
-    realm.to_number(v)
-}
-
 /// A callback function type (WebIDL §3.2.20), e.g. `TimerHandler`'s
 /// function branch or `FrameRequestCallback`: TypeError unless callable.
 pub(crate) fn callback_function(realm: &mut dyn Realm, v: &Value) -> Result<Object, Throw> {
@@ -114,16 +99,6 @@ pub(crate) fn callback_function(realm: &mut dyn Realm, v: &Value) -> Result<Obje
             ErrorKind::TypeError,
             "The provided value is not a function.",
         )),
-    }
-}
-
-/// A nullable callback function (`EventHandler`-style attributes): non-
-/// callable values become `None` (HTML §8.1.8.1: "if the given value is
-/// not an object or not callable, set it to null").
-pub(crate) fn nullable_callback_function(realm: &dyn Realm, v: &Value) -> Option<Object> {
-    match v {
-        Value::Object(o) if realm.is_callable(v) => Some(o.clone()),
-        _ => None,
     }
 }
 

@@ -10,7 +10,7 @@
 //! borrow conflict.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::rc::{Rc, Weak};
 
@@ -92,6 +92,11 @@ pub(crate) struct Originals {
     pub(crate) reflect_define_property: JsObject,
     /// The `Error.prototype.stack` getter (Boa's stack traces).
     pub(crate) error_stack: Option<JsObject>,
+    /// `(f, this, args) => Reflect.apply(f, this, args)` and
+    /// `(f, args) => Reflect.construct(f, args)`, as JavaScript functions:
+    /// host calls run through them (see [`super::realm`]'s `host_call`).
+    pub(crate) call_trampoline: JsObject,
+    pub(crate) construct_trampoline: JsObject,
 }
 
 /// The host data of a platform object or native function, in a slot the
@@ -113,6 +118,11 @@ struct SlotRegistry {
     prune_at: usize,
 }
 
+/// Promises remembered as handled after being reported unhandled between
+/// two [`Shared::take_handled`] calls; later ones are dropped (their
+/// `rejectionhandled` event is not fired).
+const MAX_HANDLED_REJECTIONS: usize = 1024;
+
 /// The realm's state.
 #[derive(Default)]
 pub(crate) struct Shared {
@@ -120,8 +130,14 @@ pub(crate) struct Shared {
     /// interleave in the order they were queued (HTML §8.1.4.4).
     queue: RefCell<VecDeque<Pending>>,
     /// Rejected promises without handlers (HTML §8.1.4.7 "about-to-be-
-    /// notified rejected promises list").
+    /// notified rejected promises list"), in rejection order; an entry
+    /// whose promise is no longer in `unhandled` got a handler since.
     rejections: RefCell<Vec<(JsObject, JsValue)>>,
+    /// The promises of `rejections` that still have no handler.
+    unhandled: RefCell<HashSet<JsObject>>,
+    /// Promises that got their first handler after [`Shared::take_rejections`]
+    /// handed them out (at most [`MAX_HANDLED_REJECTIONS`]).
+    handled: RefCell<Vec<JsObject>>,
     interfaces: RefCell<HashMap<String, InterfaceEntry>>,
     embedder: RefCell<Option<HostData>>,
     originals: RefCell<Option<Originals>>,
@@ -172,6 +188,8 @@ impl Shared {
     pub(crate) fn teardown(&self) {
         let queue = mem::take(&mut *self.queue.borrow_mut());
         let rejections = mem::take(&mut *self.rejections.borrow_mut());
+        let unhandled = mem::take(&mut *self.unhandled.borrow_mut());
+        let handled = mem::take(&mut *self.handled.borrow_mut());
         let interfaces = mem::take(&mut *self.interfaces.borrow_mut());
         let embedder = self.embedder.borrow_mut().take();
         let originals = self.originals.borrow_mut().take();
@@ -182,6 +200,8 @@ impl Shared {
         drop((
             queue,
             rejections,
+            unhandled,
+            handled,
             interfaces,
             embedder,
             originals,
@@ -207,8 +227,20 @@ impl Shared {
         self.queue.borrow_mut().pop_front()
     }
 
+    /// The rejected promises still without a handler, in rejection order.
     pub(crate) fn take_rejections(&self) -> Vec<(JsObject, JsValue)> {
-        mem::take(&mut *self.rejections.borrow_mut())
+        let rejections = mem::take(&mut *self.rejections.borrow_mut());
+        let mut unhandled = self.unhandled.borrow_mut();
+        rejections
+            .into_iter()
+            .filter(|(promise, _)| unhandled.remove(promise))
+            .collect()
+    }
+
+    /// The promises that got a handler after [`Shared::take_rejections`]
+    /// returned them.
+    pub(crate) fn take_handled(&self) -> Vec<JsObject> {
+        mem::take(&mut *self.handled.borrow_mut())
     }
 
     // ----- interfaces -----
@@ -329,6 +361,9 @@ fn capture(context: &mut Context) -> Option<Originals> {
     .ok()
     .and_then(|d| d.as_object());
     let error_stack = stack_descriptor.and_then(|d| method(&d, js_string!("get"), context));
+    let apply = method(&reflect, js_string!("apply"), context)?;
+    let construct = method(&reflect, js_string!("construct"), context)?;
+    let (call_trampoline, construct_trampoline) = trampolines(apply, construct, context)?;
     Some(Originals {
         json_parse: method(&json, js_string!("parse"), context)?,
         json_stringify: method(&json, js_string!("stringify"), context)?,
@@ -338,7 +373,39 @@ fn capture(context: &mut Context) -> Option<Originals> {
         reflect_set: method(&reflect, js_string!("set"), context)?,
         reflect_define_property: method(&reflect, js_string!("defineProperty"), context)?,
         error_stack,
+        call_trampoline,
+        construct_trampoline,
     })
+}
+
+/// The host call trampolines ([`Originals::call_trampoline`]): ordinary
+/// strict functions over the original `Reflect.apply` and
+/// `Reflect.construct`, compiled before any page script runs.
+fn trampolines(
+    apply: JsObject,
+    construct: JsObject,
+    context: &mut Context,
+) -> Option<(JsObject, JsObject)> {
+    const SOURCE: &str = "(function (apply, construct) {\n\
+        'use strict';\n\
+        return [function (f, t, a) { return apply(f, t, a); },\n\
+                function (f, a) { return construct(f, a); }];\n\
+    })";
+    let factory = context
+        .eval(boa_engine::Source::from_bytes(SOURCE))
+        .ok()?
+        .as_callable()?;
+    let pair = factory
+        .call(
+            &JsValue::undefined(),
+            &[apply.into(), construct.into()],
+            context,
+        )
+        .ok()?
+        .as_object()?;
+    let call = pair.get(0, context).ok()?.as_callable()?;
+    let construct = pair.get(1, context).ok()?.as_callable()?;
+    Some((call, construct))
 }
 
 impl JobExecutor for Shared {
@@ -390,12 +457,26 @@ impl HostHooks for Shared {
                     Ok(PromiseState::Rejected(reason)) => reason,
                     _ => JsValue::undefined(),
                 };
+                self.unhandled.borrow_mut().insert(promise.clone());
                 self.rejections.borrow_mut().push((promise, reason));
             }
             OperationType::Handle => {
-                self.rejections
-                    .borrow_mut()
-                    .retain(|(p, _)| !JsObject::equals(p, &promise));
+                let mut unhandled = self.unhandled.borrow_mut();
+                if unhandled.remove(&promise) {
+                    // Drop handled entries once they outnumber the rest
+                    // (amortized O(1) per promise, and handled promises
+                    // are not kept alive until the next checkpoint).
+                    let mut rejections = self.rejections.borrow_mut();
+                    if rejections.len() > 2 * unhandled.len() + 64 {
+                        rejections.retain(|(p, _)| unhandled.contains(p));
+                    }
+                } else {
+                    // Not pending any more: it was handed out as unhandled.
+                    let mut handled = self.handled.borrow_mut();
+                    if handled.len() < MAX_HANDLED_REJECTIONS {
+                        handled.push(promise);
+                    }
+                }
             }
         }
     }

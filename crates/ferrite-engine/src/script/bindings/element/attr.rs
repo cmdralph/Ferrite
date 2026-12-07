@@ -488,6 +488,31 @@ pub(super) fn detach(
     Ok(())
 }
 
+/// Another binding changed or removed `element`'s attribute `local` (no
+/// namespace): bring its cached `Attr`, if any, up to date, so it keeps
+/// the right value when it is later detached, and detach it now if the
+/// attribute is gone (a re-added attribute then gets a new `Attr`, DOM
+/// §4.9.2).
+pub(super) fn sync(realm: &mut dyn Realm, element: NodeId, local: &Atom) -> Result<(), Throw> {
+    let host = host(realm)?;
+    let key = (element, Namespace::None, local.clone());
+    let Some(object) = host
+        .bindings
+        .element
+        .attrs
+        .borrow()
+        .attrs
+        .get(&key)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let Some(data) = attr_data_of(realm, &object) else {
+        return Ok(());
+    };
+    refresh(realm, &data).map(drop)
+}
+
 /// Bring an owned `Attr` up to date: read its value from the element, or
 /// detach it if the attribute is gone (removed by another area's
 /// binding). Returns the up-to-date state.
@@ -721,7 +746,7 @@ fn create_attribute(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
     if !names::is_valid_attribute_local_name(&local) {
         return Err(throw_dom_error(realm, &DomError::InvalidCharacter));
     }
-    let html = with_doc(realm, |d| d.kind == DocumentKind::Html)?;
+    let html = with_doc(realm, |d| d.kind_of(document) == DocumentKind::Html)?;
     let local = if html {
         Atom::from_ascii_lowercase(&local)
     } else {

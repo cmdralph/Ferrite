@@ -12,20 +12,20 @@
 //!   (`crate::engine`), and the per-document pointer state they need
 //!   (hovered element, pressed buttons, click targets).
 //!
-//! Events are fired with [`fire_event`], which also cleans up after the
-//! listeners ran (their DOM changes are applied and, when no script is
+//! Events are fired with [`fire_event`]: each listener is cleaned up after
+//! as a callback (its DOM changes are applied and, when no script is
 //! running, a microtask checkpoint is performed).
 //!
 //! Following a hyperlink needs the engine (it starts a navigation): the
-//! activation behaviour of a hyperlink calls [`follow_hyperlink`], which
-//! records the request, and the engine takes it with
-//! [`take_hyperlink_activations`] after the dispatch.
+//! activation behaviour of a hyperlink records it
+//! ([`events::take_link_activation`]), and the engine follows it after the
+//! dispatch.
 
 pub(crate) mod focus;
 pub(crate) mod input;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use ferrite_dom::events::EventTarget;
 use ferrite_dom::{Namespace, NodeData, NodeId};
@@ -35,22 +35,6 @@ use super::events::{self, EventInit, Flags};
 use super::{define_members, host, with_doc, wrap};
 use crate::messages::Modifiers;
 use crate::script::ScriptHost;
-
-/// Hyperlink activations kept for the engine between two looks; a script
-/// calling `a.click()` in a loop only ever navigates to the last ones.
-const MAX_PENDING_ACTIVATIONS: usize = 16;
-
-/// A hyperlink whose activation behaviour asked to follow it (HTML §4.6.4
-/// "follow the hyperlink"), waiting for the engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct HyperlinkActivation {
-    /// The `a`, `area` or SVG `a` element.
-    pub link: NodeId,
-    /// The activation came from a trusted event (the user clicked), not
-    /// from script (`click()`, `dispatchEvent`): HTML "user navigation
-    /// involvement" is "activation".
-    pub user_involved: bool,
-}
 
 /// The original `EventTarget.prototype.dispatchEvent` and the
 /// `PointerEvent` (or `MouseEvent`) interface object, captured before any
@@ -87,8 +71,6 @@ pub(crate) struct InteractionState {
     /// running.
     clicks_in_progress: RefCell<HashSet<NodeId>>,
     synthetic_click: RefCell<Option<SyntheticClick>>,
-    /// Hyperlinks to follow, oldest first.
-    activations: RefCell<VecDeque<HyperlinkActivation>>,
 
     // ----- pointer and keyboard ([`input`]) -----
     /// The element under the pointer (the target of the last mouse event).
@@ -195,11 +177,13 @@ fn capture_synthetic_click(realm: &mut dyn Realm) -> Result<(), Throw> {
 }
 
 /// DOM §2.10 "fire an event" from engine or binding code
-/// ([`events::fire`]), then clean up after the listeners: apply the DOM
-/// changes they made and, when no script is running, perform a microtask
-/// checkpoint (HTML §8.1.4.4 "clean up after running a callback"). While
-/// the listeners run the host counts as running script, so scripts they
-/// insert or events they cause do not check point in the middle.
+/// ([`events::fire`]). Each listener runs as a callback (HTML §8.1.4.4
+/// "clean up after running a callback"), so when no script is running —
+/// the event comes from the user or the engine — a microtask checkpoint
+/// follows every listener, and the microtasks one listener queues run
+/// before the next listener. Afterwards the DOM changes are applied and,
+/// with no script running, a last checkpoint covers an event without
+/// listeners.
 ///
 /// Returns whether the event was not canceled, or `None` when it could not
 /// be fired (logged; a backend or binding bug, not page script's).
@@ -211,9 +195,7 @@ pub(crate) fn fire_event(
     flags: Flags,
     init: EventInit,
 ) -> Option<bool> {
-    host.depth.set(host.depth.get().saturating_add(1));
     let result = events::fire(realm, target, type_, flags, init);
-    host.depth.set(host.depth.get().saturating_sub(1));
     let outcome = match result {
         Ok(not_canceled) => Some(not_canceled),
         Err(thrown) => {
@@ -229,39 +211,6 @@ pub(crate) fn fire_event(
         host.microtask_checkpoint(realm);
     }
     outcome
-}
-
-/// HTML §4.6.4 "follow the hyperlink" for `link`, requested by the
-/// activation behaviour of an `a`, `area` or SVG `a` element (DOM §2.9
-/// "dispatch": activation behaviour runs once the `click` event was not
-/// canceled). `user_involved`: the click event was trusted. The engine
-/// starts the navigation after the dispatch
-/// ([`take_hyperlink_activations`]).
-pub(crate) fn follow_hyperlink(
-    realm: &mut dyn Realm,
-    link: NodeId,
-    user_involved: bool,
-) -> Result<(), Throw> {
-    let host = host(realm)?;
-    let mut queue = host.bindings.interaction.activations.borrow_mut();
-    if queue.len() >= MAX_PENDING_ACTIVATIONS {
-        queue.pop_front();
-    }
-    queue.push_back(HyperlinkActivation {
-        link,
-        user_involved,
-    });
-    Ok(())
-}
-
-/// The hyperlinks to follow, oldest first (see [`follow_hyperlink`]).
-pub(crate) fn take_hyperlink_activations(host: &ScriptHost) -> Vec<HyperlinkActivation> {
-    host.bindings
-        .interaction
-        .activations
-        .borrow_mut()
-        .drain(..)
-        .collect()
 }
 
 /// Whether `node` is a form control that is disabled (HTML §4.10.18.5

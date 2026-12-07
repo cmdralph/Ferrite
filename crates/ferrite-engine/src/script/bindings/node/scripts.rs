@@ -14,8 +14,7 @@ fn is_script(doc: &Document, node: NodeId) -> bool {
 /// Whether "prepare the script element" would reach step 11 ("set el's
 /// already started to true") for the connected `script`: it has a `src`
 /// attribute or child text (step 6) and its type is a classic, module or
-/// import map script (steps 8–9, as the page's script loading decides
-/// them).
+/// import map script (steps 8–9, decided by the page's script loading).
 fn would_start(doc: &Document, script: NodeId) -> bool {
     let Some(e) = doc.element(script) else {
         return false;
@@ -27,37 +26,9 @@ fn would_start(doc: &Document, script: NodeId) -> bool {
     if !has_source {
         return false;
     }
-    let language = Atom::from("language");
-    let block_type = match (e.get_attr(&atoms::TYPE), e.get_attr(&language)) {
-        (Some(""), _) | (None, None | Some("")) => return true,
-        (Some(t), _) => t
-            .trim_matches(|c: char| c.is_ascii_whitespace())
-            .to_ascii_lowercase(),
-        (None, Some(l)) => format!("text/{}", l.to_ascii_lowercase()),
-    };
-    is_javascript_mime(&block_type) || block_type == "module" || block_type == "importmap"
-}
-
-/// HTML MIME Sniffing §4.6 "JavaScript MIME type" essences.
-fn is_javascript_mime(essence: &str) -> bool {
-    matches!(
-        essence,
-        "application/ecmascript"
-            | "application/javascript"
-            | "application/x-ecmascript"
-            | "application/x-javascript"
-            | "text/ecmascript"
-            | "text/javascript"
-            | "text/javascript1.0"
-            | "text/javascript1.1"
-            | "text/javascript1.2"
-            | "text/javascript1.3"
-            | "text/javascript1.4"
-            | "text/javascript1.5"
-            | "text/jscript"
-            | "text/livescript"
-            | "text/x-ecmascript"
-            | "text/x-javascript"
+    crate::script::loading::is_startable_type(
+        e.get_attr(&atoms::TYPE),
+        e.get_attr(&Atom::from("language")),
     )
 }
 

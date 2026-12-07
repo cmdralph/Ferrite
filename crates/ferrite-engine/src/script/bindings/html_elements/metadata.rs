@@ -177,12 +177,13 @@ fn script_text_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, 
     text::replace_all_text(realm, args, SCRIPT_I)
 }
 
-/// HTML §4.12.1 `async` getter: true if force async is set or the
-/// attribute is present. Force async lives in the script loader's private
-/// per-element state, which bindings cannot read, so this reflects the
-/// attribute only: a script-created element whose force async is still
-/// true reads false until `async` is set.
+/// HTML §4.12.1 `async` getter: true if force async is set (the script
+/// loader's per-element state) or the attribute is present.
 fn async_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
+    let element = this_element(realm, args, SCRIPT_I)?;
+    if host(realm)?.script_force_async(element) {
+        return Ok(Value::Bool(true));
+    }
     reflect::get_bool(realm, args, SCRIPT_I, "async")
 }
 

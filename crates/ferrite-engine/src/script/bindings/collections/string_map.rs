@@ -10,7 +10,7 @@ use ferrite_script::{HostData, InterfaceDef, LegacyHooks, Object, Realm, Throw, 
 
 use crate::script::bindings::dom_exception::throw_dom_error;
 use crate::script::bindings::webidl::dom_string;
-use crate::script::bindings::{events, with_doc};
+use crate::script::bindings::{attribute_changed, with_doc};
 
 /// The host data of a `DOMStringMap`: its element.
 pub(super) struct StringMapData(NodeId);
@@ -162,7 +162,7 @@ fn named_set(
     with_doc(realm, |doc| {
         doc.set_attribute(element, QualName::attr(local.clone()), value);
     })?;
-    events::attribute_changed(realm, element, &local)
+    attribute_changed(realm, element, &local)
 }
 
 /// HTML §3.2.6.6 "delete an existing named property": remove the
@@ -176,7 +176,7 @@ fn named_delete(realm: &mut dyn Realm, data: &HostData, name: &str) -> Result<bo
         doc.remove_attribute_by_name(element, &attribute).is_some()
     })?;
     if removed {
-        events::attribute_changed(realm, element, &Atom::from(attribute.as_str()))?;
+        attribute_changed(realm, element, &Atom::from(attribute.as_str()))?;
     }
     Ok(true)
 }

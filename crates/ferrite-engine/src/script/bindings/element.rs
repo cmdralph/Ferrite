@@ -17,7 +17,7 @@
 //!
 //! Every attribute change goes through ferrite_dom's journaled
 //! `set_attribute`/`remove_attribute` and is followed by
-//! [`events::attribute_changed`] for attributes in no namespace (HTML
+//! [`super::attribute_changed`] for attributes in no namespace (HTML
 //! §8.1.8.1: only those are event handler content attributes); every
 //! insertion adopts the inserted node first ([`node::adopt_into`]) and
 //! runs [`post_insert`] afterwards.
@@ -46,7 +46,7 @@ use super::collections::{self, Filter};
 use super::dom_exception::throw_dom_error;
 use super::webidl::{boolean, dom_string, nullable_dom_string, require_args};
 use super::wrap::{node_arg, node_value, this_node};
-use super::{events, host, node, post_insert, with_doc};
+use super::{host, node, post_insert, with_doc};
 
 /// DOM §4.9 `Element`.
 pub(crate) const ELEMENT: InterfaceDef = InterfaceDef {
@@ -309,22 +309,28 @@ fn doc_try<R>(
     }
 }
 
-/// Tell the event handler machinery that attribute `name` of `element`
-/// changed (HTML §8.1.8.1 "attribute change steps" for event handler
-/// content attributes, which have no namespace).
+/// Run the attribute change steps for attribute `name` of `element`
+/// ([`super::attribute_changed`]); the areas that have them only care
+/// about attributes in no namespace.
 fn attribute_changed(realm: &mut dyn Realm, element: NodeId, name: &QualName) -> Result<(), Throw> {
     if name.ns == Namespace::None {
-        events::attribute_changed(realm, element, &name.local)
+        super::attribute_changed(realm, element, &name.local)
     } else {
         Ok(())
     }
+}
+
+/// Another area changed `element`'s attribute `local` (no namespace):
+/// keep its cached `Attr` in step ([`attr::sync`]).
+pub(crate) fn sync_attr(realm: &mut dyn Realm, element: NodeId, local: &Atom) -> Result<(), Throw> {
+    attr::sync(realm, element, local)
 }
 
 /// Whether `element` is an HTML-namespace element in an HTML document:
 /// the by-name attribute methods lowercase their argument for those (DOM
 /// §4.9 "get an attribute by name" step 1).
 fn lowercases_names(doc: &Document, element: NodeId) -> bool {
-    doc.kind == DocumentKind::Html
+    doc.kind_of(element) == DocumentKind::Html
         && doc
             .element(element)
             .is_some_and(|e| e.name.ns == Namespace::Html)
@@ -422,7 +428,8 @@ fn get_local_name(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, T
 /// HTML-namespace elements in HTML documents).
 fn get_tag_name(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let name = element_name(realm, args)?;
-    let html_document = with_doc(realm, |d| d.kind == DocumentKind::Html)?;
+    let element = this_element(realm, args)?;
+    let html_document = with_doc(realm, |d| d.kind_of(element) == DocumentKind::Html)?;
     let q = qualified_name(&name);
     Ok(if html_document && name.ns == Namespace::Html {
         q.to_ascii_uppercase().into()

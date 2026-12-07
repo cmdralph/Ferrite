@@ -12,7 +12,7 @@ use ferrite_script::{
     Value,
 };
 
-use super::Members;
+use super::{Members, Subclass};
 use crate::script::bindings::webidl::{dom_string, require_args, this_data, unsigned_long};
 use crate::script::bindings::with_doc;
 use crate::script::bindings::wrap::{node_object, node_value};
@@ -20,6 +20,8 @@ use crate::script::bindings::wrap::{node_object, node_value};
 /// The host data of an `HTMLCollection`.
 pub(super) struct CollectionData {
     members: Members,
+    /// The HTML subclass the collection implements, if any.
+    subclass: Option<&'static Subclass>,
     /// The supported property names and the element each stands for,
     /// rebuilt when the document changes.
     names: RefCell<Option<NameMap>>,
@@ -112,7 +114,9 @@ const HTML_COLLECTION: InterfaceDef = InterfaceDef {
     global: true,
 };
 
-static HOOKS: LegacyHooks = LegacyHooks {
+/// `HTMLCollection`'s indexed and named properties (subclasses extend
+/// them).
+pub(super) const BASE_HOOKS: LegacyHooks = LegacyHooks {
     index_count: Some(index_count),
     index_get: Some(index_get),
     index_set: None,
@@ -124,6 +128,8 @@ static HOOKS: LegacyHooks = LegacyHooks {
     unenumerable_names: true,
 };
 
+static HOOKS: LegacyHooks = BASE_HOOKS;
+
 pub(super) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     realm.define_interface(&HTML_COLLECTION)?;
     // An indexed getter without `iterable<>`: only `@@iterator`
@@ -134,9 +140,35 @@ pub(super) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
 pub(super) fn new(realm: &mut dyn Realm, members: Members) -> Result<Object, Throw> {
     let data = Rc::new(CollectionData {
         members,
+        subclass: None,
         names: RefCell::new(None),
     });
     realm.new_legacy_platform_object("HTMLCollection", data, &HOOKS)
+}
+
+/// A collection implementing `subclass`.
+pub(super) fn new_subclass(
+    realm: &mut dyn Realm,
+    members: Members,
+    subclass: &'static Subclass,
+) -> Result<Object, Throw> {
+    let data = Rc::new(CollectionData {
+        members,
+        subclass: Some(subclass),
+        names: RefCell::new(None),
+    });
+    realm.new_legacy_platform_object(subclass.interface, data, subclass.hooks)
+}
+
+/// The root of the collection with host data `data`, when it implements
+/// `subclass`.
+pub(super) fn subclass_root(data: &HostData, subclass: &'static Subclass) -> Option<NodeId> {
+    let c = data.downcast_ref::<CollectionData>()?;
+    if c.subclass.is_some_and(|s| std::ptr::eq(s, subclass)) {
+        c.members.root
+    } else {
+        None
+    }
 }
 
 fn length(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {

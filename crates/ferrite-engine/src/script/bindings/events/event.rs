@@ -5,7 +5,6 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
 
 use ferrite_dom::events::{Event, EventTarget};
 use ferrite_dom::{NodeData, NodeId};
@@ -206,9 +205,10 @@ impl EventData {
 
 /// The current time as a `DOMHighResTimeStamp` relative to the realm's
 /// time origin (DOM §2.2 "inner event creation steps": the event's
-/// `timeStamp`).
+/// `timeStamp`), on the document's clock as `performance.now()`.
 pub(super) fn now(host: &ScriptHost) -> f64 {
-    host.bindings.event_loop.borrow().now_ms(Instant::now())
+    let now = super::super::window::now(host);
+    host.bindings.event_loop.borrow().now_ms(now)
 }
 
 /// The prototype for a constructor's new object: `NewTarget.prototype`

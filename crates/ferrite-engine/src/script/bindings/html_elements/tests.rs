@@ -67,7 +67,11 @@ fn kids(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
         return Err(realm.new_error(ErrorKind::TypeError, "not a node"));
     };
     let children: Vec<NodeId> = with_doc(realm, |doc| doc.children(node).collect())?;
-    Ok(Value::Object(wrap::node_array(realm, &children)?))
+    let mut items = Vec::with_capacity(children.len());
+    for child in children {
+        items.push(Value::Object(wrap::node_object(realm, child)?));
+    }
+    Ok(Value::Object(realm.new_array(items)))
 }
 
 impl Harness {
@@ -765,6 +769,86 @@ fn select_and_options() {
 }
 
 #[test]
+fn legacy_factory_functions() {
+    on_tab_thread(|| {
+        let mut h = Harness::new("<!doctype html><p>");
+        check(
+            &mut h,
+            &[
+                (
+                    "[Image.prototype === HTMLImageElement.prototype, \
+                      Audio.prototype === HTMLAudioElement.prototype, \
+                      Option.prototype === HTMLOptionElement.prototype].join()",
+                    "true,true,true",
+                ),
+                (
+                    "const d = Object.getOwnPropertyDescriptor(Image, 'prototype'); \
+                     [d.writable, d.enumerable, d.configurable].join()",
+                    "false,false,false",
+                ),
+                (
+                    "[new Image(3) instanceof Image, new Image().width, new Image(3).getAttribute('width'), \
+                      Object.getPrototypeOf(Image) === Function.prototype, Image.length].join()",
+                    "true,0,3,true,0",
+                ),
+                (
+                    "const g = Object.getOwnPropertyDescriptor(globalThis, 'Option'); \
+                     [g.writable, g.enumerable, g.configurable].join()",
+                    "true,false,true",
+                ),
+            ],
+        );
+        assert_eq!(h.throws("Image()"), "TypeError");
+    });
+}
+
+#[test]
+fn options_collection_indexed_setter() {
+    on_tab_thread(|| {
+        let mut h =
+            Harness::new("<!doctype html><form id=f><select id=s><option id=a>a</select></form>");
+        // The legacy idiom: append through the next index.
+        assert_eq!(
+            h.eval(
+                "const o = $('s').options; o[o.length] = new Option('b', 'bv'); \
+                 [o.length, o[1].value, o === $('s').options].join()"
+            ),
+            "2,bv,true"
+        );
+        // Past the end, blank options pad the list.
+        assert_eq!(
+            h.eval(
+                "const p = $('s').options; p[4] = new Option('e'); [p.length, p[3].text].join()"
+            ),
+            "5,"
+        );
+        // Replacing and removing.
+        assert_eq!(
+            h.eval("const q = $('s').options; q[0] = new Option('z'); q[2] = null; [q.length, q[0].text].join()"),
+            "4,z"
+        );
+        assert_eq!(
+            h.throws("'use strict'; $('s').options[0] = $('f')"),
+            "TypeError"
+        );
+        // The subclass members reject other collections.
+        assert_eq!(
+            h.throws(
+                "Object.getOwnPropertyDescriptor(HTMLOptionsCollection.prototype, 'length')\
+                 .get.call($('f').elements)"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            h.eval(
+                "Object.getPrototypeOf($('f').elements) === HTMLFormControlsCollection.prototype"
+            ),
+            "true"
+        );
+    });
+}
+
+#[test]
 fn tables() {
     on_tab_thread(|| {
         let mut h = Harness::new(
@@ -939,6 +1023,16 @@ fn element_specific_members() {
         h.eval("$('dl').returnValue = 'r'; $('sc').async = true");
         assert_eq!(h.eval("$('dl').returnValue"), "r");
         assert_eq!(h.attr("sc", "async").as_deref(), Some(""));
+        // Force async: true for scripts script creates, false for parsed
+        // ones (fragment parsing included) until `async` is set.
+        assert_eq!(
+            h.eval(
+                "const fr = document.createElement('div'); fr.innerHTML = '<script></script>'; \
+                 const cs = document.createElement('script'); const before = cs.async; \
+                 cs.async = false; [before, cs.async, fr.firstChild.async].join()"
+            ),
+            "true,false,false"
+        );
         assert_eq!(h.throws("$('mq').loop = 0"), "IndexSizeError");
         h.eval("$('ou').value = 'set'");
         assert_eq!(

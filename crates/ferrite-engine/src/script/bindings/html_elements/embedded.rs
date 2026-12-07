@@ -15,7 +15,7 @@ use super::reflect::{
     this_element,
 };
 use super::text::null_frame_get;
-use super::{PendingDecode, factory, forms, interface, interface_with_constants};
+use super::{Factory, PendingDecode, factory, forms, interface, interface_with_constants};
 use crate::page::Page;
 
 const IMG: &str = "HTMLImageElement";
@@ -84,7 +84,7 @@ pub(crate) const IMAGE: InterfaceDef = interface(
 );
 
 /// WebIDL §3.7.2 legacy factory function `Image(width, height)`.
-pub(crate) const IMAGE_FACTORY: InterfaceDef = factory("Image", "HTMLImageElement", new_image, 0);
+pub(crate) const IMAGE_FACTORY: Factory = factory("Image", "HTMLImageElement", new_image, 0);
 
 const IFRAME_I: &str = "HTMLIFrameElement";
 
@@ -266,7 +266,7 @@ pub(crate) const VIDEO: InterfaceDef = interface(
 pub(crate) const AUDIO: InterfaceDef = interface("HTMLAudioElement", "HTMLMediaElement", &[], &[]);
 
 /// WebIDL §3.7.2 legacy factory function `Audio(src)`.
-pub(crate) const AUDIO_FACTORY: InterfaceDef = factory("Audio", "HTMLAudioElement", new_audio, 0);
+pub(crate) const AUDIO_FACTORY: Factory = factory("Audio", "HTMLAudioElement", new_audio, 0);
 
 const TRACK_I: &str = "HTMLTrackElement";
 
@@ -402,14 +402,10 @@ enum ImageState {
 }
 
 /// The URL the image's current request is for (HTML §4.8.4.3 "update the
-/// image data": the selected source resolved against the base URL).
-///
-/// Source selection depends on the device only for `srcset` candidates
-/// and `<source media>`; the page's device is private to the page outside
-/// tests, so bindings select against the default device (1x, 1280x800).
+/// image data": the selected source resolved against the base URL), with
+/// `srcset` candidates and `<source media>` chosen for the page's device.
 fn current_url(page: &Page, image: NodeId) -> Option<String> {
-    let device = ferrite_css::Device::default();
-    let selected = crate::srcset::select_image_source(&page.doc, image, &device)?;
+    let selected = crate::srcset::select_image_source(&page.doc, image, page.device())?;
     page.resolve(selected.url.trim()).map(|u| u.to_string())
 }
 
@@ -604,11 +600,11 @@ fn decode(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
 
 /// Settle pending `decode()` promises (see
 /// [`super::settle_image_decodes`]).
-pub(crate) fn settle_decodes(realm: &mut dyn Realm) -> Result<(), Throw> {
+pub(crate) fn settle_decodes(realm: &mut dyn Realm) -> Result<bool, Throw> {
     let host = host(realm)?;
     let pending = std::mem::take(&mut *host.bindings.html.decodes.borrow_mut());
     if pending.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut keep = Vec::new();
     let mut settled = Vec::new();
@@ -628,6 +624,7 @@ pub(crate) fn settle_decodes(realm: &mut dyn Realm) -> Result<(), Throw> {
         }
     })?;
     host.bindings.html.decodes.borrow_mut().extend(keep);
+    let any = !settled.is_empty();
     for (decode, ok) in settled {
         if ok {
             realm.call(
@@ -644,7 +641,7 @@ pub(crate) fn settle_decodes(realm: &mut dyn Realm) -> Result<(), Throw> {
             )?;
         }
     }
-    Ok(())
+    Ok(any)
 }
 
 /// `new Image(width, height)`: a new `img` element of the document with

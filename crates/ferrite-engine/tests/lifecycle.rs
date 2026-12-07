@@ -329,3 +329,71 @@ fn listener_errors_are_reported_and_loading_continues() {
         assert!(errors.iter().any(|e| e.contains("in dcl")), "{errors:?}");
     });
 }
+
+#[test]
+fn microtasks_run_between_the_listeners_of_events_the_browser_fires() {
+    // HTML §8.1.4.4: with no script on the stack, every listener of a
+    // trusted event is followed by a microtask checkpoint; inside a
+    // script's dispatchEvent the microtasks wait until the script ends.
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><script>\
+             var log = [];\
+             window.addEventListener('load', function () {\
+               Promise.resolve().then(function () { log.push('micro1'); });\
+               log.push('first');\
+             });\
+             window.addEventListener('load', function () { log.push('second'); });\
+             </script>",
+        );
+        assert_eq!(js::eval(&mut page, "log.join()"), "first,micro1,second");
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "log = [];\
+                 const t = new EventTarget();\
+                 t.addEventListener('x', () => { Promise.resolve().then(() => log.push('micro')); log.push('a'); });\
+                 t.addEventListener('x', () => log.push('b'));\
+                 t.dispatchEvent(new Event('x'));\
+                 log.join()"
+            ),
+            "a,b"
+        );
+        assert_eq!(js::eval(&mut page, "log.join()"), "a,b,micro");
+    });
+}
+
+#[test]
+fn navigating_away_fires_beforeunload_pagehide_and_unload() {
+    js::on_tab_thread(|| {
+        // The old document's realm is gone afterwards, so its listeners
+        // report through `alert()`, which the compat log records.
+        let mut page = js::page(
+            "<!doctype html><script>\
+             var log = [];\
+             window.addEventListener('beforeunload', function (e) {\
+               log.push('beforeunload:' + e.cancelable + ':' + document.readyState);\
+             });\
+             window.addEventListener('pagehide', function (e) {\
+               log.push('pagehide:' + e.persisted + ':' + (e.target === document));\
+             });\
+             window.addEventListener('unload', function (e) {\
+               log.push('unload:' + e.cancelable + ':' + (e.target === document));\
+               alert(log.join(' '));\
+             });\
+             </script>",
+        );
+        page.load_url("about:blank").unwrap();
+        let alerts: Vec<String> = page
+            .compat()
+            .entries()
+            .into_iter()
+            .filter(|e| e.feature.starts_with("window.alert()"))
+            .map(|e| e.detail.to_string())
+            .collect();
+        assert_eq!(
+            alerts,
+            vec!["beforeunload:true:complete pagehide:false:true unload:false:true".to_string()]
+        );
+    });
+}

@@ -60,6 +60,86 @@ fn attempt<T>(
     f(context).map_err(|e| js_to_throw(e, context))
 }
 
+/// Frames a host call needs: the trampoline's and the callee's.
+const HOST_CALL_FRAMES: usize = 2;
+
+/// Fail with Boa's recursion-limit error when a host call would exceed
+/// the recursion limit. Boa counts every frame plus every nested host
+/// call; frames are visible ([`Context::stack_trace`]), and the host calls
+/// in progress are at least the natives that made them (their nesting
+/// depth). Boa-internal host calls (accessors, array callbacks) are not
+/// visible, so this can let a call through that Boa then refuses; see
+/// [`host_call`] for what that costs.
+fn check_host_call_depth(context: &mut Context) -> boa_engine::JsResult<()> {
+    let frames = context.stack_trace().count();
+    let natives = shared(context).native_depth();
+    let limit = context.runtime_limits_mut().recursion_limit();
+    if frames
+        .saturating_add(natives)
+        .saturating_add(HOST_CALL_FRAMES)
+        > limit
+    {
+        return Err(boa_engine::error::RuntimeLimitError::Recursion.into());
+    }
+    Ok(())
+}
+
+/// ECMA-262 Call(function, this, args) from the host.
+///
+/// Boa's `JsObject::call` pushes `this`, the function and the arguments
+/// onto the VM stack and leaves them there when the callee fails before
+/// running (a class constructor called without `new`, a revoked proxy, a
+/// throwing `apply` trap getter, a runtime limit). Inside bytecode the
+/// failing frame's unwinding clears them, but a native that catches the
+/// error and returns normally (an event dispatch reporting a listener's
+/// exception) would hand its caller a misaligned operand stack. So the
+/// call goes through a JavaScript trampoline: the callee's failure unwinds
+/// the trampoline's frame, which truncates the stack. The trampoline
+/// itself can only fail on the recursion limit, which is checked first
+/// ([`check_host_call_depth`]).
+fn host_call(
+    function: &JsObject,
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> boa_engine::JsResult<JsValue> {
+    let Some(originals) = shared(context).originals() else {
+        return function.call(this, args, context);
+    };
+    check_host_call_depth(context)?;
+    let list = JsArray::from_iter(args.iter().cloned(), context);
+    originals.call_trampoline.call(
+        &JsValue::undefined(),
+        &[function.clone().into(), this.clone(), list.into()],
+        context,
+    )
+}
+
+/// ECMA-262 Construct(function, args) from the host, through a trampoline
+/// for the reason [`host_call`] gives.
+fn host_construct(
+    function: &JsObject,
+    args: &[JsValue],
+    context: &mut Context,
+) -> boa_engine::JsResult<JsObject> {
+    let Some(originals) = shared(context).originals() else {
+        return function.construct(args, None, context);
+    };
+    check_host_call_depth(context)?;
+    let list = JsArray::from_iter(args.iter().cloned(), context);
+    let value = originals.construct_trampoline.call(
+        &JsValue::undefined(),
+        &[function.clone().into(), list.into()],
+        context,
+    )?;
+    // Reflect.construct returns an object or throws.
+    value.as_object().ok_or_else(|| {
+        boa_engine::JsNativeError::typ()
+            .with_message("the constructor did not return an object")
+            .into()
+    })
+}
+
 /// Copy `len` bytes at `offset` out of an ArrayBuffer (`None` if it is
 /// detached, shared, or too short).
 fn buffer_bytes(buffer: &JsValue, offset: u64, len: u64) -> Option<Vec<u8>> {
@@ -137,7 +217,7 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
         };
         let this = to_js(this);
         let args: Vec<JsValue> = args.iter().map(to_js).collect();
-        attempt(context, |cx| function.call(&this, &args, cx)).map(|v| to_value(&v))
+        attempt(context, |cx| host_call(&function, &this, &args, cx)).map(|v| to_value(&v))
     }
 
     fn construct(&mut self, f: &Object, args: &[Value]) -> Result<Object, Throw> {
@@ -151,7 +231,7 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
             ));
         }
         let args: Vec<JsValue> = args.iter().map(to_js).collect();
-        attempt(context, |cx| function.construct(&args, None, cx)).map(object)
+        attempt(context, |cx| host_construct(&function, &args, cx)).map(object)
     }
 
     fn is_callable(&self, v: &Value) -> bool {
@@ -184,6 +264,14 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
             .take_rejections()
             .into_iter()
             .map(|(promise, reason)| (object(promise), to_value(&reason)))
+            .collect()
+    }
+
+    fn take_handled_rejections(&mut self) -> Vec<Object> {
+        shared(self.cx())
+            .take_handled()
+            .into_iter()
+            .map(object)
             .collect()
     }
 
@@ -428,6 +516,16 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
 
     fn define_interface(&mut self, def: &InterfaceDef) -> Result<(), Throw> {
         interfaces::define_interface(self.cx(), def)
+    }
+
+    fn define_legacy_factory(
+        &mut self,
+        name: &'static str,
+        interface: &str,
+        constructor: NativeFn,
+        length: u32,
+    ) -> Result<(), Throw> {
+        interfaces::define_legacy_factory(self.cx(), name, interface, constructor, length)
     }
 
     fn interface_object(&self, name: &str) -> Option<Object> {

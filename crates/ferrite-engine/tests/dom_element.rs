@@ -146,6 +146,32 @@ fn attribute_methods_follow_html_case_rules() {
 }
 
 #[test]
+fn elements_of_script_created_xml_documents_keep_case() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><p>");
+        check(
+            &mut page,
+            r#"
+            const xml = document.implementation.createDocument(null, 'root');
+            const e = xml.createElementNS('http://www.w3.org/1999/xhtml', 'div');
+            eq(e.tagName, 'div', 'no uppercasing outside HTML documents');
+            e.setAttribute('ABC', '1');
+            eq(e.getAttributeNames().join(), 'ABC', 'no lowercasing');
+            eq(e.getAttribute('abc'), null, 'case-sensitive');
+            eq(xml.createAttribute('XY').name, 'XY');
+            xml.documentElement.appendChild(e);
+            eq(e.outerHTML, '<div xmlns="http://www.w3.org/1999/xhtml" ABC="1"></div>', 'XML serialization');
+            const html = document.implementation.createHTMLDocument('');
+            const h = html.createElement('div');
+            eq(h.tagName, 'DIV');
+            h.setAttribute('ABC', '1');
+            eq(h.getAttributeNames().join(), 'abc');
+            "#,
+        );
+    });
+}
+
+#[test]
 fn namespaced_attribute_methods() {
     js::on_tab_thread(|| {
         let mut page = js::page("<!doctype html><div id=d></div>");

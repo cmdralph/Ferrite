@@ -16,10 +16,12 @@ fn global_is_a_window_and_interfaces_exist() {
             ),
             "true"
         );
+        // WebIDL §3.7.4: the named properties object sits between them.
         assert_eq!(
             js::eval(
                 &mut page,
-                "Object.getPrototypeOf(Window.prototype) === EventTarget.prototype"
+                "Object.getPrototypeOf(Object.getPrototypeOf(Window.prototype)) \
+                 === EventTarget.prototype"
             ),
             "true"
         );

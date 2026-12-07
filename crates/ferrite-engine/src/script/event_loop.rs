@@ -46,11 +46,9 @@ use std::time::{Duration, Instant};
 /// Most queued tasks; beyond it [`EventLoop::queue_task`] refuses new tasks
 /// (except user interaction tasks, which have [`USER_INTERACTION_RESERVE`]
 /// extra slots).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MAX_QUEUED_TASKS: usize = 100_000;
 /// Extra queue slots only user interaction tasks may use, so a page that
 /// floods the queue cannot make the browser drop the user's input.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const USER_INTERACTION_RESERVE: usize = 10_000;
 /// Most live timers (scheduled, or intervals whose callback is running);
 /// beyond it [`EventLoop::add_timer`] returns 0.
@@ -73,8 +71,14 @@ const TIME_RESOLUTION_MICROS: u128 = 100;
 
 /// The task source a task is queued on (HTML §8.1.7.4 "generic task
 /// sources", plus the timer and posted message sources).
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "networking, history and messaging queue tasks from Milestone 4 pass 3 on"
+    )
+)]
 pub(crate) enum TaskSource {
     DomManipulation,
     UserInteraction,
@@ -209,7 +213,6 @@ impl<C, T> EventLoop<C, T> {
     /// learns it at once and can fail its operation. User interaction
     /// tasks may use [`USER_INTERACTION_RESERVE`] further slots, so input
     /// still reaches a page that flooded its own queue.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn queue_task(&mut self, source: TaskSource, task: T) -> bool {
         let limit = match source {
             TaskSource::UserInteraction => MAX_QUEUED_TASKS + USER_INTERACTION_RESERVE,

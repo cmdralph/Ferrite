@@ -28,7 +28,7 @@ use crate::script::bindings::webidl::{
 use crate::script::bindings::wrap::{
     construct_node_object, node_arg, node_of, node_value, this_node,
 };
-use crate::script::bindings::{events, host, post_insert, with_doc, with_page};
+use crate::script::bindings::{attribute_changed, host, post_insert, with_doc, with_page};
 
 pub(super) use fields::script_document_base_url;
 
@@ -345,7 +345,7 @@ fn dir_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
         Some(element)
     })?;
     if let Some(element) = element {
-        events::attribute_changed(realm, element, &local)?;
+        attribute_changed(realm, element, &local)?;
     }
     Ok(Value::Undefined)
 }

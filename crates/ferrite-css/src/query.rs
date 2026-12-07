@@ -148,7 +148,7 @@ fn matches_in(list: &SelectorList, element: NodeId, cx: &mut MatchingContext<'_>
 /// at the first.
 fn scope_match(doc: &Document, scope: NodeId, list: &SelectorList, first: bool) -> Vec<NodeId> {
     let mut caches = MatchCaches::new();
-    let mut cx = MatchingContext::new(doc, &mut caches);
+    let mut cx = MatchingContext::for_tree(doc, scope, &mut caches);
     cx.scope = scope_element(doc, scope);
     let mut out = Vec::new();
     for n in doc.descendants(scope).skip(1) {
@@ -179,7 +179,7 @@ pub fn matches_selector_list(doc: &Document, element: NodeId, list: &SelectorLis
         return false;
     }
     let mut caches = MatchCaches::new();
-    let mut cx = MatchingContext::new(doc, &mut caches);
+    let mut cx = MatchingContext::for_tree(doc, element, &mut caches);
     cx.scope = Some(element);
     matches_in(list, element, &mut cx)
 }
@@ -188,7 +188,7 @@ pub fn matches_selector_list(doc: &Document, element: NodeId, list: &SelectorLis
 /// ancestor element that matches, with `:scope` being `element`.
 pub fn closest_list(doc: &Document, element: NodeId, list: &SelectorList) -> Option<NodeId> {
     let mut caches = MatchCaches::new();
-    let mut cx = MatchingContext::new(doc, &mut caches);
+    let mut cx = MatchingContext::for_tree(doc, element, &mut caches);
     cx.scope = Some(element);
     doc.ancestors(element)
         .filter(|&n| doc.is_element(n))

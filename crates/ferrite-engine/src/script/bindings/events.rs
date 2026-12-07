@@ -246,6 +246,11 @@ pub(crate) struct KeyboardInit {
 
 /// The interface and subclass state of an event the engine fires.
 #[derive(Clone, Debug)]
+#[expect(
+    dead_code,
+    reason = "history, XHR, messaging and text input fire the remaining kinds from \
+              Milestone 4 pass 3 on; this expectation then fails and goes"
+)]
 pub(crate) enum EventInit {
     /// `Event`.
     Plain,
@@ -323,7 +328,7 @@ pub(crate) enum EventInit {
 ///
 /// Firing `load` or a `PageTransitionEvent` at the Window sets the legacy
 /// target override flag (HTML §13.2.7 "the end", "fire a page transition
-/// event"): the Document is the event's target. For a
+/// event", "unload a document"): the Document is the event's target. For a
 /// `BeforeUnloadEvent` the result is false also when a listener set
 /// `returnValue` to a non-empty string (HTML "checking if unloading is
 /// canceled").
@@ -336,7 +341,8 @@ pub(crate) fn fire(
 ) -> Result<bool, Throw> {
     let host = host(realm)?;
     let legacy_override = target == EventTarget::Window
-        && (type_ == "load" || matches!(init, EventInit::PageTransitionEvent { .. }));
+        && (matches!(type_, "load" | "unload")
+            || matches!(init, EventInit::PageTransitionEvent { .. }));
     let before_unload = matches!(init, EventInit::BeforeUnloadEvent);
     let data = event::trusted_event(realm, &host, type_, flags, init)?;
     let options = if legacy_override {

@@ -280,11 +280,11 @@ fn assert(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     logger(realm, ConsoleLevel::Error, &data)
 }
 
-/// `clear()`: empty the group stack. Entries already printed stay in the
-/// buffer.
+/// `clear()`: empty the group stack and the console.
 fn clear(realm: &mut dyn Realm, _args: &CallArgs<'_>) -> Result<Value, Throw> {
     let host = host(realm)?;
     host.bindings.console.group_depth.set(0);
+    host.clear_console();
     Ok(Value::Undefined)
 }
 

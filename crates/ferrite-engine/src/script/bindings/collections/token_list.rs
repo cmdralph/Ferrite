@@ -4,7 +4,7 @@
 //!
 //! The parsed token set is cached per [`Document::generation`]; changes go
 //! through [`TokenList`], which writes the attribute with the journal, and
-//! are followed by [`events::attribute_changed`] whenever the attribute
+//! are followed by [`attribute_changed`] whenever the attribute
 //! was set (DOM §7.1 "update steps").
 
 use std::cell::RefCell;
@@ -21,7 +21,7 @@ use crate::script::bindings::dom_exception::throw_dom_error;
 use crate::script::bindings::webidl::{
     boolean, dom_string, require_args, this_data, unsigned_long,
 };
-use crate::script::bindings::{events, with_doc};
+use crate::script::bindings::{attribute_changed, with_doc};
 
 /// The host data of a `DOMTokenList`.
 pub(super) struct TokenListData {
@@ -158,7 +158,7 @@ fn mutate<R>(
     })?;
     let result = result.map_err(|e| throw_dom_error(realm, &e))?;
     if changed {
-        events::attribute_changed(realm, data.list.element, &data.list.local)?;
+        attribute_changed(realm, data.list.element, &data.list.local)?;
     }
     Ok(result)
 }

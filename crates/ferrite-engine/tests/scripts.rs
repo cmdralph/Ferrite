@@ -230,6 +230,10 @@ impl Realm for FakeRealm {
     fn take_unhandled_rejections(&mut self) -> Vec<(Object, Value)> {
         std::mem::take(&mut self.rejections)
     }
+
+    fn take_handled_rejections(&mut self) -> Vec<Object> {
+        Vec::new()
+    }
     fn to_string(&mut self, v: &Value) -> Result<String, Throw> {
         Ok(v.as_str().unwrap_or("").to_string())
     }
@@ -290,6 +294,15 @@ impl Realm for FakeRealm {
         object()
     }
     fn define_interface(&mut self, _def: &InterfaceDef) -> Result<(), Throw> {
+        fail()
+    }
+    fn define_legacy_factory(
+        &mut self,
+        _name: &'static str,
+        _interface: &str,
+        _constructor: NativeFn,
+        _length: u32,
+    ) -> Result<(), Throw> {
         fail()
     }
     fn interface_object(&self, _name: &str) -> Option<Object> {

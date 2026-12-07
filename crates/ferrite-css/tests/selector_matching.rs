@@ -297,3 +297,23 @@ fn deep_document_matching_is_iterative() {
     assert!(body_like.has_class(&ferrite_dom::Atom::from("top")));
     assert_eq!(d.element(leaf).unwrap().name.local, atoms::SPAN);
 }
+
+#[test]
+fn trees_of_script_created_documents_match_by_their_document_type() {
+    // An XML document created by script in an HTML page's arena: its HTML
+    // elements match type selectors case-sensitively; the page's do not.
+    let mut d = doc("<!doctype html><div id=page></div>");
+    let xml = d.create_document(ferrite_dom::document::DocumentInfo {
+        kind: ferrite_dom::DocumentKind::Xml,
+        ..Default::default()
+    });
+    let root = d
+        .create_element_ns_in(xml, Some("http://www.w3.org/1999/xhtml"), "DIV")
+        .unwrap();
+    d.append_child(xml, root).unwrap();
+    let lower = ferrite_css::query::query_selector_all(&d, xml, "div").unwrap();
+    let upper = ferrite_css::query::query_selector_all(&d, xml, "DIV").unwrap();
+    assert_eq!((lower.len(), upper.len()), (0, 1));
+    let page = ferrite_css::query::query_selector_all(&d, d.root(), "DIV").unwrap();
+    assert_eq!(page.len(), 1);
+}

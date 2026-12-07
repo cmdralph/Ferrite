@@ -31,7 +31,7 @@ use ferrite_dom::collections::{
     elements_by_tag_name_ns,
 };
 use ferrite_dom::{Document, NodeId};
-use ferrite_script::{Object, Realm, Throw};
+use ferrite_script::{HostData, LegacyHooks, Object, Realm, Throw, Value};
 
 use super::{host, node};
 
@@ -47,7 +47,8 @@ pub(crate) enum Filter<'a> {
     /// `getElementsByTagName(qualifiedName)` (DOM §4.4 "list of elements
     /// with qualified name").
     TagName(&'a str),
-    /// `getElementsByTagNameNS(namespace, localName)`.
+    /// `getElementsByTagNameNS(namespace, localName)`; the empty
+    /// namespace is null (DOM §4.4).
     TagNameNs(Option<&'a str>, &'a str),
     /// `getElementsByClassName(classNames)`.
     ClassNames(&'a str),
@@ -299,10 +300,13 @@ pub(crate) fn html_collection(
             return fixed_collection(realm, root, name, Source::Custom(compute));
         }
         Filter::TagName(q) => (Source::TagName(q.into()), QueryKey::TagName(q.into())),
-        Filter::TagNameNs(ns, local) => (
-            Source::TagNameNs(ns.map(Into::into), local.into()),
-            QueryKey::TagNameNs(ns.map(Into::into), local.into()),
-        ),
+        Filter::TagNameNs(ns, local) => {
+            let ns = ns.filter(|n| !n.is_empty());
+            (
+                Source::TagNameNs(ns.map(Into::into), local.into()),
+                QueryKey::TagNameNs(ns.map(Into::into), local.into()),
+            )
+        }
         Filter::ClassNames(names) => (
             Source::ClassNames(names.into()),
             QueryKey::ClassNames(names.into()),
@@ -338,6 +342,61 @@ fn fixed_collection(
     let c = html_collection::new(realm, Members::new(root, source))?;
     state.fixed.borrow_mut().insert((root, name), c.clone());
     Ok(c)
+}
+
+/// An `HTMLCollection` subclass an HTML interface defines over a root
+/// (`form.elements`, `select.options`). Each is a `static`: collections
+/// recognise their subclass by its address.
+pub(crate) struct Subclass {
+    /// The subclass interface (inheriting `HTMLCollection`), defined by
+    /// its area.
+    pub interface: &'static str,
+    /// The members, from the root.
+    pub compute: ComputeMembers,
+    /// Its indexed and named properties: [`HTML_COLLECTION_HOOKS`] or an
+    /// extension of them.
+    pub hooks: &'static LegacyHooks,
+}
+
+/// `HTMLCollection`'s indexed and named properties, for subclasses to
+/// extend (`HTMLOptionsCollection`'s indexed setter).
+pub(crate) const HTML_COLLECTION_HOOKS: LegacyHooks = html_collection::BASE_HOOKS;
+
+/// The `subclass` collection of `root`, one per root and subclass.
+pub(crate) fn subclass_collection(
+    realm: &mut dyn Realm,
+    root: NodeId,
+    subclass: &'static Subclass,
+) -> Result<Object, Throw> {
+    let host = host(realm)?;
+    let state = &host.bindings.collections;
+    let key = (root, subclass.interface);
+    if let Some(c) = state.fixed.borrow().get(&key) {
+        return Ok(c.clone());
+    }
+    let members = Members::new(root, Source::Custom(subclass.compute));
+    let c = html_collection::new_subclass(realm, members, subclass)?;
+    state.fixed.borrow_mut().insert(key, c.clone());
+    Ok(c)
+}
+
+/// The root of `value` when it is a `subclass` collection (`this` of the
+/// subclass's members).
+pub(crate) fn subclass_root(
+    realm: &dyn Realm,
+    value: &Value,
+    subclass: &'static Subclass,
+) -> Option<NodeId> {
+    let Value::Object(o) = value else {
+        return None;
+    };
+    html_collection::subclass_root(&realm.host_data(o)?, subclass)
+}
+
+/// The root of the `subclass` collection whose host data is `data` (for
+/// the subclass's legacy hooks).
+pub(crate) fn subclass_data_root(data: &HostData, subclass: &'static Subclass) -> Option<NodeId> {
+    html_collection::subclass_root(data, subclass)
 }
 
 /// The `HTMLCollection` a named property of `document` (or of its window)

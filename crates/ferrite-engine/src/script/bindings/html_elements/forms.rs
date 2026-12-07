@@ -17,11 +17,11 @@ use ferrite_script::{
     CallArgs, ErrorKind, HostData, InterfaceDef, LegacyHooks, Object, Realm, Throw, Value,
 };
 
-use super::super::collections::{self, Filter};
+use super::super::collections::{self, Filter, Subclass};
 use super::super::wrap::NodeRef;
 use super::super::{host, webidl, with_doc, with_page, wrap};
 use super::reflect::{self, Enumerated, attr, has_attr, read_attr, this_element};
-use super::{CollectionKind, interface, text};
+use super::{interface, text};
 
 pub(crate) use controls::{BUTTON, INPUT, TEXTAREA};
 pub(crate) use select::{DATALIST, OPTGROUP, OPTION, OPTION_FACTORY, SELECT, SELECT_HOOKS};
@@ -328,71 +328,27 @@ fn cached_controls(realm: &mut dyn Realm, form: NodeId) -> Result<Vec<NodeId>, T
     Ok(list)
 }
 
-/// A collection this area defines over `root`, as the `HTMLCollection`
-/// subclass `iface`, registered so its members can find the root.
-pub(crate) fn subclass_collection(
-    realm: &mut dyn Realm,
-    root: NodeId,
-    kind: CollectionKind,
-    filter: Filter<'_>,
-    iface: &str,
-) -> Result<Object, Throw> {
-    let host = host(realm)?;
-    let collection = collections::html_collection(realm, root, filter)?;
-    let known = host
-        .bindings
-        .html
-        .collections
-        .borrow()
-        .iter()
-        .any(|(o, r, k)| *r == root && *k == kind && *o == collection);
-    if !known {
-        if let Some(proto) = realm.interface_prototype(iface) {
-            realm.set_prototype(&collection, Some(&proto))?;
-        }
-        let mut registered = host.bindings.html.collections.borrow_mut();
-        registered.retain(|(_, r, k)| !(*r == root && *k == kind));
-        registered.push((collection.clone(), root, kind));
-    }
-    Ok(collection)
-}
+/// `form.elements`.
+pub(crate) static FORM_CONTROLS: Subclass = Subclass {
+    interface: "HTMLFormControlsCollection",
+    compute: form_controls,
+    hooks: &collections::HTML_COLLECTION_HOOKS,
+};
 
-/// The root and kind of a collection this area created (`this` of the
-/// collection subclasses' members); TypeError "Illegal invocation" for
-/// anything else.
+/// The root of the `subclass` collection `this` (its members' `this`);
+/// TypeError "Illegal invocation" for anything else.
 pub(crate) fn collection_root(
     realm: &mut dyn Realm,
     this: &Value,
-    kind: CollectionKind,
+    subclass: &'static Subclass,
 ) -> Result<NodeId, Throw> {
-    let host = host(realm)?;
-    let found = match this {
-        Value::Object(o) => host
-            .bindings
-            .html
-            .collections
-            .borrow()
-            .iter()
-            .find(|(c, _, k)| *k == kind && c == o)
-            .map(|(_, root, _)| *root),
-        _ => None,
-    };
-    found.ok_or_else(|| realm.new_error(ErrorKind::TypeError, "Illegal invocation"))
+    collections::subclass_root(realm, this, subclass)
+        .ok_or_else(|| realm.new_error(ErrorKind::TypeError, "Illegal invocation"))
 }
 
 fn form_elements(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let form = this_element(realm, args, FORM_I)?;
-    subclass_collection(
-        realm,
-        form,
-        CollectionKind::FormControls,
-        Filter::Custom {
-            name: "elements",
-            compute: form_controls,
-        },
-        "HTMLFormControlsCollection",
-    )
-    .map(Value::Object)
+    collections::subclass_collection(realm, form, &FORM_CONTROLS).map(Value::Object)
 }
 
 fn form_length(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -558,7 +514,7 @@ fn radio_node_list(realm: &mut dyn Realm, nodes: Vec<NodeId>) -> Result<Object, 
 /// HTML "The HTMLFormControlsCollection interface", `HTMLFormControlsCollection.namedItem(name)`: null, the
 /// one matching control, or a `RadioNodeList`.
 fn controls_named_item(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    let form = collection_root(realm, args.this, CollectionKind::FormControls)?;
+    let form = collection_root(realm, args.this, &FORM_CONTROLS)?;
     webidl::require_args(realm, args, 1, "namedItem")?;
     let name = webidl::dom_string(realm, args.arg(0))?;
     if name.is_empty() {

@@ -89,6 +89,11 @@ impl Console {
     pub(crate) fn entries(&self) -> Vec<ConsoleEntry> {
         self.entries.iter().cloned().collect()
     }
+
+    /// Console Standard `clear()`: forget every entry.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// The host side of a document's realm, stored as the realm's embedder
@@ -197,6 +202,14 @@ impl ScriptHost {
         true
     }
 
+    /// A script element's "force async" (HTML §4.12.1, the `async`
+    /// getter). False if the page is borrowed.
+    pub fn script_force_async(&self, node: NodeId) -> bool {
+        self.page
+            .try_borrow()
+            .is_some_and(|p| p.script_force_async(node))
+    }
+
     /// HTML §3.1 `document.currentScript`.
     pub fn current_script(&self) -> Option<NodeId> {
         self.page.try_borrow()?.current_script()
@@ -221,6 +234,13 @@ impl ScriptHost {
                 line: 0,
                 column: 0,
             });
+        }
+    }
+
+    /// Console Standard §1.1 `clear()`: empty the page's console buffer.
+    pub(crate) fn clear_console(&self) {
+        if let Some(mut page) = self.page.try_borrow_mut() {
+            page.console.clear();
         }
     }
 
@@ -324,6 +344,9 @@ impl ScriptHost {
         for reason in overflow {
             self.log_rejection(realm, reason);
         }
+        for promise in realm.take_handled_rejections() {
+            self.rejection_handled(&promise);
+        }
         if let Some(mut page) = self.page.try_borrow_mut() {
             page.apply_mutations();
         }
@@ -398,12 +421,11 @@ impl ScriptHost {
     }
 
     /// HTML HostPromiseRejectionTracker's "handle" operation for a promise
-    /// the realm reported as unhandled at an earlier checkpoint:
-    /// if it is still in the outstanding rejected promises set, a
-    /// `rejectionhandled` event is fired for it after the next microtask
-    /// checkpoint. A script backend calls this when such a promise gets
-    /// its first handler.
-    pub fn rejection_handled(&self, promise: &Object) {
+    /// the realm reported as unhandled at an earlier checkpoint
+    /// ([`Realm::take_handled_rejections`]): if it is still in the
+    /// outstanding rejected promises set, a `rejectionhandled` event is
+    /// fired for it after the microtask checkpoint.
+    fn rejection_handled(&self, promise: &Object) {
         let mut outstanding = self.outstanding.borrow_mut();
         let Some(index) = outstanding.iter().position(|(p, _)| p == promise) else {
             return;

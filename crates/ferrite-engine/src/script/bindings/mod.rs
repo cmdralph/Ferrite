@@ -16,10 +16,6 @@
 //! - DOM algorithm errors become `DOMException`s
 //!   ([`dom_exception::throw_dom_error`]); never panic on script input.
 
-// The shared helpers above are used by the areas filled in during
-// Milestone 4 pass 2; this allowance is removed when they are.
-#![allow(dead_code)]
-
 pub(crate) mod collections;
 pub(crate) mod console;
 pub(crate) mod dom_exception;
@@ -38,7 +34,7 @@ use std::rc::Rc;
 
 use ferrite_css::query::SelectorCache;
 use ferrite_dom::events::ListenerRegistry;
-use ferrite_dom::{Document, NodeId};
+use ferrite_dom::{Atom, Document, NodeId};
 use ferrite_script::{
     AttributeDef, ErrorKind, MethodDef, Object, PropertyDef, Realm, Throw, Value,
 };
@@ -161,6 +157,22 @@ pub(crate) fn with_page<R>(
 /// `appendChild` runs before `appendChild` returns). Every binding that
 /// inserts nodes calls this once afterwards with the inserted nodes (a
 /// fragment's former children), whether or not they contain scripts.
+/// The attribute change steps of every area for attribute `local` (no
+/// namespace) of `element`, which script just set, changed or removed:
+/// event handler content attributes (HTML §8.1.8.1), form control and
+/// option state and the nonce slot ([`html_elements::attribute_changed`]),
+/// and the element's cached `Attr`. Every binding that changes attributes
+/// calls this afterwards.
+pub(crate) fn attribute_changed(
+    realm: &mut dyn Realm,
+    element: NodeId,
+    local: &Atom,
+) -> Result<(), Throw> {
+    events::attribute_changed(realm, element, local)?;
+    html_elements::attribute_changed(realm, element, local)?;
+    element::sync_attr(realm, element, local)
+}
+
 pub(crate) fn post_insert(realm: &mut dyn Realm, nodes: &[NodeId]) -> Result<(), Throw> {
     let host = host(realm)?;
     super::loading::post_insert(realm, &host, nodes);

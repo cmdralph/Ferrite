@@ -11,7 +11,7 @@
 use ferrite_script::{AttributeDef, CallArgs, InterfaceDef, Realm, Throw, Value};
 use url::Url;
 
-use super::super::{define_members, webidl, with_doc, with_page};
+use super::super::{define_members, webidl, with_page};
 use super::reflect::{
     self, ANCHOR_REL_SUPPORTED, BLOCKING_SUPPORTED, CROSS_ORIGIN, Enumerated, FETCH_PRIORITY,
     LINK_REL_SUPPORTED, REFERRER_POLICY, read_attr, set_attr, this_element,
@@ -433,20 +433,6 @@ fn base_href_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Th
 
 fn base_href_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     reflect::set_string(realm, args, BASE_I, "href")
-}
-
-/// The URL `href` of `element` resolves to (for other areas).
-pub(crate) fn resolved_href(
-    realm: &mut dyn Realm,
-    element: ferrite_dom::NodeId,
-) -> Result<Option<Url>, Throw> {
-    let href = with_doc(realm, |doc| {
-        reflect::attr(doc, element, "href").map(str::to_string)
-    })?;
-    match href {
-        Some(href) => reflect::resolve_url(realm, &href),
-        None => Ok(None),
-    }
 }
 
 #[cfg(test)]

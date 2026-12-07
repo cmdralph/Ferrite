@@ -489,6 +489,11 @@ pub trait Realm {
     /// that got a handler since (HTML §8.1.4.7 "unhandled promise
     /// rejections"): `(promise, reason)`.
     fn take_unhandled_rejections(&mut self) -> Vec<(Object, Value)>;
+    /// Promises that got their first handler after
+    /// [`Realm::take_unhandled_rejections`] returned them (HTML §8.1.4.7
+    /// HostPromiseRejectionTracker "handle": the `rejectionhandled`
+    /// event), in that order.
+    fn take_handled_rejections(&mut self) -> Vec<Object>;
 
     // ----- conversions (ECMA-262 §7.1) -----
 
@@ -538,6 +543,20 @@ pub trait Realm {
     /// `def` (WebIDL §3.7.1, §3.7.3). Throws when the parent is unknown or
     /// the name is already defined.
     fn define_interface(&mut self, def: &InterfaceDef) -> Result<(), Throw>;
+    /// Define `name` as a legacy factory function of the defined
+    /// interface `interface` (WebIDL §3.7.2 `[LegacyFactoryFunction]`), as
+    /// a global property (writable, configurable, non-enumerable): a
+    /// constructor running `constructor` (calling it without `new` throws a
+    /// TypeError) whose `prototype` is the interface prototype object, so
+    /// `Image.prototype === HTMLImageElement.prototype`. Throws when the
+    /// interface is unknown.
+    fn define_legacy_factory(
+        &mut self,
+        name: &'static str,
+        interface: &str,
+        constructor: NativeFn,
+        length: u32,
+    ) -> Result<(), Throw>;
     fn interface_object(&self, name: &str) -> Option<Object>;
     fn interface_prototype(&self, name: &str) -> Option<Object>;
     /// A platform object implementing interface `name` (its prototype is

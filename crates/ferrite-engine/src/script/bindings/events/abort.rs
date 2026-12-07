@@ -12,7 +12,6 @@
 use std::cell::{Cell, RefCell};
 use std::mem;
 use std::rc::{Rc, Weak};
-use std::time::Instant;
 
 use ferrite_dom::events::{EventTarget, Listener};
 use ferrite_script::{
@@ -22,7 +21,7 @@ use ferrite_script::{
 
 use super::super::dom_exception::dom_exception;
 use super::super::webidl::{require_args, sequence, this_data};
-use super::super::{Callback, host};
+use super::super::{Callback, host, window};
 use super::target::{new_object_target, object_target_state};
 use super::{EventInit, Flags, fire, forget_if_unused, handlers};
 
@@ -44,6 +43,13 @@ pub(crate) enum AbortAlgorithm {
         listener: Rc<Listener<Object>>,
     },
     /// Another API's steps, run with the abort reason.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "fetch and XMLHttpRequest abort through this from Milestone 4 pass 3 on"
+        )
+    )]
     Steps(AbortSteps),
 }
 
@@ -391,6 +397,7 @@ fn static_timeout(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, T
     let handler = realm.new_function("", 0, timeout_fired, Some(data));
     let host = host(realm)?;
     let timeout = i32::try_from(milliseconds).unwrap_or(i32::MAX);
+    let now = window::now(&host);
     host.bindings.event_loop.borrow_mut().add_timer(
         Callback {
             handler: Value::Object(handler),
@@ -399,7 +406,7 @@ fn static_timeout(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, T
         timeout,
         false,
         0,
-        Instant::now(),
+        now,
     );
     Ok(Value::Object(object))
 }

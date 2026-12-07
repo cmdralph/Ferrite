@@ -399,11 +399,7 @@ impl TreeBuilder {
             .filter(|a| ix.names.insert((a.name.ns.clone(), a.name.local.clone())))
             .collect();
         ix.len = len + new.len();
-        if !new.is_empty()
-            && let Some(e) = doc.element_mut(el)
-        {
-            e.append_new_attrs(new);
-        }
+        doc.append_new_attributes(el, new);
     }
 
     /// The `math`/`svg` start tag steps: insert a foreign element (the

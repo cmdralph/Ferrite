@@ -131,16 +131,6 @@ pub(crate) fn node_value(realm: &mut dyn Realm, node: Option<NodeId>) -> Result<
     }
 }
 
-/// A list of wrappers as a JavaScript array (static `sequence<Node>`
-/// results).
-pub(crate) fn node_array(realm: &mut dyn Realm, nodes: &[NodeId]) -> Result<Object, Throw> {
-    let mut items = Vec::with_capacity(nodes.len());
-    for &node in nodes {
-        items.push(Value::Object(node_object(realm, node)?));
-    }
-    Ok(realm.new_array(items))
-}
-
 /// The node a value wraps, if it is a node wrapper.
 pub(crate) fn node_of(realm: &dyn Realm, v: &Value) -> Option<NodeId> {
     data_of::<NodeRef>(realm, v).map(|r| r.0)

@@ -472,6 +472,14 @@ fn groups_indent() {
              console.groupEnd(); console.log('out'); console.group('%s!', 'H'); \
              console.clear(); console.log('cleared');",
         );
+        // `clear()` empties the console and closes the groups.
+        assert_eq!(all, vec!["cleared"]);
+        let all = messages(
+            &mut page,
+            "console.group('G'); console.log('in'); console.groupCollapsed(); \
+             console.warn('deeper\\nsecond'); console.groupEnd(); console.groupEnd(); \
+             console.groupEnd(); console.log('out'); console.group('%s!', 'H');",
+        );
         assert_eq!(
             all,
             vec![
@@ -480,8 +488,7 @@ fn groups_indent() {
                 "  console.group",
                 "    deeper\n    second",
                 "out",
-                "H!",
-                "cleared"
+                "H!"
             ]
         );
     });

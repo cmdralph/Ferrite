@@ -5,14 +5,14 @@
 //! interface must be implemented, else TypeError "Illegal invocation"),
 //! then converts the argument (setters), then reads or writes the content
 //! attribute through the mutation journal, and finally reports the change
-//! with [`events::attribute_changed`].
+//! with [`attribute_changed`].
 
 use ferrite_dom::{Atom, Document, Namespace, NodeId, QualName};
 use ferrite_script::{CallArgs, ErrorKind, Realm, Throw, Value};
 use url::Url;
 
 use super::super::dom_exception::dom_exception;
-use super::super::{collections, events, webidl, with_doc, with_page, wrap};
+use super::super::{attribute_changed, collections, webidl, with_doc, with_page, wrap};
 use super::{inherits, interface_name};
 
 /// The members of `HTMLOrSVGElement` (HTML §3.2.6) exist on HTML, SVG and
@@ -83,8 +83,7 @@ pub(crate) fn set_attr(
     let local = Atom::from(name);
     let name = QualName::attr(local.clone());
     with_doc(realm, |doc| doc.set_attribute(element, name, value))?;
-    events::attribute_changed(realm, element, &local)?;
-    super::attribute_changed(realm, element, &local)
+    attribute_changed(realm, element, &local)
 }
 
 /// DOM "remove an attribute by namespace and local name" (null
@@ -95,8 +94,7 @@ pub(crate) fn remove_attr(realm: &mut dyn Realm, element: NodeId, name: &str) ->
         doc.remove_attribute(element, &Namespace::None, &local)
     })?;
     if removed.is_some() {
-        events::attribute_changed(realm, element, &local)?;
-        super::attribute_changed(realm, element, &local)?;
+        attribute_changed(realm, element, &local)?;
     }
     Ok(())
 }
@@ -215,12 +213,6 @@ pub(crate) fn set_bool(
 // ----------------------------------------------------------------------
 // URLs
 // ----------------------------------------------------------------------
-
-/// The base URL relative URLs of `element` resolve against: the
-/// document base URL (HTML §2.4.1), honouring `<base href>`.
-pub(crate) fn base_url(realm: &mut dyn Realm) -> Result<Url, Throw> {
-    with_page(realm, |page| page.base_url.clone())
-}
 
 /// HTML §2.4.2 "encoding-parsing-and-serializing a URL" of `value`
 /// against the document base URL; `None` on failure.
@@ -702,22 +694,6 @@ pub(crate) fn set_unsigned_long_clamped(
     _max: u32,
 ) -> Result<Value, Throw> {
     set_unsigned_long(realm, args, iface, name, default)
-}
-
-/// `double` getter: the parsed floating-point number, else `default`.
-pub(crate) fn get_double(
-    realm: &mut dyn Realm,
-    args: &CallArgs<'_>,
-    iface: &str,
-    name: &str,
-    default: f64,
-) -> Result<Value, Throw> {
-    let value = this_attr(realm, args, iface, name)?;
-    Ok(value
-        .as_deref()
-        .and_then(parse_float)
-        .unwrap_or(default)
-        .into())
 }
 
 /// The "best representation of the number as a floating-point number"

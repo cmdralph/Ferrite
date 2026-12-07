@@ -261,6 +261,47 @@ fn install_operations(
     Ok(())
 }
 
+/// `Realm::define_legacy_factory` (WebIDL §3.7.2 legacy factory
+/// functions).
+pub(crate) fn define_legacy_factory(
+    context: &mut Context,
+    name: &'static str,
+    interface: &str,
+    constructor: NativeFn,
+    length: u32,
+) -> Result<(), Throw> {
+    let Some(entry) = shared(context).interface(interface) else {
+        return Err(new_error(
+            ErrorKind::TypeError,
+            &format!("legacy factory function '{name}' of unknown interface '{interface}'"),
+            context,
+        ));
+    };
+    // A built-in function with %Function.prototype% as [[Prototype]],
+    // constructing only under `new`.
+    let function = build_function(
+        context,
+        js_string(name),
+        length,
+        Some(constructor),
+        None,
+        NativeKind::Interface(name),
+    );
+    define(
+        &function,
+        js_string("prototype"),
+        data(entry.prototype.into(), false, false, false),
+        context,
+    )?;
+    let global = context.global_object();
+    define(
+        &global,
+        js_string(name),
+        data(function.into(), true, false, true),
+        context,
+    )
+}
+
 /// `Realm::define_interface` (WebIDL §3.7.1 interface object, §3.7.3
 /// interface prototype object, §3.7.4–3.7.6 members).
 pub(crate) fn define_interface(context: &mut Context, def: &InterfaceDef) -> Result<(), Throw> {

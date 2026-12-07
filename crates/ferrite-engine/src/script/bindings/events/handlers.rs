@@ -186,13 +186,12 @@ fn find(list: &'static [&'static str], name: &str) -> Option<&'static str> {
 }
 
 /// An internal raw uncompiled handler (HTML §8.1.8.1): a content
-/// attribute's value and the element it is on.
+/// attribute's value.
 #[derive(Clone, Debug)]
 pub(super) struct RawHandler {
     /// The event handler's name (`onclick`).
     name: &'static str,
     body: String,
-    element: NodeId,
 }
 
 /// What kind of node an event handler is on.
@@ -257,29 +256,25 @@ fn placeholder(host: &ScriptHost) -> Option<Object> {
         .map(|o| o.placeholder.clone())
 }
 
-/// Set `target`'s handler `name` to the raw uncompiled handler `body` from
-/// `element`'s content attribute, activating it (HTML §8.1.8.1 attribute
+/// Set `target`'s handler `name` to the raw uncompiled handler `body` (an
+/// element's content attribute), activating it (HTML §8.1.8.1 attribute
 /// change steps).
 fn set_raw(
     host: &ScriptHost,
     doc: &Document,
     target: EventTarget,
     name: &'static str,
-    element: NodeId,
     body: String,
 ) {
     let Some(placeholder) = placeholder(host) else {
         return;
     };
     let type_ = event_type(name);
-    host.bindings.events.raw.borrow_mut().insert(
-        (target, type_.to_owned()),
-        RawHandler {
-            name,
-            body,
-            element,
-        },
-    );
+    host.bindings
+        .events
+        .raw
+        .borrow_mut()
+        .insert((target, type_.to_owned()), RawHandler { name, body });
     host.bindings.listeners.borrow_mut().set_event_handler(
         Some(doc),
         target,
@@ -332,7 +327,7 @@ fn process_element(realm: &mut dyn Realm, element: NodeId) -> Result<(), Throw> 
             } else {
                 EventTarget::Node(element)
             };
-            set_raw(&host, doc, target, name, element, body);
+            set_raw(&host, doc, target, name, body);
         }
     })
 }
@@ -378,7 +373,7 @@ pub(super) fn attribute_changed(
             EventTarget::Node(element)
         };
         match doc.element(element).and_then(|e| e.get_attr(local)) {
-            Some(value) => set_raw(&host, doc, target, name, element, value.to_owned()),
+            Some(value) => set_raw(&host, doc, target, name, value.to_owned()),
             None => deactivate(&host, target, name),
         }
     })
@@ -460,10 +455,16 @@ fn compile(
             .and_then(|e| page.doc.element(e))
             .and_then(|e| e.form_owner)
             .filter(|&f| page.doc.element(f).is_some());
+        // Step 1: the element's node document must be fully active; a
+        // document script created has no browsing context, so its
+        // elements' handlers stay null (what keeps `<img onerror>` in
+        // markup parsed into such a document inert).
+        let root = page.doc.root();
+        let active = element.is_none_or(|e| page.doc.node_document(e) == root);
         (
-            page.scripts.enabled(),
+            page.scripts.enabled() && active,
             page.url.to_string(),
-            page.doc.root(),
+            root,
             form,
         )
     })?;

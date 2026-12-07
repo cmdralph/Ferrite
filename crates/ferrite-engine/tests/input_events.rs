@@ -146,6 +146,7 @@ fn site() -> Server {
         let body = match req.path.as_str() {
             "/boundary" => {
                 "<div id=a class=box>a</div><div id=b class=box>b</div>\
+                 <div style='height: 2000px'></div>\
                  <script>['mouseover', 'mouseout', 'mouseenter', 'mouseleave', 'mousemove']\
                  .forEach(function (t) { window.addEventListener(t, function (e) {\
                    log1(e.type + ':' + id(e.target)); }, true); });\
@@ -275,7 +276,10 @@ fn canceled_clicks_do_not_follow_links() {
             .any(|e| matches!(e, EngineEvent::Committed { url, .. } if url.ends_with("/two")))
     });
     sink.wait_finished();
-    assert_eq!(sink.committed_urls(), vec![server.url("/two")]);
+    assert_eq!(
+        sink.committed_urls(),
+        vec![server.url("/links"), server.url("/two")]
+    );
     assert_eq!(server.count("/one"), 0);
 }
 
