@@ -7,10 +7,14 @@
 //!    does. With a URL, the page is loaded, laid out and painted with it by
 //!    `ferrite_engine::HeadlessPage` (as `--screenshot` does), and the first
 //!    `--viewports` viewports are compared. Without one, the demo is laid
-//!    out with it and a strip of compositor checks
-//!    ([`backend_diff::append_compositor_checks`]: per-side borders,
-//!    pixelated images, clip paths, isolation, a fixed-position badge, a
-//!    sticky footer) is appended below it.
+//!    out with it; the Milestone 3 showcase
+//!    ([`backend_diff::SHOWCASE_HTML`]: a sticky header, flex and grid
+//!    layouts, `clip-path` shapes, `border-image`, isolation with
+//!    `mix-blend-mode`) is laid out by the engine with the same text system
+//!    and appended below it ([`backend_diff::append_page`]); and a strip of
+//!    compositor checks ([`backend_diff::append_compositor_checks`]:
+//!    per-side borders, pixelated images, clip paths, isolation, a
+//!    fixed-position badge, a sticky footer) comes last.
 //! 2. A window holding only a [`DisplayListElement`] (no chrome) is opened at
 //!    the requested size. The page is captured one viewport at a time with
 //!    `Window::render_to_image` (GPUI test-support API; the scene is rendered
@@ -96,10 +100,14 @@ fn source(options: &CompareOptions, text: &Arc<GpuiTextSystem>) -> anyhow::Resul
     let width = options.size.0;
     let Some(input) = &options.url else {
         let mut list = demo_display_list(&**text, width);
+        let showcase = showcase(text, options.size)?;
+        backend_diff::append_page(&mut list, &showcase);
         backend_diff::append_compositor_checks(&mut list);
         let description = format!(
-            "ferrite://demo laid out for {width} CSS px plus the compositor checks (per-side borders, \
-             pixelated images, clip paths, isolation, a fixed badge, a sticky footer)"
+            "ferrite://demo laid out for {width} CSS px, the Milestone 3 showcase laid out by the \
+             engine (sticky header, flex, grid, clip-path shapes, border-image, isolation with \
+             multiply) and the compositor checks (per-side borders, pixelated images, clip paths, \
+             isolation, a fixed badge, a sticky footer)"
         );
         return Ok(Source {
             list: Arc::new(list),
@@ -123,6 +131,25 @@ fn source(options: &CompareOptions, text: &Arc<GpuiTextSystem>) -> anyhow::Resul
         description,
         demo: false,
     })
+}
+
+/// Lay out [`backend_diff::SHOWCASE_HTML`] with the engine (offline, on a
+/// thread with the engine's stack size) and the GPUI text system, for a
+/// `size` window.
+fn showcase(text: &Arc<GpuiTextSystem>, size: (f32, f32)) -> anyhow::Result<DisplayList> {
+    let text: Arc<dyn ferrite_gfx::TextMeasurer> = text.clone();
+    let list = std::thread::Builder::new()
+        .name("ferrite-showcase".into())
+        .stack_size(ferrite_engine::TAB_STACK_SIZE)
+        .spawn(move || {
+            let mut page = ferrite_engine::HeadlessPage::new(text, None, Size::new(size.0, size.1));
+            page.load_html(backend_diff::SHOWCASE_HTML, "about:blank");
+            page.render()
+        })
+        .context("spawning the showcase thread")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("the showcase thread panicked"))?;
+    Ok((*list).clone())
 }
 
 /// State shared by the capture steps.
