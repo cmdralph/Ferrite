@@ -1,5 +1,6 @@
-//! User input as DOM events (UI Events §3–§5, HTML §6.6 focus, HTML
-//! §6.4.1 activation): mouse boundary events, `mousedown`/`mouseup`/
+//! User input as DOM events (UI Events §3–§5, Pointer Events, HTML §6.6
+//! focus, HTML §6.4.1 activation): pointer events before the
+//! compatibility mouse events, mouse boundary events, `mousedown`/`mouseup`/
 //! `click`/`dblclick`/`auxclick`/`contextmenu`, `wheel`, keyboard events,
 //! default actions that listeners cancel (link following, keyboard and
 //! wheel scrolling, focus), and the script-facing focus API
@@ -201,6 +202,20 @@ fn site() -> Server {
                    e.preventDefault(); });\
                  window.addEventListener('mouseup', function (e) { log1('up'); });</script>"
             }
+            "/pointer" => {
+                "<div id=a class=box>a</div><div id=b class=box>b</div>\
+                 <script>['pointerover', 'pointerenter', 'pointerout', 'pointerleave',\
+                   'pointermove', 'pointerdown', 'pointerup', 'mouseover', 'mouseenter',\
+                   'mouseout', 'mouseleave', 'mousemove', 'mousedown', 'mouseup', 'click']\
+                 .forEach(function (t) { window.addEventListener(t, function (e) {\
+                   var p = t.indexOf('pointer') === 0 && e instanceof PointerEvent\
+                     ? '/' + [e.pointerId, e.pointerType, e.isPrimary, e.width, e.height,\
+                              e.pressure, e.button, e.buttons, e.isTrusted].join('/')\
+                     : '';\
+                   log1(e.type + ':' + id(e.target) + p); }, true); });\
+                 document.getElementById('b').addEventListener('pointerdown', function (e) {\
+                   e.preventDefault(); });</script>"
+            }
             "/one" | "/two" => "<title>Target</title>",
             _ => return Resp::not_found(),
         };
@@ -322,6 +337,74 @@ fn double_auxiliary_and_secondary_clicks() {
             "{middle},{secondary},mousedown:0:1:1,mousedown:1:5:1,mouseup:1:1:1,\
              auxclick:1:1:1:true,mouseup:0:0:1,click:0:0:1:true"
         ),
+    );
+}
+
+#[test]
+fn mouse_input_fires_pointer_events_before_mouse_events() {
+    // Pointer Events §4.1.3 and §11.2: a user agent exposing PointerEvent
+    // fires the mouse's pointer events before the compatibility mouse
+    // events (pointerId 1, pointerType "mouse", primary, 1×1, pressure 0.5
+    // while a button is down, button -1 when no button changed).
+    let server = site();
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    load(&t, &sink, &server.url("/pointer"));
+    move_to(&t, 10.0, 10.0);
+    click(&t, 10.0, 10.0);
+    let first = "pointerover:a/1/mouse/true/1/1/0/-1/0/true,\
+                 pointerenter:HTML/1/mouse/true/1/1/0/-1/0/true,\
+                 pointerenter:BODY/1/mouse/true/1/1/0/-1/0/true,\
+                 pointerenter:a/1/mouse/true/1/1/0/-1/0/true,\
+                 mouseover:a,mouseenter:HTML,mouseenter:BODY,mouseenter:a,\
+                 pointermove:a/1/mouse/true/1/1/0/-1/0/true,mousemove:a,\
+                 pointerdown:a/1/mouse/true/1/1/0.5/0/1/true,mousedown:a,\
+                 pointerup:a/1/mouse/true/1/1/0/0/0/true,mouseup:a,click:a";
+    wait_title(&sink, first);
+    // Moving to `b`: the pointer's boundary events, then the mouse's.
+    move_to(&t, 10.0, 150.0);
+    let second = format!(
+        "{first},pointerout:a/1/mouse/true/1/1/0/-1/0/true,\
+         pointerleave:a/1/mouse/true/1/1/0/-1/0/true,\
+         pointerover:b/1/mouse/true/1/1/0/-1/0/true,\
+         pointerenter:b/1/mouse/true/1/1/0/-1/0/true,\
+         mouseout:a,mouseleave:a,mouseover:b,mouseenter:b,\
+         pointermove:b/1/mouse/true/1/1/0/-1/0/true,mousemove:b"
+    );
+    wait_title(&sink, &second);
+}
+
+#[test]
+fn a_canceled_pointerdown_prevents_compatibility_mouse_events() {
+    // Pointer Events §11.2 "PREVENT MOUSE EVENT flag": after `b` cancels
+    // pointerdown, mousedown, mousemove and mouseup are not fired until
+    // the button is released; boundary events and click still are.
+    let server = site();
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    load(&t, &sink, &server.url("/pointer"));
+    move_to(&t, 10.0, 150.0);
+    let entered = "pointerover:b/1/mouse/true/1/1/0/-1/0/true,\
+                   pointerenter:HTML/1/mouse/true/1/1/0/-1/0/true,\
+                   pointerenter:BODY/1/mouse/true/1/1/0/-1/0/true,\
+                   pointerenter:b/1/mouse/true/1/1/0/-1/0/true,\
+                   mouseover:b,mouseenter:HTML,mouseenter:BODY,mouseenter:b,\
+                   pointermove:b/1/mouse/true/1/1/0/-1/0/true,mousemove:b";
+    wait_title(&sink, entered);
+    press(&t, 10.0, 150.0, MouseButton::Left, 1);
+    move_to(&t, 20.0, 150.0);
+    release(&t, 20.0, 150.0, MouseButton::Left);
+    let pressed = format!(
+        "{entered},pointerdown:b/1/mouse/true/1/1/0.5/0/1/true,\
+         pointermove:b/1/mouse/true/1/1/0.5/-1/1/true,\
+         pointerup:b/1/mouse/true/1/1/0/0/0/true,click:b"
+    );
+    wait_title(&sink, &pressed);
+    // Released: mouse events again.
+    move_to(&t, 30.0, 150.0);
+    wait_title(
+        &sink,
+        &format!("{pressed},pointermove:b/1/mouse/true/1/1/0/-1/0/true,mousemove:b"),
     );
 }
 

@@ -2,6 +2,19 @@
 //! functions (`crate::engine`) fire when the document has a realm, and the
 //! per-document pointer state that needs.
 //!
+//! - Pointer (Pointer Events §4, §11): the mouse is the only pointer
+//!   (`pointerId` 1, `pointerType` "mouse", primary, 1×1, pressure 0.5
+//!   while a button is down). When the element under it changes,
+//!   `pointerout`/`pointerleave` then `pointerover`/`pointerenter` are
+//!   fired before the mouse boundary events; `pointermove` before
+//!   `mousemove`; `pointerdown` before `mousedown` when the first button
+//!   goes down and `pointerup` before `mouseup` when the last one comes up
+//!   (other button changes are a chorded `pointermove`). A canceled
+//!   `pointerdown` suppresses `mousedown`, `mousemove` and `mouseup` until
+//!   every button is released (the "PREVENT MOUSE EVENT flag"; boundary
+//!   events and clicks still fire) and, as in other engines, the press's
+//!   default actions (focus). Pointer capture and `pointercancel` (no
+//!   mouse ever cancels) are not modeled.
 //! - Mouse (UI Events §5.3): `mousemove`, with `mouseout`/`mouseleave`
 //!   then `mouseover`/`mouseenter` when the element under the pointer
 //!   changes (enter and leave go to the part of the ancestor chain that
@@ -125,11 +138,18 @@ fn fire_mouse(
     fire_event(realm, host, EventTarget::Node(target), type_, flags, init)
 }
 
+/// Pointer Events §4.1.1.1: the `button` of pointer events that report
+/// no change in the buttons' state (boundary events, `pointermove`).
+const NO_BUTTON_CHANGE: i16 = -1;
+
 /// Move the pointer target to `new`, firing the boundary events (UI
-/// Events §5.3.3 "mouse event order"): `mouseout` at the old target and
-/// `mouseleave` at each element the pointer left (innermost first), then
-/// `mouseover` at the new target and `mouseenter` at each element it
-/// entered (outermost first). Each carries the other target as
+/// Events §5.3.3 "mouse event order", Pointer Events §4.1.3): `pointerout`
+/// at the old target and `pointerleave` at each element the pointer left
+/// (innermost first), then `pointerover` at the new target and
+/// `pointerenter` at each element it entered (outermost first); then the
+/// same as `mouseout`, `mouseleave`, `mouseover` and `mouseenter`
+/// (Pointer Events §11.2 step 2: the compatibility mouse transition events
+/// follow the pointer's). Each carries the other target as
 /// `relatedTarget`.
 fn move_pointer_target(
     realm: &mut dyn Realm,
@@ -166,39 +186,73 @@ fn move_pointer_target(
     };
     state.pointer_target.set(new);
     *state.pointer_chain.borrow_mut() = new_chain;
-    if let Some(o) = old_connected {
-        let init = EventInit::MouseEvent(pointer.init(state, 0, 0, new));
-        fire_mouse(realm, host, o, "mouseout", UI_FLAGS, init);
+    for kind in [Boundary::Pointer, Boundary::Mouse] {
+        let init = |related| kind.init(pointer, state, related);
+        if let Some(o) = old_connected {
+            fire_mouse(realm, host, o, kind.types()[0], UI_FLAGS, init(new));
+        }
+        for &n in &left {
+            fire_mouse(realm, host, n, kind.types()[1], BOUNDARY_FLAGS, init(new));
+        }
+        if let Some(n) = new {
+            fire_mouse(realm, host, n, kind.types()[2], UI_FLAGS, init(old));
+        }
+        for &n in &entered {
+            fire_mouse(realm, host, n, kind.types()[3], BOUNDARY_FLAGS, init(old));
+        }
     }
-    for n in left {
-        let init = EventInit::MouseEvent(pointer.init(state, 0, 0, new));
-        fire_mouse(realm, host, n, "mouseleave", BOUNDARY_FLAGS, init);
+}
+
+/// Which boundary events [`move_pointer_target`] fires.
+#[derive(Clone, Copy)]
+enum Boundary {
+    Pointer,
+    Mouse,
+}
+
+impl Boundary {
+    /// The out, leave, over and enter event types.
+    fn types(self) -> [&'static str; 4] {
+        match self {
+            Boundary::Pointer => ["pointerout", "pointerleave", "pointerover", "pointerenter"],
+            Boundary::Mouse => ["mouseout", "mouseleave", "mouseover", "mouseenter"],
+        }
     }
-    if let Some(n) = new {
-        let init = EventInit::MouseEvent(pointer.init(state, 0, 0, old));
-        fire_mouse(realm, host, n, "mouseover", UI_FLAGS, init);
-    }
-    for n in entered {
-        let init = EventInit::MouseEvent(pointer.init(state, 0, 0, old));
-        fire_mouse(realm, host, n, "mouseenter", BOUNDARY_FLAGS, init);
+
+    fn init(
+        self,
+        pointer: &Pointer,
+        state: &InteractionState,
+        related: Option<NodeId>,
+    ) -> EventInit {
+        match self {
+            Boundary::Pointer => {
+                EventInit::PointerEvent(pointer.init(state, NO_BUTTON_CHANGE, 0, related))
+            }
+            Boundary::Mouse => EventInit::MouseEvent(pointer.init(state, 0, 0, related)),
+        }
     }
 }
 
 /// The pointer moved: boundary events if the element under it changed,
-/// then `mousemove`.
+/// then `pointermove` and `mousemove`.
 pub(crate) fn pointer_move(realm: &mut dyn Realm, host: &ScriptHost, pointer: &Pointer) {
     let state = &host.bindings.interaction;
     state.modifiers.set(pointer.modifiers);
     let target = pointer_target(host, pointer.hit);
     move_pointer_target(realm, host, pointer, target);
     if let Some(t) = target {
-        let init = EventInit::MouseEvent(pointer.init(state, 0, 0, None));
-        fire_mouse(realm, host, t, "mousemove", UI_FLAGS, init);
+        let init = EventInit::PointerEvent(pointer.init(state, NO_BUTTON_CHANGE, 0, None));
+        fire_mouse(realm, host, t, "pointermove", UI_FLAGS, init);
+        if !state.prevent_mouse_events.get() {
+            let init = EventInit::MouseEvent(pointer.init(state, 0, 0, None));
+            fire_mouse(realm, host, t, "mousemove", UI_FLAGS, init);
+        }
     }
 }
 
-/// The pointer left the page: `mouseout` and `mouseleave` with no related
-/// target.
+/// The pointer left the page: `pointerout`, `pointerleave`, `mouseout`
+/// and `mouseleave` with no related target.
 pub(crate) fn pointer_leave(realm: &mut dyn Realm, host: &ScriptHost) {
     let state = &host.bindings.interaction;
     let pointer = Pointer {
@@ -213,10 +267,12 @@ pub(crate) fn pointer_leave(realm: &mut dyn Realm, host: &ScriptHost) {
 /// rather than `mousedown` (other platforms).
 const CONTEXT_MENU_ON_RELEASE: bool = cfg!(target_os = "windows");
 
-/// A button was pressed: `mousedown` (and `contextmenu` for the secondary
-/// button, except on Windows). Returns whether `mousedown` was not
-/// canceled (`None`: nothing was fired); the engine runs the default
-/// actions (focus) accordingly.
+/// A button was pressed: `pointerdown` (the first button down) or a
+/// chorded `pointermove` (another button), then `mousedown` unless a
+/// canceled `pointerdown` suppresses it (and `contextmenu` for the
+/// secondary button, except on Windows). Returns whether neither
+/// `pointerdown` nor `mousedown` was canceled (`None`: nothing was
+/// fired); the engine runs the default actions (focus) accordingly.
 pub(crate) fn pointer_down(
     realm: &mut dyn Realm,
     host: &ScriptHost,
@@ -230,14 +286,33 @@ pub(crate) fn pointer_down(
     let target = pointer_target(host, pointer.hit)?;
     move_pointer_target(realm, host, pointer, Some(target));
     let (code, bit) = button_code(button);
+    let first = state.buttons.get() == 0;
     state.buttons.set(state.buttons.get() | bit);
     if let Some(slot) = state.down_targets.borrow_mut().get_mut(code as usize) {
         *slot = Some(target);
     }
     state.click_count.set(click_count);
-    let detail = i32::try_from(click_count).unwrap_or(i32::MAX);
-    let init = EventInit::MouseEvent(pointer.init(state, code, detail, None));
-    let result = fire_mouse(realm, host, target, "mousedown", UI_FLAGS, init);
+    // Pointer Events §4.1.3 `pointerdown`, or a `pointermove` for a
+    // chorded button press (§4.1.1.1).
+    let init = EventInit::PointerEvent(pointer.init(state, code, 0, None));
+    let mut result = None;
+    if first {
+        result = fire_mouse(realm, host, target, "pointerdown", UI_FLAGS, init);
+        // §11.2 step 4.
+        if result == Some(false) {
+            state.prevent_mouse_events.set(true);
+        }
+    } else {
+        fire_mouse(realm, host, target, "pointermove", UI_FLAGS, init);
+    }
+    if !state.prevent_mouse_events.get() {
+        let detail = i32::try_from(click_count).unwrap_or(i32::MAX);
+        let init = EventInit::MouseEvent(pointer.init(state, code, detail, None));
+        let mouse = fire_mouse(realm, host, target, "mousedown", UI_FLAGS, init);
+        if result != Some(false) {
+            result = mouse.or(result);
+        }
+    }
     if button == MouseButton::Right && !CONTEXT_MENU_ON_RELEASE {
         let init = EventInit::PointerEvent(pointer.init(state, code, 0, None));
         fire_mouse(realm, host, target, "contextmenu", UI_FLAGS, init);
@@ -255,9 +330,11 @@ fn common_ancestor(host: &ScriptHost, a: NodeId, b: NodeId) -> Option<NodeId> {
     doc.is_element(common).then_some(common)
 }
 
-/// A button was released: `mouseup`, then `click` (+ `dblclick`) or
-/// `auxclick` at the common target of the press and release, then
-/// `contextmenu` on Windows.
+/// A button was released: `pointerup` (the last button up) or a chorded
+/// `pointermove` (another button), then `mouseup` unless a canceled
+/// `pointerdown` suppresses it, then `click` (+ `dblclick`) or `auxclick`
+/// at the common target of the press and release, then `contextmenu` on
+/// Windows.
 pub(crate) fn pointer_up(
     realm: &mut dyn Realm,
     host: &ScriptHost,
@@ -268,19 +345,32 @@ pub(crate) fn pointer_up(
     state.modifiers.set(pointer.modifiers);
     let (code, bit) = button_code(button);
     state.buttons.set(state.buttons.get() & !bit);
+    let last = state.buttons.get() == 0;
     let pressed = state
         .down_targets
         .borrow_mut()
         .get_mut(code as usize)
         .and_then(Option::take);
     let Some(target) = pointer_target(host, pointer.hit) else {
+        if last {
+            state.prevent_mouse_events.set(false);
+        }
         return Release::default();
     };
     move_pointer_target(realm, host, pointer, Some(target));
+    let init = EventInit::PointerEvent(pointer.init(state, code, 0, None));
+    let type_ = if last { "pointerup" } else { "pointermove" };
+    fire_mouse(realm, host, target, type_, UI_FLAGS, init);
     let count = state.click_count.get();
     let detail = i32::try_from(count).unwrap_or(i32::MAX);
-    let init = EventInit::MouseEvent(pointer.init(state, code, detail, None));
-    fire_mouse(realm, host, target, "mouseup", UI_FLAGS, init);
+    if !state.prevent_mouse_events.get() {
+        let init = EventInit::MouseEvent(pointer.init(state, code, detail, None));
+        fire_mouse(realm, host, target, "mouseup", UI_FLAGS, init);
+    }
+    // Pointer Events §11.2 step 6.
+    if last {
+        state.prevent_mouse_events.set(false);
+    }
     let mut release = Release::default();
     if let Some(click_target) = pressed.and_then(|p| common_ancestor(host, p, target)) {
         let init = EventInit::PointerEvent(pointer.init(state, code, detail, None));
