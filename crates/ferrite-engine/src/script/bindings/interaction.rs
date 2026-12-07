@@ -2,15 +2,16 @@
 //! `HTMLElement.focus()`/`blur()`, `document.activeElement`,
 //! `document.hasFocus()`), `HTMLElement.click()` (HTML "activation
 //! behavior of elements"), and the engine's input turned into DOM events
-//! (UI Events: mouse, wheel, keyboard and focus events) with their default
-//! actions.
+//! (UI Events and Pointer Events: pointer, mouse, wheel, keyboard and
+//! focus events) with their default actions.
 //!
 //! - [`focus`]: the focused element of the document (its "focused area"),
 //!   the focusing and unfocusing steps with their focus events, and the
 //!   `:focus`/`:focus-within`/`:focus-visible` element states.
 //! - [`input`]: the events the engine's input functions fire
 //!   (`crate::engine`), and the per-document pointer state they need
-//!   (hovered element, pressed buttons, click targets).
+//!   (hovered element, pressed buttons, click targets, suppressed
+//!   compatibility mouse events).
 //!
 //! Events are fired with [`fire_event`]: each listener is cleaned up after
 //! as a callback (its DOM changes are applied and, when no script is
@@ -80,6 +81,10 @@ pub(crate) struct InteractionState {
     pointer_chain: RefCell<Vec<NodeId>>,
     /// UI Events `buttons`: the buttons held down.
     buttons: Cell<u16>,
+    /// Pointer Events §11.2 "PREVENT MOUSE EVENT flag" of the mouse: its
+    /// `pointerdown` was canceled, so `mousedown`, `mousemove` and
+    /// `mouseup` are not fired until every button is released.
+    prevent_mouse_events: Cell<bool>,
     /// The `mousedown` target of each button (by UI Events `button`), for
     /// the `click` target.
     down_targets: RefCell<[Option<NodeId>; 5]>,
@@ -312,7 +317,13 @@ fn fire_synthetic_click(
         return Ok(());
     };
     let modifiers = host.bindings.interaction.modifiers.get();
+    // The other members keep their defaults: with no prototype, the
+    // `PointerEventInit` conversion sees only the keys set here, and page
+    // script cannot reach the dictionary through `Object.prototype`
+    // (inherited setters swallowing these keys, or getters and values
+    // supplying the others).
     let init = realm.new_object();
+    realm.set_prototype(&init, None)?;
     let window = realm.global();
     for (key, value) in [
         ("bubbles", Value::Bool(true)),

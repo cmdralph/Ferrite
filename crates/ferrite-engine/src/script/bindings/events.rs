@@ -161,6 +161,10 @@ pub(crate) struct EventsState {
     root_scroll: Cell<(f64, f64)>,
     /// The last hyperlink activated and not yet followed.
     activation: RefCell<Option<LinkActivation>>,
+    /// HTML §7.4.6.1 the document's "unload counter": raised while its
+    /// `beforeunload`, `pagehide` and `unload` listeners run (see
+    /// [`with_unload_counter`]).
+    unload_counter: Cell<u32>,
 }
 
 impl EventsState {
@@ -185,6 +189,38 @@ pub(crate) fn set_root_scroll(host: &ScriptHost, x: f64, y: f64) {
 /// (as a later navigation cancels an earlier one).
 pub(crate) fn take_link_activation(host: &ScriptHost) -> Option<LinkActivation> {
     host.bindings.events.activation.borrow_mut().take()
+}
+
+/// Run `f` (firing `beforeunload`, or `pagehide` and `unload`) with the
+/// document's unload counter raised: HTML §7.4.2.3 "checking if unloading
+/// is canceled" and §7.4.6.3 "unload a document" increase it around those
+/// events, and §7.4.2.2 "navigate" ignores navigations started while it is
+/// above 0, so a listener activating a hyperlink cannot replace the
+/// navigation that is unloading the document.
+pub(crate) fn with_unload_counter<R>(host: &ScriptHost, f: impl FnOnce() -> R) -> R {
+    let counter = &host.bindings.events.unload_counter;
+    counter.set(counter.get().saturating_add(1));
+    let result = f();
+    counter.set(counter.get().saturating_sub(1));
+    result
+}
+
+/// Whether `node`'s node document is the realm's document, its Window's
+/// active (and fully active) document, rather than a document script
+/// created (`createHTMLDocument()`, `new Document()`) or a template's
+/// contents (HTML §4.12.3: their node document is the inert "template
+/// contents owner document"; Ferrite gives template contents their
+/// template's node document, so they are recognized by their tree root).
+/// O(depth).
+fn in_active_document(doc: &ferrite_dom::Document, node: NodeId) -> bool {
+    if doc.node_document(node) != doc.root() {
+        return false;
+    }
+    let Some(top) = doc.ancestors(node).last() else {
+        return false;
+    };
+    !doc.fragment_host(top)
+        .is_some_and(|template| doc.template_contents(template) == Some(top))
 }
 
 /// HTML §8.1.8.1: an attribute of `element` named `local` (no namespace)

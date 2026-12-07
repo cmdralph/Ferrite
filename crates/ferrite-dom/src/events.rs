@@ -811,6 +811,17 @@ pub fn dispatch_with_options<C, H: DispatchHost<C> + ?Sized>(
         host.legacy_pre_activation_behavior(at, event);
     }
 
+    // "Invoke" step 1 for every struct, in one pass: the nearest
+    // shadow-adjusted target at or before each.
+    let mut targets = Vec::with_capacity(event.path.len());
+    let mut nearest = None;
+    for entry in &event.path {
+        if entry.shadow_adjusted_target.is_some() {
+            nearest = entry.shadow_adjusted_target;
+        }
+        targets.push(nearest);
+    }
+
     // Step 5.13: capture, from the root down to the target.
     for i in (0..event.path.len()).rev() {
         let Some(entry) = event.path.get(i).copied() else {
@@ -821,7 +832,8 @@ pub fn dispatch_with_options<C, H: DispatchHost<C> + ?Sized>(
         } else {
             Event::CAPTURING_PHASE
         };
-        threw |= invoke(host, i, event, Phase::Capturing);
+        let target = targets.get(i).copied().flatten();
+        threw |= invoke(host, i, target, event, Phase::Capturing);
     }
 
     // Step 5.14: target, then bubble up to the root.
@@ -837,7 +849,8 @@ pub fn dispatch_with_options<C, H: DispatchHost<C> + ?Sized>(
             }
             event.event_phase = Event::BUBBLING_PHASE;
         }
-        threw |= invoke(host, i, event, Phase::Bubbling);
+        let target = targets.get(i).copied().flatten();
+        threw |= invoke(host, i, target, event, Phase::Bubbling);
     }
 
     // Steps 6-9. Step 10 (clearTargets) never applies without shadow roots,
@@ -865,21 +878,23 @@ pub fn dispatch_with_options<C, H: DispatchHost<C> + ?Sized>(
     }
 }
 
-/// DOM §2.9 "invoke" for `event.path[index]`. Returns true if a listener threw.
+/// DOM §2.9 "invoke" for `event.path[index]`, whose nearest
+/// shadow-adjusted target at or before it is `target`. Returns true if a
+/// listener threw.
 fn invoke<C, H: DispatchHost<C> + ?Sized>(
     host: &mut H,
     index: usize,
+    target: Option<EventTarget>,
     event: &mut Event,
     phase: Phase,
 ) -> bool {
     let Some(entry) = event.path.get(index).copied() else {
         return false;
     };
-    // Step 1: the nearest shadow-adjusted target at or before this struct.
-    event.target = event
-        .path
-        .get(..=index)
-        .and_then(|p| p.iter().rev().find_map(|s| s.shadow_adjusted_target));
+    // Step 1: the nearest shadow-adjusted target at or before this struct
+    // (computed once per dispatch by the caller, so a dispatch is linear in
+    // the path's length).
+    event.target = target;
     // Step 2.
     event.related_target = entry.related_target;
     // Step 4.

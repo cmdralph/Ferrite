@@ -15,13 +15,14 @@ use ferrite_dom::events::{
     CallOutcome, DispatchHost, DispatchOptions, DispatchOutcome, Event, EventTarget, Listener,
     dispatch_with_options, node_get_the_parent,
 };
+use ferrite_dom::{Namespace, atoms};
 use ferrite_script::{CallArgs, ErrorKind, Object, PropertyDef, Realm, Throw, Value};
 
 use super::super::dom_exception::dom_exception;
 use super::super::webidl::{call_user_object_operation, dom_string, require_args};
 use super::super::{host, with_doc, with_page};
 use super::event::{self, EventData, Fields};
-use super::{LinkActivation, forget_if_unused, handlers, target_value};
+use super::{LinkActivation, forget_if_unused, handlers, in_active_document, target_value};
 use crate::script::ScriptHost;
 
 /// Who dispatches.
@@ -213,9 +214,11 @@ impl RealmDispatch<'_> {
 impl DispatchHost<Object> for RealmDispatch<'_> {
     fn get_the_parent(&mut self, target: EventTarget, event: &Event) -> Option<EventTarget> {
         match target {
-            // The realm's document is its Window's active document.
+            // DOM §4.5: the realm's document is its Window's active
+            // document; the documents script creates have no browsing
+            // context, so their events stop at the document.
             EventTarget::Node(node) => with_doc(self.realm, |doc| {
-                node_get_the_parent(doc, node, event, true)
+                node_get_the_parent(doc, node, event, node == doc.root())
             })
             .ok()
             .flatten(),
@@ -274,30 +277,51 @@ impl DispatchHost<Object> for RealmDispatch<'_> {
     }
 
     /// HTML §4.6.4: `a` and `area` elements (and SVG `a` elements) with an
-    /// `href` have activation behaviour.
+    /// `href` have activation behaviour, whether or not it parses as a URL
+    /// ("follow the hyperlink" then does nothing). Only the node itself is
+    /// looked at: the dispatch asks for every node of the event path.
     fn has_activation_behavior(&mut self, target: EventTarget) -> bool {
         let EventTarget::Node(node) = target else {
             return false;
         };
-        with_page(self.realm, |page| {
-            page.link_for(node).is_some_and(|(link, _)| link == node)
+        with_doc(self.realm, |doc| {
+            doc.element(node).is_some_and(|e| match e.name.ns {
+                Namespace::Html => {
+                    (e.local_name() == &atoms::A || e.local_name() == &atoms::AREA)
+                        && e.has_attr(&atoms::HREF)
+                }
+                Namespace::Svg => {
+                    e.local_name() == &atoms::A
+                        && (e.has_attr(&atoms::HREF)
+                            || e.get_attr_ns(&Namespace::XLink, &atoms::HREF).is_some())
+                }
+                _ => false,
+            })
         })
         .unwrap_or(false)
     }
 
     /// HTML §4.6.4 "follow the hyperlink", left to the engine: record the
     /// hyperlink, its URL, and the activating event's button and modifier
-    /// keys. An `area` element that is not connected cannot navigate.
+    /// keys. Nothing is recorded when the link cannot navigate (HTML §7.4
+    /// "cannot navigate": its node document is not fully active, or it is
+    /// an `area` element that is not connected), when its URL does not
+    /// parse (step 4), or while the document's unload counter is raised
+    /// (HTML §7.4.2.2 "navigate": the listeners of `beforeunload`,
+    /// `pagehide` and `unload` cannot start a navigation).
     fn activation_behavior(&mut self, target: EventTarget, event: &mut Event) {
         let EventTarget::Node(node) = target else {
             return;
         };
+        if self.host.bindings.events.unload_counter.get() > 0 {
+            return;
+        }
         let found = with_page(self.realm, |page| {
-            let can_navigate = page.doc.is_connected(node)
-                || page.doc.element(node).is_some_and(|e| {
-                    e.local_name() != &ferrite_dom::atoms::AREA
-                        || e.name.ns != ferrite_dom::Namespace::Html
-                });
+            let can_navigate = in_active_document(&page.doc, node)
+                && (page.doc.is_connected(node)
+                    || page.doc.element(node).is_some_and(|e| {
+                        e.local_name() != &atoms::AREA || e.name.ns != Namespace::Html
+                    }));
             page.link_for(node)
                 .filter(|(link, _)| *link == node && can_navigate)
         });

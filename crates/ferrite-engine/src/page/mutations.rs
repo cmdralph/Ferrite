@@ -212,6 +212,14 @@ impl Page {
                 );
             }
             if old != new {
+                if parser
+                    && name.ns == Namespace::None
+                    && name.local.as_str().starts_with("on")
+                    && self.scripts.enabled()
+                {
+                    self.parser_handler_attributes
+                        .push((element, name.local.clone()));
+                }
                 self.attribute_changed(element, &name, old.as_deref(), parser, &mut found);
             }
         }

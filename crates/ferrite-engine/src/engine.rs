@@ -2013,7 +2013,8 @@ impl Engine {
                 );
                 // UI Events §5.3: moving the focus is a default action of
                 // `mousedown` (HTML §6.6.4: activating a click focusable
-                // area focuses it).
+                // area focuses it); a canceled `pointerdown` prevents it
+                // too, as it prevents `mousedown`.
                 if not_canceled != Some(false)
                     && matches!(
                         button,
