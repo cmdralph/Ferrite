@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<!--
+  Loaded as fragment-001.html#target: HTML §7.4.6.4 "scroll to the
+  fragment" scrolls the viewport so #target's border box is at the top
+  (CSSOM View "scroll an element into view", block "start"); fixed content
+  stays where it is in the viewport (CSS Position 3 §2.3).
+-->
+<title>Fragment navigation scrolls the viewport to the indicated element</title>
+<style>
+html, body { margin: 0; }
+.spacer { height: 1000px; background: red; }
+#target { width: 100px; height: 100px; background: green; }
+.after { height: 2000px; }
+.fixed { position: fixed; left: 200px; top: 200px; width: 50px; height: 50px; background: blue; }
+</style>
+<div class="spacer"></div>
+<div id="target"></div>
+<div class="after"></div>
+<div class="fixed"></div>

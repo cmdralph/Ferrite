@@ -15,3 +15,19 @@
 == text/ahem-box-001.html text/ahem-box-001-ref.html
 == text/ahem-wrap-001.html text/ahem-wrap-001-ref.html
 == text/ahem-descender-001.html text/ahem-descender-001-ref.html
+
+# A `#fragment` loads the document with it: the navigation scrolls the
+# viewport to the indicated part (HTML §7.4.6.4) before it is rendered.
+== navigation/fragment-001.html#target navigation/fragment-001-ref.html
+# background-attachment: fixed stays put while the page is scrolled.
+== navigation/fixed-background-001.html#target navigation/fixed-background-001-ref.html
+
+# Acid tests (vendored WPT files, referenced by WPT path: a leading `/` is the
+# WPT root; ids are ferrite/<path>).
+# Acid1: the CSS1 test suite's 5526c; WPT has no reference for it (its
+# intended rendering is support/css1test5526c.png), so it is compared with a
+# hand-written pixel reference.
+== /css/CSS2/css1/c5526c-display-000.xht acid/acid1-ref.html
+# Acid2, scrolled to #top as its instructions say (WPT's reftest.html wraps it
+# in an iframe and needs script), against WPT's pixel reference.
+== /acid/acid2/test.html#top /acid/acid2/px-reference.html

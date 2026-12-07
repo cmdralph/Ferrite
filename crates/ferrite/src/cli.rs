@@ -42,7 +42,9 @@ Options:
                             (default 1).
   --full-page               --screenshot only: make the image as tall as the
                             page.
-  --scroll-y <PX>           --screenshot only: start PX CSS pixels down.
+  --scroll-y <PX>           --screenshot only: start PX CSS pixels down
+                            (default: where the page scrolled itself, e.g.
+                            to the element its URL's #fragment names).
   --demo                    Browser window only: use the built-in demo engine
                             (every navigation shows the demo page; nothing is
                             fetched). A development and testing aid.
@@ -127,7 +129,9 @@ pub struct ScreenshotOptions {
     pub size: (f32, f32),
     /// Device pixels per CSS px.
     pub scale: f32,
-    pub scroll_y: f32,
+    /// Vertical scroll offset in CSS px; `None`: wherever loading scrolled
+    /// the page (to its URL's fragment, HTML §7.4.6.4).
+    pub scroll_y: Option<f32>,
     /// Viewport height = page height.
     pub full_page: bool,
 }
@@ -277,7 +281,7 @@ impl Flags {
                 url: self.urls.into_iter().next(),
                 size: self.size.unwrap_or(DEFAULT_SIZE),
                 scale: self.scale.unwrap_or(1.0),
-                scroll_y: self.scroll_y.unwrap_or(0.0),
+                scroll_y: self.scroll_y,
                 full_page: self.full_page,
             }));
         }
@@ -532,7 +536,7 @@ mod tests {
                 url: None,
                 size: DEFAULT_SIZE,
                 scale: 1.0,
-                scroll_y: 0.0,
+                scroll_y: None,
                 full_page: false,
             }))
         );
@@ -553,7 +557,7 @@ mod tests {
                 url: Some("https://en.wikipedia.org/wiki/Rust".into()),
                 size: (800.0, 600.0),
                 scale: 2.0,
-                scroll_y: 10.0,
+                scroll_y: Some(10.0),
                 full_page: true,
             }))
         );

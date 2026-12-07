@@ -2,19 +2,29 @@
 //! background images and gradients with `background-size`, `-position`,
 //! `-repeat`, `-origin`, `-clip` and `-attachment`, and the canvas
 //! background (§2.11).
+//!
+//! `background-attachment: fixed` (§2.5: "fixed with regard to the
+//! viewport") is emitted as the painting area's clip (page coordinates,
+//! scrolling with the box) around a pass-through *fixed* stacking context
+//! holding the tiles in viewport coordinates, which the compositor pins to
+//! the viewport like `position: fixed` content.
 
 use ferrite_css::ComputedStyle;
 use ferrite_css::values::{
     BackgroundAttachment, BackgroundLayer, BackgroundRepeatKeyword, BackgroundSize, BoxArea,
     ImageRenderingValue, ImageValue,
 };
-use ferrite_gfx::{CornerRadii, Point, Rect, Size};
+use ferrite_dom::NodeId;
+use ferrite_gfx::{CornerRadii, Point, Rect, Size, Transform2D};
 use ferrite_layout::fragment::BoxFragment;
 
 use crate::border::{BoxGeom, fill};
 use std::sync::Arc;
 
-use crate::display_list::{DisplayItem, ImageData, ImageKey, ImageRendering};
+use crate::display_list::{
+    BlendMode, DisplayItem, ImageData, ImageKey, ImageRendering, StackingContext,
+};
+use crate::emit::FixedSpace;
 use crate::gradient::{GradientNote, GradientPaint, paint_gradient};
 use crate::paint::Painter;
 use crate::util::finite_or;
@@ -210,6 +220,16 @@ fn window(a: Axis, size: f32, lo: f32, hi: f32) -> Axis {
     }
 }
 
+/// How a `background-attachment: fixed` layer is painted.
+enum Fixed {
+    /// Pinned to the viewport ([`Painter::paint_fixed_layer`]).
+    Pin,
+    /// In place, positioned against this rectangle.
+    At(Rect),
+    /// As `scroll` (CSS Transforms 1 §2).
+    AsScroll,
+}
+
 enum LayerImage<'g> {
     Raster { key: ImageKey, w: u32, h: u32 },
     Gradient(&'g ferrite_css::values::Gradient),
@@ -233,13 +253,14 @@ impl Painter<'_, '_> {
             }
             let (area, radii) = g.area(layer.clip);
             let positioning = match layer.attachment {
-                BackgroundAttachment::Fixed => {
-                    self.rep.report(
-                        "background-attachment: fixed",
-                        "positioned against the viewport at the time of painting; does not stay fixed while scrolling",
-                    );
-                    self.env.viewport
-                }
+                BackgroundAttachment::Fixed => match self.fixed_mode(false) {
+                    Fixed::Pin => {
+                        self.paint_fixed_layer(b.node, layer, style, area, radii);
+                        continue;
+                    }
+                    Fixed::At(p) => p,
+                    Fixed::AsScroll => self.scroll_positioning(b, g, layer),
+                },
                 BackgroundAttachment::Local if b.scroll_id.is_some() => {
                     self.rep.report(
                         "background-attachment: local",
@@ -247,25 +268,130 @@ impl Painter<'_, '_> {
                     );
                     g.area(layer.origin).0
                 }
-                _ => {
-                    let own = g.area(layer.origin).0;
-                    // `box-decoration-break: slice` (CSS Fragmentation 3
-                    // §5.4): a piece of an inline box split across lines
-                    // positions its images as part of the unbroken box,
-                    // its pieces laid end to end.
-                    let addr = std::ptr::from_ref::<BoxFragment>(b) as usize;
-                    match self.tree.inline_slices.get(&addr) {
-                        Some(&(offset, total)) => Rect::new(
-                            own.x() - offset,
-                            own.y(),
-                            own.width() + (total - b.border_box.width()).max(0.0),
-                            own.height(),
-                        ),
-                        None => own,
-                    }
-                }
+                _ => self.scroll_positioning(b, g, layer),
             };
             self.paint_layer(layer, style, area, radii, positioning);
+        }
+    }
+
+    /// The positioning area of a `scroll` layer: its `background-origin`
+    /// box (§2.8).
+    fn scroll_positioning(&self, b: &BoxFragment, g: &BoxGeom, layer: &BackgroundLayer) -> Rect {
+        let own = g.area(layer.origin).0;
+        // `box-decoration-break: slice` (CSS Fragmentation 3 §5.4): a piece
+        // of an inline box split across lines positions its images as part
+        // of the unbroken box, its pieces laid end to end.
+        let addr = std::ptr::from_ref::<BoxFragment>(b) as usize;
+        match self.tree.inline_slices.get(&addr) {
+            Some(&(offset, total)) => Rect::new(
+                own.x() - offset,
+                own.y(),
+                own.width() + (total - b.border_box.width()).max(0.0),
+                own.height(),
+            ),
+            None => own,
+        }
+    }
+
+    /// How a `fixed` layer is painted at the current point of the list
+    /// (`canvas`: the root's layers, propagated to the canvas).
+    fn fixed_mode(&mut self, canvas: bool) -> Fixed {
+        let icb = self.env.icb;
+        match self.em.fixed_space() {
+            FixedSpace::Page if icb.is_finite() && !icb.is_empty() => Fixed::Pin,
+            // Inside pinned fixed content, coordinates are the viewport's;
+            // §2.8: the positioning area is the initial containing block.
+            FixedSpace::Viewport => Fixed::At(Rect {
+                origin: Point::ZERO,
+                size: icb.size,
+            }),
+            // CSS Transforms 1 §2: for elements affected by a transform
+            // (other than a background propagated to the canvas), "a value
+            // of fixed for the background-attachment property is treated as
+            // if it had a value of scroll".
+            FixedSpace::Transformed if !canvas => Fixed::AsScroll,
+            _ => {
+                self.rep.report(
+                    "background-attachment: fixed",
+                    "inside a scroll container, sticky box, compositing group or transformed root: positioned against the initial containing block, scrolls with the page",
+                );
+                Fixed::At(icb)
+            }
+        }
+    }
+
+    /// §2.5: a `fixed` layer "is fixed with regard to the viewport", and
+    /// §2.8: positioned against the initial containing block. The
+    /// painting area's clip (page coordinates: it scrolls with the box)
+    /// holds a pass-through fixed stacking context with the tiles in
+    /// viewport coordinates, which the compositor does not move with the
+    /// root scroll offset. Tiles are emitted wherever the painting area
+    /// can be seen at some scroll position.
+    fn paint_fixed_layer(
+        &mut self,
+        node: Option<NodeId>,
+        layer: &BackgroundLayer,
+        style: &ComputedStyle,
+        area: Rect,
+        radii: CornerRadii,
+    ) {
+        if area.is_empty() || !area.is_finite() || !self.layer_ready(layer) {
+            return;
+        }
+        let view = Rect {
+            origin: Point::ZERO,
+            size: self.env.icb.size,
+        };
+        // The root scroll offsets reach from the canvas's top left (never
+        // past the origin) to its bottom right less the viewport.
+        let canvas = self.env.canvas_rect;
+        let lo = Point::new(canvas.min_x().min(0.0), canvas.min_y().min(0.0));
+        let hi = Point::new(
+            (canvas.max_x() - view.width()).max(lo.x),
+            (canvas.max_y() - view.height()).max(lo.y),
+        );
+        let swept = Rect::from_points(
+            Point::new(area.min_x() - hi.x, area.min_y() - hi.y),
+            Point::new(area.max_x() - lo.x, area.max_y() - lo.y),
+        );
+        let Some(reach) = swept.intersection(&view) else {
+            return;
+        };
+        self.effect_ids += 1;
+        let id = (0x6u64 << 60)
+            | (node.map_or(0, |n| u64::from(n.to_u32())) << 24)
+            | (self.effect_ids & 0xFF_FFFF);
+        self.em.push_clip(area, radii);
+        self.em.push_context(
+            StackingContext {
+                bounds: Rect::ZERO,
+                transform: Transform2D::IDENTITY,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                filters: Vec::new(),
+                id,
+                fixed: true,
+                isolate: false,
+            },
+            Some(view),
+        );
+        self.paint_layer(layer, style, reach, CornerRadii::ZERO, view);
+        self.em.pop_context();
+        self.em.pop_clip();
+    }
+
+    /// Whether a layer's image can be painted (a raster image that has not
+    /// loaded counts as `none`, §2.2).
+    fn layer_ready(&self, layer: &BackgroundLayer) -> bool {
+        match &layer.image {
+            Some(ImageValue::Url(url)) => self
+                .env
+                .resources
+                .by_url
+                .get(url)
+                .is_some_and(|li| self.env.images.contains_key(&li.key)),
+            Some(ImageValue::Gradient(_)) => true,
+            None => false,
         }
     }
 
@@ -282,13 +408,14 @@ impl Painter<'_, '_> {
                 continue;
             }
             let positioning = match layer.attachment {
-                BackgroundAttachment::Fixed => {
-                    self.rep.report(
-                        "background-attachment: fixed",
-                        "positioned against the viewport at the time of painting; does not stay fixed while scrolling",
-                    );
-                    self.env.viewport
-                }
+                BackgroundAttachment::Fixed => match self.fixed_mode(true) {
+                    Fixed::Pin => {
+                        self.paint_fixed_layer(root.node, layer, style, area, CornerRadii::ZERO);
+                        continue;
+                    }
+                    Fixed::At(p) => p,
+                    Fixed::AsScroll => g.area(layer.origin).0,
+                },
                 _ => g.area(layer.origin).0,
             };
             self.paint_layer(layer, style, area, CornerRadii::ZERO, positioning);

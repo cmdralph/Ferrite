@@ -403,3 +403,136 @@ fn noscript_content_renders_as_markup() {
     page.load_url(&format!("data:text/html,{encoded}")).unwrap();
     check(&mut page);
 }
+
+/// HTML §4.8.7 "the object element": an `<object>` whose resource is an
+/// image represents it (published to layout like an `<img>`'s); one whose
+/// resource fails, is not an image, or has an unsupported `type` (here a
+/// document type, which needs a content navigable) shows its fallback
+/// content, so nested objects render: Acid2's three-level eyes.
+#[test]
+fn objects_show_images_or_their_fallback() {
+    let html = format!(
+        "<object id=a data='data:application/x-unknown,ERROR'>\
+           <object id=b data='missing.html' type='text/html'>\
+             <object id=c data='{png}'>ERROR</object>\
+           </object>\
+         </object>\
+         <object id=d data='{png}' type='image/png'><span id=e>x</span></object>\
+         <object id=f data='data:text/html,%3Cp%3Ehi' type='image/png'>f</object>\
+         <object id=g data='data:application/octet-stream;base64,{b64}' type='image/png'>g</object>\
+         <object id=h data='data:image/png;base64,AAAA'>h</object>\
+         <object id=i>i</object>",
+        png = png_data_url(3, 2),
+        b64 = common::base64(&png(5, 4)),
+    );
+    let mut page = offline();
+    page.load_html(&html, "https://example.test/page.html");
+    page.render();
+    let doc = page.document();
+    let shown = |id: &str| {
+        page.image_resources()
+            .by_node
+            .get(&by_id(doc, id))
+            .map(|i| (i.width, i.height))
+    };
+    assert_eq!(shown("a"), None, "an unknown type falls back");
+    assert_eq!(shown("b"), None, "a document type falls back");
+    assert_eq!(shown("c"), Some((3, 2)), "the innermost image shows");
+    assert_eq!(shown("d"), Some((3, 2)));
+    assert_eq!(shown("f"), None, "Content-Type text/html wins over type");
+    assert_eq!(
+        shown("g"),
+        Some((5, 4)),
+        "a binary resource takes the image type attribute"
+    );
+    assert_eq!(shown("h"), None, "an undecodable image falls back");
+    assert_eq!(shown("i"), None);
+    // Laid out: `c` is a 3×2 replaced box, `d`'s fallback is not rendered,
+    // `a`'s fallback chain is.
+    let c = page.layout().border_boxes(by_id(doc, "c"));
+    assert_eq!(c.first().map(|r| r.size), Some(Size::new(3.0, 2.0)));
+    assert!(page.layout().border_boxes(by_id(doc, "e")).is_empty());
+    assert!(!page.layout().border_boxes(by_id(doc, "b")).is_empty());
+    let compat: Vec<String> = page
+        .compat()
+        .entries()
+        .iter()
+        .map(|e| e.feature.to_string())
+        .collect();
+    assert!(
+        compat
+            .iter()
+            .any(|f| f.contains("<object> with a document")),
+        "{compat:?}"
+    );
+    assert!(
+        !compat.iter().any(|f| f.contains("embedded content")),
+        "{compat:?}"
+    );
+}
+
+/// An `<object>` whose fetch fails (HTTP 404) shows its fallback; one that
+/// arrives after the first layout turns into a replaced element then.
+#[test]
+fn objects_fall_back_on_http_errors_and_update_when_loaded() {
+    let image = png(4, 4);
+    let server = Server::start(move |req| match req.path.as_str() {
+        "/img" => Resp::new(200, "image/png", image.clone()).delay(Duration::from_millis(200)),
+        _ => Resp::not_found(),
+    });
+    let mut page = online();
+    let html = "<object id=a data=/404><span id=fa>a</span></object>\
+                <object id=b data=/img><span id=fb>b</span></object>";
+    page.load_html(html, &server.url("/page"));
+    page.render();
+    let doc = page.document();
+    assert!(
+        !page
+            .image_resources()
+            .by_node
+            .contains_key(&by_id(doc, "a"))
+    );
+    assert!(!page.layout().border_boxes(by_id(doc, "fa")).is_empty());
+    let b = by_id(doc, "b");
+    assert_eq!(
+        page.image_resources().by_node.get(&b).map(|i| i.width),
+        Some(4)
+    );
+    assert!(page.layout().border_boxes(by_id(doc, "fb")).is_empty());
+}
+
+/// HTML §7.4.6.4 "scroll to the fragment": loading a URL with a fragment
+/// scrolls the viewport so the indicated element's border box top is at
+/// the top (clamped to the scrollable range); `#top` without such an
+/// element is the top of the document. Both load paths (`load_html` with
+/// a base URL, `load_url`) do it, and `scroll_position` reports it.
+#[test]
+fn fragments_scroll_headless_pages() {
+    let html = "<style>body { margin: 0; font: 10px/10px Ahem } div { height: 1000px }</style>\
+                <div></div><p id=target style='margin: 0; height: 10px'>t</p><div></div>\
+                <p id=last style='margin: 0; height: 10px'>l</p>";
+    let mut page = offline();
+    page.load_html(html, "https://example.test/page#target");
+    page.render();
+    assert_eq!(page.scroll_position(), ferrite_gfx::Point::new(0.0, 1000.0));
+    // The last element cannot reach the top: clamped to the canvas bottom.
+    page.load_html(html, "https://example.test/page#last");
+    page.render();
+    assert_eq!(page.scroll_position().y, 2020.0 - 600.0);
+    page.load_html(html, "https://example.test/page#top");
+    page.render();
+    assert_eq!(page.scroll_position(), ferrite_gfx::Point::ZERO);
+    page.load_html(html, "https://example.test/page");
+    page.render();
+    assert_eq!(page.scroll_position(), ferrite_gfx::Point::ZERO);
+    let dir = temp_dir();
+    let file = dir.join("frag.html");
+    std::fs::write(&file, html).unwrap();
+    let mut url = Url::from_file_path(&file).unwrap();
+    url.set_fragment(Some("target"));
+    let mut page = online();
+    page.load_url(url.as_str()).unwrap();
+    page.render();
+    assert_eq!(page.scroll_position(), ferrite_gfx::Point::new(0.0, 1000.0));
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<!--
+  Loaded as fixed-background-001.html#target (scrolled down 1000px):
+  CSS Backgrounds 3 §2.5, a `fixed` background "is fixed with regard to the
+  viewport", positioned against the initial containing block (§2.8) and
+  painted only inside its box's painting area, which scrolls with the box.
+  #target's green tile sits at (50, 50) of the viewport, inside the box; the
+  blue layer covers the whole viewport but shows only through #window;
+  #missed's red tile is at the viewport's top left, which that box (at
+  y 450 in the viewport) does not overlap: nothing of it is painted.
+-->
+<title>background-attachment: fixed stays put in the viewport when scrolled</title>
+<style>
+html, body { margin: 0; }
+.spacer { height: 1000px; }
+#target {
+  width: 200px; height: 200px;
+  background: linear-gradient(green, green) fixed no-repeat 50px 50px / 100px 100px;
+}
+#gap { height: 100px; }
+#window {
+  width: 200px; height: 100px;
+  background: linear-gradient(blue, blue) fixed;
+}
+#missed {
+  margin-top: 50px; width: 100px; height: 100px;
+  background: linear-gradient(red, red) fixed no-repeat 0 0 / 100px 100px;
+}
+.after { height: 2000px; }
+</style>
+<div class="spacer"></div>
+<div id="target"></div>
+<div id="gap"></div>
+<div id="window"></div>
+<div id="missed"></div>
+<div class="after"></div>

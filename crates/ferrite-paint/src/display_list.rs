@@ -238,7 +238,10 @@ pub struct StackingContext {
     /// Fixed-position content (CSS Position 3 §2.3): positioned against the
     /// viewport, so the compositor does not move it with the root scroll
     /// offset. Only meaningful on a top-level context (nested inside other
-    /// stacking contexts it is ignored).
+    /// stacking contexts, scroll frames or sticky frames it is ignored).
+    /// Clips may be open around it: they stay where they are in page
+    /// space, which is how `background-attachment: fixed` (CSS Backgrounds
+    /// 3 §2.5) clips viewport-fixed tiles to a painting area that scrolls.
     #[serde(default)]
     pub fixed: bool,
 }

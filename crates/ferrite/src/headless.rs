@@ -54,6 +54,9 @@ pub struct LoadedPage {
     pub title: Option<String>,
     /// The whole canvas.
     pub list: Arc<DisplayList>,
+    /// Where loading scrolled the page (to its URL's fragment, HTML
+    /// §7.4.6.4), CSS px.
+    pub scroll: Point,
     /// Time to load the document and its subresources.
     pub load_time: Duration,
     /// Time for style, layout and paint.
@@ -116,6 +119,7 @@ fn load_page_on_this_thread(
         url,
         title: page.title(),
         list,
+        scroll: page.scroll_position(),
         load_time,
         render_time,
     })
@@ -145,8 +149,13 @@ pub fn clamp_scroll(offset: f32, content: f32, viewport: f32) -> f32 {
 }
 
 /// The viewport `--screenshot` renders for `list`, laid out for
-/// `options.size.0` CSS px.
-pub fn screenshot_viewport(list: &DisplayList, options: &ScreenshotOptions) -> Rect {
+/// `options.size.0` CSS px: at `options.scroll_y`, or else where loading
+/// scrolled the page (`page_scroll`).
+pub fn screenshot_viewport(
+    list: &DisplayList,
+    options: &ScreenshotOptions,
+    page_scroll: Point,
+) -> Rect {
     let (width, height) = options.size;
     let canvas = list.canvas_size.height;
     let height = if options.full_page && canvas.is_finite() && canvas > 0.0 {
@@ -154,9 +163,13 @@ pub fn screenshot_viewport(list: &DisplayList, options: &ScreenshotOptions) -> R
     } else {
         height
     };
-    let y = clamp_scroll(options.scroll_y, canvas, height);
+    let y = clamp_scroll(options.scroll_y.unwrap_or(page_scroll.y), canvas, height);
+    let x = match options.scroll_y {
+        Some(_) => 0.0,
+        None => clamp_scroll(page_scroll.x, list.canvas_size.width, width),
+    };
     Rect {
-        origin: Point::new(0.0, y),
+        origin: Point::new(x, y),
         size: Size::new(width, height),
     }
 }
@@ -175,11 +188,18 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 pub fn screenshot(options: &ScreenshotOptions) -> anyhow::Result<(u32, u32)> {
     let platform = gpui_platform::current_platform(true);
     let text = Arc::new(GpuiTextSystem::new(platform.text_system()));
-    let list = match &options.url {
-        Some(input) => load_page(input, text.clone(), options.size, options.scale)?.list,
-        None => Arc::new(demo_display_list(&*text, options.size.0)),
+    let (list, scroll) = match &options.url {
+        Some(input) => {
+            let page = load_page(input, text.clone(), options.size, options.scale)?;
+            (page.list, page.scroll)
+        }
+        None => (
+            Arc::new(demo_display_list(&*text, options.size.0)),
+            Point::ZERO,
+        ),
     };
-    let params = frame_params(&list, screenshot_viewport(&list, options), options.scale);
+    let viewport = screenshot_viewport(&list, options, scroll);
+    let params = frame_params(&list, viewport, options.scale);
     let glyphs: Arc<dyn GlyphRasterizer> = text;
     let started = Instant::now();
     let image = software::render(&list, &params, glyphs);
@@ -199,7 +219,7 @@ mod tests {
     use super::*;
     use ferrite_gfx::Color;
 
-    fn options(size: (f32, f32), scroll_y: f32, full_page: bool) -> ScreenshotOptions {
+    fn options(size: (f32, f32), scroll_y: Option<f32>, full_page: bool) -> ScreenshotOptions {
         ScreenshotOptions {
             out: "x.png".into(),
             url: None,
@@ -213,12 +233,23 @@ mod tests {
     #[test]
     fn viewport_clamps_scrolling_and_grows_for_full_pages() {
         let list = DisplayList::new(Size::new(800.0, 2000.0), Color::WHITE);
-        let v = screenshot_viewport(&list, &options((800.0, 600.0), 5000.0, false));
+        let none = Point::ZERO;
+        let v = screenshot_viewport(&list, &options((800.0, 600.0), Some(5000.0), false), none);
         assert_eq!(v, Rect::new(0.0, 1400.0, 800.0, 600.0));
-        let v = screenshot_viewport(&list, &options((800.0, 600.0), 100.0, true));
+        let v = screenshot_viewport(&list, &options((800.0, 600.0), Some(100.0), true), none);
         assert_eq!(v, Rect::new(0.0, 0.0, 800.0, 2000.0));
         let short = DisplayList::new(Size::new(800.0, 300.0), Color::WHITE);
-        let v = screenshot_viewport(&short, &options((800.0, 600.0), 100.0, false));
+        let v = screenshot_viewport(&short, &options((800.0, 600.0), Some(100.0), false), none);
+        assert_eq!(v, Rect::new(0.0, 0.0, 800.0, 600.0));
+        // Without --scroll-y: where the page scrolled itself (a URL's
+        // fragment), clamped; --scroll-y wins.
+        let page = Point::new(30.0, 700.0);
+        let v = screenshot_viewport(&list, &options((800.0, 600.0), None, false), page);
+        assert_eq!(v, Rect::new(0.0, 700.0, 800.0, 600.0));
+        let wide = DisplayList::new(Size::new(1000.0, 2000.0), Color::WHITE);
+        let v = screenshot_viewport(&wide, &options((800.0, 600.0), None, false), page);
+        assert_eq!(v, Rect::new(30.0, 700.0, 800.0, 600.0));
+        let v = screenshot_viewport(&list, &options((800.0, 600.0), Some(0.0), false), page);
         assert_eq!(v, Rect::new(0.0, 0.0, 800.0, 600.0));
     }
 

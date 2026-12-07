@@ -35,7 +35,19 @@
 //! ```
 //!
 //! Paths are relative to `tests/reftests/`; their documents may still carry
-//! `<link rel=match>` chains and fuzzy annotations of their own.
+//! `<link rel=match>` chains and fuzzy annotations of their own. A path
+//! starting with `/` names a file of the vendored WPT tree instead (WPT's
+//! root-relative convention), so a vendored document can be tested without
+//! a copy; a `#fragment` suffix loads the document with that fragment (the
+//! navigation scrolls to it, [`crate::paths`]). The test id is `ferrite/`
+//! followed by the test path as written, without the leading `/`:
+//!
+//! ```text
+//! == /acid/acid2/test.html#top /acid/acid2/px-reference.html
+//! ```
+//!
+//! is `ferrite/acid/acid2/test.html#top`. `#` starts a comment only at the
+//! start of a line or after whitespace.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -658,9 +670,10 @@ fn own_reftests(locations: &Locations, d: &Discoverer<'_>) -> Result<Vec<TestEnt
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let mut by_test: BTreeMap<String, Vec<RefNode>> = BTreeMap::new();
+    // Test id → (test document id, references).
+    let mut by_test: BTreeMap<String, (String, Vec<RefNode>)> = BTreeMap::new();
     for (n, line) in text.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
+        let line = strip_comment(line).trim();
         if line.is_empty() {
             continue;
         }
@@ -688,13 +701,21 @@ fn own_reftests(locations: &Locations, d: &Discoverer<'_>) -> Result<Vec<TestEnt
             }
             None => Fuzzy::EXACT,
         };
-        let test_id = format!("{FERRITE_PREFIX}{test}");
-        let ref_id = format!("{FERRITE_PREFIX}{reference}");
-        if locations.path_for_id(&test_id).is_none() || locations.path_for_id(&ref_id).is_none() {
+        let test_id = format!("{FERRITE_PREFIX}{}", test.trim_start_matches('/'));
+        let (Some(test_doc), Some(ref_id)) = (own_doc_id(test), own_doc_id(reference)) else {
+            return Err(bad());
+        };
+        if locations.path_for_id(&test_doc).is_none() || locations.path_for_id(&ref_id).is_none() {
             return Err(bad());
         }
         let ref_info = d.info(&ref_id);
-        by_test.entry(test_id).or_default().push(RefNode {
+        let slot = by_test
+            .entry(test_id)
+            .or_insert_with(|| (test_doc.clone(), Vec::new()));
+        if slot.0 != test_doc {
+            return Err(bad());
+        }
+        slot.1.push(RefNode {
             doc: Doc {
                 id: ref_id,
                 load: ref_info.load(),
@@ -705,20 +726,46 @@ fn own_reftests(locations: &Locations, d: &Discoverer<'_>) -> Result<Vec<TestEnt
         });
     }
     let mut out = Vec::new();
-    for (test_id, refs) in by_test {
-        let info = d.info(&test_id);
-        let missing: Vec<String> = std::iter::once(&test_id)
+    for (test_id, (test_doc, refs)) in by_test {
+        let info = d.info(&test_doc);
+        let missing: Vec<String> = std::iter::once(&test_doc)
             .chain(refs.iter().map(|r| &r.doc.id))
             .filter(|id| !d.info(id).exists)
             .cloned()
             .collect();
-        let mut e = d.entry(&test_id, &info, refs);
+        let mut e = d.entry(&test_doc, &info, refs);
+        e.id = test_id;
         if let Some(m) = missing.first() {
             e.notrun = Some(format!("missing document {m}"));
         }
         out.push(e);
     }
     Ok(out)
+}
+
+/// A line of the own manifest without its comment: `#` starts one at the
+/// start of the line or after whitespace (elsewhere it is a fragment).
+fn strip_comment(line: &str) -> &str {
+    let mut prev_space = true;
+    for (i, c) in line.char_indices() {
+        if c == '#' && prev_space {
+            return &line[..i];
+        }
+        prev_space = c.is_ascii_whitespace();
+    }
+    line
+}
+
+/// The document id of a path in the own manifest: relative to
+/// `tests/reftests/` (`ferrite/…`), or with a leading `/` relative to the
+/// WPT root; an optional `#fragment` is kept. `None` for an empty path.
+fn own_doc_id(path: &str) -> Option<String> {
+    match path.strip_prefix('/') {
+        Some(wpt) if !wpt.is_empty() && !wpt.starts_with('/') => Some(wpt.to_string()),
+        Some(_) => None,
+        None if path.is_empty() || path.starts_with('#') => None,
+        None => Some(format!("{FERRITE_PREFIX}{path}")),
+    }
 }
 
 /// Load one entry by id (for `wpt show`): a WPT reftest or a Ferrite one.
@@ -768,6 +815,51 @@ mod tests {
         assert!(id_matches("css/CSS2/a.xht", "css/CSS2/a.xht"));
         assert!(!id_matches("css/CSS2x/a.xht", "css/CSS2"));
         assert!(id_matches("anything", ""));
+    }
+
+    #[test]
+    fn own_manifest_paths_and_comments() {
+        assert_eq!(
+            strip_comment("== a.html b.html # note"),
+            "== a.html b.html "
+        );
+        assert_eq!(strip_comment("# all comment"), "");
+        assert_eq!(
+            strip_comment("== /acid/acid2/test.html#top r.html"),
+            "== /acid/acid2/test.html#top r.html"
+        );
+        assert_eq!(
+            own_doc_id("/acid/acid2/test.html#top").as_deref(),
+            Some("acid/acid2/test.html#top")
+        );
+        assert_eq!(
+            own_doc_id("acid/acid1-ref.html").as_deref(),
+            Some("ferrite/acid/acid1-ref.html")
+        );
+        assert_eq!(own_doc_id("//host/x"), None);
+        assert_eq!(own_doc_id("/"), None);
+    }
+
+    /// The vendored Acid tests run as Ferrite reftests: by WPT path, with
+    /// a fragment for Acid2, under `ferrite/` test ids.
+    #[test]
+    fn own_manifest_references_vendored_documents() {
+        let l = Locations::from_env().unwrap();
+        let entries = discover(&l, &["ferrite".to_string()], DiscoveryOptions::default()).unwrap();
+        let acid2 = entries
+            .iter()
+            .find(|e| e.id == "ferrite/acid/acid2/test.html#top")
+            .expect("Acid2 is listed");
+        assert_eq!(acid2.doc.id, "acid/acid2/test.html#top");
+        assert_eq!(acid2.doc.load, Load::Url);
+        assert_eq!(acid2.refs[0].doc.id, "acid/acid2/px-reference.html");
+        assert_eq!(acid2.notrun, None);
+        let acid1 = entries
+            .iter()
+            .find(|e| e.doc.id == "css/CSS2/css1/c5526c-display-000.xht")
+            .expect("Acid1 is listed");
+        assert_eq!(acid1.id, "ferrite/css/CSS2/css1/c5526c-display-000.xht");
+        assert_eq!(acid1.refs[0].doc.id, "ferrite/acid/acid1-ref.html");
     }
 
     #[test]

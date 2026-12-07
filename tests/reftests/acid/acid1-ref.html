@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<!--
+  Pixel reference for Acid1: the CSS1 test suite's test 5526c
+  (WPT css/CSS2/css1/c5526c-display-000.xht, "display/box/float/clear
+  test"), whose intended rendering is css1test5526c.png in the same
+  directory.
+
+  Written in the style of WPT's acid/acid2/px-reference.html: no floats,
+  no clearance; every box of the test is an absolutely positioned box at
+  the place CSS1 §5.5.25 (float), §5.5.26 (clear) and the box model put
+  it for the test's style sheet (10px font, em units), holding the same
+  text at the same width so that it wraps the same way. Geometry, in page
+  coordinates:
+
+  - body: margin 15, border 5, content 20..500 (48em); the dl's content
+    box is 25..495 (47em) at y 25;
+  - dt: float left at (25, 25): border box 80 x 310 (width 10.638% of
+    47em, padding 10, border 5); red with "toggle";
+  - dd: float right at (115, 25): border box 380 x 310 (34em, padding
+    10, border 10, margin-left 10); its content box (135, 45) 340 x 270
+    holds the li floats:
+      row 1 at y 45: "the way" (135), #bar (225: margin 0 10px, width
+      41.17% of 34em, 110 tall), "i grow old" (right after #bar's
+      margin box, flush with 475);
+      row 2, below the row-1 floats (y 165 outer, 175 border): #baz
+      "pluot?" (135), the blockquote "bar maids," (275: margin-left
+      20, borders 10/15/20/5), the h1 "sing to me, erbarme dich" (355);
+  - p: "clear: both" moves it below the floats: border box top 335,
+    line-height 13px, the body's full 480px width.
+-->
+<title>Acid1 pixel reference (CSS1 test 5526c)</title>
+<style>
+html {
+  font: 10px/1 Verdana, sans-serif;
+  background-color: blue;
+  color: white;
+}
+body {
+  margin: 1.5em;
+  border: .5em solid black;
+  padding: 0;
+  width: 48em;
+  background-color: white;
+}
+p { margin: 0; }
+.spacer { height: 315px; }
+.abs { position: absolute; }
+/* The dl's content box: 47em wide, so percentages resolve as in the test. */
+#dl { left: 25px; top: 25px; width: 470px; height: 310px; }
+#dt {
+  left: 0; top: 0;
+  width: 10.638%; height: 28em; padding: 1em;
+  border: .5em solid black;
+  background-color: rgb(204,0,0);
+}
+#dd { left: 90px; top: 0; width: 34em; height: 27em; padding: 1em; border: 1em solid black; }
+/* The dd's content box: 34em wide. */
+#ul { left: 110px; top: 20px; width: 340px; height: 270px; }
+.li {
+  color: black;
+  height: 9em; width: 5em;
+  border: .5em solid black; padding: 1em;
+  background-color: #FC0;
+}
+#li1 { left: 0; top: 0; }
+#bar {
+  /* the first li's margin box (80px) plus #bar's left margin (1em) */
+  left: 90px; top: 0;
+  background-color: black; color: white;
+  width: 41.17%; height: 9em; padding: 1em;
+}
+#bar .form-p { line-height: 1.9; }
+/* After #bar's margin box: 80 + 10 + 20 + 41.17% + 10. */
+#li3 { left: calc(120px + 41.17%); top: 0; }
+#baz {
+  left: 0; top: 130px;
+  padding: 1em; width: 10em; height: 10em;
+  background-color: black; color: white;
+}
+#bq {
+  left: 140px; top: 130px;
+  border-width: 1em 1.5em 2em .5em; border-style: solid; border-color: black;
+  padding: 1em 0; width: 5em; height: 9em;
+  background-color: #FC0; color: black;
+}
+#h1 {
+  left: 220px; top: 130px;
+  padding: 1em; width: 10em; height: 10em;
+  background-color: black; color: white;
+}
+.a { color: #999999; }
+.b { color: #cc0000; }
+</style>
+<body>
+<div class="spacer"></div>
+<p style="color: black; font-size: 1em; line-height: 1.3em">
+ This is a nonsensical document, but syntactically valid HTML 4.0. All 100%-conformant CSS1 agents should be able to render the document elements above this paragraph indistinguishably (to the pixel) from this
+  <a class="a" href="#">reference rendering,</a>
+ (except font rasterization and form widgets). All discrepancies should be traceable to CSS1 implementation shortcomings.
+ Please <a class="b" href="mailto:public-css-testsuite@w3.org">report any errors</a> you find between the CSS and the reference rendering.
+</p>
+<div class="abs" id="dl">
+  <div class="abs" id="dt">toggle</div>
+  <div class="abs" id="dd"></div>
+  <div class="abs" id="ul">
+    <div class="abs li" id="li1">the way</div>
+    <div class="abs" id="bar">
+      <p>the world ends</p>
+      <p class="form-p">bang <input type="radio" name="foo" value="off"></p>
+      <p class="form-p">whimper <input type="radio" name="foo2" value="on"></p>
+    </div>
+    <div class="abs li" id="li3">i grow old</div>
+    <div class="abs" id="baz">pluot?</div>
+    <div class="abs" id="bq"><div>bar maids,</div></div>
+    <div class="abs" id="h1">sing to me, erbarme dich</div>
+  </div>
+</div>
+</body>

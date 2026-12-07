@@ -812,8 +812,11 @@ const UNBOUNDED: Rect = Rect::new(-1.0e9, -1.0e9, 2.0e9, 2.0e9);
 /// offset (CSS Position 3 §3.4), and each scroll frame the UI overrides gets
 /// the override as its offset. The layer driver knows neither the page's
 /// scroll position nor the overrides, and the layer cache then keys on the
-/// resolved content. Borrowed unchanged when there is nothing to resolve
-/// (`sticky`: the range holds a sticky frame).
+/// resolved content. Fixed contexts the walk would pin to the viewport
+/// (`env.fixed_scroll`; CSS Position 3 §2.3, CSS Backgrounds 3 §2.5) become
+/// ones translated by the root scroll offset, for the same reason.
+/// Borrowed unchanged when there is nothing to resolve (`sticky`: the range
+/// holds a sticky frame).
 fn resolve_range<'r>(
     range: &'r [DisplayItem],
     env: &StickyEnv<'_>,
@@ -823,14 +826,22 @@ fn resolve_range<'r>(
         matches!(item, DisplayItem::PushScrollFrame { id, offset, .. }
             if env.overrides.get(id).is_some_and(|o| o != offset))
     };
-    if !sticky && (env.overrides.is_empty() || !range.iter().any(overridden)) {
+    let pin = env.fixed_scroll.filter(|_| {
+        range
+            .iter()
+            .any(|i| matches!(i, DisplayItem::PushStackingContext(sc) if sc.fixed))
+    });
+    if !sticky && pin.is_none() && (env.overrides.is_empty() || !range.iter().any(overridden)) {
         return Cow::Borrowed(range);
     }
     let mut out = Vec::with_capacity(range.len());
-    // Scroll frames open inside the range, and whether each open push is
-    // one (pops close whatever is innermost, as in the walk).
+    // Scroll frames open inside the range, and for each open push whether
+    // it is a scroll frame and whether it is a stacking context, scroll
+    // frame or sticky frame (pops close whatever is innermost, as in the
+    // walk).
     let mut inner: Vec<OpenScroll> = Vec::new();
-    let mut kinds: Vec<bool> = Vec::new();
+    let mut kinds: Vec<(bool, bool)> = Vec::new();
+    let mut contexts = 0usize;
     for item in range {
         match item {
             DisplayItem::PushScrollFrame {
@@ -845,7 +856,8 @@ fn resolve_range<'r>(
                     offset: off,
                     clip: *clip,
                 });
-                kinds.push(true);
+                kinds.push((true, true));
+                contexts += 1;
                 out.push(DisplayItem::PushScrollFrame {
                     id: *id,
                     clip: *clip,
@@ -855,7 +867,8 @@ fn resolve_range<'r>(
             }
             DisplayItem::PushStickyFrame(sf) => {
                 let shift = env.offset(sf, &inner);
-                kinds.push(false);
+                kinds.push((false, true));
+                contexts += 1;
                 out.push(DisplayItem::PushStackingContext(StackingContext {
                     bounds: UNBOUNDED,
                     transform: Transform2D::translation(shift.x, shift.y),
@@ -867,18 +880,36 @@ fn resolve_range<'r>(
                     fixed: false,
                 }));
             }
-            DisplayItem::PushClip { .. }
-            | DisplayItem::PushClipPath(_)
-            | DisplayItem::PushStackingContext(_) => {
-                kinds.push(false);
+            DisplayItem::PushStackingContext(sc) => {
+                let pinned = if sc.fixed && contexts == 0 { pin } else { None };
+                kinds.push((false, true));
+                contexts += 1;
+                out.push(match pinned {
+                    Some(scroll) => DisplayItem::PushStackingContext(StackingContext {
+                        transform: sc
+                            .transform
+                            .then(&Transform2D::translation(scroll.x, scroll.y)),
+                        fixed: false,
+                        ..sc.clone()
+                    }),
+                    None => item.clone(),
+                });
+            }
+            DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_) => {
+                kinds.push((false, false));
                 out.push(item.clone());
             }
             DisplayItem::PopClip
             | DisplayItem::PopStackingContext
             | DisplayItem::PopScrollFrame
             | DisplayItem::PopStickyFrame => {
-                if kinds.pop() == Some(true) {
-                    inner.pop();
+                if let Some((scroll, context)) = kinds.pop() {
+                    if scroll {
+                        inner.pop();
+                    }
+                    if context {
+                        contexts = contexts.saturating_sub(1);
+                    }
                 }
                 out.push(item.clone());
             }
@@ -1091,6 +1122,8 @@ impl Driver {
                 open: &scrolls,
                 seen: &seen,
                 overrides: scroll_offsets,
+                fixed_scroll: (self.honor_fixed && contexts_open == 0)
+                    .then_some(root_viewport.origin),
             };
             match &items[i] {
                 item @ (DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_)) => {
@@ -1201,8 +1234,11 @@ impl Driver {
                         backend.push_viewport_transform(root_viewport.origin);
                     }
                     if !stacking_supported(sc, &caps, info.blends) {
+                        // The context itself is drawn here, in its own
+                        // space (a fixed one already pinned above).
                         let env = StickyEnv {
                             root_scroll: outer.sticky_scroll,
+                            fixed_scroll: None,
                             ..env
                         };
                         self.draw_fallback(
@@ -2361,6 +2397,91 @@ mod tests {
                     .any(|i| matches!(i, DisplayItem::PushStickyFrame(_)))
             );
         }
+    }
+
+    /// `background-attachment: fixed` (CSS Backgrounds 3 §2.5): a fixed
+    /// context inside a top-level clip is pinned, the clip staying in page
+    /// space. When a rounded clip needs a fallback layer, the layer driver
+    /// (which pins nothing) gets the context translated by the scroll
+    /// offset; fixed contexts inside other contexts are left alone.
+    #[test]
+    fn fixed_contexts_inside_top_level_clips() {
+        let mut dl = DisplayList::new(Size::new(100.0, 3000.0), Color::WHITE);
+        dl.push(DisplayItem::PushClip {
+            rect: Rect::new(0.0, 500.0, 100.0, 100.0),
+            radii: CornerRadii::uniform(8.0),
+        });
+        dl.push(context(Rect::new(0.0, 0.0, 10.0, 10.0), true, 1.0, vec![]));
+        dl.push(rect(0.0));
+        dl.push(DisplayItem::PopStackingContext);
+        dl.push(DisplayItem::PopClip);
+        assert_eq!(
+            log(&dl, &scrolled(450.0), Capabilities::ALL),
+            vec!["rclip", "viewport 0 450", "rect 0", "/xf", "/clip"]
+        );
+        struct Capture(Vec<Vec<DisplayItem>>);
+        impl FallbackRasterizer for Capture {
+            fn rasterize(
+                &mut self,
+                items: &[DisplayItem],
+                _images: &BTreeMap<ImageKey, Arc<ImageData>>,
+                _t: &Transform2D,
+                _bounds: Rect,
+                _scale: f32,
+            ) -> Option<RasterLayer> {
+                self.0.push(items.to_vec());
+                Some(RasterLayer {
+                    width: 1,
+                    height: 1,
+                    pixels: Arc::new(vec![0; 4]),
+                    scale: 1.0,
+                    content_hash: 0,
+                })
+            }
+        }
+        let mut raster = Capture(Vec::new());
+        let mut driver = Driver::new();
+        for y in [450.0, 460.0] {
+            let mut r = Recorder {
+                caps: Some(Capabilities::NONE),
+                ..Default::default()
+            };
+            driver.composite(&dl, &scrolled(y), &HashMap::new(), &mut r, &mut raster);
+        }
+        assert_eq!(raster.0.len(), 2, "{:?}", raster.0);
+        for (items, y) in raster.0.iter().zip([450.0, 460.0]) {
+            assert!(
+                matches!(&items[1], DisplayItem::PushStackingContext(sc)
+                    if !sc.fixed && sc.transform == Transform2D::translation(0.0, y)),
+                "{:?}",
+                items[1]
+            );
+        }
+        // Inside an effect group (itself a fallback without group
+        // support), the fixed context is not pinned, so not translated.
+        let mut nested = DisplayList::new(Size::new(100.0, 3000.0), Color::WHITE);
+        nested.push(context(
+            Rect::new(0.0, 450.0, 100.0, 100.0),
+            false,
+            0.5,
+            vec![],
+        ));
+        nested.items.extend(dl.items.iter().cloned());
+        nested.push(DisplayItem::PopStackingContext);
+        let mut raster = Capture(Vec::new());
+        let mut r = Recorder {
+            caps: Some(Capabilities::NONE),
+            ..Default::default()
+        };
+        Driver::new().composite(
+            &nested,
+            &scrolled(450.0),
+            &HashMap::new(),
+            &mut r,
+            &mut raster,
+        );
+        assert_eq!(raster.0.len(), 1);
+        assert_eq!(raster.0[0], nested.items, "unchanged");
     }
 
     fn clip_path(verbs: Vec<PathVerb>, bounds: Rect) -> DisplayItem {
