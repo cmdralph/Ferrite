@@ -19,6 +19,8 @@
 # A `#fragment` loads the document with it: the navigation scrolls the
 # viewport to the indicated part (HTML §7.4.6.4) before it is rendered.
 == navigation/fragment-001.html#target navigation/fragment-001-ref.html
+# background-attachment: fixed stays put while the page is scrolled.
+== navigation/fixed-background-001.html#target navigation/fixed-background-001-ref.html
 
 # Acid tests (vendored WPT files, referenced by WPT path: a leading `/` is the
 # WPT root; ids are ferrite/<path>).

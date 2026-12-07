@@ -26,6 +26,22 @@ enum FrameKind {
     },
 }
 
+/// See [`Emitter::fixed_space`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FixedSpace {
+    /// Only clips are open: page coordinates, and a fixed stacking context
+    /// opened here is pinned to the viewport by the compositor (the clips
+    /// stay where they are in page space).
+    Page,
+    /// Inside a pinned, untransformed fixed context (with only clips and
+    /// untransformed contexts inside it): viewport coordinates.
+    Viewport,
+    /// Inside a transformed stacking context.
+    Transformed,
+    /// Inside a scroll frame, sticky frame or non-fixed group: neither.
+    Nested,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Frame {
     kind: FrameKind,
@@ -85,6 +101,39 @@ impl Emitter {
     /// No structural item is open (a fixed context may be emitted here).
     pub(crate) fn at_top_level(&self) -> bool {
         self.frames.is_empty()
+    }
+
+    /// How content emitted here relates to the viewport, for content that
+    /// is fixed with regard to it (`background-attachment: fixed`, CSS
+    /// Backgrounds 3 §2.5). Added for fixed backgrounds (background.rs).
+    pub(crate) fn fixed_space(&self) -> FixedSpace {
+        let mut space = FixedSpace::Page;
+        for f in &self.frames {
+            match f.kind {
+                FrameKind::Clip(_) => {}
+                FrameKind::Context {
+                    index, transform, ..
+                } => {
+                    if !transform.is_identity() {
+                        return FixedSpace::Transformed;
+                    }
+                    // The compositor pins a fixed context only outside every
+                    // other context, scroll frame and sticky frame; an
+                    // untransformed context inside it keeps its space.
+                    if space == FixedSpace::Page {
+                        let fixed = matches!(self.items.get(index),
+                            Some(DisplayItem::PushStackingContext(sc)) if sc.fixed);
+                        space = if fixed {
+                            FixedSpace::Viewport
+                        } else {
+                            FixedSpace::Nested
+                        };
+                    }
+                }
+                FrameKind::Scroll { .. } | FrameKind::Sticky { .. } => space = FixedSpace::Nested,
+            }
+        }
+        space
     }
 
     /// Visible region in the current coordinate space.

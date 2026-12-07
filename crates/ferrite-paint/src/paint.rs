@@ -24,9 +24,12 @@ pub(crate) struct Env<'a> {
     pub doc: Option<&'a Document>,
     /// The whole canvas (painting area of the root background).
     pub canvas_rect: Rect,
-    /// The visible region in page coordinates (also the viewport used to
-    /// approximate `background-attachment: fixed`).
+    /// The visible region in page coordinates.
     pub viewport: Rect,
+    /// The initial containing block (page coordinates; its size is the
+    /// viewport's): the positioning area of `background-attachment: fixed`
+    /// layers (CSS Backgrounds 3 §2.8). Added for fixed backgrounds.
+    pub icb: Rect,
     /// Element whose background was propagated to the canvas.
     pub canvas_node: Option<NodeId>,
     pub canvas_style: Option<&'a ferrite_css::ComputedStyle>,

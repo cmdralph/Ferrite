@@ -27,6 +27,14 @@ pub(super) struct StickyEnv<'a> {
     pub open: &'a [OpenScroll],
     pub seen: &'a HashMap<ScrollId, OpenScroll>,
     pub overrides: &'a HashMap<ScrollId, Point>,
+    /// The root scroll offset, when a fallback range drawn here would hold
+    /// fixed stacking contexts the walk pins to the viewport: outside every
+    /// stacking context, scroll frame and sticky frame, in a driver that
+    /// pins them (`resolve_range` turns them into ones translated by this
+    /// offset, as the layer driver does not pin). `None` otherwise. Added
+    /// for `background-attachment: fixed`, whose fixed context sits inside
+    /// a (possibly rounded) clip.
+    pub fixed_scroll: Option<Point>,
 }
 
 impl StickyEnv<'_> {

@@ -179,6 +179,195 @@ fn tiles_are_capped_and_limited_to_the_visible_region() {
     assert!(tiles.iter().all(|t| (45_000.0..56_000.0).contains(&t.y())));
 }
 
+fn fixed_layer(x: f32, y: f32, rx: BackgroundRepeatKeyword) -> BackgroundLayer {
+    BackgroundLayer {
+        attachment: BackgroundAttachment::Fixed,
+        position: PositionValue {
+            x: LengthPercentage::Px(x),
+            y: LengthPercentage::Px(y),
+        },
+        ..layer("f.png", rx, BackgroundRepeatKeyword::NoRepeat)
+    }
+}
+
+fn image_items(list: &DisplayList) -> Vec<(Rect, Rect)> {
+    list.items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Image { rect, clip, .. } => Some((*rect, *clip)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// CSS Backgrounds 3 §2.5: a `fixed` layer is fixed with regard to the
+/// viewport and (§2.8) positioned against the initial containing block:
+/// its tiles sit in a fixed stacking context (viewport coordinates)
+/// inside the painting area's clip (page coordinates), limited to where
+/// the painting area can be seen at some scroll position.
+#[test]
+fn fixed_backgrounds_are_pinned_to_the_viewport() {
+    use BackgroundRepeatKeyword::*;
+    // Viewport 200×100 over a 400×400 canvas: scroll offsets 0..=200 and
+    // 0..=300.
+    let scene = |layer: BackgroundLayer| {
+        tree(
+            root(vec![block(
+                10,
+                r(50.0, 250.0, 100.0, 100.0),
+                &St::block().layers(vec![layer]),
+                vec![],
+            )]),
+            200.0,
+            100.0,
+        )
+    };
+    let list = build_with(
+        &scene(fixed_layer(5.0, 70.0, NoRepeat)),
+        &image_inputs("f.png", 10, 10),
+    );
+    let o = outline(&list);
+    let at = o
+        .iter()
+        .position(|l| l == "push-clip (50.0, 250.0, 100.0, 100.0)")
+        .unwrap_or_else(|| panic!("{o:#?}"));
+    assert_eq!(
+        o[at + 1],
+        "push-sc opacity=1 fixed=true filters=0",
+        "{o:#?}"
+    );
+    assert_eq!(o[at + 3], "pop-sc", "{o:#?}");
+    assert_eq!(o[at + 4], "pop-clip", "{o:#?}");
+    // In viewport coordinates; the painting area can reach x 0..150 of
+    // the viewport (from x 50 at scroll 0 to x -150 at scroll 200).
+    assert_eq!(
+        image_items(&list),
+        vec![(r(5.0, 70.0, 10.0, 10.0), r(0.0, 0.0, 150.0, 100.0))]
+    );
+    // Repeated tiles cover only that part of the viewport.
+    let list = build_with(
+        &scene(fixed_layer(5.0, 70.0, Repeat)),
+        &image_inputs("f.png", 10, 10),
+    );
+    let tiles = image_items(&list);
+    assert_eq!(tiles.len(), 16, "{tiles:#?}");
+    assert!(
+        tiles
+            .iter()
+            .all(|(t, _)| t.y() == 70.0 && t.min_x() < 150.0 && t.max_x() > 0.0)
+    );
+    // Not loaded: nothing at all.
+    let list = build(&scene(fixed_layer(5.0, 70.0, NoRepeat)));
+    assert!(!outline(&list).iter().any(|l| l.contains("fixed=true")));
+}
+
+/// CSS Transforms 1 §2: under a transform, `fixed` is treated as
+/// `scroll`; inside fixed content the viewport is the coordinate space;
+/// inside a group the layer is positioned against the initial containing
+/// block where it is (reported).
+#[test]
+fn fixed_backgrounds_in_transforms_groups_and_fixed_boxes() {
+    use BackgroundRepeatKeyword::*;
+    let inputs = image_inputs("f.png", 10, 10);
+    let scene = |outer: St, layer: BackgroundLayer| {
+        tree(
+            root(vec![block(
+                10,
+                r(20.0, 30.0, 100.0, 60.0),
+                &outer,
+                vec![block(
+                    11,
+                    r(0.0, 0.0, 100.0, 60.0),
+                    &St::block().layers(vec![layer]),
+                    vec![],
+                )],
+            )]),
+            200.0,
+            100.0,
+        )
+    };
+    let translate = St::block().transform(vec![TransformFunction::Translate(
+        LengthPercentage::Px(7.0),
+        LengthPercentage::Px(0.0),
+    )]);
+    let as_fixed = build_with(
+        &scene(translate.clone(), fixed_layer(5.0, 6.0, NoRepeat)),
+        &inputs,
+    );
+    let as_scroll = build_with(
+        &scene(
+            translate,
+            BackgroundLayer {
+                attachment: BackgroundAttachment::Scroll,
+                ..fixed_layer(5.0, 6.0, NoRepeat)
+            },
+        ),
+        &inputs,
+    );
+    assert_eq!(image_items(&as_fixed), image_items(&as_scroll));
+    assert!(!outline(&as_fixed).iter().any(|l| l.contains("fixed=true")));
+
+    // A fixed box: one fixed context (the box's), tiles against the
+    // viewport.
+    let fixed_box = St::block().position(Position::Fixed);
+    let list = build_with(
+        &scene(fixed_box, fixed_layer(25.0, 40.0, NoRepeat)),
+        &inputs,
+    );
+    let o = outline(&list);
+    assert_eq!(
+        o.iter().filter(|l| l.contains("fixed=true")).count(),
+        1,
+        "{o:#?}"
+    );
+    assert_eq!(
+        image_items(&list).first().map(|i| i.0),
+        Some(r(25.0, 40.0, 10.0, 10.0))
+    );
+
+    // In a group: positioned against the initial containing block, not
+    // pinned.
+    let list = build_with(
+        &scene(St::block().opacity(0.5), fixed_layer(25.0, 40.0, NoRepeat)),
+        &inputs,
+    );
+    assert!(!outline(&list).iter().any(|l| l.contains("fixed=true")));
+    assert_eq!(
+        image_items(&list).first().map(|i| i.0),
+        Some(r(25.0, 40.0, 10.0, 10.0))
+    );
+}
+
+/// The root's fixed layers (propagated to the canvas) are pinned too,
+/// over the whole canvas.
+#[test]
+fn fixed_canvas_backgrounds_are_pinned() {
+    let body_style = St::block().layers(vec![fixed_layer(
+        3.0,
+        4.0,
+        BackgroundRepeatKeyword::NoRepeat,
+    )]);
+    let mut t = tree(
+        block(
+            1,
+            r(0.0, 0.0, 400.0, 900.0),
+            &St::block(),
+            vec![block(2, r(8.0, 8.0, 384.0, 100.0), &body_style, vec![])],
+        ),
+        400.0,
+        300.0,
+    );
+    t.canvas_background = Some((nid(2).unwrap_or_else(|| panic!()), body_style.arc()));
+    let list = build_with(&t, &image_inputs("f.png", 10, 10));
+    let o = outline(&list);
+    assert_eq!(o[0], "push-clip (0.0, 0.0, 400.0, 900.0)", "{o:#?}");
+    assert_eq!(o[1], "push-sc opacity=1 fixed=true filters=0", "{o:#?}");
+    assert_eq!(
+        image_items(&list),
+        vec![(r(3.0, 4.0, 10.0, 10.0), r(0.0, 0.0, 400.0, 300.0))]
+    );
+}
+
 #[test]
 fn gradient_layers() {
     let g = Gradient::Linear {

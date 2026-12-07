@@ -220,6 +220,7 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
         doc: input.doc,
         canvas_rect,
         viewport: visible,
+        icb,
         canvas_node: canvas_bg.map(|(n, _)| *n),
         canvas_style: canvas_bg.map(|(_, s)| &**s),
     };

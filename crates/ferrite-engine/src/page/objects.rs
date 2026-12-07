@@ -284,6 +284,9 @@ impl Page {
                 return;
             }
         };
+        if self.objects.get(&node) != Some(&ObjectState::Loading) {
+            return;
+        }
         let bytes = decoded.data.rgba.len();
         if self.decoded_bytes.saturating_add(bytes) > super::MAX_DECODED_BYTES {
             report(
@@ -292,9 +295,6 @@ impl Page {
                 &crate::internal_pages::ellipsize(url, 200),
             );
             self.object_fallback(node);
-            return;
-        }
-        if self.objects.get(&node) != Some(&ObjectState::Loading) {
             return;
         }
         self.decoded_bytes += bytes;
