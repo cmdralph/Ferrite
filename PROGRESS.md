@@ -1,6 +1,6 @@
 # Ferrite progress
 
-**Current milestone:** 4 (JavaScript and DOM APIs), not started
+**Current milestone:** 4 (JavaScript and DOM APIs), in progress
 **Last updated:** 2026-12-07
 
 ## Resume here
@@ -30,7 +30,7 @@ Housekeeping waiting on the owner:
 | 1 | Foundations | **done** (Windows: type-checked only) |
 | 2 | Static CSS rendering | **done** (Windows: type-checked only) |
 | 3 | Full CSS 2.1 and modern layout | **done** (Windows: type-checked only) |
-| 4 | JavaScript and DOM APIs | not started |
+| 4 | JavaScript and DOM APIs | in progress (pass 1 of 4) |
 | 5 | Forms and interaction | not started |
 | 6 | Browser features | not started |
 | 7 | Customization | not started |
@@ -172,6 +172,35 @@ results, fuzzing and timings are in TESTING.md.
   grid auto-placement blow-ups and huge-blur shadow cost.
 - [x] **Reftests:** 7,255 / 9,135 (from 5,890); Ferrite's own suite runs
   vendored WPT documents and `#fragment` URLs.
+
+## Milestone 4: in progress
+
+Run as fast passes (orchestrator plus 3–5 workers with disjoint files,
+tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
+
+- **Pass 1 (foundations):** the `ferrite-script` contract and the Boa
+  backend; the DOM mutation journal; spec-level DOM algorithms, name
+  validation, token lists and live-collection filters (`ferrite-dom`);
+  `querySelector` matching (`ferrite-css::query`); the event dispatch
+  algorithm and listener registries (`ferrite-dom::events`); Web Storage
+  backends (`ferrite-store`); the shared page, journal-driven incremental
+  discovery and invalidation, streaming parsing and classic script loading
+  in `ferrite-engine`; the event loop's queues and the GPUI frame protocol
+  for `requestAnimationFrame`.
+- **Pass 2 (bindings):** `Window`, `Document`, `Node`/`Element`/`Text`/…,
+  HTML element interfaces with reflected attributes, `querySelector*`,
+  events (`EventTarget`, `Event`, `CustomEvent`, `MouseEvent`, `KeyboardEvent`,
+  default actions from engine input), `classList`, `dataset`,
+  `innerHTML`/`outerHTML`/`textContent`, `console`, timers,
+  `queueMicrotask`, `DOMContentLoaded`/`load`.
+- **Pass 3 (Web APIs):** `fetch`/`Headers`/`Request`/`Response`/
+  `AbortController`, `XMLHttpRequest`, `localStorage`/`sessionStorage`,
+  `history.pushState`/`replaceState`/`popstate`, `location`,
+  `MutationObserver`, `requestAnimationFrame`, `element.style` (CSSOM),
+  `getComputedStyle`, geometry (`getBoundingClientRect`, `offset*`,
+  `client*`, `scroll*`).
+- **Pass 4 (hardening):** script-dependent WPT reftests (546 NOTRUN), live
+  sites, hostile-script tests, tab hang handling, docs.
 
 ## Known issues and constraints
 

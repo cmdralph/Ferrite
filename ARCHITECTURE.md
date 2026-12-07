@@ -84,13 +84,13 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
 | `ferrite-net` | HTTP/1.1 + HTTP/2 (hyper + h2, ALPN), TLS (rustls + webpki-roots), connection pooling, redirects (Fetch §4.4), decompression (gzip/deflate/br), cookies (RFC 6265bis, stored per registrable domain), HTTP cache (RFC 9111 subset, keyed by credentials mode), `data:`/`file:`/`ferrite:` schemes, and a request interception hook for the blocker. Connection pools and TLS session caches are partitioned by top-level site; only requests with `Request::local_access` (browser-initiated, or from `file:`/app documents) may load `file:`/`ferrite:`. It owns the shared tokio runtime. |
 | `ferrite-html` | Tokenizer (§13.2.5) and tree builder (§13.2.6: every insertion mode, adoption agency, foster parenting, templates, foreign content), fragment parsing (§13.4), encoding sniffing (§13.2.3) and `parse_document_bytes` (meta-driven change-the-encoding restart, §13.2.3.4), and the serializer (§13.3). Hostile-input bounds: depth limit 512, a clone budget for formatting reconstruction / adoption agency / `selectedcontent` copies, capped error lists. |
 | `ferrite-xml` | XML 1.0 (Fifth Edition) and Namespaces 1.0 parser following HTML "Parsing XML documents": encoding detection (BOM, transport, Appendix F, declaration), namespaced names, the internal DTD subset (entities, attribute defaults and normalization, parameter entities, conditional sections), the XHTML named character references, and an iterative serializer. External entities are never loaded; expansion depth (64), an expansion budget (8 MiB + 8× input) and the DOM depth limit (512) bound hostile input. Builds a `ferrite-dom` `Document` with `DocumentKind::Xml`. |
-| `ferrite-dom` | Arena DOM. `Document` owns `Vec<Node>`; links are `NodeId`s. Interned `Atom` names. Dirty bits (`NodeFlags`). Mutation and traversal. Events arrive in M4. |
+| `ferrite-dom` | Arena DOM. `Document` owns `Vec<Node>`; links are `NodeId`s. Interned `Atom` names. Dirty bits (`NodeFlags`). Mutation and traversal, the spec-level DOM algorithms the bindings call, the mutation journal, and the event dispatch algorithm (generic over the callback type). |
 | `ferrite-css` | Tokenizer and parser (CSS Syntax 3), selectors (Selectors 4, right-to-left matching, ancestor bloom filter), cascade (Cascade 5, including `@layer`), computed values, the UA stylesheet, media queries, custom properties, `calc()`, and style invalidation. |
 | `ferrite-layout` | Box tree generation and formatting contexts: block, inline, float, positioned, flex, grid and table. Line breaking (UAX #14 via `unicode-linebreak` plus our CSS Text rules), bidi (UAX #9 via `unicode-bidi`), and replaced elements. Incremental relayout. Text goes through `TextMeasurer`. |
 | `ferrite-paint` | Display-list vocabulary plus the builder: walks the fragment tree in CSS 2.1 Appendix E order, emitting stacking contexts, clips, scroll frames and items. |
 | `ferrite-compositor` | The `Compositor` trait (primitive backend interface), the shared `Driver` (culling, native-vs-fallback decision, layer cache), the software backend (tiny-skia), and the GPUI backend (feature `gpui`: a custom `Element` plus the GPUI text adapter). |
-| `ferrite-script` | `ScriptEngine` trait, the Boa backend, DOM/Web API bindings, and the event loop. |
-| `ferrite-engine` | `Page`/`Tab`: document lifecycle, navigation, session history, frames, resource loading, scheduling, and the engine thread. |
+| `ferrite-script` | The engine-neutral scripting contract (`ScriptEngine`, `Realm`, `Value`, WebIDL `InterfaceDef`s, platform objects with host data, microtasks, promises, limits) and the Boa backend behind it. Nothing outside this crate names a Boa type. |
+| `ferrite-engine` | `Page`/`Tab`: document lifecycle, navigation, session history, frames, resource loading, scheduling, and the engine thread. Its `script` module holds the per-document script runtime, script loading, the event loop and the DOM/Web API bindings, written against `ferrite-script`'s contract (see §6a). |
 | `ferrite-ui` | All chrome in GPUI. Every user operation is a GPUI action. |
 | `ferrite-config`, `ferrite-store`, `ferrite-blocker` | TOML config with hot reload; SQLite storage (history, bookmarks, sessions, site settings, workspaces); EasyList/EasyPrivacy through Brave's `adblock`. |
 
@@ -270,6 +270,53 @@ Every layer keeps dirty state, so work is proportional to what changed:
 6. **Compositor.** The damage rectangles invalidate cached fallback layers
    and scroll layers. Scrolling only changes the driver's scroll offsets;
    the display list and layers stay.
+
+## 6a. Scripting (Milestone 4)
+
+**Where things live.** `ferrite-script` is only the contract plus the Boa
+backend, so replacing the JavaScript engine means writing one backend
+module. The event loop, script loading and every DOM/Web API binding live
+in `ferrite-engine/src/script/` next to the `Page`, because bindings need
+the page synchronously (layout queries such as `offsetWidth`, resource
+loading, style invalidation); putting them in `ferrite-script` would need a
+host trait mirroring most of `Page`. Pure algorithms with no JavaScript in
+them stay in their crates: DOM §4 mutation algorithms, name validation,
+token lists and the event dispatch algorithm in `ferrite-dom`,
+`querySelector` matching in `ferrite-css`, Web Storage in `ferrite-store`.
+
+**One realm per document, on the tab thread.** A `Realm` is `!Send` and is
+created when a document commits; it is dropped with the page. The
+`ScriptEngine` factory is the only `Send + Sync` piece (it travels in
+`EngineConfig`; `None` disables scripting, which is also what internal and
+error pages use).
+
+**Shared page.** Natives receive only the realm, so the page is shared
+single-threaded state (`PageRef`, an `Rc<RefCell<Page>>`) reachable through
+the realm's embedder data. Invariant: no page borrow is held across a call
+into JavaScript; JavaScript is entered only from code holding none, and
+natives use `try_borrow` and throw on failure, so a re-entrancy bug becomes
+a script error, never a panic.
+
+**DOM memory model (unchanged).** Nodes stay in the arena for the
+document's lifetime. A node's JavaScript wrapper is created on first use,
+cached by `NodeId` for identity (`el === el`, expando properties survive),
+and lives as long as the realm. Node reclamation for long-lived pages that
+churn through many nodes is a possible later change (free list plus
+generation-tagged ids); it would not change the binding contract.
+
+**Mutations drive incremental updates.** While a page is live its document
+records a mutation journal (`ferrite_dom::mutation`): child-list,
+attribute and character-data records, bounded with an overflow flag. The
+page drains it before styling and after each parser chunk and script:
+records become stylist invalidations (the same selective invalidation as
+§6) and incremental resource discovery (inserted `<link>`/`<style>`/`<img>`
+/`<script>` start loading, removed ones unbind, changed `src`/`href`
+rebind). The same records, in DOM §4.3 shape, feed `MutationObserver`.
+
+**Runaway scripts.** Boa's loop-iteration, recursion and stack limits throw
+uncatchable errors; a source pre-scan rejects nesting deep enough to
+overflow the parser's Rust stack. A hung script can stall only its own tab
+thread; the UI never waits on it.
 
 ## 7. Text
 
