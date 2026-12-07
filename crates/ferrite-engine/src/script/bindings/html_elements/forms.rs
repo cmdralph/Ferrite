@@ -12,7 +12,10 @@
 pub(crate) mod controls;
 pub(crate) mod select;
 
-use ferrite_dom::{Document, ElementState, Namespace, NodeId, atoms};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use ferrite_dom::{Document, ElementState, Namespace, NodeId, atoms, tree};
 use ferrite_script::{
     CallArgs, ErrorKind, HostData, InterfaceDef, LegacyHooks, Object, Realm, Throw, Value,
 };
@@ -262,6 +265,30 @@ pub(crate) fn tree_root(doc: &Document, node: NodeId) -> NodeId {
     doc.root_node(node)
 }
 
+/// DOM `getElementById` over the tree rooted at `root`: the first element
+/// in tree order whose ID is `id`. Found through the document's id index,
+/// in time proportional to the elements carrying that id (the form
+/// owner of every control with a `form` attribute is looked up this way,
+/// so a tree walk per control would make listing a form's controls
+/// quadratic).
+pub(crate) fn element_by_id(doc: &Document, root: NodeId, id: &str) -> Option<NodeId> {
+    let mut first: Option<NodeId> = None;
+    for n in doc.elements_with_id(id) {
+        if doc.root_node(n) != root {
+            continue;
+        }
+        first = match first {
+            Some(f)
+                if doc.compare_document_position(f, n) & tree::DOCUMENT_POSITION_FOLLOWING != 0 =>
+            {
+                Some(f)
+            }
+            _ => Some(n),
+        };
+    }
+    first
+}
+
 /// HTML §4.10.17.3 the form owner of a form-associated element: the
 /// `form` attribute's target (listed, connected elements), else the form
 /// the parser associated it with while it stays in the same tree, else
@@ -275,8 +302,7 @@ pub(crate) fn form_owner(doc: &Document, element: NodeId) -> Option<NodeId> {
         if id.is_empty() {
             return None;
         }
-        return doc
-            .get_element_by_id(tree_root(doc, element), id)
+        return element_by_id(doc, tree_root(doc, element), id)
             .filter(|&f| doc.is_html_element(f, &atoms::FORM));
     }
     if let Some(form) = e.form_owner
@@ -309,23 +335,75 @@ fn fieldset_controls(doc: &Document, fieldset: NodeId) -> Vec<NodeId> {
         .collect()
 }
 
-/// The form's controls, memoized per document generation (the named
-/// property getter runs on every property access of a form).
-fn cached_controls(realm: &mut dyn Realm, form: NodeId) -> Result<Vec<NodeId>, Throw> {
+/// A form's controls and named properties (HTML §4.10.3), built in one
+/// pass and memoized per document generation: the named property getter
+/// runs on every property access of a form (`[LegacyOverrideBuiltIns]`),
+/// so it must not walk the controls each time.
+pub(crate) struct FormIndex {
+    /// `form.elements`, in tree order.
+    controls: Vec<NodeId>,
+    /// The controls by `id` and by `name`, each list in tree order.
+    controls_by_name: HashMap<Box<str>, Vec<NodeId>>,
+    /// The form's `img` elements by `id` and by `name` (consulted only
+    /// when no control has the name).
+    images_by_name: HashMap<Box<str>, Vec<NodeId>>,
+    /// The supported property names, in order, without duplicates.
+    names: Vec<Box<str>>,
+}
+
+impl FormIndex {
+    fn build(doc: &Document, form: NodeId) -> Self {
+        let controls = form_controls(doc, form);
+        let mut names: Vec<Box<str>> = Vec::new();
+        let mut seen: HashSet<Box<str>> = HashSet::new();
+        let mut index = |nodes: &[NodeId], names: &mut Vec<Box<str>>| {
+            let mut by_name: HashMap<Box<str>, Vec<NodeId>> = HashMap::new();
+            for &n in nodes {
+                let (id, name) = id_and_name(doc, n);
+                for value in [id, name.filter(|&v| Some(v) != id)].into_iter().flatten() {
+                    by_name.entry(value.into()).or_default().push(n);
+                    if seen.insert(value.into()) {
+                        names.push(value.into());
+                    }
+                }
+            }
+            by_name
+        };
+        let controls_by_name = index(&controls, &mut names);
+        let images_by_name = index(&form_images(doc, form), &mut names);
+        Self {
+            controls,
+            controls_by_name,
+            images_by_name,
+            names,
+        }
+    }
+
+    /// The controls named `name`, else the images named `name`.
+    fn named(&self, name: &str) -> &[NodeId] {
+        self.controls_by_name
+            .get(name)
+            .or_else(|| self.images_by_name.get(name))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The form's [`FormIndex`] for the current document generation.
+fn form_index(realm: &mut dyn Realm, form: NodeId) -> Result<Rc<FormIndex>, Throw> {
     let host = host(realm)?;
     let generation = with_doc(realm, |doc| doc.generation())?;
-    if let Some((g, list)) = host.bindings.html.form_controls.borrow().get(&form)
+    if let Some((g, index)) = host.bindings.html.form_controls.borrow().get(&form)
         && *g == generation
     {
-        return Ok(list.clone());
+        return Ok(Rc::clone(index));
     }
-    let list = with_doc(realm, |doc| form_controls(doc, form))?;
+    let index = Rc::new(with_doc(realm, |doc| FormIndex::build(doc, form))?);
     host.bindings
         .html
         .form_controls
         .borrow_mut()
-        .insert(form, (generation, list.clone()));
-    Ok(list)
+        .insert(form, (generation, Rc::clone(&index)));
+    Ok(index)
 }
 
 /// `form.elements`.
@@ -353,7 +431,7 @@ fn form_elements(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Th
 
 fn form_length(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let form = this_element(realm, args, FORM_I)?;
-    let count = cached_controls(realm, form)?.len();
+    let count = form_index(realm, form)?.controls.len();
     Ok(Value::Number(count as f64))
 }
 
@@ -399,7 +477,7 @@ fn form_index_count(realm: &mut dyn Realm, data: &HostData) -> Result<u32, Throw
     let Some(form) = form_ref(data) else {
         return Ok(0);
     };
-    Ok(u32::try_from(cached_controls(realm, form)?.len()).unwrap_or(u32::MAX))
+    Ok(u32::try_from(form_index(realm, form)?.controls.len()).unwrap_or(u32::MAX))
 }
 
 fn form_index_get(
@@ -410,8 +488,11 @@ fn form_index_get(
     let Some(form) = form_ref(data) else {
         return Ok(None);
     };
-    let controls = cached_controls(realm, form)?;
-    match usize::try_from(index).ok().and_then(|i| controls.get(i)) {
+    let form_index = form_index(realm, form)?;
+    match usize::try_from(index)
+        .ok()
+        .and_then(|i| form_index.controls.get(i))
+    {
         Some(&node) => wrap::node_object(realm, node).map(|o| Some(Value::Object(o))),
         None => Ok(None),
     }
@@ -432,28 +513,8 @@ fn form_names(realm: &mut dyn Realm, data: &HostData) -> Result<Vec<String>, Thr
     let Some(form) = form_ref(data) else {
         return Ok(Vec::new());
     };
-    let controls = cached_controls(realm, form)?;
-    with_doc(realm, |doc| {
-        let mut names: Vec<String> = Vec::new();
-        let mut push = |v: Option<&str>| {
-            if let Some(v) = v
-                && !names.iter().any(|n| n == v)
-            {
-                names.push(v.to_string());
-            }
-        };
-        for &c in &controls {
-            let (id, name) = id_and_name(doc, c);
-            push(id);
-            push(name);
-        }
-        for img in form_images(doc, form) {
-            let (id, name) = id_and_name(doc, img);
-            push(id);
-            push(name);
-        }
-        names
-    })
+    let index = form_index(realm, form)?;
+    Ok(index.names.iter().map(|n| n.to_string()).collect())
 }
 
 /// The `img` elements whose form owner is `form`.
@@ -475,36 +536,23 @@ fn form_named_get(
     let Some(form) = form_ref(data) else {
         return Ok(None);
     };
-    let controls = cached_controls(realm, form)?;
-    let matches = |doc: &Document, n: NodeId| {
-        let (id, nm) = id_and_name(doc, n);
-        id == Some(name) || nm == Some(name)
-    };
-    let mut candidates = with_doc(realm, |doc| {
-        controls
-            .iter()
-            .copied()
-            .filter(|&n| matches(doc, n))
-            .collect::<Vec<_>>()
-    })?;
-    if candidates.is_empty() {
-        candidates = with_doc(realm, |doc| {
-            form_images(doc, form)
-                .into_iter()
-                .filter(|&n| matches(doc, n))
-                .collect()
-        })?;
-    }
-    match candidates.len() {
-        0 => Ok(None),
-        1 => wrap::node_object(realm, candidates[0]).map(|o| Some(Value::Object(o))),
-        _ => radio_node_list(realm, candidates).map(|o| Some(Value::Object(o))),
+    let index = form_index(realm, form)?;
+    let candidates = index.named(name);
+    match candidates {
+        [] => Ok(None),
+        &[one] => wrap::node_object(realm, one).map(|o| Some(Value::Object(o))),
+        _ => radio_node_list(realm, form, candidates.to_vec()).map(|o| Some(Value::Object(o))),
     }
 }
 
-/// A `RadioNodeList` of `nodes` (a snapshot: the list is not live).
-fn radio_node_list(realm: &mut dyn Realm, nodes: Vec<NodeId>) -> Result<Object, Throw> {
-    let list = collections::static_node_list(realm, nodes)?;
+/// A `RadioNodeList` of `form`'s controls `nodes` (a snapshot: the list
+/// is not live).
+fn radio_node_list(
+    realm: &mut dyn Realm,
+    form: NodeId,
+    nodes: Vec<NodeId>,
+) -> Result<Object, Throw> {
+    let list = collections::radio_node_list(realm, form, nodes)?;
     if let Some(proto) = realm.interface_prototype("RadioNodeList") {
         realm.set_prototype(&list, Some(&proto))?;
     }
@@ -520,49 +568,25 @@ fn controls_named_item(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Val
     if name.is_empty() {
         return Ok(Value::Null);
     }
-    let controls = cached_controls(realm, form)?;
-    let candidates = with_doc(realm, |doc| {
-        controls
-            .iter()
-            .copied()
-            .filter(|&n| {
-                let (id, nm) = id_and_name(doc, n);
-                id == Some(name.as_str()) || nm == Some(name.as_str())
-            })
-            .collect::<Vec<_>>()
-    })?;
-    match candidates.len() {
-        0 => Ok(Value::Null),
-        1 => wrap::node_object(realm, candidates[0]).map(Value::Object),
-        _ => radio_node_list(realm, candidates).map(Value::Object),
+    let index = form_index(realm, form)?;
+    let candidates = index
+        .controls_by_name
+        .get(name.as_str())
+        .map_or(&[][..], Vec::as_slice);
+    match candidates {
+        [] => Ok(Value::Null),
+        &[one] => wrap::node_object(realm, one).map(Value::Object),
+        _ => radio_node_list(realm, form, candidates.to_vec()).map(Value::Object),
     }
 }
 
-/// The nodes of a `RadioNodeList` (read through its indexed properties).
-fn list_nodes(realm: &mut dyn Realm, list: &Object) -> Result<Vec<NodeId>, Throw> {
-    let mut nodes = Vec::new();
-    // A RadioNodeList holds at most a form's controls.
-    for i in 0..u32::MAX {
-        let v = realm.get(list, &i.to_string())?;
-        match wrap::node_of(realm, &v) {
-            Some(n) => nodes.push(n),
-            None => break,
-        }
-    }
-    Ok(nodes)
-}
-
-fn radio_list_this(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Object, Throw> {
-    match args.this {
-        Value::Object(o)
-            if realm
-                .interface_prototype("RadioNodeList")
-                .is_some_and(|p| realm.get_prototype(o).ok().flatten() == Some(p)) =>
-        {
-            Ok(o.clone())
-        }
-        _ => Err(realm.new_error(ErrorKind::TypeError, "Illegal invocation")),
-    }
+/// The nodes of the `RadioNodeList` `this` (from its host data, never
+/// through its observable indexed properties); TypeError "Illegal
+/// invocation" for anything else (WebIDL §3.7.6: `this` must implement
+/// the interface, whatever its prototype says).
+fn radio_list_this(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Vec<NodeId>, Throw> {
+    collections::radio_node_list_nodes(realm, args.this)
+        .ok_or_else(|| realm.new_error(ErrorKind::TypeError, "Illegal invocation"))
 }
 
 /// The radio buttons of a `RadioNodeList`'s nodes.
@@ -580,8 +604,7 @@ fn radio_buttons(doc: &Document, nodes: &[NodeId]) -> Vec<NodeId> {
 /// HTML "The HTMLFormControlsCollection interface", `RadioNodeList.value`: the value of the first checked
 /// radio button, or "".
 fn radio_list_value_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    let list = radio_list_this(realm, args)?;
-    let nodes = list_nodes(realm, &list)?;
+    let nodes = radio_list_this(realm, args)?;
     let radios = with_doc(realm, |doc| radio_buttons(doc, &nodes))?;
     for radio in radios {
         if controls::checkedness(realm, radio)? {
@@ -595,9 +618,8 @@ fn radio_list_value_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Va
 /// `RadioNodeList.value` setter: check the first radio button whose value
 /// is the given value.
 fn radio_list_value_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    let list = radio_list_this(realm, args)?;
+    let nodes = radio_list_this(realm, args)?;
     let value = webidl::dom_string(realm, args.arg(0))?;
-    let nodes = list_nodes(realm, &list)?;
     let target = with_doc(realm, |doc| {
         radio_buttons(doc, &nodes)
             .into_iter()
@@ -801,14 +823,18 @@ fn progress_max_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
     Ok(Value::Undefined)
 }
 
-/// `position`: value / max for a determinate progress bar, else −1.
+/// `position`: −1 for an indeterminate progress bar (no `value`
+/// attribute), else the current value / max. The current value of a
+/// determinate bar is its parsed `value`, or zero when that does not
+/// parse (HTML §4.10.13).
 fn progress_position(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let element = this_element(realm, args, PROGRESS_I)?;
-    let Some(value) = float_attr(realm, element, "value")? else {
+    if !has(realm, element, "value")? {
         return Ok(Value::Number(-1.0));
-    };
+    }
     let max = progress_max(realm, element)?;
-    Ok((value.clamp(0.0, max) / max).into())
+    let value = float_attr(realm, element, "value")?.map_or(0.0, |v| v.clamp(0.0, max));
+    Ok((value / max).into())
 }
 
 /// HTML §4.10.14 the meter's boundary values: (min, max, value, low,
@@ -863,6 +889,9 @@ pub(crate) fn attribute_changed(
 ) -> Result<(), Throw> {
     match local.as_str() {
         "checked" => controls::checked_attribute_changed(realm, element),
+        // A radio button's group changes with its name, its type and (for
+        // the `form` attribute) its form owner.
+        "name" | "type" | "form" => controls::radio_group_changed(realm, element),
         "selected" => select::selected_attribute_changed(realm, element),
         "nonce" => super::element::nonce_changed(realm, element),
         _ => Ok(()),

@@ -268,6 +268,7 @@ impl Page {
         let mut imgs: Vec<NodeId> = Vec::new();
         let mut objects: Vec<NodeId> = Vec::new();
         let mut scripts: Vec<NodeId> = Vec::new();
+        let mut inputs: Vec<NodeId> = Vec::new();
         let mut meta_policy = None;
         let mut meta_preferred: Option<String> = None;
         let doc_root = self.doc.root();
@@ -351,6 +352,8 @@ impl Page {
                     scripts.push(n);
                 } else if local == atoms::OBJECT {
                     objects.push(n);
+                } else if local == atoms::INPUT {
+                    inputs.push(n);
                 } else if matches!(local.as_str(), "iframe" | "frame" | "embed") {
                     report(
                         CompatArea::Html,
@@ -387,6 +390,9 @@ impl Page {
                 self.start_object(object);
             }
         }
+        // HTML "Radio Button state": a checked radio button that becomes
+        // connected unchecks the rest of its group.
+        crate::script::bindings::html_elements::forms::controls::radios_connected(self, &inputs);
         for script in scripts {
             self.script_inserted(script, parser);
         }

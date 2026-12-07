@@ -179,21 +179,14 @@ pub(crate) fn nonce_changed(realm: &mut dyn Realm, element: NodeId) -> Result<()
 }
 
 /// HTML §6.6.3 "the tabindex attribute": the parsed value, else the
-/// default (0 for elements that are focusable areas by default, −1 for
-/// the rest).
+/// default ([`tab_index_default`]).
 fn tab_index_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let element = or_svg_element(realm, args)?;
     let value = with_doc(realm, |doc| {
         let parsed = attr(doc, element, "tabindex")
             .and_then(reflect::parse_integer)
             .and_then(|v| i32::try_from(v).ok());
-        parsed.unwrap_or_else(|| {
-            if focusable_by_default(doc, element) {
-                0
-            } else {
-                -1
-            }
-        })
+        parsed.unwrap_or_else(|| tab_index_default(doc, element))
     })?;
     Ok(value.into())
 }
@@ -205,37 +198,33 @@ fn tab_index_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Th
     Ok(Value::Undefined)
 }
 
-/// HTML §6.6.2 "focusable area" defaults: links with `href`, form
-/// controls (not hidden inputs), `iframe`, `summary` of a `details`,
-/// media with controls, editing hosts, and SVG `a` with `href`.
-pub(crate) fn focusable_by_default(doc: &Document, element: NodeId) -> bool {
+/// HTML §6.6.3 the `tabIndex` default: "0 if the element is an a, area,
+/// button, frame, iframe, input, object, select, textarea, or SVG a
+/// element, or is a summary element that is a summary for its parent
+/// details", −1 otherwise. A fixed list of element types, whatever their
+/// attributes (an `a` without `href` and a hidden `input` included), not
+/// whether the element is focusable.
+pub(crate) fn tab_index_default(doc: &Document, element: NodeId) -> i32 {
     let Some(e) = doc.element(element) else {
-        return false;
+        return -1;
     };
-    match e.name.ns {
-        Namespace::Html => {}
-        Namespace::Svg => {
-            return e.name.local.as_str() == "a"
-                && (has_attr(doc, element, "href")
-                    || e.get_attr_ns(&Namespace::XLink, &ferrite_dom::atoms::HREF)
-                        .is_some());
-        }
-        _ => return false,
-    }
-    match e.name.local.as_str() {
-        "a" | "area" => has_attr(doc, element, "href"),
-        "button" | "select" | "textarea" | "iframe" => true,
-        "input" => !attr(doc, element, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
-        "summary" => doc.parent(element).is_some_and(|p| {
-            doc.is_html_element(p, &ferrite_dom::atoms::DETAILS)
-                && doc
-                    .element_children(p)
-                    .find(|&c| doc.is_html_element(c, &ferrite_dom::atoms::SUMMARY))
-                    == Some(element)
-        }),
-        "audio" | "video" => has_attr(doc, element, "controls"),
-        _ => content_editable_state(doc, element) == Some(true),
-    }
+    let zero = match e.name.ns {
+        Namespace::Html => match e.name.local.as_str() {
+            "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select"
+            | "textarea" => true,
+            "summary" => doc.parent(element).is_some_and(|p| {
+                doc.is_html_element(p, &ferrite_dom::atoms::DETAILS)
+                    && doc
+                        .element_children(p)
+                        .find(|&c| doc.is_html_element(c, &ferrite_dom::atoms::SUMMARY))
+                        == Some(element)
+            }),
+            _ => false,
+        },
+        Namespace::Svg => e.name.local.as_str() == "a",
+        _ => false,
+    };
+    if zero { 0 } else { -1 }
 }
 
 /// HTML "The translate attribute", `translate`: the translation mode, inherited.

@@ -55,6 +55,28 @@ struct Collector<'a> {
     select_depth: u32,
 }
 
+/// A step of the collector's walk.
+enum Frame {
+    /// Collect a node (its children are pushed after it).
+    Enter(NodeId),
+    /// Finish an element whose children were collected.
+    Exit(Exit),
+}
+
+/// What the steps after an element's children need from the steps before
+/// them.
+struct Exit {
+    node: NodeId,
+    /// The element is a `select` (its children raised `select_depth`).
+    select: bool,
+    display: Option<Display>,
+    /// Rendered and visible (steps 2 and 3): its own items are added.
+    emits: bool,
+    line_box: bool,
+    block: bool,
+    paragraph: bool,
+}
+
 fn is_block_level(display: Display) -> bool {
     matches!(
         display,
@@ -105,13 +127,63 @@ impl Collector<'_> {
         self.suppress_space = true;
     }
 
-    /// HTML "rendered text collection steps" for `node`.
-    fn collect(&mut self, node: NodeId) {
+    /// HTML "rendered text collection steps" for the children of `root`,
+    /// in tree order. The walk keeps its own stack of frames rather than
+    /// recursing, so the depth of the tree costs heap, not native stack.
+    fn collect_children(&mut self, root: NodeId) {
+        let mut stack: Vec<Frame> = Vec::new();
+        let select = self.push_children(root, &mut stack);
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(node) => self.enter(node, &mut stack),
+                Frame::Exit(exit) => self.exit(exit),
+            }
+        }
+        if select {
+            self.select_depth -= 1;
+        }
+    }
+
+    /// Push the children of `node` that step 3 gives boxes (inside
+    /// `select` only `optgroup` and `option`, inside such an `optgroup`
+    /// only `option`) so that they pop in tree order. Returns whether
+    /// `node` is a `select`, whose box its children are now inside
+    /// (`select_depth` was raised; the caller lowers it after them).
+    fn push_children(&mut self, node: NodeId, stack: &mut Vec<Frame>) -> bool {
+        let doc = self.doc;
+        let select = doc.is_html_element(node, &atoms::SELECT);
+        let optgroup = self.select_depth > 0 && doc.is_html_element(node, &atoms::OPTGROUP);
+        if select {
+            self.select_depth += 1;
+        }
+        let mut child = doc.last_child(node);
+        while let Some(c) = child {
+            let keep = if select {
+                doc.is_html_element(c, &atoms::OPTION) || doc.is_html_element(c, &atoms::OPTGROUP)
+            } else if optgroup {
+                doc.is_html_element(c, &atoms::OPTION)
+            } else {
+                true
+            };
+            if keep {
+                stack.push(Frame::Enter(c));
+            }
+            child = doc.prev_sibling(c);
+        }
+        select
+    }
+
+    /// The steps for `node` before its children: Text nodes entirely,
+    /// and for elements the line ends and required line breaks that
+    /// precede the children (steps 8 and 9). Pushes the element's
+    /// [`Exit`] frame, then its children.
+    fn enter(&mut self, node: NodeId, stack: &mut Vec<Frame>) {
         self.visited += 1;
         if self.visited > MAX_NODES {
             return;
         }
         let doc = self.doc;
+        let styles = self.styles;
         match &doc.node(node).data {
             NodeData::Text(text) => {
                 self.collect_text(node, text);
@@ -120,14 +192,14 @@ impl Collector<'_> {
             NodeData::Element(_) => {}
             _ => return,
         }
-        let style = self.styles.get(node).cloned();
+        let style = styles.get(node);
         // Step 3's boxes for `select` contents: `optgroup` and `option`
         // children are non-replaced block-level boxes.
         let select_box = self.select_depth > 0
             && (doc.is_html_element(node, &atoms::OPTION)
                 || doc.is_html_element(node, &atoms::OPTGROUP));
-        let rendered = select_box || style.as_ref().is_some_and(|s| !s.display().is_none());
-        let display = style.as_ref().map(|s| s.display());
+        let rendered = select_box || style.is_some_and(|s| !s.display().is_none());
+        let display = style.map(|s| s.display());
         let line_box = select_box || (rendered && display.is_some_and(breaks_lines));
         if line_box {
             self.end_line();
@@ -141,26 +213,43 @@ impl Collector<'_> {
         if block {
             self.items.push(Item::Breaks(1));
         }
-        // Step 1.
-        self.collect_children(node);
-        // Steps 2 and 3: invisible or unrendered elements add nothing of
-        // their own (their children's items stay).
-        let visible = style.as_ref().map_or(select_box, |s| {
+        // Steps 2 and 3 (applied after the children): invisible or
+        // unrendered elements add nothing of their own.
+        let visible = style.map_or(select_box, |s| {
             s.inherited.visibility == Visibility::Visible
         });
-        if !visible || !rendered {
+        stack.push(Frame::Exit(Exit {
+            node,
+            select: doc.is_html_element(node, &atoms::SELECT),
+            display,
+            emits: visible && rendered,
+            line_box,
+            block,
+            paragraph,
+        }));
+        // Step 1.
+        self.push_children(node, stack);
+    }
+
+    /// The steps for an element after its children (steps 5 to 9).
+    fn exit(&mut self, exit: Exit) {
+        if exit.select {
+            self.select_depth -= 1;
+        }
+        if !exit.emits {
             return;
         }
-        if line_box {
+        let node = exit.node;
+        if exit.line_box {
             self.end_line();
         }
         // Step 5.
-        if doc.is_html_element(node, &atoms::BR) {
+        if self.doc.is_html_element(node, &atoms::BR) {
             self.end_line();
             self.push_separator("\n");
         }
         // Steps 6 and 7.
-        match display.unwrap_or(Display::None) {
+        match exit.display.unwrap_or(Display::None) {
             Display::Internal(DisplayInternal::TableCell) if !self.last_cell(node) => {
                 self.push_separator("\t");
             }
@@ -169,40 +258,11 @@ impl Collector<'_> {
             }
             _ => {}
         }
-        if block {
+        if exit.block {
             self.items.push(Item::Breaks(1));
         }
-        if paragraph {
+        if exit.paragraph {
             self.items.push(Item::Breaks(2));
-        }
-    }
-
-    /// Collect `node`'s children, keeping only the children step 3 gives
-    /// boxes inside `select` (`optgroup` and `option`) and `optgroup`
-    /// (`option`) elements.
-    fn collect_children(&mut self, node: NodeId) {
-        let doc = self.doc;
-        let select = doc.is_html_element(node, &atoms::SELECT);
-        let optgroup = self.select_depth > 0 && doc.is_html_element(node, &atoms::OPTGROUP);
-        if select {
-            self.select_depth += 1;
-        }
-        let mut child = doc.first_child(node);
-        while let Some(c) = child {
-            let keep = if select {
-                doc.is_html_element(c, &atoms::OPTION) || doc.is_html_element(c, &atoms::OPTGROUP)
-            } else if optgroup {
-                doc.is_html_element(c, &atoms::OPTION)
-            } else {
-                true
-            };
-            if keep {
-                self.collect(c);
-            }
-            child = doc.next_sibling(c);
-        }
-        if select {
-            self.select_depth -= 1;
         }
     }
 

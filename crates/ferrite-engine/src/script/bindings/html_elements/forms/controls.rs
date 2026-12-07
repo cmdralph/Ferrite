@@ -9,14 +9,17 @@
 //! and the element gets [`ElementState::DIRTY_VALUE`]. Displaying such a
 //! value in the rendered control is Milestone 5 (forms).
 
+use std::collections::HashMap;
+
 use ferrite_dom::{Document, ElementState, NodeId, atoms};
 use ferrite_script::{CallArgs, InterfaceDef, Realm, Throw, Value};
 
 use super::super::super::dom_exception::dom_exception;
-use super::super::super::{host, webidl, with_doc, wrap};
+use super::super::super::{host, webidl, with_doc, with_page, wrap};
 use super::super::reflect::{self, Enumerated, attr, this_element};
 use super::super::{interface, text};
 use super::{ENCTYPE, METHOD, action_url, form_owner, form_value, set_state_bit, tree_root};
+use crate::page::Page;
 
 const INPUT_I: &str = "HTMLInputElement";
 const TEXTAREA_I: &str = "HTMLTextAreaElement";
@@ -420,34 +423,123 @@ fn keep_if(value: &str, valid: bool) -> String {
 }
 
 /// HTML §4.10.5.1.13 range sanitization: an invalid value becomes the
-/// default value (the midpoint of the range); valid values are clamped to
-/// [min, max].
+/// default value (the midpoint of the range); the value is clamped to
+/// [min, max] and, unless `step` is "any", rounded to the nearest allowed
+/// step value in that range (ties toward positive infinity). The result
+/// is the best representation of the number as a floating-point number
+/// (HTML §2.3.4.3: ECMAScript Number::toString).
 fn sanitize_range(doc: &Document, input: NodeId, value: &str) -> String {
-    let bound = |name: &str, default: f64| {
+    let number = |name: &str| {
         attr(doc, input, name)
             .filter(|v| is_valid_float(v))
             .and_then(reflect::parse_float)
-            .unwrap_or(default)
     };
-    let min = bound("min", 0.0);
-    let max = bound("max", 100.0);
+    let min = number("min").unwrap_or(0.0);
+    let max = number("max").unwrap_or(100.0);
     let max = if max < min { min } else { max };
-    let number = if is_valid_float(value) {
+    let value = if is_valid_float(value) {
         reflect::parse_float(value).unwrap_or(min)
     } else {
         min + (max - min) / 2.0
     };
-    let clamped = number.clamp(min, max);
-    format_number(clamped)
+    let mut value = value.clamp(min, max);
+    // The allowed value step: the step attribute if it parses to a
+    // positive number, else the default step 1 (step scale factor 1).
+    let step = match attr(doc, input, "step") {
+        Some(v) if v.eq_ignore_ascii_case("any") => None,
+        Some(v) => Some(
+            reflect::parse_float(v)
+                .filter(|s| *s > 0.0 && s.is_finite())
+                .unwrap_or(1.0),
+        ),
+        None => Some(1.0),
+    };
+    if let Some(step) = step {
+        // The step base: `min`, else the `value` attribute, else zero.
+        let base = number("min").or_else(|| number("value")).unwrap_or(0.0);
+        if let Some(stepped) = round_to_step(value, base, step, min, max) {
+            value = stepped;
+        }
+    }
+    js_number_string(value)
 }
 
-/// The shortest decimal representation of a finite number (the "best
-/// representation" HTML asks for), without engine help.
-fn format_number(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{}", value as i64)
+/// The number nearest to `value` of the form `base + k × step` within
+/// [min, max] (the one nearer positive infinity on a tie), or `None` when
+/// there is none. The arithmetic is rounded to the decimal places of
+/// `base` and `step`, as decimal arithmetic on the attribute values
+/// would give (0.1 × 3 is 0.3).
+fn round_to_step(value: f64, base: f64, step: f64, min: f64, max: f64) -> Option<f64> {
+    let k = ((value - base) / step + 0.5).floor();
+    let at = |k: f64| {
+        let n = base + k * step;
+        let places = decimal_places(base).max(decimal_places(step));
+        if places <= 100 {
+            format!("{n:.places$}").parse::<f64>().unwrap_or(n)
+        } else {
+            n
+        }
+    };
+    let mut n = at(k);
+    if n > max {
+        n = at(k - 1.0);
+    } else if n < min {
+        n = at(k + 1.0);
+    }
+    (n.is_finite() && n >= min && n <= max).then_some(n)
+}
+
+/// The number of digits after the decimal point in the shortest decimal
+/// representation of `x`.
+fn decimal_places(x: f64) -> usize {
+    let text = format!("{x}");
+    text.split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len())
+}
+
+/// ECMA-262 §6.1.6.1.20 Number::toString(x) in radix 10: the shortest
+/// digits that round-trip, in plain notation for exponents from −6 to 20
+/// and in scientific notation (`1e+21`, `5e-7`) beyond.
+fn js_number_string(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    if x < 0.0 {
+        return format!("-{}", js_number_string(-x));
+    }
+    if x.is_infinite() {
+        return "Infinity".to_string();
+    }
+    // Rust's `{:e}` gives the shortest round-trip digits: "d.ddde-n".
+    let scientific = format!("{x:e}");
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .unwrap_or((scientific.as_str(), "0"));
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    let k = i64::try_from(digits.len()).unwrap_or(i64::MAX);
+    // x = 0.digits × 10^n.
+    let n = exponent.parse::<i64>().unwrap_or(0) + 1;
+    let zeros = |count: i64| "0".repeat(usize::try_from(count).unwrap_or(0));
+    if k <= n && n <= 21 {
+        format!("{digits}{}", zeros(n - k))
+    } else if 0 < n && n <= 21 {
+        let split = usize::try_from(n).unwrap_or(0).min(digits.len());
+        let (integer, fraction) = digits.split_at(split);
+        format!("{integer}.{fraction}")
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", zeros(-n))
     } else {
-        format!("{value}")
+        let e = n - 1;
+        let sign = if e >= 0 { "+" } else { "-" };
+        let (first, rest) = digits.split_at(1);
+        if rest.is_empty() {
+            format!("{first}e{sign}{}", e.abs())
+        } else {
+            format!("{first}.{rest}e{sign}{}", e.abs())
+        }
     }
 }
 
@@ -586,49 +678,76 @@ fn indeterminate_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value
 // Checkedness
 // ----------------------------------------------------------------------
 
-/// HTML §4.10.5 checkedness of `input`: script-set (dirty) checkedness,
-/// else the `checked` attribute.
+/// HTML §4.10.5 checkedness of `input`. The `CHECKED` state bit records
+/// whether the checkedness differs from the `checked` attribute (which is
+/// what the style system's `:checked` reads), so the attribute and the
+/// bit give the checkedness whoever changed it last: script, a radio
+/// button group, the cloning steps or the attribute itself.
 pub(crate) fn checkedness(realm: &mut dyn Realm, input: NodeId) -> Result<bool, Throw> {
-    let stored = host(realm)?
-        .bindings
-        .html
-        .checkedness
-        .borrow()
-        .get(&input)
-        .copied();
-    match stored {
-        Some((checked, _)) => Ok(checked),
-        None => super::has(realm, input, "checked"),
+    with_doc(realm, |doc| is_checked(doc, input))
+}
+
+/// [`checkedness`] on the document.
+fn is_checked(doc: &Document, input: NodeId) -> bool {
+    doc.element(input)
+        .is_some_and(|e| e.has_attr(&atoms::CHECKED) != e.state.contains(ElementState::CHECKED))
+}
+
+/// Make `input`'s checkedness `checked` (its `CHECKED` bit relative to its
+/// `checked` attribute), telling the style system.
+fn set_checked_bit(page: &mut Page, input: NodeId, checked: bool) {
+    let Some(e) = page.doc.element(input) else {
+        return;
+    };
+    let differs = checked != e.has_attr(&atoms::CHECKED);
+    if e.state.contains(ElementState::CHECKED) == differs {
+        return;
+    }
+    if differs {
+        page.move_state(&[], &[input], ElementState::CHECKED);
+    } else {
+        page.move_state(&[input], &[], ElementState::CHECKED);
     }
 }
 
-/// Make the `CHECKED` state bit (checkedness differing from the `checked`
-/// attribute, as the style system reads it) match `checked`.
-fn sync_checked_bit(realm: &mut dyn Realm, input: NodeId, checked: bool) -> Result<(), Throw> {
-    let attribute = super::has(realm, input, "checked")?;
-    set_state_bit(realm, input, ElementState::CHECKED, checked != attribute)
+/// Whether `n` is an `input` in the Radio Button state.
+fn is_radio(doc: &Document, n: NodeId) -> bool {
+    doc.is_html_element(n, &atoms::INPUT) && input_type(doc, n) == "radio"
 }
 
-/// HTML "Radio Button state (type=radio)", "radio button group": the other radio buttons with
-/// the same form owner, tree and non-empty name.
-fn radio_group(doc: &Document, radio: NodeId) -> Vec<NodeId> {
-    let Some(name) = attr(doc, radio, "name").filter(|n| !n.is_empty()) else {
-        return Vec::new();
-    };
-    let owner = form_owner(doc, radio);
-    doc.descendants(tree_root(doc, radio))
-        .filter(|&n| {
-            n != radio
-                && doc.is_html_element(n, &atoms::INPUT)
-                && input_type(doc, n) == "radio"
-                && attr(doc, n, "name") == Some(name)
-                && form_owner(doc, n) == owner
-        })
+/// HTML "Radio Button state (type=radio)", "radio button group": the
+/// group of `radio` is identified by its tree, its form owner and its
+/// non-empty `name` (`None` for a radio button in no group).
+fn radio_group_key(doc: &Document, radio: NodeId) -> Option<(NodeId, Option<NodeId>, &str)> {
+    let name = attr(doc, radio, "name").filter(|n| !n.is_empty())?;
+    Some((tree_root(doc, radio), form_owner(doc, radio), name))
+}
+
+/// The radio buttons named `name` whose checkedness is true (in any tree;
+/// time proportional to the elements carrying the name).
+fn checked_radios_named(doc: &Document, name: &str) -> Vec<NodeId> {
+    doc.elements_with_name(name)
+        .filter(|&n| is_radio(doc, n) && is_checked(doc, n))
         .collect()
 }
 
+/// The radio buttons with a true checkedness, by name, for the document
+/// generation they were computed at. Checking a radio button unchecks the
+/// checked ones of its group only, found here, so checking each radio of
+/// a large group in turn stays linear. Every change that is not this
+/// module's own checkedness change moves the generation on and empties
+/// the lists; the module's own changes keep them exact and keep them
+/// valid (see [`set_checkedness`]).
+#[derive(Default)]
+pub(crate) struct CheckedRadios {
+    generation: u64,
+    by_name: HashMap<Box<str>, Vec<NodeId>>,
+}
+
 /// Set `input`'s checkedness (and, if `dirty`, its dirty checkedness
-/// flag); checking a radio button unchecks the rest of its group.
+/// flag). Checking a radio button unchecks the other radio buttons of its
+/// group whose checkedness is true (HTML "Radio Button state": "the
+/// element's checkedness is set to true (for whatever reason)").
 pub(crate) fn set_checkedness(
     realm: &mut dyn Realm,
     input: NodeId,
@@ -636,34 +755,99 @@ pub(crate) fn set_checkedness(
     dirty: bool,
 ) -> Result<(), Throw> {
     let host = host(realm)?;
-    {
-        let mut map = host.bindings.html.checkedness.borrow_mut();
-        let was_dirty = map.get(&input).is_some_and(|&(_, d)| d);
-        map.insert(input, (checked, dirty || was_dirty));
+    let state = &host.bindings.html;
+    if dirty {
+        let attribute = super::has(realm, input, "checked")?;
+        state
+            .dirty_checkedness
+            .borrow_mut()
+            .insert(input, attribute);
     }
-    sync_checked_bit(realm, input, checked)?;
-    if !checked {
-        return Ok(());
-    }
-    let others = with_doc(realm, |doc| {
-        if input_type(doc, input) == "radio" {
-            radio_group(doc, input)
+    let mut cache = state.checked_radios.borrow_mut();
+    with_page(realm, |page| {
+        if cache.generation != page.doc.generation() {
+            cache.by_name.clear();
+        }
+        set_checked_bit(page, input, checked);
+        let name = if is_radio(&page.doc, input) {
+            attr(&page.doc, input, "name").filter(|n| !n.is_empty())
         } else {
-            Vec::new()
+            None
+        };
+        if let Some(name) = name {
+            let doc = &page.doc;
+            let list = cache
+                .by_name
+                .entry(name.into())
+                .or_insert_with(|| checked_radios_named(doc, name));
+            if checked {
+                let key = radio_group_key(doc, input);
+                let (others, rest): (Vec<NodeId>, Vec<NodeId>) = list
+                    .iter()
+                    .copied()
+                    .filter(|&n| n != input)
+                    .partition(|&n| radio_group_key(doc, n) == key);
+                *list = rest;
+                list.push(input);
+                for other in others {
+                    set_checked_bit(page, other, false);
+                }
+            } else {
+                list.retain(|&n| n != input);
+            }
         }
-    })?;
-    for other in others {
-        if !checkedness(realm, other)? {
-            continue;
-        }
-        {
-            let mut map = host.bindings.html.checkedness.borrow_mut();
-            let was_dirty = map.get(&other).is_some_and(|&(_, d)| d);
-            map.insert(other, (false, was_dirty));
-        }
-        sync_checked_bit(realm, other, false)?;
+        // Only checkedness changed since the lists were exact.
+        cache.generation = page.doc.generation();
+    })
+}
+
+/// HTML "Radio Button state": the name, the form owner or the type of
+/// `input` changed (a type change is signalled), or it became connected;
+/// if it is a radio button whose checkedness is true, the other radio
+/// buttons of its group become unchecked.
+pub(crate) fn radio_group_changed(realm: &mut dyn Realm, input: NodeId) -> Result<(), Throw> {
+    let checked_radio = with_doc(realm, |doc| is_radio(doc, input) && is_checked(doc, input))?;
+    if checked_radio {
+        set_checkedness(realm, input, true, false)?;
     }
     Ok(())
+}
+
+/// HTML "Radio Button state", for the `input` elements of subtrees just
+/// inserted into the document (by the parser or by script), in tree
+/// order: each radio button whose checkedness is true unchecks the
+/// others of its group, so the last one wins. One pass over the elements
+/// carrying the names involved, however many radios were inserted.
+pub(crate) fn radios_connected(page: &mut Page, inputs: &[NodeId]) {
+    let doc = &page.doc;
+    let mut winners: HashMap<(NodeId, Option<NodeId>, &str), NodeId> = HashMap::new();
+    for &input in inputs {
+        if is_radio(doc, input)
+            && is_checked(doc, input)
+            && let Some(key) = radio_group_key(doc, input)
+        {
+            winners.insert(key, input);
+        }
+    }
+    if winners.is_empty() {
+        return;
+    }
+    let mut names: Vec<&str> = winners.keys().map(|&(_, _, name)| name).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut losers: Vec<NodeId> = Vec::new();
+    for name in names {
+        for n in checked_radios_named(doc, name) {
+            if let Some(key) = radio_group_key(doc, n)
+                && winners.get(&key).is_some_and(|&w| w != n)
+            {
+                losers.push(n);
+            }
+        }
+    }
+    for loser in losers {
+        set_checked_bit(page, loser, false);
+    }
 }
 
 fn checked_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -678,30 +862,38 @@ fn checked_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
     Ok(Value::Undefined)
 }
 
-/// The `checked` attribute changed: without dirty checkedness the
-/// checkedness follows it.
+/// The `checked` attribute was added, changed or removed (HTML §4.10.5):
+/// with the dirty checkedness flag set the checkedness stays as it was
+/// (the `CHECKED` bit is re-expressed against the attribute); without it
+/// the checkedness follows the attribute, and becoming checked unchecks
+/// the rest of a radio button group.
 pub(crate) fn checked_attribute_changed(realm: &mut dyn Realm, input: NodeId) -> Result<(), Throw> {
     if !with_doc(realm, |doc| doc.is_html_element(input, &atoms::INPUT))? {
         return Ok(());
     }
     let host = host(realm)?;
-    let dirty = host
-        .bindings
-        .html
-        .checkedness
-        .borrow()
-        .get(&input)
-        .is_some_and(|&(_, d)| d);
-    if dirty {
-        let checked = checkedness(realm, input)?;
-        return sync_checked_bit(realm, input, checked);
+    let attribute = super::has(realm, input, "checked")?;
+    let dirty = {
+        let mut map = host.bindings.html.dirty_checkedness.borrow_mut();
+        map.get_mut(&input)
+            .map(|had| std::mem::replace(had, attribute))
+    };
+    if let Some(had) = dirty {
+        if had != attribute {
+            // Keep the checkedness the bit expressed against the old
+            // attribute.
+            let bit = with_doc(realm, |doc| {
+                doc.element(input)
+                    .is_some_and(|e| e.state.contains(ElementState::CHECKED))
+            })?;
+            set_state_bit(realm, input, ElementState::CHECKED, !bit)?;
+        }
+        return Ok(());
     }
-    host.bindings.html.checkedness.borrow_mut().remove(&input);
-    let checked = super::has(realm, input, "checked")?;
-    if checked {
+    if attribute {
         set_checkedness(realm, input, true, false)
     } else {
-        sync_checked_bit(realm, input, false)
+        set_state_bit(realm, input, ElementState::CHECKED, false)
     }
 }
 
@@ -788,6 +980,39 @@ mod tests {
         for bad in ["", "+1", "1.", "-", "1e", " 1", "1 ", "0x10", "--1"] {
             assert!(!is_valid_float(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn numbers_serialize_as_javascript_does() {
+        for (x, text) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (6.0, "6"),
+            (-5.5, "-5.5"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (123_456.789, "123456.789"),
+            (1e21, "1e+21"),
+            (1.5e21, "1.5e+21"),
+            (1e20, "100000000000000000000"),
+            (5e-8, "5e-8"),
+            (1.25e-7, "1.25e-7"),
+            (0.000_001, "0.000001"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NAN, "NaN"),
+        ] {
+            assert_eq!(js_number_string(x), text, "{x}");
+        }
+    }
+
+    #[test]
+    fn step_rounding() {
+        assert_eq!(round_to_step(5.5, 0.0, 1.0, 0.0, 100.0), Some(6.0));
+        assert_eq!(round_to_step(5.4, 0.0, 1.0, 0.0, 100.0), Some(5.0));
+        assert_eq!(round_to_step(0.33, 0.0, 0.1, 0.0, 1.0), Some(0.3));
+        assert_eq!(round_to_step(10.0, 0.0, 4.0, 0.0, 10.0), Some(8.0));
+        assert_eq!(round_to_step(5e-8, 0.0, 1.0, 0.0, 1e-7), Some(0.0));
+        assert_eq!(round_to_step(0.5, 0.25, 1.0, 0.25, 0.75), Some(0.25));
+        assert_eq!(round_to_step(0.5, 0.0, 1.0, 0.25, 0.75), None);
     }
 
     #[test]

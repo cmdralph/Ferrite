@@ -278,8 +278,9 @@ pub(crate) mod text;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ferrite_dom::{Atom, NodeId};
 use ferrite_script::{
@@ -620,10 +621,13 @@ pub(crate) struct HtmlState {
     /// Milestone 5 (forms) gives controls real editable values: script-set
     /// values live here and are not yet rendered.
     pub values: RefCell<HashMap<NodeId, String>>,
-    /// HTML §4.10.5 checkedness of inputs that script or a radio button
-    /// group changed: `(checkedness, dirty checkedness flag)`. Inputs
-    /// without an entry follow their `checked` attribute.
-    pub checkedness: RefCell<HashMap<NodeId, (bool, bool)>>,
+    /// HTML §4.10.5 the inputs whose dirty checkedness flag is set, with
+    /// whether they had the `checked` attribute when their checkedness
+    /// was last expressed in the `CHECKED` state bit (the checkedness
+    /// itself is the attribute and the bit: [`forms::controls`]).
+    pub dirty_checkedness: RefCell<HashMap<NodeId, bool>>,
+    /// The checked radio buttons by name ([`forms::controls::CheckedRadios`]).
+    pub checked_radios: RefCell<forms::controls::CheckedRadios>,
     /// HTML §4.10.10 selectedness of options that script changed:
     /// `(selectedness, dirtiness)`. Options without an entry follow their
     /// `selected` attribute.
@@ -632,6 +636,11 @@ pub(crate) struct HtmlState {
     /// a fingerprint of their list of options at the time: until the list
     /// changes, no option is selected by default.
     pub no_selection: RefCell<HashMap<NodeId, u64>>,
+    /// Each select's computed selection, memoized with the document
+    /// generation and the [`Self::selection_version`] it was computed at.
+    pub selections: RefCell<HashMap<NodeId, forms::select::MemoizedSelection>>,
+    /// Changes whenever `selectedness` or `no_selection` changes.
+    pub selection_version: Cell<u64>,
     /// HTML §4.10.12 the default value override of `output` elements.
     pub output_overrides: RefCell<HashMap<NodeId, String>>,
     /// The [[CryptographicNonce]] slot of elements whose `nonce` was set
@@ -639,9 +648,10 @@ pub(crate) struct HtmlState {
     pub nonces: RefCell<HashMap<NodeId, String>>,
     /// HTML §4.11.4 `dialog.returnValue`.
     pub return_values: RefCell<HashMap<NodeId, String>>,
-    /// Form controls by form, memoized per document generation (the named
-    /// property getter of `HTMLFormElement` runs on every property access).
-    pub form_controls: RefCell<HashMap<NodeId, (u64, Vec<NodeId>)>>,
+    /// Form controls and named properties by form, memoized per document
+    /// generation (the named property getter of `HTMLFormElement` runs on
+    /// every property access).
+    pub form_controls: RefCell<HashMap<NodeId, (u64, Rc<forms::FormIndex>)>>,
     /// `decode()` promises waiting for their image.
     pub decodes: RefCell<Vec<PendingDecode>>,
 }
@@ -674,4 +684,13 @@ pub(crate) fn attribute_changed(
     local: &Atom,
 ) -> Result<(), Throw> {
     forms::attribute_changed(realm, element, local)
+}
+
+/// The insertion steps this area owns, for nodes a binding just inserted
+/// (see [`super::post_insert`]): an option inserted with its selectedness
+/// set deselects the other options of a single select. Radio button
+/// groups are settled when the page applies the insertion
+/// ([`forms::controls::radios_connected`]).
+pub(crate) fn inserted(realm: &mut dyn Realm, nodes: &[NodeId]) -> Result<(), Throw> {
+    forms::select::options_inserted(realm, nodes)
 }
