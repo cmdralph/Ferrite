@@ -134,6 +134,13 @@ debug = "limited"
 opt-level = 2
 debug = false
 
+[profile.dev.package.ferrite-script]
+# Except ferrite-script: Boa's recursive parser is generic over the source
+# reader, so the copy that parses scripts is compiled here. Unoptimized, its
+# frames are several times larger, and a tab's stack overflows at a fraction
+# of the nesting the pre-parse bound (src/boa/nesting.rs) allows.
+opt-level = 2
+
 [profile.test]
 opt-level = 1
 
