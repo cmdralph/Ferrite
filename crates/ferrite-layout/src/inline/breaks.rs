@@ -152,7 +152,8 @@ impl BreakInput<'_> {
 }
 
 /// Compute the sorted soft wrap opportunities of a prepared text. The end of
-/// the text is always included (non-forced) when the text is not empty.
+/// the text is always included when the text is not empty (forced when the
+/// text ends with a forced break).
 pub(crate) fn compute(inp: &BreakInput<'_>) -> Vec<Brk> {
     let text = inp.text;
     let n = text.len();
@@ -283,9 +284,15 @@ pub(crate) fn compute(inp: &BreakInput<'_>) -> Vec<Brk> {
         });
     }
     if n > 0 {
+        // The end of the text (UAX #14 LB3); a forced break when the text
+        // ends with one (a trailing `<br>`: what follows it, floats and
+        // abspos boxes, starts the next line).
+        let forced = inp
+            .char_before(n)
+            .is_some_and(|(_, c)| c == '\n' || is_bk_or_nl(c));
         out.push(Brk {
             pos: u32::try_from(n).unwrap_or(u32::MAX),
-            flags: 0,
+            flags: if forced { B_MANDATORY } else { 0 },
         });
     }
     out

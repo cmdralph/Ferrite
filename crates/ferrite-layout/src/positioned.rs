@@ -213,16 +213,14 @@ impl Layouter<'_> {
     /// is right-to-left (CSS 2.1 §10.3.7 sets `right` to the static
     /// position) and the producer of the static position reports the
     /// right edge: block layout for block-level children
-    /// (`flow::Layouter::layout_block_children`), inline layout for
+    /// (`flow::Layouter::layout_block_children`), and inline layout for
     /// inline-level hypothetical boxes (a zero-width point at the pen
-    /// position), and the block container for block-level ones inside
-    /// inline content (`flow::Layouter::finish`). Static positions of
-    /// flex/grid/table children are left edges.
+    /// position) and block-level ones (the container's start content
+    /// edge, `inline::layout`). Static positions of flex/grid/table
+    /// children are left edges.
     pub(crate) fn static_end_edge(&self, id: BoxId) -> bool {
         // The static-position containing block: the nearest block
-        // container ancestor (through inline boxes). (Inline layout
-        // reports a block-level hypothetical box's left edge; the block
-        // container converts it, `flow::Layouter::finish`.)
+        // container ancestor (through inline boxes).
         let mut q = self.b(id).parent;
         for _ in 0..1100 {
             let Some(qid) = q else { return false };
