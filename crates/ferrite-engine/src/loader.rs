@@ -26,6 +26,7 @@ pub(crate) const MAX_DOCUMENT_BYTES: usize = 128 << 20;
 pub(crate) const MAX_STYLESHEET_BYTES: usize = 16 << 20;
 pub(crate) const MAX_IMAGE_BYTES: usize = 64 << 20;
 pub(crate) const MAX_FAVICON_BYTES: usize = 4 << 20;
+pub(crate) const MAX_SCRIPT_BYTES: usize = 16 << 20;
 
 /// Navigation progress messages are sent at most every this many bytes.
 const PROGRESS_STEP: usize = 64 << 10;

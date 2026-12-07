@@ -20,7 +20,8 @@ fn online() -> HeadlessPage {
 
 /// The computed `color` of `#id` (after a render).
 fn color(page: &HeadlessPage, id: &str) -> Color {
-    let doc = page.document();
+    let doc_ref = page.document();
+    let doc = &*doc_ref;
     let node = doc
         .get_element_by_id(doc.root(), id)
         .unwrap_or_else(|| panic!("no #{id}"));

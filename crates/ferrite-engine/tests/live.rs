@@ -65,7 +65,8 @@ fn report(url: &str, net: Arc<NetService>) {
     for f in page.failed_subresources() {
         println!("   FAILED {} — {}", f.url, f.reason);
     }
-    let doc = page.document();
+    let doc_ref = page.document();
+    let doc = &*doc_ref;
     let resources = page.image_resources();
     let mut missing = 0;
     let mut total = 0;

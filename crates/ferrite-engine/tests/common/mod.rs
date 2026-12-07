@@ -355,6 +355,7 @@ pub fn config(net: Arc<NetService>) -> EngineConfig {
         viewport: Size::new(800.0, 600.0),
         device_pixel_ratio: 1.0,
         compat: CompatLog::new(),
+        script: None,
     }
 }
 

@@ -2,12 +2,13 @@
 //! --screenshot`. It drives the same [`Engine`] as a tab, on the calling
 //! thread, and blocks until every subresource has loaded or failed.
 
+use std::cell::Ref;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferrite_css::StyleMap;
-use ferrite_dom::Document;
+use ferrite_dom::{Document, NodeId};
 use ferrite_gfx::{CompatLog, ImageData, ImageKey, Size, TextMeasurer};
 use ferrite_layout::{ImageResources, LayoutTree};
 use ferrite_net::NetService;
@@ -19,6 +20,7 @@ use crate::fixup::{InputKind, fixup_input};
 use crate::loader::Msg;
 use crate::messages::{EngineCommand, EngineEvent, TabId};
 use crate::page::{FailedLoad, PageTimings};
+use crate::script::{ConsoleEntry, DocumentReadyState};
 use crate::tab::guarded;
 use crate::{EventSink, dump};
 
@@ -82,6 +84,7 @@ impl HeadlessPage {
             device_pixel_ratio: 1.0,
             compat: compat.clone(),
             headless: true,
+            script: None,
         };
         let engine = Engine::new(TabId(0), setup, sink.clone(), tx);
         Self {
@@ -96,8 +99,15 @@ impl HeadlessPage {
         }
     }
 
+    /// Enable scripting with `engine` for the documents loaded from now on
+    /// (`None`: disabled, the default; `<noscript>` content renders).
+    pub fn set_script_engine(&mut self, engine: Option<Arc<dyn ferrite_script::ScriptEngine>>) {
+        self.engine.set_script(engine);
+    }
+
     /// Load an HTML string as if fetched from `base_url`; blocks until all
-    /// stylesheets and images it references have loaded (or failed).
+    /// stylesheets and images it references have loaded (or failed), and
+    /// the scripts that delay the load have run.
     pub fn load_html(&mut self, html: &str, base_url: &str) {
         let url = Url::parse(base_url).unwrap_or_else(|_| about_blank());
         self.sink.take();
@@ -152,10 +162,10 @@ impl HeadlessPage {
     /// Log the load's timings and failed subresources (`ferrite
     /// --screenshot` shows them at the default `info` level).
     fn log_load(&self) {
-        let t = self.engine.page.timings;
+        let t = self.engine.page.borrow().timings;
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         tracing::info!(
-            url = %crate::internal_pages::ellipsize(self.engine.page.url.as_str(), 300),
+            url = %crate::internal_pages::ellipsize(self.engine.page.borrow().url.as_str(), 300),
             network_ms = ms(t.network),
             parse_ms = ms(t.parse),
             discover_ms = ms(t.discover),
@@ -166,7 +176,7 @@ impl HeadlessPage {
             failed = t.subresources_failed,
             "page loaded"
         );
-        for f in self.engine.page.failed_loads().iter().take(40) {
+        for f in self.engine.page.borrow().failed_loads().iter().take(40) {
             tracing::info!(url = %crate::internal_pages::ellipsize(&f.url, 300), reason = %f.reason, "subresource failed");
         }
     }
@@ -215,7 +225,7 @@ impl HeadlessPage {
             }
         };
         self.last_list = Some(list.clone());
-        let t = self.engine.page.timings;
+        let t = self.engine.page.borrow().timings;
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         tracing::info!(
             restyle_ms = ms(t.restyle_total),
@@ -230,7 +240,7 @@ impl HeadlessPage {
     }
 
     pub fn title(&self) -> Option<String> {
-        self.engine.page.title.clone()
+        self.engine.page.borrow().title.clone()
     }
 
     /// The root scroll position in CSS px (page coordinates of the
@@ -251,76 +261,123 @@ impl HeadlessPage {
 
     /// The document URL.
     pub fn url(&self) -> String {
-        self.engine.page.url.to_string()
+        self.engine.page.borrow().url.to_string()
     }
 
-    /// The document.
-    pub fn document(&self) -> &Document {
-        &self.engine.page.doc
+    /// The document. A borrow of the page: release it before calling a
+    /// `&mut self` method.
+    pub fn document(&self) -> Ref<'_, Document> {
+        Ref::map(self.engine.page.borrow(), |p| &p.doc)
+    }
+
+    /// Change the document from Rust, as a script would: the changes reach
+    /// style, layout and resource loading through the mutation journal
+    /// (new style sheets and images load, removed ones unload). Blocks
+    /// until what the change started has loaded.
+    pub fn mutate(&mut self, f: impl FnOnce(&mut Document)) {
+        {
+            let mut page = self.engine.page.borrow_mut();
+            f(&mut page.doc);
+            page.apply_mutations();
+        }
+        self.wait_until_loaded();
+    }
+
+    /// Run `source` as a classic script of the document (as a task would),
+    /// then wait for what it started. False when scripting is disabled.
+    pub fn evaluate_script(&mut self, source: &str) -> bool {
+        let source = source.to_string();
+        let mut ran = false;
+        guarded(&mut self.engine, |e| ran = e.evaluate_script(&source));
+        self.wait_until_loaded();
+        ran
+    }
+
+    /// Console messages and uncaught exceptions of the document (the last
+    /// [`crate::MAX_CONSOLE_ENTRIES`]).
+    pub fn console(&self) -> Vec<ConsoleEntry> {
+        self.engine.page.borrow().console.entries()
+    }
+
+    /// `document.readyState`.
+    pub fn ready_state(&self) -> DocumentReadyState {
+        self.engine.page.borrow().ready_state()
+    }
+
+    /// `document.currentScript` (`None` outside script execution).
+    pub fn current_script(&self) -> Option<NodeId> {
+        self.engine.page.borrow().current_script()
     }
 
     /// Computed styles (after [`HeadlessPage::render`]).
-    pub fn styles(&self) -> &StyleMap {
-        self.engine.page.styles()
+    pub fn styles(&self) -> Ref<'_, StyleMap> {
+        Ref::map(self.engine.page.borrow(), |p| p.styles())
     }
 
     /// The layout tree (after [`HeadlessPage::render`]).
-    pub fn layout(&self) -> &LayoutTree {
-        self.engine.page.layout_tree()
+    pub fn layout(&self) -> Ref<'_, LayoutTree> {
+        Ref::map(self.engine.page.borrow(), |p| p.layout_tree())
     }
 
     /// Decoded images known to layout (`<img>` by element, CSS images by
     /// URL), with density-corrected sizes.
-    pub fn image_resources(&self) -> &ImageResources {
-        self.engine.page.resources()
+    pub fn image_resources(&self) -> Ref<'_, ImageResources> {
+        Ref::map(self.engine.page.borrow(), |p| p.resources())
     }
 
     /// A decoded image by key.
     pub fn image(&self, key: ImageKey) -> Option<Arc<ImageData>> {
-        self.engine.page.decoded_images().get(&key).cloned()
+        self.engine
+            .page
+            .borrow()
+            .decoded_images()
+            .get(&key)
+            .cloned()
     }
 
     /// The style sheets applied to the document, in order (linked sheets
     /// by URL, `<style>` elements as `inline`).
     pub fn stylesheets(&self) -> Vec<String> {
-        self.engine.page.applied_stylesheets()
+        self.engine.page.borrow().applied_stylesheets()
     }
 
     /// `@import`ed sheets that loaded (sorted URLs).
     pub fn imported_stylesheets(&self) -> Vec<String> {
-        self.engine.page.loaded_imports()
+        self.engine.page.borrow().loaded_imports()
     }
 
     /// Canvas size from the last layout.
     pub fn content_size(&self) -> Size {
-        self.engine.page.content_size()
+        self.engine.page.borrow().content_size()
     }
 
     /// Per-stage timings of the last load and render.
     pub fn timings(&self) -> PageTimings {
-        self.engine.page.timings
+        self.engine.page.borrow().timings
     }
 
     /// Subresources of the current document that failed to load or
     /// decode, with the reason (bounded).
     pub fn failed_subresources(&self) -> Vec<FailedLoad> {
-        self.engine.page.failed_loads().to_vec()
+        self.engine.page.borrow().failed_loads().to_vec()
     }
 
     /// The DOM in html5lib test format.
     pub fn dump_dom(&self) -> String {
-        dump::dump_dom(&self.engine.page.doc)
+        dump::dump_dom(&self.engine.page.borrow().doc)
     }
 
     /// Every element's main computed values (run [`HeadlessPage::render`]
     /// first).
     pub fn dump_styles(&self) -> String {
-        dump::dump_styles(&self.engine.page.doc, self.engine.page.styles())
+        let page = self.engine.page.borrow();
+        dump::dump_styles(&page.doc, page.styles())
     }
 
     /// The fragment tree (run [`HeadlessPage::render`] first).
     pub fn dump_layout(&self) -> String {
-        dump::dump_layout(&self.engine.page.doc, self.engine.page.layout_tree())
+        let page = self.engine.page.borrow();
+        dump::dump_layout(&page.doc, page.layout_tree())
     }
 
     /// The last rendered display list.
@@ -348,10 +405,18 @@ impl HeadlessPage {
                 }
             }
             guarded(&mut self.engine, Engine::after_messages);
-            if !self.engine.is_navigating() && !self.engine.page.has_outstanding_work() {
+            if self.engine.has_script_work() {
+                if Instant::now() >= deadline {
+                    let cmd = EngineCommand::Stop;
+                    guarded(&mut self.engine, |e| e.handle(Msg::Command(cmd)));
+                    return;
+                }
+                continue;
+            }
+            if !self.engine.is_navigating() && !self.engine.page.borrow().has_outstanding_work() {
                 // Restyle to discover CSS images; done when none appear.
                 guarded(&mut self.engine, Engine::discover_css_images);
-                if !self.engine.page.has_outstanding_work() {
+                if !self.engine.page.borrow().has_outstanding_work() {
                     guarded(&mut self.engine, Engine::after_messages);
                     return;
                 }
@@ -359,7 +424,7 @@ impl HeadlessPage {
             }
             let now = Instant::now();
             if now >= deadline {
-                let url = self.engine.page.url_arc();
+                let url = self.engine.page.borrow().url_arc();
                 self.compat.record(
                     ferrite_gfx::CompatArea::Net,
                     "headless load timeout (unfinished loads cancelled)",
@@ -378,20 +443,6 @@ impl HeadlessPage {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
-    }
-}
-
-impl Engine {
-    /// Parse and commit an HTML string as the document at `url` (headless).
-    pub(crate) fn load_html_document(&mut self, html: &str, url: Url) {
-        let log = self.compat().clone();
-        log.scope(Some(Arc::from(url.as_str())), || {
-            let start = Instant::now();
-            let doc = ferrite_html::parse_document(html, &crate::documents::parse_options());
-            let parse = start.elapsed();
-            self.commit_parsed_html(doc, url);
-            self.page.timings.parse = parse;
-        });
     }
 }
 
@@ -415,20 +466,28 @@ mod tests {
     }
 
     fn id(p: &HeadlessPage, id: &str) -> NodeId {
-        let doc = &p.engine.page.doc;
-        doc.get_element_by_id(doc.root(), id).unwrap()
+        let page = p.engine.page.borrow();
+        page.doc.get_element_by_id(page.doc.root(), id).unwrap()
     }
 
     fn has_state(p: &HeadlessPage, node: NodeId, bit: ElementState) -> bool {
-        p.engine.page.doc.element(node).unwrap().state.contains(bit)
+        p.engine
+            .page
+            .borrow()
+            .doc
+            .element(node)
+            .unwrap()
+            .state
+            .contains(bit)
     }
 
     fn click(p: &mut HeadlessPage, link_id: &str) {
         let node = id(p, link_id);
-        let (link, url) = p.engine.page.link_for(node).unwrap();
+        let (link, url) = p.engine.page.borrow().link_for(node).unwrap();
         // As `Engine::handle` would: inside the document's compat scope.
         let log = p.compat.clone();
-        log.scope(Some(p.engine.page.url_arc()), || {
+        let url_arc = p.engine.page.borrow().url_arc();
+        log.scope(Some(url_arc), || {
             p.engine
                 .follow_link(link, url, MouseButton::Left, Modifiers::default())
         });
@@ -451,12 +510,12 @@ mod tests {
     fn link_resolution() {
         let p = page(LINKS);
         let inner = id(&p, "inner");
-        let (link, url) = p.engine.page.link_for(inner).unwrap();
+        let (link, url) = p.engine.page.borrow().link_for(inner).unwrap();
         assert_eq!(link, id(&p, "frag"));
         assert_eq!(url.as_str(), "https://example.test/dir/page#target");
-        let (_, svg) = p.engine.page.link_for(id(&p, "svg")).unwrap();
+        let (_, svg) = p.engine.page.borrow().link_for(id(&p, "svg")).unwrap();
         assert_eq!(svg.as_str(), "https://example.test/dir/page#target");
-        assert!(p.engine.page.link_for(id(&p, "target")).is_none());
+        assert!(p.engine.page.borrow().link_for(id(&p, "target")).is_none());
     }
 
     #[test]
@@ -539,25 +598,29 @@ mod tests {
     fn hover_and_active_chains() {
         let mut p = page(LINKS);
         let inner = id(&p, "inner");
-        let chain = p.engine.page.element_chain(Some(inner));
+        let chain = p.engine.page.borrow().element_chain(Some(inner));
         assert_eq!(chain.len(), 4, "span, a, body, html");
-        p.engine.page.move_state(&[], &chain, ElementState::HOVER);
+        p.engine
+            .page
+            .borrow_mut()
+            .move_state(&[], &chain, ElementState::HOVER);
         for &n in &chain {
             assert!(has_state(&p, n, ElementState::HOVER));
         }
         let target = id(&p, "target");
-        let other = p.engine.page.element_chain(Some(target));
+        let other = p.engine.page.borrow().element_chain(Some(target));
         p.engine
             .page
+            .borrow_mut()
             .move_state(&chain, &other, ElementState::HOVER);
         assert!(!has_state(&p, inner, ElementState::HOVER));
         assert!(has_state(&p, target, ElementState::HOVER));
-        let body = p.engine.page.doc.body().unwrap();
+        let body = p.engine.page.borrow().doc.body().unwrap();
         assert!(has_state(&p, body, ElementState::HOVER));
         // State changes invalidate style and repaint.
-        assert!(p.engine.page.needs_update());
+        assert!(p.engine.page.borrow().needs_update());
         let _ = p.render();
-        assert!(!p.engine.page.needs_update());
+        assert!(!p.engine.page.borrow().needs_update());
     }
 
     /// Rows of 20px Ahem text, one per line, at y = 0, 20, 40, ...
@@ -623,7 +686,7 @@ mod tests {
         // `cursor: auto` on a link: still a pointer over the link.
         let auto_link = move_to(&mut p, 10.0, 70.0);
         assert_eq!(cursor_of(&auto_link), Some(CursorKind::Pointer));
-        let page = &p.engine.page;
+        let page = p.engine.page.borrow();
         assert_eq!(page.cursor_for(None, false, false), CursorKind::Default);
     }
 
@@ -644,17 +707,17 @@ mod tests {
         let _ = p.render();
         let (o, f, bad, g) = (id(&p, "o"), id(&p, "f"), id(&p, "bad"), id(&p, "g"));
         assert_eq!(
-            p.engine.page.object_state(o),
+            p.engine.page.borrow().object_state(o),
             Some(crate::page::ObjectState::Loading)
         );
         assert!(!p.layout().border_boxes(f).is_empty(), "fallback first");
         p.wait_until_loaded();
         assert_eq!(
-            p.engine.page.object_state(o),
+            p.engine.page.borrow().object_state(o),
             Some(crate::page::ObjectState::Image)
         );
         assert_eq!(
-            p.engine.page.object_state(bad),
+            p.engine.page.borrow().object_state(bad),
             Some(crate::page::ObjectState::Fallback)
         );
         let _ = p.render();
@@ -707,19 +770,23 @@ mod tests {
         };
         let shown = Arc::new(with_image(&shown_url));
         let inside_style = Arc::new(with_image(&hidden_url));
-        p.engine.page.test_set_styles_and_scan(|styles| {
-            let doc_root = ComputedStyle::initial();
-            let mut none = doc_root.clone();
-            Arc::make_mut(&mut none.box_).display = Display::None;
-            for n in [bg, hidden, inside] {
-                styles.set(n, Arc::new(doc_root.clone()));
-            }
-            styles.set(bg, shown);
-            styles.set(hidden, Arc::new(none));
-            styles.set(inside, inside_style);
-        });
+        p.engine
+            .page
+            .borrow_mut()
+            .test_set_styles_and_scan(|styles| {
+                let doc_root = ComputedStyle::initial();
+                let mut none = doc_root.clone();
+                Arc::make_mut(&mut none.box_).display = Display::None;
+                for n in [bg, hidden, inside] {
+                    styles.set(n, Arc::new(doc_root.clone()));
+                }
+                styles.set(bg, shown);
+                styles.set(hidden, Arc::new(none));
+                styles.set(inside, inside_style);
+            });
         p.wait_until_loaded();
-        let by_url = &p.engine.page.resources().by_url;
+        let page = p.engine.page.borrow();
+        let by_url = &page.resources().by_url;
         let loaded = by_url.get(&*shown_url).copied().unwrap();
         assert_eq!((loaded.width, loaded.height), (3, 2));
         assert!(
@@ -765,15 +832,15 @@ mod tests {
             "{img_box:?}"
         );
         p.wait_until_loaded();
-        let flags = |n: NodeId| p.engine.page.doc.node(n).flags;
+        let flags = |n: NodeId| p.engine.page.borrow().doc.node(n).flags;
         assert!(flags(img).contains(NodeFlags::LAYOUT_DIRTY));
         assert!(flags(li).contains(NodeFlags::LAYOUT_DIRTY));
         assert!(flags(before).contains(NodeFlags::LAYOUT_DIRTY));
         assert!(flags(bg).contains(NodeFlags::PAINT_DIRTY));
         assert!(!flags(bg).contains(NodeFlags::LAYOUT_DIRTY));
-        assert!(p.engine.page.needs_update());
+        assert!(p.engine.page.borrow().needs_update());
         let list = p.render();
-        assert!(!p.engine.page.needs_update());
+        assert!(!p.engine.page.borrow().needs_update());
         let img_box = p.layout().border_boxes(img);
         assert_eq!(
             img_box.first().map(|r| (r.width(), r.height())),
@@ -863,6 +930,7 @@ mod tests {
         assert_eq!(
             p.engine
                 .page
+                .borrow()
                 .scroll_offsets
                 .values()
                 .copied()
@@ -928,10 +996,16 @@ mod tests {
              <a id=a href=x>link</a>",
         );
         assert!(!has_lime(&p.render()));
-        let chain = p.engine.page.element_chain(Some(id(&p, "a")));
-        p.engine.page.move_state(&[], &chain, ElementState::HOVER);
+        let chain = p.engine.page.borrow().element_chain(Some(id(&p, "a")));
+        p.engine
+            .page
+            .borrow_mut()
+            .move_state(&[], &chain, ElementState::HOVER);
         assert!(has_lime(&p.render()));
-        p.engine.page.move_state(&chain, &[], ElementState::HOVER);
+        p.engine
+            .page
+            .borrow_mut()
+            .move_state(&chain, &[], ElementState::HOVER);
         assert!(!has_lime(&p.render()));
     }
 
@@ -939,14 +1013,14 @@ mod tests {
     fn zoom_scales_the_layout_viewport() {
         let mut p = page("<p>x</p>");
         p.engine.handle(Msg::Command(EngineCommand::SetZoom(2.0)));
-        let d = p.engine.page.device().clone();
+        let d = p.engine.page.borrow().device().clone();
         assert_eq!(d.viewport, Size::new(400.0, 300.0));
         assert_eq!(d.device_pixel_ratio, 2.0);
         p.engine.handle(Msg::Command(EngineCommand::Resize {
             viewport: Size::new(1000.0, 500.0),
             device_pixel_ratio: 1.5,
         }));
-        let d = p.engine.page.device().clone();
+        let d = p.engine.page.borrow().device().clone();
         assert_eq!(d.viewport, Size::new(500.0, 250.0));
         assert_eq!(d.device_pixel_ratio, 3.0);
     }
@@ -1061,5 +1135,49 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// A journal that overflowed says nothing about what changed: the
+    /// whole document is scanned again (new sheets and images are found,
+    /// removed ones unbound) and the next restyle is a full one.
+    #[test]
+    fn journal_overflow_rescans_the_document() {
+        let mut p = page(&format!(
+            "<style id=s>p {{ color: rgb(0 0 1) }}</style><p id=p>x</p><img id=i src='{}'>",
+            png_url(2, 2)
+        ));
+        let _ = p.render();
+        assert_eq!(p.stylesheets().len(), 1);
+        let img = id(&p, "i");
+        {
+            let mut page = p.engine.page.borrow_mut();
+            let doc = &mut page.doc;
+            // Changes the journal does not record.
+            doc.set_recording(false);
+            let style = doc.get_element_by_id(doc.root(), "s").unwrap();
+            doc.detach(style);
+            doc.detach(img);
+            let body = doc.body().unwrap();
+            let added = doc.create_html_element("style", &[]);
+            doc.append_text(added, "p { color: rgb(0 0 2) }").unwrap();
+            doc.append_child(body, added).unwrap();
+            doc.set_recording(true);
+            page.process_mutations(
+                ferrite_dom::Mutations {
+                    records: Vec::new(),
+                    overflowed: true,
+                },
+                false,
+            );
+        }
+        p.wait_until_loaded();
+        let _ = p.render();
+        assert_eq!(p.stylesheets(), ["inline"]);
+        assert!(!p.image_resources().by_node.contains_key(&img));
+        let n = id(&p, "p");
+        assert_eq!(
+            p.styles().get(n).unwrap().inherited.color,
+            ferrite_gfx::Color::from_rgba8(0, 0, 2, 255)
+        );
     }
 }

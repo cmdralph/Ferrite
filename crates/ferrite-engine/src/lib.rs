@@ -1,6 +1,6 @@
 //! The engine: one page per tab, running on its own thread, owning
-//! the DOM, style, layout, paint and (Milestone 4) script. It talks to the
-//! UI only through [`messages`].
+//! the DOM, style, layout, paint and script. It talks to the UI only
+//! through [`messages`].
 //!
 //! CONTRACT used by `ferrite-ui`, `ferrite` and the reftest harness:
 //! [`spawn_tab`], [`TabHandle`], [`EventSink`], [`EngineConfig`] and
@@ -10,7 +10,10 @@
 //! - [`messages`]: the UI ↔ engine boundary and its coordinate conventions
 //! - `tab`: the engine thread (event loop, panic recovery)
 //! - `engine`: navigation, session history, frames, input
-//! - `page`: one document with its styles, layout, images and loads
+//! - `page`: one document with its styles, layout, images and loads;
+//!   `page::mutations` turns DOM changes into restyles and loads
+//! - `script`: the per-document script runtime, the streaming HTML parser
+//!   driver (`script::parse`) and script elements (`script::loading`)
 //! - `loader`: the single event channel; fetches and off-thread decodes
 //! - [`fixup`]: address-bar input → URL
 //! - `documents`, `internal_pages`: documents built from responses, and
@@ -44,6 +47,9 @@ use ferrite_net::NetService;
 pub use headless::{DEFAULT_LOAD_TIMEOUT, HeadlessPage};
 pub use messages::{EngineCommand, EngineEvent, Frame, InputEvent, SecurityState, TabId};
 pub use page::{FailedLoad, PageTimings};
+pub use script::{
+    ConsoleEntry, ConsoleLevel, DocumentReadyState, DocumentWriteError, MAX_CONSOLE_ENTRIES,
+};
 
 /// Stack size of tab threads, and the minimum for threads that drive a
 /// [`HeadlessPage`]. Layout recurses once per box-tree level, up to the
@@ -75,6 +81,9 @@ pub struct EngineConfig {
     /// Process-wide `ferrite://compat` log. Each tab scopes it to the
     /// document it is processing (`CompatLog::scope`).
     pub compat: CompatLog,
+    /// The JavaScript engine every tab creates its documents' realms with
+    /// (`None`: scripting is disabled, `<noscript>` content renders).
+    pub script: Option<Arc<dyn ferrite_script::ScriptEngine>>,
 }
 
 /// Handle to a running tab. Dropping it shuts the tab down.
@@ -134,4 +143,8 @@ pub mod testing {
     pub fn set_panic_trigger(trigger: Option<&str>) {
         crate::engine::set_panic_trigger(trigger);
     }
+
+    /// A document realm's embedder data: script engines used in tests
+    /// reach the page through it ([`ScriptHost::from_realm`]).
+    pub use crate::script::ScriptHost;
 }

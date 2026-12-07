@@ -147,15 +147,9 @@ pub(crate) fn resource_type(
 }
 
 impl Page {
-    /// Run the object algorithm for every `<object>` found by discovery.
-    pub(super) fn start_objects(&mut self, objects: Vec<NodeId>) {
-        for node in objects {
-            self.start_object(node);
-        }
-    }
-
-    /// HTML §4.8.7 steps 3.1–3.5 for one `<object>`.
-    fn start_object(&mut self, node: NodeId) {
+    /// HTML §4.8.7 steps 3.1–3.5 for one `<object>` (found by discovery,
+    /// inserted later, or whose `data`/`type` changed).
+    pub(super) fn start_object(&mut self, node: NodeId) {
         let Some(el) = self.doc.element(node) else {
             return;
         };
@@ -212,7 +206,7 @@ impl Page {
                 type_attr,
             },
             MAX_IMAGE_BYTES,
-            false,
+            super::SheetBlocking::default(),
         );
         self.objects.insert(node, ObjectState::Loading);
     }
@@ -225,6 +219,11 @@ impl Page {
         type_attr: Option<String>,
         result: Result<Box<Response>, NetError>,
     ) {
+        // The element left the document (or its `data` changed) meanwhile.
+        if self.objects.get(&node) != Some(&ObjectState::Loading) {
+            self.loads_done += 1;
+            return;
+        }
         let response = match result {
             Ok(r) if r.head.ok() => r,
             other => {

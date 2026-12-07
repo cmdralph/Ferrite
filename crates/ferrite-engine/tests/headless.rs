@@ -58,7 +58,8 @@ fn offline_html_with_data_images_and_density() {
     );
     page.load_html(&html, "https://example.test/dir/page.html");
     assert_eq!(page.title().as_deref(), Some("Data images"));
-    let doc = page.document();
+    let doc_ref = page.document();
+    let doc = &*doc_ref;
     let res = page.image_resources();
     let a = res.by_node.get(&by_id(doc, "a")).copied().unwrap();
     assert_eq!((a.width, a.height), (4, 2));
@@ -146,7 +147,8 @@ fn file_urls_load_stylesheets_and_images() {
         page.stylesheets(),
         vec![css.to_string(), "inline".to_string(), "inline".to_string()]
     );
-    let doc = page.document();
+    let doc_ref = page.document();
+    let doc = &*doc_ref;
     let pic = page
         .image_resources()
         .by_node
@@ -160,6 +162,7 @@ fn file_urls_load_stylesheets_and_images() {
             .by_node
             .contains_key(&by_id(doc, "missing"))
     );
+    drop(doc_ref);
     // Resizing to print-like widths does not lose state; rendering works.
     page.set_viewport(Size::new(320.0, 480.0));
     assert!(page.render().validate().is_ok());
@@ -373,7 +376,8 @@ fn noscript_content_renders_as_markup() {
                 <body style='margin:0;font:10px/10px Ahem'><noscript><p id=n>visible <b id=b>bold</b></p></noscript>";
     let check = |page: &mut HeadlessPage| {
         let _ = page.render();
-        let doc = page.document();
+        let doc_ref = page.document();
+        let doc = &*doc_ref;
         let n = by_id(doc, "n");
         let b = by_id(doc, "b");
         assert!(doc.is_html_element(b, &ferrite_dom::atoms::B));
@@ -428,7 +432,8 @@ fn objects_show_images_or_their_fallback() {
     let mut page = offline();
     page.load_html(&html, "https://example.test/page.html");
     page.render();
-    let doc = page.document();
+    let doc_ref = page.document();
+    let doc = &*doc_ref;
     let shown = |id: &str| {
         page.image_resources()
             .by_node
@@ -485,7 +490,8 @@ fn objects_fall_back_on_http_errors_and_update_when_loaded() {
                 <object id=b data=/img><span id=fb>b</span></object>";
     page.load_html(html, &server.url("/page"));
     page.render();
-    let doc = page.document();
+    let doc_ref = page.document();
+    let doc = &*doc_ref;
     assert!(
         !page
             .image_resources()

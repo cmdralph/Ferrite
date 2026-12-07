@@ -70,6 +70,7 @@ pub(crate) fn run(
         device_pixel_ratio: config.device_pixel_ratio,
         compat: config.compat,
         headless: false,
+        script: config.script,
     };
     let created = catch_unwind(AssertUnwindSafe(|| {
         Engine::new(id, setup, events.clone(), tx)

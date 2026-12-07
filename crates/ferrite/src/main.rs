@@ -104,6 +104,7 @@ fn engine_config(
         viewport: Size::new(window.0, (window.1 - chrome).max(1.0)),
         device_pixel_ratio: 1.0,
         compat,
+        script: None,
     }
 }
 
