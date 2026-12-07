@@ -2,7 +2,14 @@
 //!
 //! Each filter returns the matching descendants (exclusive) of a root in
 //! tree order, walking iteratively. A live `HTMLCollection` keeps a
-//! [`LiveList`] and recomputes only when [`Document::generation`] moved.
+//! [`LiveList`] and recomputes only when the document changed in a way the
+//! filter can see ([`Document::generation`], or
+//! [`Document::tree_generation`] for filters over the tree and element
+//! names only).
+//!
+//! "Is an HTML document" and the quirks-mode checks look at the root's node
+//! document, so collections over a document script created follow its
+//! type.
 
 use crate::atom::Atom;
 use crate::document::{Document, DocumentKind};
@@ -36,7 +43,7 @@ pub fn elements_by_tag_name(doc: &Document, root: NodeId, qualified: &str) -> Ve
     if qualified == "*" {
         return filter_descendants(doc, root, |_| true);
     }
-    if doc.kind == DocumentKind::Html {
+    if doc.kind_of(root) == DocumentKind::Html {
         let lower = qualified.to_ascii_lowercase();
         return filter_descendants(doc, root, |e| {
             if e.name.ns == Namespace::Html {
@@ -76,7 +83,7 @@ pub fn elements_by_class_name(doc: &Document, root: NodeId, names: &str) -> Vec<
     if classes.is_empty() {
         return Vec::new();
     }
-    let quirks = doc.quirks_mode() == QuirksMode::Quirks;
+    let quirks = doc.quirks_mode_of(root) == QuirksMode::Quirks;
     if quirks {
         return filter_descendants(doc, root, |e| {
             classes
@@ -97,8 +104,9 @@ pub fn elements_by_name(doc: &Document, root: NodeId, name: &str) -> Vec<NodeId>
 }
 
 /// A cached filter result for a live collection: valid while the
-/// document's [`Document::generation`] is unchanged. The owner must use
-/// one `LiveList` per (document, filter) pair.
+/// document's [`Document::generation`] (or the key given to
+/// [`Self::get_keyed`]) is unchanged. The owner must use one `LiveList`
+/// per (document, filter) pair.
 #[derive(Clone, Debug, Default)]
 pub struct LiveList {
     cache: Option<(u64, Vec<NodeId>)>,
@@ -116,10 +124,23 @@ impl LiveList {
         doc: &Document,
         compute: impl FnOnce(&Document) -> Vec<NodeId>,
     ) -> &[NodeId] {
-        let generation = doc.generation();
-        let stale = !matches!(&self.cache, Some((g, _)) if *g == generation);
+        self.get_keyed(doc.generation(), doc, compute)
+    }
+
+    /// The current list, recomputed with `compute` only when `key` differs
+    /// from the key of the last computation. `key` must change whenever
+    /// the result can: [`Document::tree_generation`] for filters over the
+    /// tree and element names only (children, tag names),
+    /// [`Document::generation`] otherwise.
+    pub fn get_keyed(
+        &mut self,
+        key: u64,
+        doc: &Document,
+        compute: impl FnOnce(&Document) -> Vec<NodeId>,
+    ) -> &[NodeId] {
+        let stale = !matches!(&self.cache, Some((k, _)) if *k == key);
         if stale {
-            self.cache = Some((generation, compute(doc)));
+            self.cache = Some((key, compute(doc)));
         }
         self.cache.as_ref().map_or(&[], |(_, v)| v.as_slice())
     }
@@ -127,5 +148,53 @@ impl LiveList {
     /// Drop the cached list.
     pub fn invalidate(&mut self) {
         self.cache = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::DocumentInfo;
+
+    #[test]
+    fn tag_names_follow_the_roots_document() {
+        let mut d = Document::new();
+        let xml = d.create_document(DocumentInfo {
+            kind: DocumentKind::Xml,
+            ..DocumentInfo::default()
+        });
+        let root = d.create_html_element("div", &[]);
+        let span = d.create_html_element("span", &[]);
+        d.append_child(root, span).unwrap();
+        // HTML document: the name is lowercased for HTML elements.
+        assert_eq!(elements_by_tag_name(&d, root, "SPAN"), vec![span]);
+        d.append_child(xml, root).unwrap();
+        assert!(elements_by_tag_name(&d, root, "SPAN").is_empty());
+        assert_eq!(elements_by_tag_name(&d, root, "span"), vec![span]);
+    }
+
+    #[test]
+    fn keyed_lists_recompute_only_on_key_change() {
+        let mut d = Document::new();
+        let root = d.create_html_element("div", &[]);
+        let a = d.create_html_element("a", &[]);
+        d.append_child(root, a).unwrap();
+        let mut list = LiveList::new();
+        let mut computed = 0;
+        let mut get = |d: &Document, list: &mut LiveList| {
+            list.get_keyed(d.tree_generation(), d, |d| {
+                computed += 1;
+                elements_by_tag_name(d, root, "a")
+            })
+            .to_vec()
+        };
+        assert_eq!(get(&d, &mut list), vec![a]);
+        d.set_attribute(a, crate::node::QualName::attr(Atom::from("x")), "1".into());
+        assert_eq!(get(&d, &mut list), vec![a]);
+        let b = d.create_html_element("a", &[]);
+        d.append_child(root, b).unwrap();
+        assert_eq!(get(&d, &mut list), vec![a, b]);
+        drop(get);
+        assert_eq!(computed, 2);
     }
 }

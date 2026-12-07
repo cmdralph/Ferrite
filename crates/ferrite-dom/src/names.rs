@@ -142,7 +142,7 @@ impl Document {
     /// ASCII-lowercased name.
     fn attribute_name_for(&self, element: NodeId, qualified: &'_ str) -> Option<String> {
         let e = self.get(element)?.as_element()?;
-        (self.kind == DocumentKind::Html
+        (self.kind_of(element) == DocumentKind::Html
             && e.name.ns == Namespace::Html
             && qualified.bytes().any(|b| b.is_ascii_uppercase()))
         .then(|| qualified.to_ascii_lowercase())

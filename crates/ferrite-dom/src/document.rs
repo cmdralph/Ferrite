@@ -1,5 +1,17 @@
 //! The node arena and tree mutation (DOM §4.2.3 "mutation algorithms", minus
 //! scripting-visible side effects which `ferrite-script` layers on top).
+//!
+//! The arena's root is the document the engine loaded. Script can create
+//! more documents (`document.implementation.createHTMLDocument()`, `new
+//! Document()`): they are further Document nodes in the same arena, so
+//! node ids and script wrappers stay valid when nodes move between
+//! documents ([`owners`]). Lookups by `id` and `name` attribute value go
+//! through an exact index ([`attr_index`]).
+
+mod attr_index;
+mod owners;
+
+pub use owners::DocumentInfo;
 
 use std::num::NonZeroU32;
 
@@ -19,6 +31,10 @@ pub struct Document {
     quirks_mode: QuirksMode,
     /// Incremented on every mutation; cheap "did anything change" check.
     generation: u64,
+    /// Incremented by tree changes only (a node inserted, removed or moved
+    /// between documents): what a filter over element names in a subtree
+    /// depends on. Attribute and text changes leave it alone.
+    tree_generation: u64,
     /// Incremented whenever a node is removed from a parent: the only
     /// mutation that can change the root of a node whose root is a Document
     /// or DocumentFragment (which never gain a parent).
@@ -42,6 +58,10 @@ pub struct Document {
     pub content_type: Option<std::sync::Arc<str>>,
     /// The mutation journal (see [`crate::mutation`]).
     pub(crate) journal: Journal,
+    /// Node documents and the documents script created ([`owners`]).
+    owners: owners::Owners,
+    /// Elements by `id` and `name` attribute value ([`attr_index`]).
+    attr_index: attr_index::AttrIndex,
 }
 
 /// DOM §4.5: a document's type is "xml" or "html".
@@ -79,12 +99,15 @@ impl Document {
             nodes: Vec::with_capacity(256),
             quirks_mode: QuirksMode::NoQuirks,
             generation: 0,
+            tree_generation: 0,
             detach_count: 0,
             url: None,
             base_url: None,
             kind: DocumentKind::Html,
             content_type: None,
             journal: Journal::default(),
+            owners: owners::Owners::default(),
+            attr_index: attr_index::AttrIndex::default(),
         };
         d.alloc(NodeData::Document);
         d
@@ -107,6 +130,19 @@ impl Document {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The tree generation: changes when a node is inserted, removed or
+    /// adopted into another document, and on nothing else. Results that
+    /// depend only on the tree's shape and element names (child lists,
+    /// `getElementsByTagName`) stay valid while it is unchanged.
+    pub fn tree_generation(&self) -> u64 {
+        self.tree_generation
+    }
+
+    #[inline]
+    fn bump_tree(&mut self) {
+        self.tree_generation = self.tree_generation.wrapping_add(1);
     }
 
     /// How many times a node has been removed from its parent. While it is
@@ -133,7 +169,11 @@ impl Document {
         self.nodes.push(Node::new(data));
         // Arena length is bounded far below u32::MAX by memory; saturate defensively.
         let n = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
-        NodeId(NonZeroU32::new(n).unwrap_or(NonZeroU32::MAX))
+        let id = NodeId(NonZeroU32::new(n).unwrap_or(NonZeroU32::MAX));
+        if let Some(e) = self.nodes.last().and_then(Node::as_element) {
+            self.attr_index.add_element(id, e);
+        }
+        id
     }
 
     // ------------------------------------------------------------------
@@ -225,6 +265,9 @@ impl Document {
         &self.nodes[id.index()]
     }
 
+    /// Mutable node access, for flags. Attribute changes go through
+    /// [`Self::element_mut`] or [`Self::set_attribute`], which keep the
+    /// `id`/`name` index current.
     #[inline]
     #[allow(clippy::indexing_slicing)]
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
@@ -245,12 +288,18 @@ impl Document {
         self.node(id).as_element()
     }
 
-    /// Mutable element access; marks the node style-dirty (attributes may change).
+    /// Mutable element access; marks the node style-dirty (attributes may
+    /// change, so the element is re-indexed by `id` and `name` on the next
+    /// lookup).
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut ElementData> {
         self.mark_dirty(id, NodeFlags::STYLE_DIRTY | NodeFlags::CONTENT_DIRTY);
-        self.nodes
+        self.settle_attr_index();
+        let element = self
+            .nodes
             .get_mut(id.index())
-            .and_then(Node::as_element_mut)
+            .and_then(Node::as_element_mut)?;
+        self.attr_index.suspect(id, element);
+        Some(element)
     }
 
     pub fn text(&self, id: NodeId) -> Option<&str> {
@@ -492,7 +541,7 @@ impl Document {
     /// non-empty template contents. Every node the parser creates is such a
     /// leaf when inserted, so building a deep tree stays linear.
     fn check_insert(&self, parent: NodeId, child: NodeId) -> Result<(), HierarchyError> {
-        if child == self.root() {
+        if matches!(self.node(child).data, NodeData::Document) {
             return Err(HierarchyError::DocumentNode);
         }
         if child == parent {
@@ -530,6 +579,7 @@ impl Document {
             next,
         });
         self.detach_count = self.detach_count.wrapping_add(1);
+        self.bump_tree();
         match prev {
             Some(p) => self.nodes[p.index()].next_sibling = next,
             None => self.nodes[parent.index()].first_child = next,
@@ -602,6 +652,13 @@ impl Document {
             prev,
             next: reference,
         });
+        self.bump_tree();
+        // DOM §4.2.3 "insert" step 7.1: the node (with its subtree) is
+        // adopted into the parent's node document.
+        let document = self.node_document(parent);
+        if self.node_document(child) != document {
+            self.set_subtree_owner(child, document);
+        }
         self.mark_dirty(parent, NodeFlags::CHILDREN_DIRTY | NodeFlags::STYLE_DIRTY);
         self.mark_dirty(child, NodeFlags::STYLE_DIRTY | NodeFlags::LAYOUT_DIRTY);
         Ok(())
@@ -734,6 +791,7 @@ impl Document {
     /// engine feeds the journal record to the stylist, which knows which
     /// selectors depend on the attribute.
     pub fn set_attribute(&mut self, id: NodeId, name: QualName, value: String) -> Option<String> {
+        self.settle_attr_index();
         let element = self
             .nodes
             .get_mut(id.index())
@@ -743,6 +801,11 @@ impl Document {
         } else {
             element.set_attr_ns(name.clone(), value)
         };
+        if name.ns == Namespace::None {
+            let new = element.get_attr(&name.local);
+            self.attr_index
+                .attribute_changed(id, &name.local, old.as_deref(), new);
+        }
         self.bump();
         if self.journal.accepts() {
             self.journal.push(Mutation::Attribute {
@@ -757,6 +820,7 @@ impl Document {
     /// Remove attribute `(ns, local)` from element `id`, recording the
     /// change (DOM §4.9 "remove an attribute"). Returns the removed value.
     pub fn remove_attribute(&mut self, id: NodeId, ns: &Namespace, local: &Atom) -> Option<String> {
+        self.settle_attr_index();
         let element = self
             .nodes
             .get_mut(id.index())
@@ -771,6 +835,10 @@ impl Document {
         } else {
             Some(element.attrs.remove(pos).value)
         };
+        if *ns == Namespace::None {
+            self.attr_index
+                .attribute_changed(id, local, old.as_deref(), None);
+        }
         self.bump();
         if self.journal.accepts() {
             self.journal.push(Mutation::Attribute {
@@ -789,18 +857,29 @@ impl Document {
     /// Iterative (an explicit work stack), so script-built trees of any
     /// depth cannot overflow the call stack. Nodes are allocated in tree
     /// order.
+    ///
+    /// The copy's node document is the original's (a copied Document is
+    /// its own node document, with the original's type, content type, URL
+    /// and mode).
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
         let copy = self.clone_one(id);
-        if !deep {
-            return copy;
+        if deep {
+            // (source node, parent of its copy), in pop order.
+            let mut work: Vec<(NodeId, NodeId)> = Vec::new();
+            self.push_clone_work(id, copy, &mut work);
+            while let Some((src, dst_parent)) = work.pop() {
+                let c = self.clone_one(src);
+                self.append_fresh(dst_parent, c);
+                self.push_clone_work(src, c, &mut work);
+            }
         }
-        // (source node, parent of its copy), in pop order.
-        let mut work: Vec<(NodeId, NodeId)> = Vec::new();
-        self.push_clone_work(id, copy, &mut work);
-        while let Some((src, dst_parent)) = work.pop() {
-            let c = self.clone_one(src);
-            self.append_fresh(dst_parent, c);
-            self.push_clone_work(src, c, &mut work);
+        let owner = if self.is_document(copy) {
+            copy
+        } else {
+            self.node_document(id)
+        };
+        if owner != self.root() {
+            self.set_subtree_owner(copy, owner);
         }
         copy
     }
@@ -841,9 +920,14 @@ impl Document {
             other => other.clone(),
         };
         let is_template = matches!(&data, NodeData::Element(e) if e.name.is_html(&atoms::TEMPLATE));
+        let is_document = matches!(data, NodeData::Document);
         let copy = self.alloc(data);
         if is_template {
             self.attach_template_contents(copy);
+        }
+        if is_document {
+            let info = self.document_info(id);
+            self.owners.add_document(copy, info);
         }
         copy
     }
@@ -870,6 +954,7 @@ impl Document {
         if let Some(p) = self.nodes.get_mut(parent.index()) {
             p.last_child = Some(child);
         }
+        self.bump_tree();
         self.mark_dirty(parent, NodeFlags::CHILDREN_DIRTY | NodeFlags::STYLE_DIRTY);
         self.mark_dirty(child, NodeFlags::STYLE_DIRTY | NodeFlags::LAYOUT_DIRTY);
     }

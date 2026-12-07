@@ -26,7 +26,7 @@ use super::convert::{
     to_value,
 };
 use super::state::{Pending, shared};
-use super::{errors, interfaces, jobs, nesting};
+use super::{errors, interfaces, jobs, legacy, nesting};
 
 /// Inline scripts deeper into a document than this many lines report
 /// positions relative to this line (the newline padding that shifts Boa's
@@ -468,28 +468,54 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
     }
 
     fn host_data(&self, obj: &Object) -> Option<HostData> {
-        interfaces::host_data(obj)
+        interfaces::host_data(obj, self.cx_ref())
     }
 
+    /// A Proxy over an ordinary target (see [`legacy`]).
     fn new_legacy_platform_object(
         &mut self,
         name: &str,
-        _data: HostData,
-        _hooks: &'static LegacyHooks,
+        data: HostData,
+        hooks: &'static LegacyHooks,
     ) -> Result<Object, Throw> {
-        // CONTRACT STUB (M4 pass 2): replaced by worker P2-A before merge.
-        let message = format!("legacy platform object '{name}' is not implemented");
-        Err(new_error(ErrorKind::TypeError, &message, self.cx()))
+        let context = self.cx();
+        let Some(entry) = shared(context).interface(name) else {
+            return Err(new_error(
+                ErrorKind::TypeError,
+                &format!("unknown interface '{name}'"),
+                context,
+            ));
+        };
+        match legacy::new_object(context, entry.prototype, data, hooks) {
+            Some(proxy) => Ok(object(proxy)),
+            None => Err(new_error(
+                ErrorKind::RangeError,
+                &format!("could not create a '{name}' object"),
+                context,
+            )),
+        }
     }
 
+    /// A prototype handle of another engine falls back to
+    /// %Object.prototype%. Should Boa be unable to build the proxy (out of
+    /// symbols), the object is a plain platform object: no named
+    /// properties, but still branded.
     fn new_legacy_platform_object_with_proto(
         &mut self,
-        _proto: &Object,
-        _data: HostData,
-        _hooks: &'static LegacyHooks,
+        proto: &Object,
+        data: HostData,
+        hooks: &'static LegacyHooks,
     ) -> Object {
-        // CONTRACT STUB (M4 pass 2): replaced by worker P2-A before merge.
-        self.new_object()
+        let context = self.cx();
+        let prototype = js_object(proto)
+            .unwrap_or_else(|| context.intrinsics().constructors().object().prototype());
+        match legacy::new_object(context, prototype.clone(), HostData::clone(&data), hooks) {
+            Some(proxy) => object(proxy),
+            None => {
+                tracing::debug!("could not build a legacy platform object proxy");
+                object(interfaces::new_platform_object(context, prototype, data))
+            }
+        }
     }
 
     fn define_indexed_iteration(&mut self, name: &str, value_iterator: bool) -> Result<(), Throw> {

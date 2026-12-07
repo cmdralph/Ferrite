@@ -13,6 +13,8 @@
 //! - [`convert`]: [`crate::Value`] ⇄ `JsValue`, thrown values ⇄ `JsError`.
 //! - [`interfaces`]: native functions, WebIDL interface objects and
 //!   platform objects (WebIDL §3.7).
+//! - [`legacy`]: legacy platform objects (WebIDL §3.9), as proxies whose
+//!   traps run WebIDL's internal methods.
 //! - [`jobs`]: the microtask checkpoint (HTML §8.1.4.4).
 //! - [`errors`]: error reports (HTML §8.1.4.7).
 //! - [`nesting`]: the pre-parse nesting bound that keeps Boa's recursive
@@ -22,6 +24,7 @@ mod convert;
 mod errors;
 mod interfaces;
 mod jobs;
+mod legacy;
 mod nesting;
 mod realm;
 mod state;
