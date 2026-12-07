@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<title>background-clip: text paints the background inside the glyphs only</title>
+<link rel="help" href="https://drafts.csswg.org/css-backgrounds-4/#valdef-background-clip-text">
+<!-- "The background is painted within (clipped to) the intersection of the
+     border box and the geometry of the text in the element and its in-flow
+     and floated descendants." The text itself is transparent; the
+     absolutely positioned descendant's text is not part of the clip. -->
+<style>
+  body { margin: 0 }
+  div {
+    font: 20px/1 Ahem;
+    color: transparent;
+    width: 200px;
+    padding: 10px;
+    border: 5px solid transparent;
+    background: linear-gradient(green, green);
+    background-color: green;
+    background-clip: text;
+  }
+  span.abs { position: absolute; left: 300px; top: 0 }
+</style>
+<div>XX <span>pX</span><br>É<span class="abs">XX</span></div>

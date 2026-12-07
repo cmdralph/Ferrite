@@ -51,6 +51,10 @@ const MAX_FILTER_LAYER_RATIO: u64 = 16;
 const MIN_FILTER_BUDGET_PIXELS: u64 = 1 << 20;
 /// Memory for all materialized clip masks together.
 const MASK_MEMORY_BUDGET: usize = 128 * 1024 * 1024;
+/// Memory for the coverage bitmaps of all open text clips together; a text
+/// clip beyond it clips everything (hostile nesting only: a full 4K frame
+/// needs 8 MiB).
+const COVERAGE_MEMORY_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Frame geometry: output size and the base device transform.
 #[derive(Clone, Copy, Debug)]
@@ -518,10 +522,11 @@ impl SoftwareCompositor {
         let Some(dev) = safe_device_path(dev, &clip) else {
             return;
         };
-        let Some(area) = IRect::from_ts_rect(&dev.bounds()) else {
+        let Some(shape) = IRect::from_ts_rect(&dev.bounds()) else {
             return;
         };
-        let area = area.inflate(1).intersect(&clip);
+        let shape = shape.inflate(1);
+        let area = shape.intersect(&clip);
         if area.is_empty() {
             return;
         }
@@ -541,7 +546,11 @@ impl SoftwareCompositor {
             anti_alias: true,
             ..Paint::default()
         };
-        self.surface.draw(area, |pm, mask| {
+        // The fill covers the whole shape, not just `area`: the clip test
+        // must see the shape's extent, or a shape overflowing a rectangular
+        // clip would be drawn unclipped (with the pattern's padded edges)
+        // wherever it leaves the clip.
+        self.surface.draw(shape, |pm, mask| {
             pm.fill_path(&dev, &paint, FillRule::Winding, Transform::identity(), mask)
         });
     }
@@ -907,6 +916,69 @@ impl SoftwareCompositor {
         if let Some(top) = self.surface.top_mut() {
             top.push_clip(shape);
         }
+    }
+
+    /// `background-clip: text` (CSS Backgrounds 4 §2.1): intersect the clip
+    /// with the glyph coverage of `runs`, rasterized exactly as
+    /// [`draw_glyphs_impl`](Self::draw_glyphs_impl) draws them (opaque, so
+    /// their colors do not matter) into a scratch layer over the visible
+    /// part of `bounds`, whose alpha becomes a coverage clip.
+    fn push_text_clip_impl(&mut self, runs: &[GlyphRun], bounds: Rect) {
+        let shape = self
+            .text_coverage(runs, bounds)
+            .unwrap_or(ClipShape::Nothing);
+        if let Some(top) = self.surface.top_mut() {
+            top.push_clip(shape);
+        }
+    }
+
+    fn text_coverage(&mut self, runs: &[GlyphRun], bounds: Rect) -> Option<ClipShape> {
+        let ts = self.draw_ts()?;
+        if !bounds.is_finite() || bounds.is_empty() {
+            return None;
+        }
+        // Device extent (top-layer pixels) of what can show: the glyphs'
+        // bounds within the current clip.
+        let extent = device_bounds(&ts, &bounds)?
+            .inflate(1)
+            .intersect(&self.surface.clip_bounds());
+        if extent.is_empty() {
+            return None;
+        }
+        let held: usize = (self.surface.root.iter())
+            .chain(&self.surface.stack)
+            .map(Layer::coverage_bytes)
+            .sum();
+        if held.saturating_add(extent.area() as usize) > COVERAGE_MEMORY_BUDGET {
+            return None;
+        }
+        let pm = Pixmap::new(extent.width(), extent.height())?;
+        let parent = self.surface.origin();
+        let origin = (
+            parent.0.saturating_add(extent.x0),
+            parent.1.saturating_add(extent.y0),
+        );
+        self.surface.stack.push(Layer::new(pm, origin));
+        for run in runs {
+            let opaque = GlyphRun {
+                color: Color::BLACK,
+                ..run.clone()
+            };
+            self.draw_glyphs_impl(&opaque);
+        }
+        let scratch = self.surface.stack.pop()?;
+        let coverage: Vec<u8> = scratch
+            .pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3])
+            .collect();
+        Some(ClipShape::Coverage {
+            rect: extent,
+            coverage,
+        })
     }
 
     fn pop_clip_impl(&mut self) {
@@ -1334,6 +1406,10 @@ impl Compositor for SoftwareCompositor {
         self.push_clip_path_impl(path);
     }
 
+    fn push_text_clip(&mut self, runs: &[GlyphRun], bounds: Rect) {
+        self.push_text_clip_impl(runs, bounds);
+    }
+
     fn pop_clip(&mut self) {
         self.pop_clip_impl();
     }
@@ -1369,5 +1445,59 @@ impl Compositor for SoftwareCompositor {
 
     fn draw_layer(&mut self, _layer_id: u64, layer: &RasterLayer, dest: Rect, opacity: f32) {
         self.draw_layer_impl(layer, dest, opacity);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrite_gfx::test_font::{AHEM_FONT_ID, AhemFont};
+    use ferrite_gfx::{GlyphId, Point};
+    use ferrite_paint::Glyph;
+
+    /// Nested text clips over a whole frame hold at most
+    /// `COVERAGE_MEMORY_BUDGET` bytes of coverage; one beyond it clips
+    /// everything instead of allocating.
+    #[test]
+    fn text_clip_coverage_memory_is_bounded() {
+        let mut c = SoftwareCompositor::new(Arc::new(AhemFont));
+        let frame = Rect::new(0.0, 0.0, 4096.0, 2048.0);
+        c.begin_frame(&FrameParams {
+            viewport: frame,
+            scale: 1.0,
+            clear_color: Color::WHITE,
+        });
+        let run = GlyphRun {
+            font: AHEM_FONT_ID,
+            size: 1024.0,
+            color: Color::BLACK,
+            glyphs: (0..4)
+                .map(|i| Glyph {
+                    id: GlyphId(u32::from(b'X')),
+                    origin: Point::new(i as f32 * 1024.0, 820.0),
+                })
+                .collect(),
+            bounds: frame,
+            is_color: false,
+        };
+        let held = |c: &SoftwareCompositor| -> usize {
+            (c.surface.root.iter())
+                .chain(&c.surface.stack)
+                .map(Layer::coverage_bytes)
+                .sum()
+        };
+        c.push_text_clip(std::slice::from_ref(&run), frame);
+        let one = held(&c);
+        assert!(one >= 4096 * 2048, "{one}");
+        for _ in 0..16 {
+            c.push_text_clip(std::slice::from_ref(&run), frame);
+        }
+        assert!(held(&c) <= COVERAGE_MEMORY_BUDGET);
+        // Past the budget everything is clipped.
+        assert!(c.surface.clip_bounds().is_empty());
+        for _ in 0..17 {
+            c.pop_clip();
+        }
+        assert_eq!(held(&c), 0);
     }
 }

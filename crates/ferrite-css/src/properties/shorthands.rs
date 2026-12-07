@@ -932,6 +932,9 @@ fn parse_background(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Expanded> {
         let mut repeat = None;
         let mut attach = None;
         let mut boxes: Vec<BoxArea> = Vec::new();
+        // CSS Backgrounds 4 §2.1: `text` is a `<bg-clip>` only; with one
+        // `<visual-box>` beside it, that box sets the origin alone.
+        let mut clip_text = false;
         let mut layer_color = None;
         let mut any = false;
         loop {
@@ -982,6 +985,11 @@ fn parse_background(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Expanded> {
                 any = true;
                 continue;
             }
+            if !clip_text && i.try_ident("text") {
+                clip_text = true;
+                any = true;
+                continue;
+            }
             if layer_color.is_none()
                 && let Ok(c) = parse_color(i, cx)
             {
@@ -1007,10 +1015,13 @@ fn parse_background(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Expanded> {
             BackgroundRepeatKeyword::Repeat,
         )));
         attachments.push(attach.unwrap_or(BackgroundAttachment::Scroll));
-        let (o, c) = match boxes.as_slice() {
-            [] => (BoxArea::PaddingBox, BoxArea::BorderBox),
-            [b] => (*b, *b),
-            [a, b, ..] => (*a, *b),
+        let (o, c) = match (boxes.as_slice(), clip_text) {
+            ([], false) => (BoxArea::PaddingBox, BoxArea::BorderBox),
+            ([], true) => (BoxArea::PaddingBox, BoxArea::Text),
+            ([b], false) => (*b, *b),
+            ([b], true) => (*b, BoxArea::Text),
+            ([a, b, ..], false) => (*a, *b),
+            (_, true) => return Err(ParseError),
         };
         origins.push(o);
         clips.push(c);
@@ -1539,6 +1550,19 @@ mod tests {
         );
         assert!(sh(Sh::Background, "none").is_some());
         assert!(sh(Sh::Background, "#fff").is_some());
+        // Backgrounds 4: `text` is a `<bg-clip>`; a lone box sets the origin.
+        let t = sh(
+            Sh::Background,
+            "linear-gradient(red, blue) content-box text",
+        )
+        .unwrap();
+        let (Some(Specified::Boxes(o)), Some(Specified::Boxes(c))) =
+            (get(&t, L::BackgroundOrigin), get(&t, L::BackgroundClip))
+        else {
+            panic!()
+        };
+        assert_eq!((o[0], c[0]), (BoxArea::ContentBox, BoxArea::Text));
+        assert!(sh(Sh::Background, "red padding-box border-box text").is_none());
         let p = sh(Sh::BackgroundPosition, "right 10px bottom, center").unwrap();
         let Some(Specified::LengthList(xs)) = get(&p, L::BackgroundPositionX) else {
             panic!()

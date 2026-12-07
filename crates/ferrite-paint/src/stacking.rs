@@ -841,17 +841,11 @@ impl<'f> TreeBuilder<'f, '_, '_> {
                     None => self.push_content(target, item),
                 }
             }
-            BoxFragmentKind::Inline { edges } => {
-                // `clone` repeats borders, padding and radii on every
-                // piece; paint follows the edges layout gives each piece.
-                if style.box_.box_decoration_break == ferrite_css::values::BoxDecorationBreak::Clone
-                    && !(edges.start && edges.end)
-                {
-                    self.rep.report(
-                        "box-decoration-break: clone",
-                        "split inline boxes keep sliced edges (layout does not repeat borders and padding); backgrounds are positioned per piece",
-                    );
-                }
+            BoxFragmentKind::Inline { .. } => {
+                // `clone` (CSS Fragmentation 3 §5.4) repeats borders,
+                // padding and radii on every piece: layout gives each piece
+                // both edges (`InlineEdges`) and paint follows them, positioning
+                // backgrounds per piece.
                 if style.box_.box_decoration_break == ferrite_css::values::BoxDecorationBreak::Slice
                     && style.background.layers.iter().any(|l| l.image.is_some())
                     && let Some(n) = b.node

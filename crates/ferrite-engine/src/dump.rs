@@ -203,6 +203,7 @@ pub(crate) fn dump_display_list(list: &DisplayList) -> String {
             item,
             DisplayItem::PushClip { .. }
                 | DisplayItem::PushClipPath(_)
+                | DisplayItem::PushTextClip { .. }
                 | DisplayItem::PushStackingContext(_)
                 | DisplayItem::PushScrollFrame { .. }
                 | DisplayItem::PushStickyFrame(_)

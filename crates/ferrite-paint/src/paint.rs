@@ -57,6 +57,9 @@ pub(crate) struct Painter<'a, 'f> {
     /// Pre-repeated background tiles made this build: (source, nx, ny) to
     /// the derived image key.
     pub composed: std::collections::HashMap<(ImageKey, u32, u32), ImageKey>,
+    /// The glyph runs of the last box with a `background-clip: text` layer
+    /// (`crate::text_clip`).
+    pub text_clip: Option<crate::text_clip::TextClipCache>,
 }
 
 impl Painter<'_, '_> {

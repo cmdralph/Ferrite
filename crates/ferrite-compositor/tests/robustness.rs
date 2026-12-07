@@ -506,6 +506,10 @@ impl Compositor for Caps {
         assert!(self.1.path_clips, "clip path on a backend without them");
         self.0.push_clip_path(path)
     }
+    fn push_text_clip(&mut self, runs: &[GlyphRun], bounds: Rect) {
+        assert!(self.1.text_clips, "text clip on a backend without them");
+        self.0.push_text_clip(runs, bounds)
+    }
     fn pop_clip(&mut self) {
         self.0.pop_clip()
     }
@@ -647,6 +651,83 @@ fn hostile_clip_paths_and_sticky_frames() {
             ..params(64.0, 64.0)
         };
         Driver::new().composite(&dl, &p, &offsets, &mut backend, &mut raster);
+    }
+    assert!(start.elapsed() < Duration::from_secs(60));
+}
+
+/// Text clips (`background-clip: text`) with hostile glyph runs and bounds,
+/// huge runs and unbalanced, deep nesting: rendered natively and through
+/// the driver's fallback path (a backend without text clips).
+#[test]
+fn hostile_text_clips() {
+    use ferrite_compositor::software::SoftwareRasterizer;
+    use ferrite_compositor::{Capabilities, Driver};
+    use std::collections::HashMap;
+
+    let run = |origin: Point, size: f32, n: usize| GlyphRun {
+        font: AHEM_FONT_ID,
+        size,
+        color: Color::BLACK,
+        glyphs: (0..n)
+            .map(|i| Glyph {
+                id: GlyphId(u32::from(b'X') + (i % 3) as u32),
+                origin: Point::new(origin.x + i as f32 * size, origin.y),
+            })
+            .collect(),
+        bounds: Rect::new(origin.x, origin.y - size, n as f32 * size, 2.0 * size),
+        is_color: n.is_multiple_of(2),
+    };
+    let mut dl = list(64.0, 64.0);
+    for &bounds in &hostile_rects() {
+        for &bad in &BAD {
+            dl.push(DisplayItem::PushTextClip {
+                runs: vec![
+                    run(Point::new(bad, 20.0), 10.0, 3),
+                    run(Point::new(0.0, 40.0), bad, 2),
+                    run(Point::new(4.0, bad), 16.0, 1),
+                ],
+                bounds,
+            });
+            dl.push(rect(Rect::new(0.0, 0.0, 64.0, 64.0), RED));
+            dl.push(DisplayItem::PopClip);
+        }
+    }
+    // Far more glyphs than fit, and a glyph run far larger than the surface.
+    dl.push(DisplayItem::PushTextClip {
+        runs: vec![
+            run(Point::new(0.0, 8.0), 1.0, 200_000),
+            run(Point::ZERO, 1e6, 2),
+        ],
+        bounds: Rect::new(0.0, 0.0, 64.0, 64.0),
+    });
+    dl.push(rect(Rect::new(0.0, 0.0, 64.0, 64.0), BLUE));
+    dl.push(DisplayItem::PopClip);
+    dl.push(DisplayItem::PopClip);
+    // Deeply nested text clips, never closed.
+    for i in 0..2000 {
+        dl.push(DisplayItem::PushTextClip {
+            runs: vec![run(Point::new(0.0, 48.0), 40.0 + (i % 7) as f32, 2)],
+            bounds: Rect::new(0.0, 0.0, 64.0, 64.0),
+        });
+        dl.push(rect(Rect::new(0.0, 0.0, 4.0, 4.0), GREEN));
+    }
+    let start = Instant::now();
+    let img = draw(&dl);
+    assert!(img.pixel(32, 32).is_some());
+    let caps = Capabilities {
+        scale_transforms: true,
+        ..Capabilities::NONE
+    };
+    for caps in [caps, Capabilities::ALL] {
+        let mut backend = Caps(SoftwareCompositor::new(Arc::new(AhemFont)), caps);
+        let mut raster = SoftwareRasterizer::new(Arc::new(AhemFont));
+        for y in [0.0, 500.0, 1e9] {
+            let p = FrameParams {
+                viewport: Rect::new(0.0, y, 64.0, 64.0),
+                ..params(64.0, 64.0)
+            };
+            Driver::new().composite(&dl, &p, &HashMap::new(), &mut backend, &mut raster);
+        }
     }
     assert!(start.elapsed() < Duration::from_secs(60));
 }

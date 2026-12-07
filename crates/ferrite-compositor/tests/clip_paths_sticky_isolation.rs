@@ -1,6 +1,7 @@
 //! The Milestone 3 display-list items in the software backend and through
-//! the driver's fallback path: clip paths (CSS Masking 1 §5), sticky frames
-//! (CSS Position 3 §3.4) and isolation (CSS Compositing 1 §3.4).
+//! the driver's fallback path: clip paths (CSS Masking 1 §5), text clips
+//! (`background-clip: text`, CSS Backgrounds 4 §2.1), sticky frames (CSS
+//! Position 3 §3.4) and isolation (CSS Compositing 1 §3.4).
 
 mod common;
 
@@ -73,6 +74,10 @@ impl Compositor for Limited {
     fn push_clip_path(&mut self, path: &ClipPath) {
         assert!(self.1.path_clips, "clip path on a backend without them");
         self.0.push_clip_path(path)
+    }
+    fn push_text_clip(&mut self, runs: &[GlyphRun], bounds: Rect) {
+        assert!(self.1.text_clips, "text clip on a backend without them");
+        self.0.push_text_clip(runs, bounds)
     }
     fn pop_clip(&mut self) {
         self.0.pop_clip()
@@ -309,6 +314,124 @@ fn clip_path_fallbacks_match_native_rendering() {
     }
     assert_px(&native, 110, 80, RED, 0);
     assert_px(&native, 135, 80, [240, 240, 200, 255], 0);
+}
+
+/// A text clip around the glyphs of `texts` (`ahem` items).
+fn text_clip(texts: Vec<DisplayItem>, bounds: Rect) -> DisplayItem {
+    let runs = texts
+        .into_iter()
+        .filter_map(|t| match t {
+            DisplayItem::Text(run) => Some(run),
+            _ => None,
+        })
+        .collect();
+    DisplayItem::PushTextClip { runs, bounds }
+}
+
+/// `background-clip: text` (CSS Backgrounds 4 §2.1): a fill inside a text
+/// clip covers exactly the glyphs (Ahem glyphs are em squares, `p` only its
+/// descender) within the clip's bounds; "the text color has no effect".
+#[test]
+fn text_clips_clip_to_glyph_coverage() {
+    let mut dl = list(120.0, 60.0);
+    dl.push(text_clip(
+        vec![ahem("X pX", 10.0, 40.0, 20.0, [0, 0, 0, 0])],
+        Rect::new(0.0, 0.0, 80.0, 60.0),
+    ));
+    dl.push(rect(Rect::new(0.0, 0.0, 120.0, 60.0), GREEN));
+    dl.push(DisplayItem::PopClip);
+    // Nothing but the glyphs of an empty text clip.
+    dl.push(text_clip(Vec::new(), Rect::new(0.0, 0.0, 120.0, 60.0)));
+    dl.push(rect(Rect::new(0.0, 0.0, 120.0, 60.0), RED));
+    dl.push(DisplayItem::PopClip);
+    let img = draw(&dl);
+    // `X` at 10..30 × 24..44 (ascent 0.8em, descent 0.2em).
+    assert_px(&img, 20, 34, GREEN, 0);
+    assert_px(&img, 10, 24, GREEN, 0);
+    assert_px(&img, 29, 43, GREEN, 0);
+    assert_px(&img, 20, 22, WHITE, 0);
+    assert_px(&img, 20, 45, WHITE, 0);
+    assert_px(&img, 8, 34, WHITE, 0);
+    // The space (30..50) has no ink.
+    assert_px(&img, 40, 34, WHITE, 0);
+    // `p` (50..70): only the descender, 40..44.
+    assert_px(&img, 60, 34, WHITE, 0);
+    assert_px(&img, 60, 42, GREEN, 0);
+    // The last `X` (70..90) is cut at the clip's bounds (80).
+    assert_px(&img, 75, 34, GREEN, 0);
+    assert_px(&img, 85, 34, WHITE, 0);
+    assert_px(&img, 100, 10, WHITE, 0);
+}
+
+/// Without `text_clips` a text clip is a fallback layer rasterized by the
+/// software backend; inside rounded clips, transformed contexts and groups
+/// it matches the software backend's own rendering, and text and images
+/// inside it are clipped too.
+#[test]
+fn text_clip_fallbacks_match_native_rendering() {
+    let mut dl = list(200.0, 100.0);
+    dl.push(rect(
+        Rect::new(0.0, 0.0, 200.0, 100.0),
+        [240, 240, 200, 255],
+    ));
+    dl.push(context(
+        Rect::new(0.0, 0.0, 100.0, 50.0),
+        Transform2D::translation(4.0, 3.0),
+        1.0,
+        BlendMode::Normal,
+        Vec::new(),
+    ));
+    dl.push(text_clip(
+        vec![ahem("X X", 0.0, 16.0, 20.0, BLACK)],
+        Rect::new(0.0, 0.0, 100.0, 50.0),
+    ));
+    dl.push(rect(Rect::new(0.0, 0.0, 100.0, 10.0), RED));
+    dl.push(rect(Rect::new(0.0, 10.0, 100.0, 40.0), BLUE));
+    dl.push(ahem("XXXXXX", 0.0, 24.0, 10.0, YELLOW));
+    dl.push(DisplayItem::PopClip);
+    dl.push(DisplayItem::PopStackingContext);
+    // In a rounded clip, around a semi-transparent group.
+    dl.push(DisplayItem::PushClip {
+        rect: Rect::new(100.0, 40.0, 100.0, 60.0),
+        radii: CornerRadii::uniform(12.0),
+    });
+    dl.push(text_clip(
+        vec![
+            ahem("XpX", 100.0, 72.0, 30.0, GREEN),
+            ahem("É", 110.0, 100.0, 10.0, GREEN),
+        ],
+        Rect::new(100.0, 40.0, 100.0, 60.0),
+    ));
+    dl.push(group(
+        Rect::new(100.0, 40.0, 100.0, 60.0),
+        0.5,
+        BlendMode::Normal,
+        Vec::new(),
+    ));
+    dl.push(rect(Rect::new(100.0, 40.0, 100.0, 60.0), GREEN));
+    dl.push(DisplayItem::PopStackingContext);
+    dl.push(DisplayItem::PopClip);
+    dl.push(DisplayItem::PopClip);
+    let p = params(200.0, 100.0);
+    let native = draw(&dl);
+    for caps in [GPUI_LIKE, Capabilities::NONE, Capabilities::ALL] {
+        let layered = via_driver(&dl, &p, &HashMap::new(), caps);
+        let d = diff_images(&native, &layered, 2);
+        assert_eq!(d.differing_pixels, 0, "{caps:?}: {d:?}");
+    }
+    // The first `X` (translated to 4..24 × 3..23): red above y 13, blue
+    // below, with the yellow text (y 19..21 in the box) on top.
+    assert_px(&native, 14, 8, RED, 0);
+    assert_px(&native, 14, 16, BLUE, 0);
+    assert_px(&native, 14, 22, YELLOW, 0);
+    // The space and outside the glyphs: the backdrop.
+    assert_px(&native, 34, 16, [240, 240, 200, 255], 0);
+    assert_px(&native, 14, 26, [240, 240, 200, 255], 0);
+    // Half-transparent green over the backdrop inside the second clip's
+    // first `X` (100..130 × 48..78), the backdrop in `p`'s ascender area.
+    assert_px(&native, 115, 60, [120, 248, 100, 255], 2);
+    assert_px(&native, 145, 60, [240, 240, 200, 255], 0);
+    assert_px(&native, 145, 75, [120, 248, 100, 255], 2);
 }
 
 fn sticky_header(scroll: Option<ScrollId>, at: Rect, containing: Rect) -> DisplayItem {

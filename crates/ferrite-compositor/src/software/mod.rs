@@ -128,6 +128,9 @@ impl Compositor for FixedFrame<'_> {
     fn push_clip_path(&mut self, path: &ferrite_paint::display_list::ClipPath) {
         self.inner.push_clip_path(path);
     }
+    fn push_text_clip(&mut self, runs: &[GlyphRun], bounds: Rect) {
+        self.inner.push_text_clip(runs, bounds);
+    }
     fn pop_clip(&mut self) {
         self.inner.pop_clip();
     }

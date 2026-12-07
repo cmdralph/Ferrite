@@ -520,6 +520,10 @@ pub enum BoxArea {
     BorderBox,
     PaddingBox,
     ContentBox,
+    /// `background-clip: text` only (CSS Backgrounds 4 §2.1): the
+    /// background is painted within the border box, clipped to the glyphs
+    /// of the element's in-flow and floated text.
+    Text,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

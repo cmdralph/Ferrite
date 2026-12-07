@@ -173,6 +173,76 @@ fn inline_box_edges_split_across_lines() {
     assert_eq!(pieces[1].width(), 26.0);
 }
 
+/// `box-decoration-break: clone` (CSS Fragmentation 3 §5.4): "each box
+/// fragment is independently wrapped with the border, padding, and
+/// margin", so every piece of a split inline box has both edges, and they
+/// take room on each line (changing where lines break).
+#[test]
+fn inline_box_edges_cloned_across_lines() {
+    let edges_of = |l: &Laid| -> Vec<(bool, bool)> {
+        let (f, _) = l.frag("d");
+        f.children
+            .iter()
+            .filter_map(|c| match c {
+                Fragment::Line(line) => line.children.iter().find_map(|c| match c {
+                    Fragment::Box(b) => match b.kind {
+                        BoxFragmentKind::Inline { edges } => Some((edges.start, edges.end)),
+                        _ => None,
+                    },
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect()
+    };
+    let at = |w: f32| {
+        layout(
+            "<body><div id=d>aa <span id=s>bb cc</span></div></body>",
+            &[
+                rule("#d", move |s| width(s, w)),
+                rule("#s", |s| {
+                    sp(s).padding = [px(0.0), px(5.0), px(0.0), px(5.0)];
+                    border(s, 1.0);
+                    b(s).box_decoration_break = BoxDecorationBreak::Clone;
+                }),
+            ],
+        )
+    };
+    // 70px: "aa " + 6 + "bb" + 6 (the cloned end edge) = 62 fits.
+    let l = at(70.0);
+    assert_eq!(l.line_texts("d"), vec!["aa bb", "cc"]);
+    assert_eq!(edges_of(&l), vec![(true, true), (true, true)]);
+    let pieces = l.rects("s");
+    assert_eq!(pieces.len(), 2);
+    assert_eq!((pieces[0].x(), pieces[0].width()), (30.0, 32.0));
+    assert_eq!((pieces[1].x(), pieces[1].width()), (0.0, 32.0));
+    // The text after each start edge.
+    let (f, _) = l.frag("d");
+    let Some(Fragment::Line(second)) = f.children.get(1) else {
+        panic!("expected a second line")
+    };
+    let Some(Fragment::Box(piece)) = second.children.first() else {
+        panic!("expected the span's piece")
+    };
+    let Some(Fragment::Text(t)) = piece.children.first() else {
+        panic!("expected text in the piece")
+    };
+    assert_eq!(piece.border_box.x() + t.rect.x(), 6.0);
+    // 60px: with `slice` "aa bb" (56) would fit; with `clone` it needs 62,
+    // so the span breaks onto lines of its own, each piece wrapped.
+    let l = at(60.0);
+    assert_eq!(l.line_texts("d"), vec!["aa", "bb", "cc"]);
+    assert_eq!(edges_of(&l), vec![(true, true), (true, true)]);
+    let pieces = l.rects("s");
+    assert_eq!(
+        pieces
+            .iter()
+            .map(|p| (p.x(), p.width()))
+            .collect::<Vec<_>>(),
+        vec![(0.0, 32.0), (0.0, 32.0)]
+    );
+}
+
 #[test]
 fn inline_block_shrink_to_fit_and_baseline() {
     let l = layout(

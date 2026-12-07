@@ -5,7 +5,7 @@
 
 use ferrite_css::values::{TextDecorationLine, TextDecorationStyle};
 use ferrite_gfx::{Color, CornerRadii, Point, Rect, Transform2D};
-use ferrite_layout::fragment::TextFragment;
+use ferrite_layout::fragment::{GlyphRunData, TextFragment};
 
 use crate::display_list::{BlendMode, DisplayItem, Filter, Glyph, GlyphRun, StackingContext};
 use crate::paint::Painter;
@@ -138,6 +138,94 @@ fn resolve_lines(
     }
 }
 
+/// The display-list glyph run of `run` with its pen origin at `(gx, gy)`
+/// (the baseline), in `color`; `frag` is the text fragment's rectangle
+/// (part of the run's bounds). `None` when nothing would be drawn.
+pub(crate) fn positioned_run(
+    run: &GlyphRunData,
+    gx: f32,
+    gy: f32,
+    frag: Rect,
+    color: Color,
+) -> Option<GlyphRun> {
+    if run.glyphs.is_empty() || !(run.size > 0.0 && run.size.is_finite()) {
+        return None;
+    }
+    // Offsets (x and y) bound the run's ink; checking them first keeps the
+    // common all-finite case a straight copy.
+    let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for g in &run.glyphs {
+        lo_x = lo_x.min(g.x);
+        hi_x = hi_x.max(g.x);
+        lo_y = lo_y.min(g.y);
+        hi_y = hi_y.max(g.y);
+    }
+    let finite = |v: f32| v.is_finite() && v.abs() < 1.0e9;
+    let glyphs: Vec<Glyph> = if [lo_x, hi_x, lo_y, hi_y].iter().all(|&v| finite(v))
+        && run
+            .glyphs
+            .iter()
+            .all(|g| g.x.is_finite() && g.y.is_finite())
+    {
+        run.glyphs
+            .iter()
+            .map(|g| Glyph {
+                id: g.id,
+                origin: Point::new(gx + g.x, gy + g.y),
+            })
+            .collect()
+    } else {
+        // Hostile offsets: keep only the finite glyphs.
+        (lo_x, hi_x, lo_y, hi_y) = (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        );
+        let mut v = Vec::with_capacity(run.glyphs.len());
+        for g in run.glyphs.iter().filter(|g| finite(g.x) && finite(g.y)) {
+            lo_x = lo_x.min(g.x);
+            hi_x = hi_x.max(g.x);
+            lo_y = lo_y.min(g.y);
+            hi_y = hi_y.max(g.y);
+            v.push(Glyph {
+                id: g.id,
+                origin: Point::new(gx + g.x, gy + g.y),
+            });
+        }
+        v
+    };
+    let (lo_x, hi_x, lo_y, hi_y) = (gx + lo_x, gx + hi_x, gy + lo_y, gy + hi_y);
+    if glyphs.is_empty() {
+        return None;
+    }
+    let s = run.size;
+    // Generous ink bounds: glyphs may overhang their advance and the line
+    // box (italics, tall scripts, tight line-height).
+    let ink = Rect::from_points(
+        Point::new(lo_x - 0.5 * s, lo_y - 1.25 * s),
+        Point::new(hi_x + 1.5 * s, hi_y + 0.75 * s),
+    );
+    let bounds = if frag.is_finite() {
+        ink.union(&frag)
+    } else {
+        ink
+    };
+    Some(GlyphRun {
+        font: run.font,
+        size: s,
+        color,
+        glyphs,
+        bounds,
+        is_color: run.is_color,
+    })
+}
+
 impl Painter<'_, '_> {
     pub(crate) fn paint_text(
         &mut self,
@@ -237,86 +325,12 @@ impl Painter<'_, '_> {
         }
         let color = shadow.unwrap_or_else(|| t.style.color().sanitized());
         if !color.is_transparent() {
+            let frag = Rect::new(x0 + d.0, origin.y + d.1, x1 - x0, t.rect.height());
             for run in &t.runs {
-                if run.glyphs.is_empty() || !(run.size > 0.0 && run.size.is_finite()) {
-                    continue;
-                }
-                let gx = origin.x + d.0;
-                let gy = baseline + d.1;
-                // Offsets (x and y) bound the run's ink; checking them
-                // first keeps the common all-finite case a straight copy.
-                let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                );
-                for g in &run.glyphs {
-                    lo_x = lo_x.min(g.x);
-                    hi_x = hi_x.max(g.x);
-                    lo_y = lo_y.min(g.y);
-                    hi_y = hi_y.max(g.y);
-                }
-                let finite = |v: f32| v.is_finite() && v.abs() < 1.0e9;
-                let glyphs: Vec<Glyph> = if [lo_x, hi_x, lo_y, hi_y].iter().all(|&v| finite(v))
-                    && run
-                        .glyphs
-                        .iter()
-                        .all(|g| g.x.is_finite() && g.y.is_finite())
+                if let Some(run) = positioned_run(run, origin.x + d.0, baseline + d.1, frag, color)
                 {
-                    run.glyphs
-                        .iter()
-                        .map(|g| Glyph {
-                            id: g.id,
-                            origin: Point::new(gx + g.x, gy + g.y),
-                        })
-                        .collect()
-                } else {
-                    // Hostile offsets: keep only the finite glyphs.
-                    (lo_x, hi_x, lo_y, hi_y) = (
-                        f32::INFINITY,
-                        f32::NEG_INFINITY,
-                        f32::INFINITY,
-                        f32::NEG_INFINITY,
-                    );
-                    let mut v = Vec::with_capacity(run.glyphs.len());
-                    for g in run.glyphs.iter().filter(|g| finite(g.x) && finite(g.y)) {
-                        lo_x = lo_x.min(g.x);
-                        hi_x = hi_x.max(g.x);
-                        lo_y = lo_y.min(g.y);
-                        hi_y = hi_y.max(g.y);
-                        v.push(Glyph {
-                            id: g.id,
-                            origin: Point::new(gx + g.x, gy + g.y),
-                        });
-                    }
-                    v
-                };
-                let (lo_x, hi_x, lo_y, hi_y) = (gx + lo_x, gx + hi_x, gy + lo_y, gy + hi_y);
-                if glyphs.is_empty() {
-                    continue;
+                    self.em.leaf(DisplayItem::Text(run));
                 }
-                let s = run.size;
-                // Generous ink bounds: glyphs may overhang their advance
-                // and the line box (italics, tall scripts, tight line-height).
-                let ink = Rect::from_points(
-                    Point::new(lo_x - 0.5 * s, lo_y - 1.25 * s),
-                    Point::new(hi_x + 1.5 * s, hi_y + 0.75 * s),
-                );
-                let frag = Rect::new(x0 + d.0, origin.y + d.1, x1 - x0, t.rect.height());
-                let bounds = if frag.is_finite() {
-                    ink.union(&frag)
-                } else {
-                    ink
-                };
-                self.em.leaf(DisplayItem::Text(GlyphRun {
-                    font: run.font,
-                    size: s,
-                    color,
-                    glyphs,
-                    bounds,
-                    is_color: run.is_color,
-                }));
             }
         }
         for l in lines

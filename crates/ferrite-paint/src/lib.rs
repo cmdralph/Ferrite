@@ -22,6 +22,7 @@ mod replaced;
 mod stacking;
 mod table;
 mod text;
+mod text_clip;
 mod util;
 
 pub use builder::{PaintContext, PaintInput, build_display_list, build_from_fragments};
