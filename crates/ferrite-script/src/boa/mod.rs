@@ -17,15 +17,21 @@
 //!   traps run WebIDL's internal methods.
 //! - [`jobs`]: the microtask checkpoint (HTML §8.1.4.4).
 //! - [`errors`]: error reports (HTML §8.1.4.7).
+//! - [`guard`]: the guard frame every host → JavaScript entry runs in, so
+//!   that a failing entry cannot leave values on Boa's value stack.
+//! - [`props`]: property reads that run no script (fast paths, error
+//!   reports, the console).
 //! - [`nesting`]: the pre-parse nesting bound that keeps Boa's recursive
 //!   parser and compiler from overflowing the tab thread's stack.
 
 mod convert;
 mod errors;
+mod guard;
 mod interfaces;
 mod jobs;
 mod legacy;
 mod nesting;
+mod props;
 mod realm;
 mod state;
 

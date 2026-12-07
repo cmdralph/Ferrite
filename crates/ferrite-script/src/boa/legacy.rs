@@ -61,6 +61,7 @@ use boa_gc::{Finalize, Trace};
 use crate::api::{HostData, LegacyHooks};
 
 use super::convert::{js_string, throw_to_js, to_js, to_value};
+use super::guard;
 use super::interfaces::enter_native;
 use super::realm::BoaRealm;
 use super::state::{HostSlot, Originals, shared};
@@ -135,25 +136,32 @@ fn setup(context: &mut Context) -> Option<LegacySetup> {
     Some(setup)
 }
 
-/// A new legacy platform object with `prototype`. `None` when the proxy
-/// cannot be built (Boa out of symbols); the caller reports or falls back.
+/// A new legacy platform object with `prototype`. `Ok(None)` when the
+/// proxy cannot be built (Boa out of symbols); the caller reports or falls
+/// back. Fails with Boa's limit error at the recursion or value stack
+/// limit: Boa checks those limits before it takes a native constructor's
+/// operands off the value stack, so the check runs first
+/// ([`guard::headroom`]).
 pub(crate) fn new_object(
     context: &mut Context,
     prototype: JsObject,
     data: HostData,
     hooks: &'static LegacyHooks,
-) -> Option<JsObject> {
-    let setup = setup(context)?;
+) -> JsResult<Option<JsObject>> {
+    let Some(setup) = setup(context) else {
+        return Ok(None);
+    };
+    guard::headroom(context, 0, guard::CONSTRUCT_VALUES)?;
     let slot = shared(context).new_slot(data);
     let target = JsObject::from_proto_and_data(Some(prototype), LegacyTarget { slot, hooks });
     let constructor = context.intrinsics().constructors().proxy().constructor();
-    let proxy = constructor
-        .construct(
-            &[target.clone().into(), setup.handler.into()],
-            None,
-            context,
-        )
-        .ok()?;
+    let Ok(proxy) = constructor.construct(
+        &[target.clone().into(), setup.handler.into()],
+        None,
+        context,
+    ) else {
+        return Ok(None);
+    };
     proxy.insert_property(
         setup.link,
         PropertyDescriptor::builder()
@@ -163,12 +171,17 @@ pub(crate) fn new_object(
             .configurable(false)
             .build(),
     );
-    Some(proxy)
+    Ok(Some(proxy))
+}
+
+/// Whether `object` is one of this realm's legacy platform objects.
+pub(crate) fn is_legacy(object: &JsObject, context: &Context) -> bool {
+    target_of(object, context).is_some()
 }
 
 /// The target of `object` if it is one of this realm's legacy platform
 /// objects.
-fn target_of(object: &JsObject, context: &Context) -> Option<JsObject> {
+pub(crate) fn target_of(object: &JsObject, context: &Context) -> Option<JsObject> {
     if !object.is::<Proxy>() {
         return None;
     }

@@ -6,7 +6,7 @@
 mod common;
 
 use common::{eval, eval_bool, eval_err_message, eval_num, eval_str, realm};
-use ferrite_script::{CallArgs, ErrorKind, PropertyDef, Realm, Throw, Value};
+use ferrite_script::{CallArgs, ErrorKind, OwnProperty, PropertyDef, Realm, Throw, Value};
 
 fn object(v: Value) -> ferrite_script::Object {
     match v {
@@ -190,6 +190,153 @@ fn object_operations() {
         realm.get_prototype(&proxy).expect("trap"),
         Some(array_proto)
     );
+}
+
+/// The host's direct paths for [[Get]], [[Set]] and [[HasProperty]] keep
+/// the ordinary semantics: inherited getters and setters still run, a
+/// non-writable inherited property still refuses the assignment, and an
+/// array's `length` still converts and truncates.
+#[test]
+fn direct_property_paths_keep_ordinary_semantics() {
+    let mut realm = realm();
+    let obj = object(eval(
+        realm.as_mut(),
+        "globalThis.ran = []; const base = { get g() { ran.push('get'); return 'g'; },
+           set s(v) { ran.push('set:' + v); } };
+         Object.defineProperty(base, 'frozen', { value: 1, writable: false });
+         Object.create(Object.create(base, { mid: { value: 'm', enumerable: true } }))",
+    ));
+    assert_eq!(realm.get(&obj, "g").expect("get").as_str(), Some("g"));
+    assert_eq!(realm.get(&obj, "mid").expect("get").as_str(), Some("m"));
+    assert!(realm.get(&obj, "absent").expect("get").is_undefined());
+    realm.set(&obj, "s", Value::from(3)).expect("setter");
+    assert!(realm.set(&obj, "frozen", Value::from(2)).is_err());
+    assert!(realm.has(&obj, "g").expect("has"));
+    assert!(realm.has(&obj, "frozen").expect("has"));
+    assert_eq!(realm.own_keys(&obj).expect("keys"), Vec::<String>::new());
+    realm.set(&obj, "own", Value::from(1)).expect("set");
+    assert_eq!(realm.own_keys(&obj).expect("keys"), vec!["own"]);
+    assert_eq!(eval_str(realm.as_mut(), "ran.join()"), "get,set:3");
+
+    let array = object(eval(realm.as_mut(), "globalThis.arr = [1, 2, 3, 4]; arr"));
+    realm
+        .set(&array, "length", Value::from("2"))
+        .expect("length");
+    assert_eq!(eval_str(realm.as_mut(), "arr.join()"), "1,2");
+    assert!(realm.set(&array, "length", Value::from(-1)).is_err());
+    realm.set(&array, "5", Value::from(6)).expect("index");
+    assert_eq!(eval_num(realm.as_mut(), "arr.length"), 6.0);
+}
+
+/// Inspecting properties (`own_property`, `own_keys_bounded`,
+/// `to_string_tag`, `is_proxy`) runs no getter, setter or proxy trap, and
+/// lists huge typed arrays and String objects without building every key.
+#[test]
+fn property_inspection_runs_no_script() {
+    let mut realm = realm();
+    let obj = object(eval(
+        realm.as_mut(),
+        "globalThis.ran = [];
+         const o = { a: 1, 2: 'two', 1: 'one' };
+         Object.defineProperty(o, 'g', { get() { ran.push('g'); return 1; }, enumerable: true });
+         Object.defineProperty(o, 's', { set(v) { ran.push('s'); } });
+         Object.defineProperty(o, 'hidden', { value: 0 });
+         Object.defineProperty(o, Symbol.toStringTag, { get() { ran.push('tag'); return 'T'; } });
+         o",
+    ));
+    match realm.own_property(&obj, "a").expect("a") {
+        Some(OwnProperty::Data { value, enumerable }) => {
+            assert_eq!(value.as_number(), Some(1.0));
+            assert!(enumerable);
+        }
+        other => panic!("a: {other:?}"),
+    }
+    assert!(matches!(
+        realm.own_property(&obj, "g").expect("g"),
+        Some(OwnProperty::Accessor {
+            get: true,
+            set: false,
+            enumerable: true
+        })
+    ));
+    assert!(matches!(
+        realm.own_property(&obj, "s").expect("s"),
+        Some(OwnProperty::Accessor {
+            get: false,
+            set: true,
+            enumerable: false
+        })
+    ));
+    assert!(matches!(
+        realm.own_property(&obj, "hidden").expect("hidden"),
+        Some(OwnProperty::Data {
+            enumerable: false,
+            ..
+        })
+    ));
+    assert!(
+        realm
+            .own_property(&obj, "toString")
+            .expect("inherited")
+            .is_none()
+    );
+    assert_eq!(
+        realm.own_keys_bounded(&obj, 3).expect("keys"),
+        (vec!["1".to_string(), "2".to_string(), "a".to_string()], 4)
+    );
+    assert_eq!(realm.to_string_tag(&obj), "Object");
+    assert!(!realm.is_proxy(&obj));
+
+    let tagged = object(eval(realm.as_mut(), "({ [Symbol.toStringTag]: 'Tagged' })"));
+    assert_eq!(realm.to_string_tag(&tagged), "Tagged");
+    for (source, tag) in [
+        ("[]", "Array"),
+        ("(function () {})", "Function"),
+        ("new Error('e')", "Error"),
+        ("new Map()", "Map"),
+        ("Math", "Math"),
+        ("new Date(0)", "Date"),
+    ] {
+        let value = object(eval(realm.as_mut(), source));
+        assert_eq!(realm.to_string_tag(&value), tag, "{source}");
+    }
+
+    let proxy = object(eval(
+        realm.as_mut(),
+        "new Proxy({ a: 1 }, new Proxy({}, { get(t, k) { ran.push('trap:' + String(k)); } }))",
+    ));
+    assert!(realm.is_proxy(&proxy));
+    assert!(realm.own_property(&proxy, "a").expect("proxy").is_none());
+    assert_eq!(
+        realm.own_keys_bounded(&proxy, 10).expect("proxy keys"),
+        (Vec::new(), 0)
+    );
+    assert_eq!(realm.to_string_tag(&proxy), "Object");
+
+    let bytes = object(eval(realm.as_mut(), "new Uint8Array(50000000)"));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        realm.own_keys_bounded(&bytes, 2).expect("typed array"),
+        (vec!["0".to_string(), "1".to_string()], 50_000_000)
+    );
+    let text = object(eval(
+        realm.as_mut(),
+        "Object.assign(new String('abc'), { x: 1 })",
+    ));
+    assert_eq!(
+        realm.own_keys_bounded(&text, 10).expect("string"),
+        (
+            vec![
+                "0".to_string(),
+                "1".to_string(),
+                "2".to_string(),
+                "x".to_string()
+            ],
+            4
+        )
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(eval_str(realm.as_mut(), "ran.join()"), "");
 }
 
 #[test]

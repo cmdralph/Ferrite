@@ -233,25 +233,82 @@ fn error_reports_are_document_relative() {
     assert_eq!(report.line, 11);
 }
 
+/// Reports never throw and never run page code: a thrown object's own
+/// `toString` and an error's `name`/`message` getters are not called (they
+/// would let the reported error run script, or throw again, from the
+/// host's error reporting).
 #[test]
 fn error_reports_never_throw() {
     let mut realm = realm();
     let r = realm.as_mut();
+    eval(r, "var ran = [];");
     assert_eq!(
-        eval_err_message(r, "throw { toString: function () { throw 1; } }"),
-        "uncaught exception"
-    );
-    assert_eq!(
-        eval_err_message(r, "throw { toString: function () { return 'custom'; } }"),
-        "custom"
+        eval_err_message(
+            r,
+            "throw { toString: function () { ran.push('a'); throw 1; } }"
+        ),
+        "[object Object]"
     );
     assert_eq!(
         eval_err_message(
             r,
-            "var e = new Error('m'); Object.defineProperty(e, 'name', { get: function () { throw 1; } }); throw e"
+            "throw { toString: function () { ran.push('b'); return 'custom'; } }"
+        ),
+        "[object Object]"
+    );
+    assert_eq!(
+        eval_err_message(
+            r,
+            "throw { [Symbol.toStringTag]: 'Tagged', toString: class {} }"
+        ),
+        "[object Tagged]"
+    );
+    assert_eq!(
+        eval_err_message(
+            r,
+            "throw Object.defineProperty({}, Symbol.toStringTag, { get() { ran.push('c'); return 'T'; } })"
+        ),
+        "[object Object]"
+    );
+    assert_eq!(
+        eval_err_message(
+            r,
+            "var e = new Error('m'); Object.defineProperty(e, 'name', { get: function () { ran.push('d'); throw 1; } }); throw e"
+        ),
+        "Error: m"
+    );
+    assert_eq!(
+        eval_err_message(
+            r,
+            "var e = new Error('m'); Object.defineProperty(e, 'message', { get: function () { ran.push('e'); return 'x'; } }); throw e"
         ),
         "Error"
     );
+    assert_eq!(
+        eval_err_message(
+            r,
+            "var e = new TypeError('m'); Object.setPrototypeOf(e, new Proxy(TypeError.prototype, { get() { ran.push('f'); return 'P'; } })); throw e"
+        ),
+        "Error: m"
+    );
+    assert_eq!(
+        eval_err_message(r, "var e = new Error('m'); e.name = {}; throw e"),
+        "Error: m"
+    );
+    assert_eq!(
+        eval_err_message(r, "var e = new Error(); e.name = 7; throw e"),
+        "7"
+    );
+    // An object inheriting Error.prototype.toString is described like an
+    // error, from its data properties.
+    assert_eq!(
+        eval_err_message(
+            r,
+            "throw Object.assign(Object.create(Error.prototype), { name: 'Like', message: 'an error' })"
+        ),
+        "Like: an error"
+    );
+    assert_eq!(eval_str(r, "ran.join()"), "");
     assert_eq!(
         eval_err_message(r, "var e = new Error('m'); e.toString = null; throw e"),
         "Error: m"
@@ -311,6 +368,147 @@ fn runaway_scripts_end_with_uncatchable_errors() {
         assert!(start.elapsed() < Duration::from_secs(60));
         // The realm is still usable afterwards.
         assert_eq!(eval_str(r, "'still ' + 'alive'"), "still alive");
+    });
+}
+
+/// `swallow(f)`: calls `f()` from Rust and returns `undefined` whatever
+/// happens — as an event dispatch reports a listener's exception and
+/// returns normally.
+fn swallow(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
+    match realm.call(args.arg(0), &Value::Undefined, &[]) {
+        Ok(_) | Err(_) => Ok(Value::Undefined),
+    }
+}
+
+/// `three(a, b, c)` joins its arguments; `big()` makes a call that needs
+/// nearly all of [`small_limits`]' value stack, so it fails if earlier
+/// host calls left values behind on it.
+fn install_swallow(realm: &mut dyn Realm) {
+    let function = realm.new_function("swallow", 1, swallow, None);
+    let global = realm.global();
+    realm
+        .set(&global, "swallow", Value::Object(function))
+        .expect("install");
+    eval(
+        realm,
+        "function three(a, b, c) { return a + '-' + b + '-' + c; }\n\
+         function big() { return (function () { return 'ok'; }).apply(null, new Array((1 << 16) - 2000)); }",
+    );
+}
+
+/// Calls from Rust that fail before the callee runs (a class constructor
+/// without `new`, a revoked proxy, a throwing `apply` trap lookup) or that
+/// end in an uncatchable runtime limit used to leave their operands on
+/// Boa's value stack: a native that then returned normally misaligned the
+/// calling script's pending call (its arguments shifted), and the leftovers
+/// accumulated until every call failed on the stack size limit.
+#[test]
+fn failed_host_calls_leave_the_caller_intact() {
+    on_tab_thread(|| {
+        let mut realm = realm_with_limits(small_limits());
+        install_swallow(realm.as_mut());
+        let r = realm.as_mut();
+        eval(
+            r,
+            "var revoked = Proxy.revocable(function () {}, {}); revoked.revoke();\n\
+             var trapless = new Proxy(function () {}, Object.defineProperty({}, 'apply', { get() { throw 1; } }));\n\
+             function rec() { return rec(); }\n\
+             var callees = [class {}, revoked.proxy, trapless, rec, function () { for (;;) {} }];",
+        );
+        for i in 0..5 {
+            assert_eq!(
+                eval_str(r, &format!("three(1, swallow(callees[{i}]), 2)")),
+                "1-undefined-2",
+                "callee {i}"
+            );
+        }
+        eval(
+            r,
+            "for (var i = 0; i < 5000; i++) three(1, swallow(callees[i % 3]), 2);",
+        );
+        eval(
+            r,
+            "for (var i = 0; i < 20; i++) swallow(callees[3 + i % 2]);",
+        );
+        assert_eq!(eval_str(r, "big()"), "ok");
+        assert_eq!(eval_str(r, "three(1, 2, 3)"), "1-2-3");
+    });
+}
+
+/// The guard frame host calls run in is checked against the recursion and
+/// value stack limits before it is entered, so a host call refused at the
+/// limit leaves nothing behind either, at every depth around the limit.
+#[test]
+fn host_calls_at_the_limits_leave_the_caller_intact() {
+    on_tab_thread(|| {
+        let mut realm = realm_with_limits(small_limits());
+        install_swallow(realm.as_mut());
+        let r = realm.as_mut();
+        eval(
+            r,
+            "function down(n) { return n === 0 ? three(1, swallow(class {}), 2) : down(n - 1); }\n\
+             function mapped(n) { return n === 0 ? three(1, swallow(class {}), 2) : [0].map(() => mapped(n - 1))[0]; }\n\
+             function wide(n, k) { return n === 0 ? three(1, swallow(class {}), 2) : wide.apply(null, [n - 1].concat(new Array(k))); }",
+        );
+        // Each call either completes intact or ends in a limit error;
+        // returns (completed, limited).
+        let sweep = |r: &mut dyn Realm, calls: Vec<String>| {
+            let (mut completed, mut limited) = (0, 0);
+            for call in calls {
+                match r.eval_script(&call, &ScriptOrigin::new("t.js")) {
+                    Ok(Value::String(s)) => {
+                        assert_eq!(s, "1-undefined-2", "{call}");
+                        completed += 1;
+                    }
+                    Ok(other) => panic!("{call} returned {other:?}"),
+                    Err(thrown) => {
+                        let message = r.error_report(&thrown).message;
+                        assert!(message.starts_with("RangeError"), "{call}: {message}");
+                        limited += 1;
+                    }
+                }
+            }
+            (completed, limited)
+        };
+        // Around the recursion limit (512).
+        for f in ["down", "mapped"] {
+            let calls = (100..530).map(|n| format!("{f}({n})")).collect();
+            let (completed, limited) = sweep(r, calls);
+            assert!(completed > 0 && limited > 0, "{f}: {completed} {limited}");
+        }
+        // Around the value stack limit (1 << 16 values): `n` frames holding
+        // `k` arguments each.
+        let calls = (200..208)
+            .flat_map(|k| (250..340).map(move |n| format!("wide({n}, {k})")))
+            .collect();
+        let (completed, limited) = sweep(r, calls);
+        assert!(completed > 0 && limited > 0, "wide: {completed} {limited}");
+        assert_eq!(eval_str(r, "big()"), "ok");
+        assert_eq!(eval_str(r, "three(1, 2, 3)"), "1-2-3");
+    });
+}
+
+/// Promise jobs and `queueMicrotask` callbacks that fail before running
+/// leave nothing on the value stack either.
+#[test]
+fn failed_microtasks_leave_the_stack_empty() {
+    on_tab_thread(|| {
+        let mut realm = realm_with_limits(small_limits());
+        install_swallow(realm.as_mut());
+        let r = realm.as_mut();
+        eval(
+            r,
+            "for (var i = 0; i < 5000; i++) Promise.resolve(i).then(class {});",
+        );
+        // The handlers' TypeErrors reject the derived promises.
+        assert!(r.run_microtasks().is_empty());
+        assert_eq!(r.take_unhandled_rejections().len(), 5000);
+        let class = object(eval(r, "(class {})"));
+        for _ in 0..5000 {
+            r.queue_microtask(Microtask::Callback(class.clone()));
+        }
+        assert_eq!(r.run_microtasks().len(), 5000);
+        assert_eq!(eval_str(r, "big()"), "ok");
     });
 }
 

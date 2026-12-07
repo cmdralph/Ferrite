@@ -578,28 +578,125 @@ fn trace_prints_label_and_stack() {
 // Hostile values
 // ----------------------------------------------------------------------
 
+/// Printing runs no page code: getters show as `[Getter]` (Node's text
+/// form) without being called, and proxies print without their traps
+/// running (a revoked one included).
 #[test]
-fn throwing_getters_and_proxies_print_exceptions() {
+fn getters_and_proxies_print_without_running() {
     js::on_tab_thread(|| {
         let mut page = page();
+        js::run_clean(&mut page, "globalThis.ran = [];");
         assert_eq!(
             message(
                 &mut page,
-                "console.log({ok: 1, get bad() { throw new Error('boom'); }})"
+                "console.log({ok: 1, get bad() { ran.push('get'); throw new Error('boom'); }})"
             ),
-            "{ok: 1, bad: [Exception: Error: boom]}"
+            "{ok: 1, bad: [Getter]}"
+        );
+        assert_eq!(
+            message(
+                &mut page,
+                "console.log({get a() { ran.push('a'); }, set a(v) {}, set b(v) { ran.push('b'); }})"
+            ),
+            "{a: [Getter/Setter], b: [Setter]}"
         );
         let proxy = message(
             &mut page,
-            "console.log(new Proxy({}, {ownKeys() { throw new TypeError('trap'); }}))",
+            "console.log(new Proxy({}, {ownKeys() { ran.push('keys'); throw new TypeError('trap'); }, \
+             getPrototypeOf() { ran.push('proto'); return null; }}))",
         );
-        assert_eq!(proxy, "[Exception: TypeError: trap]");
+        assert_eq!(proxy, "Proxy {…}");
         let revoked = message(
             &mut page,
             "const r = Proxy.revocable({}, {}); r.revoke(); console.log([r.proxy])",
         );
-        assert!(revoked.starts_with("[[Exception: TypeError"), "{revoked}");
+        assert_eq!(revoked, "[Proxy {…}]");
+        // A proxy on the prototype chain is not asked for the constructor.
+        assert_eq!(
+            message(
+                &mut page,
+                "console.log(Object.create(new Proxy({}, {get() { ran.push('ctor'); }, \
+                 getOwnPropertyDescriptor() { ran.push('gopd'); }})))"
+            ),
+            "{}"
+        );
+        // Getters on the prototype chain, for the constructor's name and
+        // the @@toStringTag, are not called either.
+        assert_eq!(
+            message(
+                &mut page,
+                "class A {}; Object.defineProperty(A.prototype, 'constructor', \
+                 {get() { ran.push('constructor'); return A; }}); \
+                 Object.defineProperty(A.prototype, Symbol.toStringTag, \
+                 {get() { ran.push('tag'); return 'T'; }}); console.log(new A())"
+            ),
+            "{}"
+        );
+        assert_eq!(js::eval(&mut page, "ran.join()"), "");
         assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// Arrays print their accessor elements without calling them, and a
+/// regular expression prints from its internal slots.
+#[test]
+fn accessor_elements_and_regexp_properties_are_not_read() {
+    js::on_tab_thread(|| {
+        let mut page = page();
+        js::run_clean(&mut page, "globalThis.ran = [];");
+        assert_eq!(
+            message(
+                &mut page,
+                "const a = [1, , 3]; Object.defineProperty(a, 1, {get() { ran.push('1'); return 2; }}); \
+                 console.log(a)"
+            ),
+            "[1, [Getter], 3]"
+        );
+        assert_eq!(
+            message(
+                &mut page,
+                "const re = /a+b/gi; Object.defineProperty(re, 'source', {get() { ran.push('s'); return 'x'; }}); \
+                 Object.defineProperty(re, 'flags', {get() { ran.push('f'); return 'y'; }}); console.log(re)"
+            ),
+            "/a+b/gi"
+        );
+        assert_eq!(js::eval(&mut page, "ran.join()"), "");
+    });
+}
+
+/// Only the keys shown are listed: logging a huge typed array or String
+/// object costs time bounded by what is printed, not by its length.
+#[test]
+fn huge_typed_arrays_and_string_objects_print_in_bounded_time() {
+    js::on_tab_thread(|| {
+        let mut page = page();
+        js::run_clean(
+            &mut page,
+            "window.ta = new Uint8Array(5000000); window.so = new String('x'.repeat(2000000)); \
+             window.fa = new Float32Array(10000000);",
+        );
+        let start = std::time::Instant::now();
+        let all = messages(
+            &mut page,
+            "console.log(ta); console.log(so); console.log(fa)",
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(
+            all[0].starts_with("Uint8Array {0: 0, 1: 0,") && all[0].ends_with(", … 4999900 more}"),
+            "{}",
+            all[0]
+        );
+        assert!(
+            all[1].starts_with("String {0: 'x', 1: 'x',") && all[1].ends_with(", … 1999900 more}"),
+            "{}",
+            all[1]
+        );
+        assert!(all[2].starts_with("Float32Array {0: 0,"), "{}", all[2]);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "console.log took {elapsed:?}"
+        );
     });
 }
 
@@ -657,13 +754,21 @@ fn huge_values_are_bounded() {
 fn logging_from_a_getter_is_bounded() {
     js::on_tab_thread(|| {
         let mut page = page();
+        // The getter is not called by printing, so it cannot log again.
         let all = messages(
             &mut page,
             "const o = {get a() { console.log(o); return 1; }}; console.log(o); 'done'",
         );
+        assert_eq!(all, vec!["{a: [Getter]}".to_string()]);
+        // A `%s` conversion does run page code; logging from it is bounded.
+        let all = messages(
+            &mut page,
+            "let n = 0; const p = {toString() { if (n++ < 20) console.log('%s', {toString: () => p.toString()}); return 'p'; }}; \
+             console.log('%s', p)",
+        );
         assert!(!all.is_empty());
         assert!(all.len() <= 8, "{all:?}");
-        assert!(all.iter().all(|m| m == "{a: 1}"), "{all:?}");
+        assert!(all.iter().all(|m| m == "p"), "{all:?}");
         // The console still works afterwards.
         assert_eq!(message(&mut page, "console.log('after')"), "after");
     });

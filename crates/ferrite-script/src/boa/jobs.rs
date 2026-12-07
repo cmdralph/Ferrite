@@ -1,6 +1,12 @@
 //! The microtask checkpoint (HTML §8.1.4.4 "perform a microtask
 //! checkpoint"): run the realm's one FIFO queue — promise jobs (ECMA-262
 //! §27.2.2) and host microtasks alike — until it is empty.
+//!
+//! Each promise job and `queueMicrotask` callback runs in its own guard
+//! frame ([`super::guard`]): a job whose callback fails before it runs (a
+//! class constructor as a reaction handler, a runtime limit) leaves values
+//! on Boa's value stack, which the guard clears. Host microtasks run
+//! directly; the realm operations they use are guarded themselves.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -13,6 +19,7 @@ use boa_engine::{Context, JsValue};
 use crate::api::Throw;
 
 use super::convert::js_to_throw;
+use super::guard::guarded;
 use super::realm::BoaRealm;
 use super::state::{Pending, shared};
 
@@ -24,12 +31,12 @@ pub(crate) fn drain(context: &mut Context) -> Vec<Throw> {
     let mut escaped = Vec::new();
     while let Some(job) = state.dequeue() {
         let result = match job {
-            Pending::Promise(job) => job.call(context).map(drop),
-            Pending::Generic(job) => job.call(context).map(drop),
-            Pending::Async(job) => poll_once(job, context),
-            Pending::Callback(callback) => {
-                callback.call(&JsValue::undefined(), &[], context).map(drop)
-            }
+            Pending::Promise(job) => guarded(context, move |cx| job.call(cx).map(drop)),
+            Pending::Generic(job) => guarded(context, move |cx| job.call(cx).map(drop)),
+            Pending::Async(job) => guarded(context, move |cx| poll_once(job, cx)),
+            Pending::Callback(callback) => guarded(context, move |cx| {
+                callback.call(&JsValue::undefined(), &[], cx).map(drop)
+            }),
             Pending::Host(task) => {
                 task(&mut BoaRealm::new(&mut *context));
                 Ok(())

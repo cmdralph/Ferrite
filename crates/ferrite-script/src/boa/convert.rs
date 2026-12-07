@@ -9,8 +9,8 @@ use boa_engine::{Context, JsError, JsNativeError, JsObject, JsString, JsValue};
 
 use crate::api::{ErrorKind, Handle, Object, Opaque, Throw, Value};
 
-use super::errors;
 use super::state::shared;
+use super::{errors, guard};
 
 /// A Boa object behind an [`Object`] handle.
 pub(crate) struct ObjectHandle(pub(crate) JsObject);
@@ -118,6 +118,11 @@ pub(crate) fn to_js(v: &Value) -> JsValue {
 /// A new error object of `kind`, created through the realm's original
 /// error constructor so that it records where the running script called
 /// the native (Boa's caller position).
+///
+/// At the recursion or value stack limit, constructing would fail after
+/// pushing its operands and leave them on Boa's value stack
+/// ([`guard::CONSTRUCT_VALUES`]); the error object is then built directly
+/// (without a position).
 pub(crate) fn new_error(kind: ErrorKind, message: &str, context: &mut Context) -> Throw {
     let constructors = context.intrinsics().constructors();
     let constructor = match kind {
@@ -129,7 +134,9 @@ pub(crate) fn new_error(kind: ErrorKind, message: &str, context: &mut Context) -
     }
     .constructor();
     let message_value = JsValue::from(js_string(message));
-    match constructor.construct(std::slice::from_ref(&message_value), None, context) {
+    let constructed = guard::headroom(context, 0, guard::CONSTRUCT_VALUES)
+        .and_then(|()| constructor.construct(std::slice::from_ref(&message_value), None, context));
+    match constructed {
         Ok(error) => Throw(Value::Object(object(error))),
         // Constructing can only fail on a runtime limit; build the error
         // object directly instead (it has no position).
