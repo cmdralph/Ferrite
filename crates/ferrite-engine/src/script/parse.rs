@@ -24,7 +24,10 @@
 //! unchanged).
 //!
 //! The document readiness and the phases of HTML §13.2.7 "the end" are
-//! tracked by [`LoadPhase`]; no events are dispatched yet.
+//! tracked by [`LoadPhase`]. With scripting enabled the events of "the
+//! end" (`readystatechange`, `DOMContentLoaded`, `load`, `pageshow`) are
+//! fired by `super::loading` as the phases advance; without scripting no
+//! realm exists and nothing is fired.
 
 use std::time::{Duration, Instant};
 
@@ -414,15 +417,17 @@ impl Page {
         }
     }
 
-    /// HTML §13.2.7 "the end" step 4: the DOMContentLoaded point (no event
-    /// is fired yet).
+    /// HTML §13.2.7 "the end" step 4: the DOMContentLoaded point. With
+    /// scripting enabled, `super::loading` fires the event right after.
     pub(crate) fn mark_dom_content_loaded(&mut self) {
         self.timings.dom_content_loaded = self.since_created();
         self.phase = LoadPhase::AsyncScripts;
     }
 
     /// HTML §13.2.7 "the end" step 7: readiness becomes "complete" at the
-    /// load event point (no event is fired yet).
+    /// load event point. With scripting enabled, `super::loading` reaches
+    /// this point itself and fires `readystatechange`, `load` and
+    /// `pageshow` right after; the engine's later call is then a no-op.
     pub(crate) fn mark_load_complete(&mut self) {
         if self.phase == LoadPhase::Complete {
             return;

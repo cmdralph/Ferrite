@@ -12,24 +12,45 @@
 //!   as in a user agent without module support;
 //! - `integrity` metadata cannot be verified: reported, and the script
 //!   runs;
-//! - a script element inserted by a script is prepared when that script
-//!   returns (the DOM change reaches the engine through the mutation
-//!   journal), not synchronously during the insertion;
 //! - script elements of documents built before the page exists (XML) are
 //!   prepared in tree order once the page is committed, as if the XML
-//!   parser had stopped at each one.
+//!   parser had stopped at each one;
+//! - scripts inserted by `appendChild` and friends are prepared
+//!   synchronously, from the post-connection steps ([`post_insert`]), up to
+//!   [`MAX_SYNC_SCRIPT_NESTING`] nested script executions; deeper ones,
+//!   and script elements that became ready by other DOM changes the
+//!   bindings do not announce (a `src` set on a connected script, text
+//!   added through the engine), are prepared when the running script
+//!   returns (the change reaches the engine through the mutation journal).
+//!
+//! The lifecycle events of HTML §13.2.7 "the end" (`readystatechange`,
+//! `DOMContentLoaded`, `load`, `pageshow`) and the `load`/`error` events of
+//! script elements are fired here too, so only documents with a realm
+//! (scripting enabled) fire them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use encoding_rs::Encoding;
-use ferrite_dom::{DocumentKind, NodeId, atoms};
+use ferrite_dom::events::EventTarget;
+use ferrite_dom::{DocumentKind, NodeData, NodeId, atoms};
 use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_net::{NetError, Response};
 use ferrite_script::{Realm, ScriptOrigin};
 
 use super::ScriptHost;
-use super::parse::LoadPhase;
+use super::bindings::Task;
+use super::bindings::events::{EventInit, Flags};
+use super::bindings::interaction::{self, fire_event};
+use super::event_loop::TaskSource;
+use super::parse::{DocumentReadyState, LoadPhase};
 use crate::page::{Page, child_text_content};
+
+/// Nested script executions (a script inserting a script that inserts a
+/// script, `document.write` included) below which an inserted script runs
+/// before the insertion returns. Each level costs native stack in the
+/// JavaScript engine; deeper insertions are prepared once the running
+/// scripts return.
+pub(crate) const MAX_SYNC_SCRIPT_NESTING: u32 = 32;
 
 /// Which parser created (and now prepares) a parser-inserted script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +72,30 @@ pub enum DocumentWriteError {
 struct ClassicScript {
     source: String,
     origin: ScriptOrigin,
+}
+
+/// What "execute the script element" found ([`Page::begin_execution`]).
+enum Execution {
+    /// Nothing to run (no result yet, or moved to another document).
+    Nothing,
+    /// The fetch failed: fire `error` at the element.
+    Failed,
+    Run {
+        script: ClassicScript,
+        external: bool,
+        previous: Option<NodeId>,
+    },
+}
+
+/// What [`Page::prepare_script`] leaves to its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prepared {
+    /// Nothing (yet): the script did not start, or it waits in a queue.
+    Nothing,
+    /// "Immediately execute the script element".
+    Execute,
+    /// Queue a task to fire `error` at the element (step 31).
+    QueueError,
 }
 
 /// HTML "the script's result".
@@ -123,8 +168,11 @@ pub(crate) struct ScriptState {
     asap: Vec<NodeId>,
     /// Script elements that were not inserted by the parser and must be
     /// prepared (connected, children inserted, `src` set) once the running
-    /// script returns.
+    /// script returns, or by [`post_insert`].
     dynamic: VecDeque<NodeId>,
+    /// The members of `dynamic` (and of a batch [`post_insert`] took out of
+    /// it and has not prepared yet).
+    queued: HashSet<NodeId>,
     /// Script elements of a document built before the page (XML), to be
     /// prepared in tree order.
     prebuilt: VecDeque<NodeId>,
@@ -132,6 +180,9 @@ pub(crate) struct ScriptState {
     current: Option<NodeId>,
     /// HTML "ignore-destructive-writes counter".
     ignore_destructive_writes: u32,
+    /// The readiness the last `readystatechange` announced (`None`:
+    /// "loading", which is never announced).
+    announced: Option<DocumentReadyState>,
 }
 
 impl ScriptState {
@@ -150,6 +201,20 @@ impl ScriptState {
     /// No parser-inserted scripts were found in a prebuilt document.
     pub(crate) fn prebuilt_is_empty(&self) -> bool {
         self.prebuilt.is_empty()
+    }
+
+    /// Queue `node` for preparation (once).
+    fn queue_dynamic(&mut self, node: NodeId) {
+        if self.queued.insert(node) {
+            self.dynamic.push_back(node);
+        }
+    }
+
+    /// The next queued script element.
+    fn pop_dynamic(&mut self) -> Option<NodeId> {
+        let node = self.dynamic.pop_front()?;
+        self.queued.remove(&node);
+        Some(node)
     }
 
     /// Forget every queued script (the document's loading was aborted).
@@ -281,8 +346,8 @@ impl Page {
             .elements
             .entry(node)
             .or_insert_with(ScriptElement::dynamic);
-        if !el.already_started && !el.parser_inserted && !self.scripts.dynamic.contains(&node) {
-            self.scripts.dynamic.push_back(node);
+        if !el.already_started && !el.parser_inserted {
+            self.scripts.queue_dynamic(node);
         }
     }
 
@@ -297,8 +362,8 @@ impl Page {
             .elements
             .entry(node)
             .or_insert_with(ScriptElement::dynamic);
-        if !el.already_started && !el.parser_inserted && !self.scripts.dynamic.contains(&node) {
-            self.scripts.dynamic.push_back(node);
+        if !el.already_started && !el.parser_inserted {
+            self.scripts.queue_dynamic(node);
         }
     }
 
@@ -333,9 +398,8 @@ impl Page {
             && now_present
             && !el.already_started
             && !el.parser_inserted
-            && !self.scripts.dynamic.contains(&node)
         {
-            self.scripts.dynamic.push_back(node);
+            self.scripts.queue_dynamic(node);
         }
     }
 
@@ -362,18 +426,27 @@ impl Page {
 
     /// HTML §4.12.1.1 "prepare the script element" for `node`. `by`: the
     /// parser preparing a parser-inserted script; `nesting`: the HTML
-    /// parser's script nesting level. Returns true when the script must be
-    /// executed now ("immediately execute the script element").
-    fn prepare_script(&mut self, node: NodeId, by: Option<ParserKind>, nesting: u32) -> bool {
+    /// parser's script nesting level. Returns what the caller must do
+    /// next (with the page released).
+    fn prepare_script(&mut self, node: NodeId, by: Option<ParserKind>, nesting: u32) -> Prepared {
         if !self.scripts.enabled {
-            return false;
+            return Prepared::Nothing;
+        }
+        if !self.doc.is_html_element(node, &atoms::SCRIPT) {
+            return Prepared::Nothing;
+        }
+        // Step 1, early: nothing below matters for a started script.
+        if self
+            .scripts
+            .elements
+            .get(&node)
+            .is_some_and(|s| s.already_started)
+        {
+            return Prepared::Nothing;
         }
         let Some(el) = self.doc.element(node) else {
-            return false;
+            return Prepared::Nothing;
         };
-        if !self.doc.is_html_element(node, &atoms::SCRIPT) {
-            return false;
-        }
         let src = el.get_attr(&atoms::SRC).map(str::to_string);
         let has_async = el.has_attr(&atoms::ASYNC);
         let has_defer = el.has_attr(&atoms::DEFER);
@@ -400,23 +473,23 @@ impl Page {
         }
         // Step 1.
         if state.already_started {
-            return false;
+            return Prepared::Nothing;
         }
-        // Steps 4–6: clear the parser document (restored in step 15).
+        // Steps 2–4: clear the parser document (restored in step 12).
         let parser_document = state.parser_inserted;
         state.parser_inserted = false;
         if parser_document && !has_async {
             state.force_async = true;
         }
-        // Steps 8–9.
+        // Steps 6–7.
         if (src.is_none() && source.is_empty()) || !connected {
-            return false;
+            return Prepared::Nothing;
         }
-        // Steps 10–14.
+        // Steps 8–11.
         let Some(ty) = ty else {
-            return false;
+            return Prepared::Nothing;
         };
-        // Steps 15–16.
+        // Steps 12–13.
         if parser_document {
             state.parser_inserted = true;
             state.force_async = false;
@@ -432,22 +505,22 @@ impl Page {
                     "module scripts are not supported yet",
                     src.as_deref().unwrap_or("inline"),
                 );
-                return false;
+                return Prepared::Nothing;
             }
             ScriptType::ImportMap => {
                 report(CompatArea::Script, "import maps are not supported yet", "");
-                return false;
+                return Prepared::Nothing;
             }
         }
         // Step 22: legacy `event`/`for` attributes.
         if let (Some(event), Some(for_attr)) = (&event, &for_attr) {
             let ws = |c: char| c.is_ascii_whitespace();
             if !for_attr.trim_matches(ws).eq_ignore_ascii_case("window") {
-                return false;
+                return Prepared::Nothing;
             }
             let event = event.trim_matches(ws);
             if !event.eq_ignore_ascii_case("onload") && !event.eq_ignore_ascii_case("onload()") {
-                return false;
+                return Prepared::Nothing;
             }
         }
         // Step 23: the `charset` attribute's encoding, else the document's.
@@ -475,9 +548,9 @@ impl Page {
             }
             if blocked {
                 self.scripts.blocking = Some(node);
-                return false;
+                return Prepared::Nothing;
             }
-            return true;
+            return Prepared::Execute;
         };
         // Step 31: an external classic script.
         let url = if src.is_empty() {
@@ -486,10 +559,11 @@ impl Page {
             self.resolve(&src)
         };
         let Some(url) = url else {
-            // "Fire an event named error at el" (no events yet): the script
-            // never runs and blocks nothing.
+            // Step 31.2–31.4: an empty or invalid `src` queues a task to
+            // fire `error` at the element; the script never runs and blocks
+            // nothing.
             self.load_failed(&src, "invalid script URL".to_string());
-            return false;
+            return Prepared::QueueError;
         };
         if let Some(state) = self.scripts.elements.get_mut(&node) {
             state.from_external_file = true;
@@ -505,7 +579,52 @@ impl Page {
         } else {
             self.scripts.blocking = Some(node);
         }
-        false
+        Prepared::Nothing
+    }
+
+    /// HTML §4.12.1.1 "prepare the script element" steps 1–13 for script
+    /// elements in the subtrees `roots` that a script inserted into a
+    /// document other than the page's (`createHTMLDocument()`, `new
+    /// Document()`): they become "already started" there, and step 16
+    /// (scripting is disabled for a document without a browsing context)
+    /// stops them, so they never run, even if moved into the page's
+    /// document later. Script elements whose children changed count too.
+    fn mark_foreign_scripts(&mut self, roots: &[NodeId]) {
+        let page_root = self.doc.root();
+        let mut scripts: Vec<NodeId> = Vec::new();
+        for &root in roots {
+            if self.doc.get(root).is_none() {
+                continue;
+            }
+            let top = self.doc.root_node(root);
+            if top == page_root || !matches!(self.doc.node(top).data, NodeData::Document) {
+                continue;
+            }
+            if let Some(parent) = self.doc.parent(root)
+                && self.doc.is_html_element(parent, &atoms::SCRIPT)
+            {
+                scripts.push(parent);
+            }
+            scripts.extend(
+                self.doc
+                    .descendants(root)
+                    .filter(|&n| self.doc.is_html_element(n, &atoms::SCRIPT)),
+            );
+        }
+        for node in scripts {
+            let Some(el) = self.doc.element(node) else {
+                continue;
+            };
+            let has_src = el.has_attr(&atoms::SRC);
+            let ty = script_type(
+                el.get_attr(&atoms::TYPE),
+                el.get_attr(&ferrite_dom::Atom::from("language")),
+            );
+            if ty.is_none() || (!has_src && child_text_content(&self.doc, node).is_empty()) {
+                continue;
+            }
+            self.mark_script_already_started(node);
+        }
     }
 
     /// The source of an external classic script arrived (or failed): HTML
@@ -565,24 +684,42 @@ impl Page {
         }
     }
 
-    /// HTML §4.12.1.1 "execute the script element" steps 1–6.2: take the
-    /// script and make it the current script. `None` when there is nothing
-    /// to run (a failed fetch: the error event is not fired yet).
-    fn begin_execution(&mut self, node: NodeId) -> Option<(ClassicScript, bool, Option<NodeId>)> {
-        let state = self.scripts.elements.get_mut(&node)?;
+    /// HTML §4.12.1.1 "execute the script element" steps 1–6: take the
+    /// script and make it the current script.
+    fn begin_execution(&mut self, node: NodeId) -> Execution {
+        // Steps 1–2: a script moved into another document since it was
+        // prepared does not run.
+        let top = self.doc.root_node(node);
+        if top != self.doc.root() && matches!(self.doc.node(top).data, NodeData::Document) {
+            if let Some(state) = self.scripts.elements.get_mut(&node) {
+                state.result = ScriptResult::Failed;
+            }
+            return Execution::Nothing;
+        }
+        let Some(state) = self.scripts.elements.get_mut(&node) else {
+            return Execution::Nothing;
+        };
         let script = match std::mem::replace(&mut state.result, ScriptResult::Failed) {
             ScriptResult::Ready(s) => s,
-            ScriptResult::Failed | ScriptResult::Uninitialized => return None,
+            // Step 4: the result is null.
+            ScriptResult::Failed => return Execution::Failed,
+            ScriptResult::Uninitialized => return Execution::Nothing,
         };
+        // Step 5.
         let external = state.from_external_file;
         if external {
             self.scripts.ignore_destructive_writes += 1;
         }
         let previous = self.scripts.current.replace(node);
-        Some((script, external, previous))
+        Execution::Run {
+            script,
+            external,
+            previous,
+        }
     }
 
-    /// Steps 6.4 and 7 of "execute the script element".
+    /// Steps 6 (restoring the current script) and 7 of "execute the script
+    /// element".
     fn end_execution(&mut self, external: bool, previous: Option<NodeId>) {
         self.scripts.current = previous;
         if external {
@@ -626,6 +763,19 @@ impl Page {
     }
 }
 
+/// Fire a simple event named `type_` at the script element `node`
+/// (`load`, `error`: no bubbling, not cancelable).
+fn fire_at_script(realm: &mut dyn Realm, host: &ScriptHost, node: NodeId, type_: &str) {
+    fire_event(
+        realm,
+        host,
+        EventTarget::Node(node),
+        type_,
+        Flags::default(),
+        EventInit::Plain,
+    );
+}
+
 /// Prepare `node` ("prepare the script element") and execute it if it
 /// must run immediately.
 pub(crate) fn prepare(
@@ -634,30 +784,54 @@ pub(crate) fn prepare(
     node: NodeId,
     by: Option<ParserKind>,
 ) {
-    let run = {
+    let prepared = {
         let Some(mut page) = host.page().try_borrow_mut() else {
             return;
         };
         let nesting = page.parser.as_ref().map_or(0, |p| p.nesting());
         page.prepare_script(node, by, nesting)
     };
-    if run {
-        execute_script_element(realm, host, node);
+    match prepared {
+        Prepared::Nothing => {}
+        Prepared::Execute => execute_script_element(realm, host, node),
+        Prepared::QueueError => {
+            // "Queue an element task on the DOM manipulation task source
+            // given el to fire an event named error at el."
+            let task: Task =
+                Box::new(move |realm, host| fire_at_script(realm, host, node, "error"));
+            host.bindings
+                .event_loop
+                .borrow_mut()
+                .queue_task(TaskSource::DomManipulation, task);
+        }
     }
 }
 
-/// HTML §4.12.1.1 "execute the script element".
+/// HTML §4.12.1.1 "execute the script element": run the script as the
+/// current script, then fire `load` at an external script's element; a
+/// script whose fetch failed fires `error` instead.
 pub(crate) fn execute_script_element(realm: &mut dyn Realm, host: &ScriptHost, node: NodeId) {
-    let begun = match host.page().try_borrow_mut() {
+    let execution = match host.page().try_borrow_mut() {
         Some(mut page) => page.begin_execution(node),
-        None => None,
+        None => Execution::Nothing,
     };
-    let Some((script, external, previous)) = begun else {
-        return;
-    };
-    host.run_classic_script(realm, &script.source, &script.origin);
-    if let Some(mut page) = host.page().try_borrow_mut() {
-        page.end_execution(external, previous);
+    match execution {
+        Execution::Nothing => {}
+        Execution::Failed => fire_at_script(realm, host, node, "error"),
+        Execution::Run {
+            script,
+            external,
+            previous,
+        } => {
+            host.run_classic_script(realm, &script.source, &script.origin);
+            if let Some(mut page) = host.page().try_borrow_mut() {
+                page.end_execution(external, previous);
+            }
+            // Step 8.
+            if external {
+                fire_at_script(realm, host, node, "load");
+            }
+        }
     }
 }
 
@@ -672,7 +846,7 @@ pub(crate) fn prepare_dynamic(realm: &mut dyn Realm, host: &ScriptHost) -> bool 
         let next = host
             .page()
             .try_borrow_mut()
-            .and_then(|mut p| p.scripts.dynamic.pop_front());
+            .and_then(|mut p| p.scripts.pop_dynamic());
         let Some(node) = next else {
             break;
         };
@@ -683,18 +857,63 @@ pub(crate) fn prepare_dynamic(realm: &mut dyn Realm, host: &ScriptHost) -> bool 
     progressed
 }
 
-/// Post-connection steps for nodes script inserted
-/// ([`super::bindings::post_insert`]): turn the pending mutations into
-/// script-element notifications now, then prepare the script elements that
-/// became connected.
+/// The post-connection steps for nodes script inserted
+/// ([`super::bindings::post_insert`]; DOM §4.2.3 "insert", and the script
+/// element's post-connection steps in HTML §4.12.1.1): turn the pending
+/// DOM changes into script element notifications, then prepare the script
+/// elements that became ready, in tree order, before the inserting call
+/// returns (an inline script inserted by `appendChild` has run when
+/// `appendChild` returns; an external one has started fetching).
+///
+/// Script elements inserted into a document created by script never run.
+/// Beyond [`MAX_SYNC_SCRIPT_NESTING`] nested script executions, or once
+/// this turn's script budget is spent, the script elements wait in the
+/// queue for the running scripts to return.
 pub(crate) fn post_insert(realm: &mut dyn Realm, host: &ScriptHost, nodes: &[NodeId]) {
     if nodes.is_empty() {
         return;
     }
-    if let Some(mut page) = host.page().try_borrow_mut() {
+    let ready: Vec<NodeId> = {
+        let Some(mut page) = host.page().try_borrow_mut() else {
+            return;
+        };
+        if !page.scripts.enabled() {
+            page.apply_mutations();
+            return;
+        }
+        page.mark_foreign_scripts(nodes);
+        let before = page.scripts.dynamic.len();
         page.apply_mutations();
+        let at = before.min(page.scripts.dynamic.len());
+        page.scripts.dynamic.split_off(at).into()
+    };
+    if ready.is_empty() {
+        return;
     }
-    prepare_dynamic(realm, host);
+    if host.depth.get() >= MAX_SYNC_SCRIPT_NESTING {
+        report(
+            CompatArea::Script,
+            "deeply nested script insertion (the inserted script runs once the running scripts return)",
+            "",
+        );
+    }
+    let mut ready = ready.into_iter();
+    while host.depth.get() < MAX_SYNC_SCRIPT_NESTING && !host.budget_spent() {
+        let Some(node) = ready.next() else {
+            break;
+        };
+        if let Some(mut page) = host.page().try_borrow_mut() {
+            page.scripts.queued.remove(&node);
+        }
+        prepare(realm, host, node, None);
+    }
+    // What could not run now goes back to the queue, still in order.
+    let rest: Vec<NodeId> = ready.collect();
+    if !rest.is_empty()
+        && let Some(mut page) = host.page().try_borrow_mut()
+    {
+        page.scripts.dynamic.extend(rest);
+    }
 }
 
 /// Prepare the script elements of a prebuilt (XML) document in tree
@@ -778,48 +997,161 @@ fn run_async_and_in_order(realm: &mut dyn Realm, host: &ScriptHost) -> bool {
     progressed
 }
 
+/// HTML §3.1 "current document readiness": when the readiness changed
+/// since it was last announced, fire `readystatechange` at the document
+/// (no bubbling, not cancelable). Returns whether it fired.
+fn announce_readiness(realm: &mut dyn Realm, host: &ScriptHost) -> bool {
+    let document = {
+        let Some(mut page) = host.page().try_borrow_mut() else {
+            return false;
+        };
+        let now = page.ready_state();
+        let announced = page
+            .scripts
+            .announced
+            .unwrap_or(DocumentReadyState::Loading);
+        if now == announced {
+            return false;
+        }
+        page.scripts.announced = Some(now);
+        page.doc.root()
+    };
+    fire_event(
+        realm,
+        host,
+        EventTarget::Node(document),
+        "readystatechange",
+        Flags::default(),
+        EventInit::Plain,
+    );
+    true
+}
+
+/// HTML §13.2.7 "the end" steps 6–7, once nothing delays the load event:
+/// readiness "complete" (`readystatechange`), `load` at the window with
+/// the document as its target, then `pageshow` (HTML "fire a page
+/// transition event": a `PageTransitionEvent` with `persisted` false that
+/// bubbles and is cancelable, also with the document as target).
+fn fire_load(realm: &mut dyn Realm, host: &ScriptHost, document: NodeId) {
+    fire_event(
+        realm,
+        host,
+        EventTarget::Node(document),
+        "readystatechange",
+        Flags::default(),
+        EventInit::Plain,
+    );
+    fire_event(
+        realm,
+        host,
+        EventTarget::Window,
+        "load",
+        Flags::default(),
+        EventInit::Plain,
+    );
+    fire_event(
+        realm,
+        host,
+        EventTarget::Window,
+        "pageshow",
+        Flags {
+            bubbles: true,
+            cancelable: true,
+            composed: false,
+        },
+        EventInit::PageTransitionEvent { persisted: false },
+    );
+}
+
 /// HTML §13.2.7 "the end" from step 3 on: run the deferred scripts in
 /// order (each once its source is ready and no style sheet blocks
-/// scripts), then DOMContentLoaded, then wait for the async and in-order
-/// scripts, then the load phase.
+/// scripts), then fire `DOMContentLoaded`, then wait for the async and
+/// in-order scripts, then for the subresources that delay the load event,
+/// then fire `load`. Readiness changes are announced as they happen.
 fn the_end(realm: &mut dyn Realm, host: &ScriptHost) -> bool {
+    enum Next {
+        Run(NodeId),
+        DomContentLoaded(NodeId),
+        Load(NodeId),
+        Continue,
+    }
     let mut progressed = false;
     loop {
         if host.budget_spent() {
             return progressed;
         }
-        let run = {
+        // Steps 1–2 (readiness "interactive", set when parsing stopped) are
+        // announced before the deferred scripts run.
+        if announce_readiness(realm, host) {
+            progressed = true;
+            continue;
+        }
+        let next = {
             let Some(mut page) = host.page().try_borrow_mut() else {
                 return progressed;
             };
             let phase = page.phase;
             match phase {
+                // Step 3.
                 LoadPhase::Deferred => match page.scripts.deferred.front().copied() {
                     Some(n) => {
                         if !page.script_ready_for_parser(n) || page.has_script_blocking_sheets() {
                             return progressed;
                         }
                         page.scripts.deferred.pop_front();
-                        Some(n)
+                        Next::Run(n)
                     }
                     None => {
+                        // Step 4.
                         page.mark_dom_content_loaded();
-                        None
+                        Next::DomContentLoaded(page.doc.root())
                     }
                 },
+                // Step 5.
                 LoadPhase::AsyncScripts => {
                     if !page.scripts.asap.is_empty() || !page.scripts.in_order.is_empty() {
                         return progressed;
                     }
                     page.phase = LoadPhase::Load;
-                    None
+                    Next::Continue
                 }
-                LoadPhase::Parsing | LoadPhase::Load | LoadPhase::Complete => return progressed,
+                // Step 6: images that style sheets reference delay the load
+                // event too, and only a restyle finds them.
+                LoadPhase::Load => {
+                    if page.is_loading() {
+                        return progressed;
+                    }
+                    page.update_style();
+                    if page.is_loading() {
+                        return progressed;
+                    }
+                    // Step 7.
+                    page.mark_load_complete();
+                    page.scripts.announced = Some(DocumentReadyState::Complete);
+                    Next::Load(page.doc.root())
+                }
+                LoadPhase::Parsing | LoadPhase::Complete => return progressed,
             }
         };
         progressed = true;
-        if let Some(n) = run {
-            execute_script_element(realm, host, n);
+        match next {
+            Next::Run(n) => execute_script_element(realm, host, n),
+            Next::DomContentLoaded(document) => {
+                fire_event(
+                    realm,
+                    host,
+                    EventTarget::Node(document),
+                    "DOMContentLoaded",
+                    Flags {
+                        bubbles: true,
+                        cancelable: false,
+                        composed: false,
+                    },
+                    EventInit::Plain,
+                );
+            }
+            Next::Load(document) => fire_load(realm, host, document),
+            Next::Continue => {}
         }
     }
 }
@@ -827,6 +1159,9 @@ fn the_end(realm: &mut dyn Realm, host: &ScriptHost) -> bool {
 /// Run whatever script work can progress (see
 /// [`super::ScriptRuntime::process`]).
 pub(crate) fn process(realm: &mut dyn Realm, host: &ScriptHost) {
+    // Script changes since the last turn may have removed the focused
+    // element.
+    interaction::focus::fixup(host);
     loop {
         if host.budget_spent() {
             return;
@@ -834,6 +1169,9 @@ pub(crate) fn process(realm: &mut dyn Realm, host: &ScriptHost) {
         let mut progressed = prepare_dynamic(realm, host);
         progressed |= prepare_prebuilt(realm, host);
         progressed |= super::parse::run_parser(realm, host);
+        // "Interactive" is announced as soon as parsing stops, before any
+        // async script that was waiting runs.
+        progressed |= announce_readiness(realm, host);
         progressed |= run_async_and_in_order(realm, host);
         progressed |= the_end(realm, host);
         if !progressed {
