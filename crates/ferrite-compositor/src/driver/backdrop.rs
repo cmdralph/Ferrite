@@ -59,7 +59,9 @@ pub(super) fn to_group(outer: &Space, group: &Space) -> Option<Transform2D> {
 /// The pop matching `push`.
 fn pop_for(push: &DisplayItem) -> Option<DisplayItem> {
     Some(match push {
-        DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_) => DisplayItem::PopClip,
+        DisplayItem::PushClip { .. }
+        | DisplayItem::PushClipPath(_)
+        | DisplayItem::PushTextClip { .. } => DisplayItem::PopClip,
         DisplayItem::PushStackingContext(_) => DisplayItem::PopStackingContext,
         DisplayItem::PushScrollFrame { .. } => DisplayItem::PopScrollFrame,
         DisplayItem::PushStickyFrame(_) => DisplayItem::PopStickyFrame,
@@ -181,6 +183,7 @@ pub(super) fn backdrop_range(
             }
             DisplayItem::PushClip { rect, .. } => Some(*rect),
             DisplayItem::PushClipPath(path) => Some(path.bounds),
+            DisplayItem::PushTextClip { bounds, .. } => Some(*bounds),
             DisplayItem::PushScrollFrame { clip, .. } => Some(*clip),
             _ => None,
         };
@@ -240,7 +243,9 @@ pub(super) fn backdrop_range(
             scroll,
             context: !matches!(
                 item,
-                DisplayItem::PushClip { .. } | DisplayItem::PushClipPath(_)
+                DisplayItem::PushClip { .. }
+                    | DisplayItem::PushClipPath(_)
+                    | DisplayItem::PushTextClip { .. }
             ),
             close,
             start: out.len(),

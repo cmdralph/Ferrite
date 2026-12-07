@@ -1124,6 +1124,15 @@ pub fn translate_items(items: &mut [DisplayItem], dx: f32, dy: f32) {
                     }
                 }
             }
+            DisplayItem::PushTextClip { runs, bounds } => {
+                *bounds = bounds.translate(dx, dy);
+                for run in runs {
+                    run.bounds = run.bounds.translate(dx, dy);
+                    for g in &mut run.glyphs {
+                        p(&mut g.origin);
+                    }
+                }
+            }
             DisplayItem::PushScrollFrame { clip, .. } => *clip = clip.translate(dx, dy),
             DisplayItem::PushStickyFrame(sf) => {
                 sf.sticky_rect = sf.sticky_rect.translate(dx, dy);
