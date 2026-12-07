@@ -789,3 +789,73 @@ fn clone_node_copies_spec_fields() {
     d.clone_node(t, true);
     assert!(!d.has_mutations());
 }
+
+#[test]
+fn get_element_by_id_finds_the_first_in_tree_order_within_the_root() {
+    let (mut d, _, body) = html_doc();
+    let root = d.root();
+    let a = d.create_html_element("div", &[]);
+    let b = d.create_html_element("div", &[("id", "x")]);
+    let c = d.create_html_element("span", &[("id", "x")]);
+    d.append_child(body, a).unwrap();
+    d.append_child(a, c).unwrap();
+    d.append_child(body, b).unwrap();
+    // Created later but earlier in tree order.
+    let first = d.create_html_element("p", &[("id", "x")]);
+    d.insert_before(body, first, Some(a)).unwrap();
+    assert_eq!(d.get_element_by_id(root, "x"), Some(first));
+    assert_eq!(d.get_element_by_id(a, "x"), Some(c));
+    assert_eq!(d.get_element_by_id(c, "x"), Some(c));
+    assert_eq!(d.get_element_by_id(b, "nope"), None);
+    assert_eq!(d.get_element_by_id(root, ""), None);
+    // Detached elements and other documents' elements are outside.
+    let loose = d.create_html_element("i", &[("id", "y")]);
+    assert_eq!(d.get_element_by_id(root, "y"), None);
+    let frag = d.create_fragment();
+    d.append_child(frag, loose).unwrap();
+    assert_eq!(d.get_element_by_id(frag, "y"), Some(loose));
+    let other = d.create_document(ferrite_dom::document::DocumentInfo::default());
+    let html = d.create_element_in(other, "html").unwrap();
+    d.append_child(other, html).unwrap();
+    d.set_attribute(html, QualName::attr(Atom::from("id")), "x".into());
+    assert_eq!(d.get_element_by_id(other, "x"), Some(html));
+    assert_eq!(d.get_element_by_id(root, "x"), Some(first));
+    // Many elements sharing the id: still the first in tree order.
+    let many: Vec<NodeId> = (0..40)
+        .map(|_| d.create_html_element("b", &[("id", "m")]))
+        .collect();
+    for &m in many.iter().rev() {
+        let first_child = d.first_child(body);
+        d.insert_before(body, m, first_child).unwrap();
+    }
+    assert_eq!(d.get_element_by_id(root, "m"), Some(many[0]));
+    // Changes through `element_mut` are seen.
+    if let Some(e) = d.element_mut(b) {
+        e.set_attr(Atom::from("id"), "z");
+    }
+    assert_eq!(d.get_element_by_id(root, "z"), Some(b));
+}
+
+#[test]
+fn converted_nodes_belong_to_the_given_document() {
+    let mut d = Document::new();
+    let other = d.create_document(ferrite_dom::document::DocumentInfo::default());
+    let html = d.create_element_in(other, "html").unwrap();
+    d.append_child(other, html).unwrap();
+    let a = d.create_element_in(other, "a").unwrap();
+    let b = d.create_element_in(other, "b").unwrap();
+    // DOM §4.2.8: a refused before() leaves its arguments in the
+    // fragment of this's node document, not the page's.
+    assert_eq!(
+        d.before(html, &[NodeOrString::Node(a), NodeOrString::Node(b)]),
+        Err(DomError::HierarchyRequest)
+    );
+    assert_eq!(d.node_document(a), other);
+    assert_eq!(d.node_document(b), other);
+    let node = d
+        .convert_nodes_into_node(&[s("t"), NodeOrString::Node(a)], other)
+        .unwrap();
+    assert_eq!(d.node_document(node), other);
+    let text = d.first_child(node).unwrap();
+    assert_eq!(d.node_document(text), other);
+}

@@ -511,6 +511,14 @@ pub struct Node {
     /// host-including ancestor checks that keep a template out of its own
     /// contents.
     pub(crate) host: Option<NodeId>,
+    /// Whether the node's root is a Document (DOM §4.2.1 "connected", there
+    /// being no shadow trees): kept by insertion and removal, so the check
+    /// is O(1) rather than a walk to the root.
+    pub(crate) in_document: bool,
+    /// The [`Document::generation`](crate::Document::generation) at which
+    /// this node's child list last changed (0: never), for caches over one
+    /// node's children (`childNodes`, `children`).
+    pub(crate) children_changed: u64,
     pub data: NodeData,
     pub flags: NodeFlags,
 }
@@ -524,6 +532,8 @@ impl Node {
             prev_sibling: None,
             next_sibling: None,
             host: None,
+            in_document: matches!(data, NodeData::Document),
+            children_changed: 0,
             data,
             flags: NodeFlags::STYLE_DIRTY | NodeFlags::LAYOUT_DIRTY,
         }

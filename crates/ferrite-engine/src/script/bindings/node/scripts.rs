@@ -34,11 +34,10 @@ fn would_start(doc: &Document, script: NodeId) -> bool {
 
 /// Whether `parent` is in the tree of a document script created (where
 /// insertions connect nodes to a document without a browsing context).
-/// A node in a document's tree has that document as its node document, so
-/// the page's nodes (the common case) are ruled out in O(1).
+/// A node in a document's tree has that document as its node document, and
+/// whether its root is a document is a bit the tree keeps: O(1).
 fn in_script_document(doc: &Document, parent: NodeId) -> bool {
-    let owner = doc.node_document(parent);
-    owner != doc.root() && doc.root_node(parent) == owner
+    doc.node_document(parent) != doc.root() && doc.in_document_tree(parent)
 }
 
 /// The script elements in the subtrees of `roots` that preparing would
@@ -83,18 +82,19 @@ pub(super) fn started_by_inserted(
 }
 
 /// The script elements of the copy `clone` of `original` (a deep copy
-/// when `deep`) whose originals are already started: the cloning steps
-/// copy the flag (HTML §4.12.1). An original counts as started when it is
-/// connected to a document and preparing it would have set the flag
-/// (scripts removed after they started are not tracked here).
+/// when `deep`, template contents included) whose originals are already
+/// started (`started`: the element's real flag): the cloning steps copy
+/// the flag (HTML §4.12.1), so a script the fragment parser created
+/// (`innerHTML`), or one that ran and was removed, does not run when its
+/// copy is inserted.
 pub(super) fn started_in_clone(
     doc: &Document,
     original: NodeId,
     clone: NodeId,
     deep: bool,
+    started: impl Fn(NodeId) -> bool,
 ) -> Vec<NodeId> {
-    let started =
-        |n: NodeId| is_script(doc, n) && doc.is_document(doc.root_node(n)) && would_start(doc, n);
+    let started = |n: NodeId| is_script(doc, n) && started(n);
     if !deep {
         return if started(original) {
             vec![clone]
@@ -102,11 +102,21 @@ pub(super) fn started_in_clone(
             Vec::new()
         };
     }
-    doc.descendants(original)
-        .zip(doc.descendants(clone))
-        .filter(|&(o, _)| started(o))
-        .map(|(_, c)| c)
-        .collect()
+    // The copy has the original's shape, template contents too (HTML
+    // §4.12.3 cloning steps), so the two walk in step.
+    let mut copies = Vec::new();
+    let mut pairs = vec![(original, clone)];
+    while let Some((from, to)) = pairs.pop() {
+        for (o, c) in doc.descendants(from).zip(doc.descendants(to)) {
+            if started(o) {
+                copies.push(c);
+            }
+            if let (Some(oc), Some(cc)) = (doc.template_contents(o), doc.template_contents(c)) {
+                pairs.push((oc, cc));
+            }
+        }
+    }
+    copies
 }
 
 #[cfg(test)]

@@ -499,21 +499,34 @@ impl Document {
     // ParentNode / ChildNode mixins (DOM §4.2.6, §4.2.8)
     // ------------------------------------------------------------------
 
-    /// DOM §4.2.6 "convert nodes into a node": strings become new Text
-    /// nodes; a single node is returned as is, several are appended to a
-    /// new DocumentFragment (which can throw, e.g. for a Document node).
-    pub fn convert_nodes_into_node(&mut self, nodes: &[NodeOrString]) -> Result<NodeId, DomError> {
+    /// DOM §4.2.6 "convert nodes into a node" given `document` (the node
+    /// document of the node the method was called on): strings become new
+    /// Text nodes; a single node is returned as is, several are appended
+    /// to a new DocumentFragment (which can throw, e.g. for a Document
+    /// node). The Text nodes and the fragment belong to `document`, so
+    /// the nodes appended to the fragment are adopted into it, and stay
+    /// there if the insertion that follows fails.
+    pub fn convert_nodes_into_node(
+        &mut self,
+        nodes: &[NodeOrString],
+        document: NodeId,
+    ) -> Result<NodeId, DomError> {
         let ids: Vec<NodeId> = nodes
             .iter()
             .map(|n| match n {
                 NodeOrString::Node(id) => *id,
-                NodeOrString::String(s) => self.create_text(s.as_str()),
+                NodeOrString::String(s) => {
+                    let text = self.create_text(s.as_str());
+                    self.assign_to_document(text, document);
+                    text
+                }
             })
             .collect();
         if let [only] = ids.as_slice() {
             return Ok(*only);
         }
         let frag = self.create_fragment();
+        self.assign_to_document(frag, document);
         for id in ids {
             self.pre_append(id, frag)?;
         }
@@ -532,7 +545,7 @@ impl Document {
 
     /// ParentNode `prepend(...nodes)` (DOM §4.2.6).
     pub fn prepend(&mut self, parent: NodeId, nodes: &[NodeOrString]) -> Result<(), DomError> {
-        let node = self.convert_nodes_into_node(nodes)?;
+        let node = self.convert_nodes_into_node(nodes, self.node_document(parent))?;
         let first = self.first_child(parent);
         self.pre_insert(node, parent, first)?;
         Ok(())
@@ -540,7 +553,7 @@ impl Document {
 
     /// ParentNode `append(...nodes)` (DOM §4.2.6).
     pub fn append(&mut self, parent: NodeId, nodes: &[NodeOrString]) -> Result<(), DomError> {
-        let node = self.convert_nodes_into_node(nodes)?;
+        let node = self.convert_nodes_into_node(nodes, self.node_document(parent))?;
         self.pre_append(node, parent)?;
         Ok(())
     }
@@ -551,7 +564,7 @@ impl Document {
         parent: NodeId,
         nodes: &[NodeOrString],
     ) -> Result<(), DomError> {
-        let node = self.convert_nodes_into_node(nodes)?;
+        let node = self.convert_nodes_into_node(nodes, self.node_document(parent))?;
         self.ensure_pre_insertion_validity(node, parent, None)?;
         self.replace_all(Some(node), parent)
     }
@@ -568,7 +581,7 @@ impl Document {
         {
             viable_prev = self.prev_sibling(p);
         }
-        let node = self.convert_nodes_into_node(nodes)?;
+        let node = self.convert_nodes_into_node(nodes, self.node_document(this))?;
         let reference = match viable_prev {
             None => self.first_child(parent),
             Some(p) => self.next_sibling(p),
@@ -596,7 +609,7 @@ impl Document {
         };
         let set = Self::node_set(nodes);
         let viable_next = self.viable_next_sibling(this, &set);
-        let node = self.convert_nodes_into_node(nodes)?;
+        let node = self.convert_nodes_into_node(nodes, self.node_document(this))?;
         self.pre_insert(node, parent, viable_next)?;
         Ok(())
     }
@@ -608,7 +621,7 @@ impl Document {
         };
         let set = Self::node_set(nodes);
         let viable_next = self.viable_next_sibling(this, &set);
-        let node = self.convert_nodes_into_node(nodes)?;
+        let node = self.convert_nodes_into_node(nodes, self.node_document(this))?;
         if self.parent(this) == Some(parent) {
             self.replace_child_checked(this, node, parent)?;
         } else {

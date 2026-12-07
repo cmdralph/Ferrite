@@ -683,13 +683,16 @@ fn import_node(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
     require_args(realm, args, 1, "Document.importNode")?;
     let node = node_arg(realm, args, 0, "Document.importNode")?;
     let deep = import_subtree(realm, args.arg(1))?;
-    let copied = with_doc(realm, |doc| {
-        if doc.is_document(node) {
+    let copied = with_page(realm, |page| {
+        if page.doc.is_document(node) {
             return None;
         }
-        let copy = doc.clone_node(node, deep);
-        doc.assign_to_document(copy, document);
-        Some((copy, scripts::started_in_clone(doc, node, copy, deep)))
+        let copy = page.doc.clone_node(node, deep);
+        page.doc.assign_to_document(copy, document);
+        let started = scripts::started_in_clone(&page.doc, node, copy, deep, |n| {
+            page.script_already_started(n)
+        });
+        Some((copy, started))
     })?;
     let Some((copy, started)) = copied else {
         return Err(throw_dom_error(

@@ -22,7 +22,7 @@
 //! Binding is idempotent per node, so a node moved within one drain keeps
 //! its resources. A journal that overflowed is a full rescan.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use ferrite_dom::{Mutation, Mutations, Namespace, NodeData, NodeFlags, NodeId, QualName, atoms};
 use ferrite_gfx::compat::{CompatArea, report};
@@ -152,34 +152,7 @@ impl Page {
         }
 
         // The topmost connected inserted nodes, in record order.
-        let added_set: HashSet<NodeId> = added.iter().copied().collect();
-        let mut connected: HashMap<NodeId, bool> = HashMap::new();
-        let mut roots: Vec<NodeId> = Vec::new();
-        let root = self.doc.root();
-        for &a in &added {
-            if connected.contains_key(&a) || self.doc.get(a).is_none() {
-                continue;
-            }
-            let mut topmost = true;
-            let mut known = None;
-            let mut last = a;
-            for anc in self.doc.ancestors(a).skip(1) {
-                if let Some(&c) = connected.get(&anc) {
-                    topmost = false;
-                    known = Some(c);
-                    break;
-                }
-                if added_set.contains(&anc) {
-                    topmost = false;
-                }
-                last = anc;
-            }
-            let is_connected = known.unwrap_or(last == root);
-            connected.insert(a, is_connected);
-            if is_connected && topmost {
-                roots.push(a);
-            }
-        }
+        let (roots, inserted) = self.inserted_roots(&added);
         let scanned = self.scan_inserted(&roots, parser);
         found.sheets.extend(scanned.sheets);
         found.title |= scanned.title;
@@ -247,13 +220,14 @@ impl Page {
         // removed nodes, and of changed text. Changes inside a subtree
         // inserted by this drain need none (the subtree is styled anew).
         if invalidate {
-            let mut inside: HashMap<NodeId, bool> = HashMap::new();
             let mut invalidated: HashSet<NodeId> = HashSet::new();
             let inserted_parents: Vec<NodeId> =
                 roots.iter().filter_map(|&r| self.doc.parent(r)).collect();
             let mut targets: Vec<NodeId> = Vec::new();
             for p in inserted_parents.into_iter().chain(changed.iter().copied()) {
-                if invalidated.insert(p) && !self.inside_added(p, &added_set, &mut inside) {
+                // A connected parent inside an inserted subtree is in
+                // `inserted` (its inserted ancestor is connected too).
+                if invalidated.insert(p) && !inserted.contains(&p) {
                     targets.push(p);
                 }
             }
@@ -292,9 +266,11 @@ impl Page {
         let xml = self.doc.kind == ferrite_dom::DocumentKind::Xml;
         for &root in roots {
             // Whether `<body>` came before the current node in tree order:
-            // parser-inserted sheets before it block rendering.
+            // parser-inserted sheets before it block rendering. (Only the
+            // parser's sheets look: script insertions skip the walk.)
             let mut seen_body = match body {
                 None => false,
+                Some(_) if !parser => true,
                 Some(b) => !self.before_body(root, b),
             };
             let ids: Vec<NodeId> = self.doc.descendants(root).collect();
@@ -455,33 +431,38 @@ impl Page {
         !self.doc.is_inclusive_ancestor(body, node) && tree_order_precedes(&self.doc, node, body)
     }
 
-    /// Whether `node` is one of `added` or inside one (memoized in
-    /// `memo`, so a drain walks each ancestor chain once).
-    fn inside_added(
-        &self,
-        node: NodeId,
-        added: &HashSet<NodeId>,
-        memo: &mut HashMap<NodeId, bool>,
-    ) -> bool {
-        let mut path = Vec::new();
-        let mut current = Some(node);
-        let mut result = false;
-        while let Some(n) = current {
-            if let Some(&known) = memo.get(&n) {
-                result = known;
-                break;
+    /// The topmost connected nodes among a drain's inserted nodes `added`
+    /// (in record order, each once), and every node of the subtrees they
+    /// head.
+    ///
+    /// Connectedness is O(1) ([`ferrite_dom::Document::is_connected`]),
+    /// and each connected inserted subtree is visited once (a subtree
+    /// already visited, from an inserted node inside it, is skipped), so
+    /// the cost is that of the inserted subtrees, which are scanned
+    /// anyway: no walk up the ancestors per insertion, which made
+    /// building a deep tree node by node quadratic. An inserted node is
+    /// topmost when its parent is not inside another one.
+    fn inserted_roots(&self, added: &[NodeId]) -> (Vec<NodeId>, HashSet<NodeId>) {
+        let mut inserted: HashSet<NodeId> = HashSet::new();
+        let mut candidates: Vec<NodeId> = Vec::new();
+        for &a in added {
+            if inserted.contains(&a) || self.doc.get(a).is_none() || !self.doc.is_connected(a) {
+                continue;
             }
-            if added.contains(&n) {
-                result = true;
-                break;
+            candidates.push(a);
+            let mut stack = vec![a];
+            while let Some(n) = stack.pop() {
+                if !inserted.insert(n) {
+                    continue;
+                }
+                stack.extend(self.doc.children(n));
             }
-            path.push(n);
-            current = self.doc.parent(n);
         }
-        for n in path {
-            memo.insert(n, result);
-        }
-        result
+        let roots = candidates
+            .into_iter()
+            .filter(|&a| self.doc.parent(a).is_none_or(|p| !inserted.contains(&p)))
+            .collect();
+        (roots, inserted)
     }
 
     /// Unbind everything in a subtree that left the document.

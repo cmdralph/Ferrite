@@ -71,12 +71,21 @@ fn script_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
 /// (an element): a new detached DocumentFragment holding the parsed nodes,
 /// whose scripts are marked "already started". SyntaxError for markup
 /// that is not well-formed in an XML document.
+///
+/// The HTML fragment parsing algorithm (HTML §13.4) takes the context's
+/// node document's mode (the tree builder reads it from the context) and
+/// its scripting flag: scripting is enabled only for the page's document,
+/// the one document with a browsing context, so `noscript` in a document
+/// script created holds markup, not text.
 fn parse_fragment(realm: &mut dyn Realm, context: NodeId, markup: &str) -> Result<NodeId, Throw> {
     let parsed = with_page(realm, |page| {
+        let options = ParseOptions {
+            scripting: page.scripts.enabled() && page.doc.node_document(context) == page.doc.root(),
+        };
         let fragment = match page.doc.kind_of(context) {
-            DocumentKind::Html => page.doc.without_recording(|d| {
-                ferrite_html::parse_fragment(d, context, markup, &ParseOptions::default())
-            }),
+            DocumentKind::Html => page
+                .doc
+                .without_recording(|d| ferrite_html::parse_fragment(d, context, markup, &options)),
             DocumentKind::Xml => page
                 .doc
                 .without_recording(|d| parse_xml_fragment(d, context, markup))?,
@@ -276,9 +285,13 @@ pub(super) fn get_outer_html(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Resu
 }
 
 /// A new `body` element to parse in (HTML: "a new body element whose node
-/// document is this's node document").
-fn new_body(doc: &mut Document) -> NodeId {
-    doc.create_element(QualName::html(atoms::BODY), Vec::new())
+/// document is this's node document"): its node document decides between
+/// the HTML and XML fragment parsers.
+fn new_body(doc: &mut Document, this: NodeId) -> NodeId {
+    let body = doc.create_element(QualName::html(atoms::BODY), Vec::new());
+    let document = doc.node_document(this);
+    doc.assign_to_document(body, document);
+    body
 }
 
 /// `outerHTML` setter: NoModificationAllowedError when the parent is a
@@ -293,7 +306,7 @@ pub(super) fn set_outer_html(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Resu
         };
         match d.data(parent) {
             NodeData::Document => Err(DomError::NoModificationAllowed),
-            NodeData::DocumentFragment => Ok(Some((parent, new_body(d)))),
+            NodeData::DocumentFragment => Ok(Some((parent, new_body(d, element)))),
             _ => Ok(Some((parent, parent))),
         }
     })?;
@@ -341,7 +354,11 @@ pub(super) fn insert_adjacent_html(
         // element of an HTML document, parses as `body`.
         let needs_body = !d.is_element(parent)
             || (d.kind_of(parent) == DocumentKind::Html && d.is_html_element(parent, &atoms::HTML));
-        let context = if needs_body { new_body(d) } else { parent };
+        let context = if needs_body {
+            new_body(d, element)
+        } else {
+            parent
+        };
         Ok((parent, context))
     })?;
     let fragment = parse_fragment(realm, context, &markup)?;

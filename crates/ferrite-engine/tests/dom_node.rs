@@ -799,3 +799,124 @@ fn brand_checks_and_hostile_input() {
         );
     });
 }
+
+#[test]
+fn clones_keep_already_started() {
+    js::on_tab_thread(|| {
+        let mut page = load("<!doctype html><body></body>");
+        // Scripts the fragment parser created are already started (HTML
+        // §13.2.6.4.4), and the cloning steps copy the flag (§4.12.1),
+        // template contents included.
+        check(
+            &mut page,
+            "window.ran = 0; \
+             var d = document.createElement('div'); \
+             d.innerHTML = '<script>window.ran++<\\/script>'; \
+             document.body.appendChild(d.firstChild.cloneNode(true)); \
+             document.body.appendChild(document.importNode(d.firstChild, true)); \
+             var t = document.createElement('div'); \
+             t.innerHTML = '<template><script>window.ran++<\\/script></template>'; \
+             document.body.appendChild(t.firstChild.content.cloneNode(true)); \
+             document.body.appendChild(t.firstChild.cloneNode(true).content); \
+             String(window.ran)",
+            "0",
+        );
+        // A script that ran and was removed: its copy does not run again.
+        check(
+            &mut page,
+            "window.ran = 0; \
+             var s = document.createElement('script'); \
+             s.text = 'window.ran++'; \
+             document.body.appendChild(s); \
+             s.remove(); \
+             document.body.appendChild(s.cloneNode(true)); \
+             String(window.ran)",
+            "1",
+        );
+        // A script that never started: its copy runs.
+        check(
+            &mut page,
+            "window.ran = 0; \
+             var s = document.createElement('script'); \
+             s.text = 'window.ran++'; \
+             var wrapper = document.createElement('div'); \
+             wrapper.appendChild(s); \
+             document.body.appendChild(wrapper.cloneNode(true)); \
+             String(window.ran)",
+            "1",
+        );
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+#[test]
+fn deep_append_child_scales_linearly() {
+    js::on_tab_thread(|| {
+        let n = 5_000;
+        let mut page = load("<!doctype html><body></body>");
+        let mut time = |src: &str| {
+            let started = std::time::Instant::now();
+            assert_eq!(js::eval(&mut page, src), "ok");
+            started.elapsed()
+        };
+        // The same number of insertions: into one parent, and each into
+        // the previous (a chain n deep), detached and in a document
+        // script created. Each insertion used to walk every ancestor.
+        let flat = time(&format!(
+            "var r = document.createElement('div'); \
+             for (var i = 0; i < {n}; i++) r.appendChild(document.createElement('div')); 'ok'"
+        ));
+        let deep = time(&format!(
+            "var c = document.createElement('div'); \
+             for (var i = 0; i < {n}; i++) {{ var e = document.createElement('div'); c.appendChild(e); c = e; }} 'ok'"
+        ));
+        let foreign = time(&format!(
+            "var x = document.implementation.createHTMLDocument(''); var c = x.body; \
+             for (var i = 0; i < {n}; i++) {{ var e = x.createElement('div'); c.appendChild(e); c = e; }} 'ok'"
+        ));
+        assert!(deep < flat * 4, "flat: {flat:?}, deep: {deep:?}");
+        assert!(foreign < flat * 4, "flat: {flat:?}, foreign: {foreign:?}");
+    });
+}
+
+#[test]
+fn template_contents_belong_to_an_inert_document() {
+    js::on_tab_thread(|| {
+        let mut page = load("<!doctype html><body></body>");
+        // HTML §4.12.3: the contents' node document is the template's
+        // document's template contents owner document, a Document without
+        // a browsing context, the same for every template of a document.
+        check(
+            &mut page,
+            "var t = document.createElement('template'); var d = t.content.ownerDocument; \
+             [d === document, d.defaultView === null, d.nodeType, \
+              document.createElement('template').content.ownerDocument === d, \
+              d.createElement('template').content.ownerDocument === d].join()",
+            "false,true,9,true,true",
+        );
+        // Parsed contents too; moving nodes out adopts them; adopting the
+        // template adopts the contents into the new document's own.
+        check(
+            &mut page,
+            "var t = document.createElement('div'); t.innerHTML = '<template><b>x</b></template>'; \
+             var tpl = t.firstChild, b = tpl.content.firstChild; \
+             var r = [b.ownerDocument === tpl.content.ownerDocument, b.ownerDocument !== document]; \
+             var x = document.implementation.createHTMLDocument(''); x.adoptNode(tpl); \
+             r.push(tpl.ownerDocument === x, b.ownerDocument !== x, \
+                    b.ownerDocument === x.createElement('template').content.ownerDocument); \
+             document.body.appendChild(b); r.push(b.ownerDocument === document); r.join()",
+            "true,true,true,true,true,true",
+        );
+        // The inert document is not fully active: event handler content
+        // attributes in template contents stay null (HTML §8.1.8.1), and
+        // its scripts never run.
+        check(
+            &mut page,
+            "window.x = 0; var t = document.createElement('template'); \
+             t.innerHTML = '<button onclick=\"window.x++\"></button>'; \
+             var b = t.content.firstChild; b.click(); window.x + ' ' + b.onclick",
+            "0 null",
+        );
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}

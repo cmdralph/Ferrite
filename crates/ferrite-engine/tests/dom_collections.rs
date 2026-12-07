@@ -374,5 +374,171 @@ fn dom_string_map() {
              t(() => { ds.Fine = 'F'; }); e.concat(div.getAttribute('data--fine'), 'ok' in ds).join()",
             "SyntaxError,InvalidCharacterError,InvalidCharacterError,RangeError,ok,F,false",
         );
+        // Lookups follow every change, after the names were indexed.
+        check(
+            &mut page,
+            "var before = Object.keys(ds).length; div.setAttribute('data-late', 'L'); \
+             div.removeAttribute('data-foo-bar'); \
+             [before, ds.late, ds.fooBar, Object.keys(ds).length].join()",
+            "7,L,,7",
+        );
+    });
+}
+
+#[test]
+fn dataset_keys_scale_linearly() {
+    js::on_tab_thread(|| {
+        let n = 4_000;
+        let attrs: String = (0..n).map(|i| format!(" data-a{i}=x")).collect();
+        let mut page = load(&format!(
+            "<!doctype html><body><div id=t{attrs}></div></body>"
+        ));
+        if !has_element_members(&mut page) {
+            return;
+        }
+        // Each supported name is looked up once: no pass over every
+        // attribute per name (that took seconds at this size).
+        let started = std::time::Instant::now();
+        let keys = js::eval(
+            &mut page,
+            "var ds = document.getElementById('t').dataset; \
+             Object.keys(ds).length + ' ' + JSON.stringify(ds).length",
+        );
+        let took = started.elapsed();
+        let started = std::time::Instant::now();
+        let reads = js::eval(
+            &mut page,
+            &format!("var c = 0; for (var i = 0; i < {n}; i++) if (ds['a' + i] === 'x') c++; c"),
+        );
+        let read_each = started.elapsed();
+        assert_eq!(
+            keys,
+            format!(
+                "{n} {}",
+                2 + (0..n)
+                    .map(|i| format!("\"a{i}\":\"x\",").len())
+                    .sum::<usize>()
+                    - 1
+            )
+        );
+        assert_eq!(reads, n.to_string());
+        assert!(
+            took < read_each * 8 + std::time::Duration::from_millis(100),
+            "reading each: {read_each:?}, Object.keys and JSON: {took:?}"
+        );
+    });
+}
+
+#[test]
+fn live_collections_survive_unrelated_mutations() {
+    js::on_tab_thread(|| {
+        let n = 8_000;
+        let mut page = load("<!doctype html><body><ul id=u></ul></body>");
+        if !has_element_members(&mut page) {
+            return;
+        }
+        js::run_clean(
+            &mut page,
+            &format!(
+                "var u = document.getElementById('u'); \
+                 u.innerHTML = '<li class=item></li>'.repeat({n});"
+            ),
+        );
+        let mut time = |src: &str| {
+            let started = std::time::Instant::now();
+            let out = js::eval(&mut page, src);
+            (started.elapsed(), out)
+        };
+        // An attribute a class filter does not read, and children added
+        // below the members of a child list, keep the members cached:
+        // iterating while mutating costs what iterating a snapshot does.
+        let (snapshot, _) = time(
+            "var a = Array.from(document.getElementsByClassName('item')); \
+             for (var i = 0; i < a.length; i++) a[i].setAttribute('data-i', i); a.length",
+        );
+        let (live, out) = time(
+            "var it = document.getElementsByClassName('item'); \
+             for (var i = 0; i < it.length; i++) it[i].setAttribute('data-j', i); it.length",
+        );
+        assert_eq!(out, n.to_string());
+        assert!(
+            live < snapshot * 4,
+            "snapshot: {snapshot:?}, live: {live:?}"
+        );
+        let (snapshot, _) = time(
+            "var k = Array.from(u.childNodes); \
+             for (var i = 0; i < k.length; i++) k[i].appendChild(document.createTextNode('y')); k.length",
+        );
+        let (live, out) = time(
+            "var k = u.childNodes; \
+             for (var i = 0; i < k.length; i++) k[i].appendChild(document.createTextNode('y')); k.length",
+        );
+        assert_eq!(out, n.to_string());
+        assert!(
+            live < snapshot * 4,
+            "snapshot: {snapshot:?}, live: {live:?}"
+        );
+        // Changes in another document do not touch this one's.
+        let (snapshot, _) = time(
+            "var x = document.implementation.createHTMLDocument(''); var a = Array.from(u.children); \
+             for (var i = 0; i < a.length; i++) x.body.appendChild(x.createElement('li')); a.length",
+        );
+        let (live, out) = time(
+            "var x = document.implementation.createHTMLDocument(''); var c = document.getElementsByTagName('li'); \
+             for (var i = 0; i < c.length; i++) x.body.appendChild(x.createElement('li')); c.length",
+        );
+        assert_eq!(out, n.to_string());
+        assert!(
+            live < snapshot * 4,
+            "snapshot: {snapshot:?}, live: {live:?}"
+        );
+    });
+}
+
+#[test]
+fn live_collections_follow_relevant_changes() {
+    js::on_tab_thread(|| {
+        // A quirks page: class names match ASCII case-insensitively.
+        let mut page =
+            load("<html><body><div id=d><span class=a name=n></span></div></body></html>");
+        if !has_element_members(&mut page) {
+            return;
+        }
+        js::run_clean(
+            &mut page,
+            "var d = document.getElementById('d'); var s = d.firstChild; \
+             var kids = d.childNodes, elems = d.children, spans = d.getElementsByTagName('span'), \
+             as = d.getElementsByClassName('a'), named = document.getElementsByName('n');",
+        );
+        check(
+            &mut page,
+            "var r = [kids.length, elems.length, spans.length, as.length, named.length]; \
+             s.className = 'b'; r.push(as.length); s.className = 'A'; r.push(as.length); \
+             s.setAttribute('name', 'm'); r.push(named.length); s.setAttribute('name', 'n'); \
+             s.appendChild(document.createElement('span')); r.push(kids.length, spans.length); \
+             d.appendChild(document.createTextNode('t')); r.push(kids.length, elems.length); \
+             s.remove(); r.push(kids.length, spans.length, as.length, named.length); r.join()",
+            "1,1,1,1,1,0,1,0,1,2,2,1,1,0,0,0",
+        );
+        // Adoption into a no-quirks document changes how classes match
+        // (DOM §4.2.6), even for a parentless subtree.
+        check(
+            &mut page,
+            "var div = document.createElement('div'); var sp = document.createElement('span'); \
+             sp.className = 'Foo'; div.appendChild(sp); \
+             var d2 = document.implementation.createHTMLDocument(''); \
+             var c = div.getElementsByClassName('foo'); var before = c.length; d2.adoptNode(div); \
+             [document.compatMode, before, c.length, div.querySelectorAll('.foo').length].join(' ')",
+            "BackCompat 1 0 0",
+        );
+        // Collections over a document script created follow its changes.
+        check(
+            &mut page,
+            "var x = document.implementation.createHTMLDocument(''); var ps = x.getElementsByTagName('p'); \
+             var r = [ps.length]; x.body.appendChild(x.createElement('p')); r.push(ps.length); \
+             var moved = document.createElement('p'); x.body.appendChild(moved); r.push(ps.length); \
+             document.body.appendChild(moved); r.push(ps.length); r.join()",
+            "0,1,2,1",
+        );
     });
 }

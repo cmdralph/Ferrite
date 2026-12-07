@@ -91,8 +91,36 @@ pub(super) struct AttrData {
     child_nodes: RefCell<Option<Object>>,
 }
 
-/// The host data of a `NamedNodeMap`: its element.
-struct NamedNodeMapData(NodeId);
+/// The host data of a `NamedNodeMap`: its element, and where the first
+/// attribute of each qualified name is.
+struct NamedNodeMapData {
+    element: NodeId,
+    index: RefCell<Option<NameIndex>>,
+}
+
+/// The position of the first attribute with each qualified name in the
+/// element's attribute list, built for one [`collections::attributes_key`]:
+/// looking each supported property name up (as `Object.keys()` does,
+/// once per name) then costs O(1), not a pass over every attribute.
+struct NameIndex {
+    key: (NodeId, u64),
+    positions: HashMap<String, usize>,
+}
+
+impl NameIndex {
+    fn build(doc: &Document, element: NodeId) -> Self {
+        let mut positions = HashMap::new();
+        if let Some(e) = doc.element(element) {
+            for (i, a) in e.attrs.iter().enumerate() {
+                positions.entry(qualified_name(&a.name)).or_insert(i);
+            }
+        }
+        Self {
+            key: collections::attributes_key(doc, element),
+            positions,
+        }
+    }
+}
 
 // ----------------------------------------------------------------------
 // Interfaces
@@ -523,11 +551,22 @@ fn refresh(realm: &mut dyn Realm, data: &Rc<AttrData>) -> Result<AttrState, Thro
     };
     let current = with_doc(realm, |d| {
         find_attribute_ns(d, owner, &state.name.ns, state.name.local.as_str())
+            .map(|(_, value)| (value, d.node_document(owner)))
     })?;
     match current {
-        Some((_, value)) => {
-            data.state.borrow_mut().value.clone_from(&value);
-            Ok(AttrState { value, ..state })
+        // An attribute's node document is its element's: adopting the
+        // element adopts its attributes (DOM §4.5 "adopt" step 3.1.1).
+        Some((value, document)) => {
+            {
+                let mut s = data.state.borrow_mut();
+                s.value.clone_from(&value);
+                s.document = document;
+            }
+            Ok(AttrState {
+                value,
+                document,
+                ..state
+            })
         }
         None => {
             let host = host(realm)?;
@@ -564,7 +603,10 @@ pub(super) fn get_attributes(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Resu
     }
     let map = realm.new_legacy_platform_object(
         "NamedNodeMap",
-        Rc::new(NamedNodeMapData(element)),
+        Rc::new(NamedNodeMapData {
+            element,
+            index: RefCell::new(None),
+        }),
         &MAP_HOOKS,
     )?;
     host.bindings
@@ -849,9 +891,11 @@ fn attr_owner_element(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Valu
     node_value(realm, owner)
 }
 
+/// DOM §4.4 `ownerDocument`: the node document, which for an attribute
+/// of an element is the element's (it follows the element's adoption).
 fn attr_owner_document(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let data = this_attr(realm, args)?;
-    let document = data.state.borrow().document;
+    let document = refresh(realm, &data)?.document;
     node_value(realm, Some(document))
 }
 
@@ -992,11 +1036,11 @@ fn attr_remove_child(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value
 // ----------------------------------------------------------------------
 
 fn map_element(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<NodeId, Throw> {
-    Ok(this_data::<NamedNodeMapData>(realm, args)?.0)
+    Ok(this_data::<NamedNodeMapData>(realm, args)?.element)
 }
 
 fn hook_element(data: &HostData) -> Option<NodeId> {
-    data.downcast_ref::<NamedNodeMapData>().map(|d| d.0)
+    data.downcast_ref::<NamedNodeMapData>().map(|d| d.element)
 }
 
 fn attribute_count(doc: &Document, element: NodeId) -> u32 {
@@ -1062,18 +1106,28 @@ fn hook_names(realm: &mut dyn Realm, data: &HostData) -> Result<Vec<String>, Thr
 }
 
 fn hook_named(realm: &mut dyn Realm, data: &HostData, name: &str) -> Result<Option<Value>, Throw> {
-    let Some(element) = hook_element(data) else {
+    let Some(map) = data.downcast_ref::<NamedNodeMapData>() else {
         return Ok(None);
     };
+    let element = map.element;
     let found = with_doc(realm, |d| {
         if lowercases_names(d, element) && name.bytes().any(|b| b.is_ascii_uppercase()) {
             return None;
         }
-        d.element(element)?
-            .attrs
-            .iter()
-            .find(|a| qualified_name_is(&a.name, name))
-            .map(|a| (a.name.clone(), a.value.clone()))
+        let attrs = &d.element(element)?.attrs;
+        let Ok(mut index) = map.index.try_borrow_mut() else {
+            return attrs
+                .iter()
+                .find(|a| qualified_name_is(&a.name, name))
+                .map(|a| (a.name.clone(), a.value.clone()));
+        };
+        let key = collections::attributes_key(d, element);
+        let index = match index.take() {
+            Some(i) if i.key == key => index.insert(i),
+            _ => index.insert(NameIndex::build(d, element)),
+        };
+        let a = attrs.get(*index.positions.get(name)?)?;
+        Some((a.name.clone(), a.value.clone()))
     })?;
     match found {
         Some((qname, value)) => Ok(Some(attr_object(realm, element, &qname, value)?.into())),

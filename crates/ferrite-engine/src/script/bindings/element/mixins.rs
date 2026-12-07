@@ -195,16 +195,20 @@ fn nodes_or_strings(
     Ok(nodes)
 }
 
-/// DOM §4.2.6 "convert nodes into a node", adopt the result into
-/// `target`'s node document, then `insert` it; finally run the
-/// post-insertion steps for the inserted nodes.
+/// DOM §4.2.6 "convert nodes into a node" given `target`'s node document
+/// (the node the method was called on shares it), adopt the result into
+/// it, then `insert` it; finally run the post-insertion steps for the
+/// inserted nodes.
 fn convert_and_insert(
     realm: &mut dyn Realm,
     target: NodeId,
     nodes: &[NodeOrString],
     insert: impl FnOnce(&mut Document, NodeId) -> Result<(), DomError>,
 ) -> Result<(), Throw> {
-    let node = doc_try(realm, |d| d.convert_nodes_into_node(nodes))?;
+    let node = doc_try(realm, |d| {
+        let document = d.node_document(target);
+        d.convert_nodes_into_node(nodes, document)
+    })?;
     node::adopt_into(realm, node, target)?;
     let inserted = doc_try(realm, |d| {
         let inserted: Vec<NodeId> = if matches!(d.data(node), NodeData::DocumentFragment) {

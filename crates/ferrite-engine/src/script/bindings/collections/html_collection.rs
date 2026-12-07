@@ -30,8 +30,9 @@ pub(super) struct CollectionData {
 /// DOM §4.2.10.2 "supported property names" with the element `namedItem`
 /// returns for each.
 struct NameMap {
-    /// The [`Document::generation`] this was built at.
-    generation: u64,
+    /// The members' key ([`Members::key`]) and the latest `id`/`name`
+    /// change of their document when this was built.
+    key: (u64, u64),
     first: HashMap<Box<str>, NodeId>,
     order: Vec<Box<str>>,
 }
@@ -40,9 +41,9 @@ impl NameMap {
     /// For each member in order: its ID unless already present, then (HTML
     /// elements) its non-empty `name` unless already present. The first
     /// member contributing a name is the one `namedItem` returns.
-    fn build(doc: &Document, members: &[NodeId]) -> Self {
+    fn build(doc: &Document, key: (u64, u64), members: &[NodeId]) -> Self {
         let mut map = NameMap {
-            generation: doc.generation(),
+            key,
             first: HashMap::new(),
             order: Vec::new(),
         };
@@ -68,10 +69,11 @@ impl NameMap {
 impl CollectionData {
     /// Run `f` on the current name map.
     fn with_names<R>(&self, doc: &Document, f: impl FnOnce(&NameMap) -> R) -> R {
+        let key = (self.members.key(doc), self.members.names_key(doc));
         let mut names = self.names.borrow_mut();
         let map = match names.take() {
-            Some(map) if map.generation == doc.generation() => map,
-            _ => self.members.with(doc, |m| NameMap::build(doc, m)),
+            Some(map) if map.key == key => map,
+            _ => self.members.with(doc, |m| NameMap::build(doc, key, m)),
         };
         let result = f(&map);
         *names = Some(map);

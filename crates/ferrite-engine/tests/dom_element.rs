@@ -745,3 +745,164 @@ fn xml_documents_use_xml_markup() {
         );
     });
 }
+
+#[test]
+fn markup_with_a_fragment_parent_in_an_xml_document_parses_as_xml() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><body></body>");
+        // outerHTML and insertAdjacentHTML parse with "a new body element
+        // whose node document is this's node document": XML rules here.
+        check(
+            &mut page,
+            r#"
+            function setup() {
+              const x = document.implementation.createDocument(null, 'root');
+              const f = x.createDocumentFragment();
+              const e = x.createElement('a');
+              f.appendChild(e);
+              return [f, e];
+            }
+            let [f, e] = setup();
+            e.outerHTML = '<B/><c/>';
+            eq(f.childNodes.length + ':' + f.firstChild.localName, '2:B', 'outerHTML');
+            [f, e] = setup();
+            e.insertAdjacentHTML('afterend', '<B/><c/>');
+            eq(f.childNodes.length + ':' + f.lastChild.localName, '3:c', 'insertAdjacentHTML');
+            [f, e] = setup();
+            throwsDom(() => { e.outerHTML = '<B>'; }, 'SyntaxError', 'outerHTML, not well-formed');
+            throwsDom(() => { e.insertAdjacentHTML('beforebegin', '<B>'); }, 'SyntaxError',
+                      'insertAdjacentHTML, not well-formed');
+            "#,
+        );
+    });
+}
+
+#[test]
+fn inner_html_follows_the_context_documents_mode_and_scripting() {
+    js::on_tab_thread(|| {
+        // A quirks page; createHTMLDocument makes a no-quirks document
+        // without a browsing context (HTML §13.4: the fragment parser
+        // takes the context's node document's mode and scripting flag).
+        let mut page = js::page("<html><body></body></html>");
+        check(
+            &mut page,
+            r#"
+            eq(document.compatMode, 'BackCompat');
+            const d = document.implementation.createHTMLDocument('');
+            eq(d.compatMode, 'CSS1Compat');
+            d.body.innerHTML = '<p><table></table>';
+            eq(d.body.children.length + ' ' + d.body.firstChild.childNodes.length, '2 0',
+               'a table closes the p in no-quirks mode');
+            document.body.innerHTML = '<p><table></table>';
+            eq(document.body.children.length, 1, 'but not in quirks mode');
+            d.body.innerHTML = '<noscript><b>x</b></noscript>';
+            eq(d.body.firstChild.firstChild.nodeType, 1, 'noscript holds markup without scripting');
+            document.body.innerHTML = '<noscript><b>x</b></noscript>';
+            eq(document.body.firstChild.firstChild.nodeType, 3, 'and text with scripting');
+            "#,
+        );
+    });
+}
+
+#[test]
+fn failed_before_leaves_arguments_in_their_document() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><body></body>");
+        // DOM §4.2.8: the arguments are converted into a fragment of this's
+        // node document, so a refused insertion leaves them there.
+        check(
+            &mut page,
+            r#"
+            const x = document.implementation.createHTMLDocument('');
+            const e1 = x.createElement('a'), e2 = x.createElement('b');
+            throwsDom(() => x.documentElement.before(e1, e2), 'HierarchyRequestError');
+            eq(e1.ownerDocument, x, 'first argument');
+            eq(e2.ownerDocument, x, 'second argument');
+            throwsDom(() => x.documentElement.after(e1, 'text'), 'HierarchyRequestError');
+            eq(e1.ownerDocument, x, 'after()');
+            x.body.append(e1, 'text');
+            eq(x.body.lastChild.ownerDocument, x, 'text from a string');
+            "#,
+        );
+    });
+}
+
+#[test]
+fn attr_owner_document_follows_adoption() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><body></body>");
+        // DOM §4.5 "adopt" step 3.1.1: the element's attributes move with
+        // it.
+        check(
+            &mut page,
+            r#"
+            const doc2 = document.implementation.createHTMLDocument('');
+            const el = document.createElement('div');
+            el.setAttribute('x', '1');
+            const a = el.getAttributeNode('x');
+            eq(a.ownerDocument, document);
+            doc2.adoptNode(el);
+            eq(el.ownerDocument, doc2, 'element');
+            eq(a.ownerDocument, doc2, 'attribute');
+            el.removeAttribute('x');
+            eq(a.ownerDocument, doc2, 'a removed attribute keeps its last document');
+            "#,
+        );
+    });
+}
+
+#[test]
+fn id_and_attribute_lookups_scale_linearly() {
+    js::on_tab_thread(|| {
+        let time = |page: &mut HeadlessPage, src: &str| {
+            let started = std::time::Instant::now();
+            let out = js::eval(page, src);
+            (started.elapsed(), out)
+        };
+        // getElementById answers from the id index, not a tree walk: the
+        // same number of lookups costs about the same for the first
+        // element as for every element in turn.
+        let n = 20_000;
+        let mut page = js::page("<!doctype html><body></body>");
+        let html: String = (0..n).map(|i| format!("<div id=e{i}></div>")).collect();
+        js::run_clean(&mut page, &format!("document.body.innerHTML = '{html}';"));
+        let (first, out) = time(
+            &mut page,
+            &format!(
+                "var c = 0; for (var i = 0; i < {n}; i++) \
+                 if (document.getElementById('e' + (i % 1))) c++; c"
+            ),
+        );
+        assert_eq!(out, n.to_string());
+        let (all, out) = time(
+            &mut page,
+            &format!(
+                "var c = 0; for (var i = 0; i < {n}; i++) \
+                 if (document.getElementById('e' + i)) c++; c"
+            ),
+        );
+        assert_eq!(out, n.to_string());
+        assert!(all < first * 4, "first: {first:?}, all: {all:?}");
+        // Object.keys(el.attributes) looks each name up once: about as
+        // costly as reading every attribute through item().
+        let attrs: String = (0..4000).map(|i| format!(" data-a{i}=x")).collect();
+        let mut page = js::page(&format!(
+            "<!doctype html><body><div id=t{attrs}></div></body>"
+        ));
+        let (keys, out) = time(
+            &mut page,
+            "Object.keys(document.getElementById('t').attributes).length",
+        );
+        assert_eq!(out, "4001");
+        let (items, out) = time(
+            &mut page,
+            "var m = document.getElementById('t').attributes; var c = 0; \
+             for (var i = 0; i < m.length; i++) if (m.item(i).name) c++; c",
+        );
+        assert_eq!(out, "4001");
+        assert!(
+            keys < items * 8,
+            "item(): {items:?}, Object.keys(): {keys:?}"
+        );
+    });
+}

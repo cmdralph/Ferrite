@@ -7,12 +7,17 @@
 //! `el.classList === el.classList` hold.
 //!
 //! A live collection keeps its root and what it filters ([`Source`]) and
-//! recomputes its members only when the document changed in a way the
-//! filter can see ([`Members`]): child lists and tag-name filters follow
-//! [`Document::tree_generation`], everything that reads attributes
-//! follows [`Document::generation`]. Caches are per node (like the node
-//! wrappers themselves) or bounded ([`Bounded`]) when keyed by a string
-//! script chose.
+//! recomputes its members only when something changed that the filter
+//! can see ([`Members::key`]): `childNodes` and `children` follow their
+//! root's child list ([`Document::children_changed`]); the filters over a
+//! subtree follow the [`ChangeStamps`] of the root's node document that
+//! they read (its tree, plus the `class`, `name` or `id` attributes, or
+//! any element change for the HTML interfaces' filters). So changes in
+//! other documents, and attribute changes a filter does not read, keep
+//! the members cached (DOM §4.2.10: a live collection reflects every
+//! change; one that cannot change membership needs no recomputation).
+//! Caches are per node (like the node wrappers themselves) or bounded
+//! ([`Bounded`]) when keyed by a string script chose.
 //!
 //! Layout: [`node_list`], [`html_collection`], [`token_list`] and
 //! [`string_map`] hold one interface each.
@@ -30,7 +35,7 @@ use ferrite_dom::collections::{
     LiveList, elements_by_class_name, elements_by_name, elements_by_tag_name,
     elements_by_tag_name_ns,
 };
-use ferrite_dom::{Document, NodeId};
+use ferrite_dom::{ChangeStamps, Document, NodeId};
 use ferrite_script::{HostData, LegacyHooks, Object, Realm, Throw, Value};
 
 use super::{host, node};
@@ -125,14 +130,43 @@ impl Members {
         }
     }
 
-    /// The cache key that changes whenever the members can.
+    /// The cache key that changes whenever the members can: a
+    /// generation stamp of the latest change the source can see (stamps
+    /// only grow, so a later change gives a larger key).
     fn key(&self, doc: &Document) -> u64 {
+        let Some(root) = self.root.filter(|&r| doc.get(r).is_some()) else {
+            return 0;
+        };
+        let changes = || doc.changes(doc.node_document(root));
+        let ChangeStamps {
+            tree,
+            elements,
+            class,
+            id,
+            name,
+        } = match self.source {
+            Source::Static(_) => return 0,
+            Source::ChildNodes | Source::Children => return doc.children_changed(root),
+            _ => changes(),
+        };
         match self.source {
-            Source::ChildNodes | Source::Children | Source::TagName(_) | Source::TagNameNs(..) => {
-                doc.tree_generation()
-            }
-            _ => doc.generation(),
+            Source::TagName(_) | Source::TagNameNs(..) => tree,
+            Source::ClassNames(_) => tree.max(class),
+            Source::ByName(_) => tree.max(name),
+            Source::Named(..) => tree.max(id).max(name),
+            _ => tree.max(elements),
         }
+    }
+
+    /// The latest change to an `id` or `name` attribute in the root's
+    /// node document: what the members' names depend on, besides the
+    /// members themselves.
+    fn names_key(&self, doc: &Document) -> u64 {
+        let Some(root) = self.root.filter(|&r| doc.get(r).is_some()) else {
+            return 0;
+        };
+        let changes = doc.changes(doc.node_document(root));
+        changes.id.max(changes.name)
     }
 
     fn compute(&self, doc: &Document) -> Vec<NodeId> {
@@ -172,6 +206,18 @@ impl Members {
         let index = usize::try_from(index).ok()?;
         self.with(doc, |m| m.get(index).copied())
     }
+}
+
+/// A key that changes whenever `element`'s attribute list may have: its
+/// node document and the latest tree or element change there
+/// ([`ChangeStamps`]). Moving the element to another document and back
+/// is a tree change of the document it returns to. For caches over one
+/// element's attributes (the named properties of `dataset` and
+/// `attributes`, which `Object.keys()` looks up one by one).
+pub(crate) fn attributes_key(doc: &Document, element: NodeId) -> (NodeId, u64) {
+    let document = doc.node_document(element);
+    let changes = doc.changes(document);
+    (document, changes.tree.max(changes.elements))
 }
 
 /// A map that forgets its oldest entry beyond `cap` entries.
