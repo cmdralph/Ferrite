@@ -157,6 +157,26 @@ fn hostile_sources() -> Vec<(&'static str, String)> {
             "additions in a destructuring default",
             format!("[x = a{}] = []", "+a".repeat(9_500)),
         ),
+        // regress builds an alternation as a chain as deep as it is long,
+        // and recurses over it as Boa's lexer has it validate the literal
+        // (so even unexecuted) and as evaluating the literal compiles it.
+        (
+            "unexecuted regular expression alternation",
+            format!("if (0) x = /{}/;", "|".repeat(270_000)),
+        ),
+        (
+            "regular expression alternation",
+            format!("x = /a{}/;", "|a".repeat(110_000)),
+        ),
+        (
+            "regular expression alternation in groups",
+            format!(
+                "x = /{}a{}{}/;",
+                "(?:".repeat(250),
+                "|a".repeat(270_000),
+                ")".repeat(250)
+            ),
+        ),
     ]);
     sources
 }
@@ -265,6 +285,29 @@ fn ordinary_code_runs() {
             format!("{prelude}let {};", declarators("l", 12_000)),
             format!("{prelude}const {};", declarators("k", 12_000)),
             format!("{prelude}for (var {}; a; ) b();", declarators("i", 12_000)),
+            // Outside a `for` head, `in` is an operator and `of` a name, and
+            // `let` then a line break declares where a statement starts.
+            format!(
+                "{prelude}var o={{}},{};",
+                (0..4000)
+                    .map(|i| format!("vi{i}=\"x\" in o"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!(
+                "{prelude}var of=1,{};",
+                (0..4000)
+                    .map(|i| format!("vo{i}=of"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!(
+                "{prelude}let\n{};",
+                (0..10_000)
+                    .map(|i| format!("ln{i}=0"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
             // A long top-level comma expression, as bundlers emit for
             // exports.
             format!(
@@ -321,6 +364,17 @@ fn reentrant_natives_compile_at_the_budget() {
             "'o' + '.o'.repeat(3331) + '.p = 1'",
             "'1' + '+1'.repeat(10000)",
             "'1' + ',1'.repeat(10000)",
+            // Regular expression literals at the scanner's bounds, compiled
+            // and run.
+            concat!(
+                "'x = /' + '(?:'.repeat(250) + 'a' + '|a'.repeat(10000)",
+                " + ')'.repeat(250) + '/; x.test(\"a\")'"
+            ),
+            concat!(
+                "'x = /' + '(?:'.repeat(250) + '(?<a>a)' + '|(?<a>a)'.repeat(999)",
+                " + '\\\\k<a>' + ')'.repeat(250) + '/; x.test(\"aa\")'"
+            ),
+            "'x = /' + '()'.repeat(5000) + '/; x.test(\"\")'",
         ];
         for deep in deep_sources {
             let src = format!(
@@ -365,6 +419,12 @@ fn scripts_compile_at_the_budget() {
             format!("o{}.p = 1", ".o".repeat(3331)),
             format!("1{}", "+1".repeat(10_000)),
             format!("1{}", ",1".repeat(10_000)),
+            format!(
+                "x = /{}a{}{}/; x.test('a')",
+                "(?:".repeat(250),
+                "|a".repeat(10_000),
+                ")".repeat(250)
+            ),
         ];
         for source in sources {
             if let Err(thrown) = realm.eval_script(&source, &ScriptOrigin::new("deep.js")) {
@@ -399,5 +459,60 @@ fn deep_regular_expression_groups_throw() {
             eval_str(realm.as_mut(), &format!("/{shallow}/.test('') + ''")),
             "true"
         );
+    });
+}
+
+/// Regular expression literals with more groups or named groups than the
+/// scanner allows (regress takes quadratic time over them) are rejected.
+#[test]
+fn regular_expression_group_counts_throw() {
+    on_tab_thread(|| {
+        let mut realm = realm();
+        let named = vec!["(?<a>a)"; 1_001].join("|");
+        for (name, source) in [
+            ("groups", format!("x = /{}/;", "()".repeat(40_000))),
+            ("named groups", format!("x = /{named}/;")),
+        ] {
+            assert_too_deep(name, &outcome(realm.as_mut(), &source));
+            let literal = js_string(&source);
+            for call in [format!("eval({literal})"), format!("Function({literal})")] {
+                let src = format!(
+                    "try {{ {call}; 'accepted' }} catch (e) {{ e.name + ': ' + e.message }}"
+                );
+                assert_too_deep(name, &outcome(realm.as_mut(), &src));
+            }
+            assert_alive(realm.as_mut());
+        }
+    });
+}
+
+/// Regular expression literals at the scanner's bounds compile and run, in
+/// scripts, `eval` and `Function`.
+#[test]
+fn regular_expressions_at_the_bounds_run() {
+    on_tab_thread(|| {
+        let mut realm = realm();
+        let (open, close) = ("(?:".repeat(250), ")".repeat(250));
+        let alternatives = vec!["a"; 10_000].join("|");
+        let named = format!("{}\\k<a>", vec!["(?<a>a)"; 1_000].join("|"));
+        for (literal, input) in [
+            (format!("/{alternatives}/"), "a"),
+            (format!("/{open}{alternatives}{close}/"), "a"),
+            (format!("/{open}{named}{close}/"), "aa"),
+            (format!("/{}/", "()".repeat(5_000)), ""),
+        ] {
+            let test = format!("{literal}.test('{input}')");
+            assert_eq!(eval_str(realm.as_mut(), &format!("{test} + ''")), "true");
+            let source = js_string(&test);
+            assert_eq!(
+                eval_str(realm.as_mut(), &format!("eval({source}) + ''")),
+                "true"
+            );
+            let body = js_string(&format!("return {test}"));
+            assert_eq!(
+                eval_str(realm.as_mut(), &format!("Function({body})() + ''")),
+                "true"
+            );
+        }
     });
 }

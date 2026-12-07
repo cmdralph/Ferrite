@@ -66,8 +66,8 @@
 //! §B.1.1 HTML-like comments of classic scripts): it skips comments, string
 //! literals, template text and regular expression literals, and tracks
 //! brackets, template substitutions and the previous token. In a regular
-//! expression literal it counts only the nesting of groups, which may not
-//! exceed [`MAX_REGEX_NESTING`]. What its tokens
+//! expression literal it counts only groups, their nesting and `|`s, which
+//! are bounded separately (see [`Track::scan_regex`]). What its tokens
 //! cannot always settle is whether `/` starts a regular expression or
 //! divides (§12 "goal symbols"), which depends on the parser's state. Boa's
 //! parser settles it like this:
@@ -123,11 +123,19 @@
 //!
 //! The bound is on stack depth, not on time. Within it, some sources take
 //! Boa super-linear time: many names declared in one scope (40,000 take
-//! seconds), multi-megabyte sources, and regular expression literals with
-//! many groups one after another, which Boa's lexer validates, as it does
-//! nested ones, by copying the rest of the literal at every `(` (40,000
-//! take seconds). Pattern strings passed to `RegExp` are not scanned at
-//! all; regress bounds their nesting itself.
+//! seconds), multi-megabyte sources, and long regular expression literals
+//! with many groups or escapes: as it validates a literal, regress copies
+//! the rest of it several times at every `(` (see [`MAX_REGEX_GROUPS`]),
+//! and once at every `{` and at some escapes (`\u`, `\x`, back
+//! references). 1,000 groups before a megabyte of text take a second.
+//!
+//! Regular expressions built from strings at run time (`new RegExp(s)`,
+//! `s.match(p)`, `s.search(p)`, …) are not source text, so they are not
+//! scanned. regress bounds the nesting of their groups, but not their
+//! alternations (see [`MAX_REGEX_ALTERNATIONS`]): a pattern string of about
+//! 110,000 alternatives overflows the stack. This is a known issue
+//! (PROGRESS.md), like the other natives that recurse over structures
+//! built at run time.
 
 use std::hash::{BuildHasher, RandomState};
 
@@ -149,6 +157,31 @@ const BUDGET: u32 = 10_000;
 /// disjunctions counts the outermost one), but only after a pass over the
 /// literal that copies the rest of it at every `(`.
 const MAX_REGEX_NESTING: u32 = 255;
+/// The most `|`s a regular expression literal may hold. regress (0.12)
+/// builds a disjunction of n alternatives as a chain of nodes n deep, which
+/// it walks by recursing: when Boa's lexer has it validate the literal (and
+/// drops what it built), and again when evaluating the literal compiles it.
+/// Measured on a 16 MiB stack, a literal of about 262,000 `|`s overflows as
+/// it is lexed, and one of about 105,000 alternatives (58,000 in a dev
+/// build) as it is compiled; nesting the alternation in groups or a
+/// lookbehind, or adding a named back reference to as many groups (which
+/// regress also turns into a chain), overflows no sooner. 10,000
+/// alternatives compile in 0.1 s. The longest alternation in a corpus of
+/// 4,673 real-world scripts has 2,195 (a syntax highlighter's keywords).
+const MAX_REGEX_ALTERNATIONS: u32 = 10_000;
+/// The most groups a regular expression literal may hold. regress takes
+/// time over them, not stack: as Boa's lexer has it validate a literal, it
+/// copies the rest of the literal several times at every `(` (it reads a
+/// vector's iterator, whose clones copy). Measured in a release build,
+/// 5,000 groups take 0.01 s, 40,000 1.2 s. The literals of the corpus hold
+/// up to 79 groups (emoji-regex 10.6: 181).
+const MAX_REGEX_GROUPS: u32 = 5_000;
+/// The most named groups a regular expression literal may hold. regress
+/// compares the positions of every two groups of one name (duplicate names
+/// may stand in different alternatives), and compiling the literal does so
+/// again: 1,000 such groups nested 250 deep take 0.05 s each time, 5,000
+/// 1.3 s. The literals of the corpus hold up to 7 named groups.
+const MAX_REGEX_NAMED_GROUPS: u32 = 1_000;
 /// The most readings of a source scanned at once.
 const MAX_TRACKS: usize = 16;
 /// How far undecided `/`s may make the scan read ahead in all: this many
@@ -523,8 +556,13 @@ struct Context {
     newline: bool,
     /// It was a `)` closing a parenthesis other than a control head.
     close_paren: bool,
+    /// It was the `:` of a label.
+    label: bool,
     /// It was the name `let` (a binding pattern may follow).
     after_let: bool,
+    /// It was the name `let` where a declaration may start (see
+    /// [`Track::starts_statement_list_item`]).
+    let_item: bool,
     /// It was the name `async`: what the body of a `function` right after
     /// it would end.
     after_async: Option<Close>,
@@ -540,7 +578,9 @@ impl Context {
             restricted: false,
             newline: false,
             close_paren: false,
+            label: false,
             after_let: false,
+            let_item: false,
             after_async: None,
         }
     }
@@ -594,6 +634,55 @@ const CONTINUATIONS: &[&str] = &[
 /// Names that continue a statement after its `;` or `}`. (So does the
 /// `while` of a `do`.)
 const STATEMENT_CONTINUATIONS: &[&str] = &["else", "catch", "finally"];
+/// The words Boa lexes as keywords (boa_ast's `Keyword`) or as literals.
+/// Where a declaration may start, `let` followed by any other name, even on
+/// the next line, starts a lexical declaration (§14.3.1; Boa's
+/// `allowed_token_after_let`, which accepts `await`, `async`, `let`, `of`
+/// and `yield` too: the scanner does not count on those).
+const KEYWORDS: &[&str] = &[
+    "await",
+    "async",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "null",
+    "of",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "using",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
 
 impl<'a> Track<'a> {
     fn new(src: &'a [u16], keys: &'a RandomState) -> Self {
@@ -755,6 +844,38 @@ impl<'a> Track<'a> {
     /// break.
     fn may_start_statement(&self) -> bool {
         self.after_statement() || self.context.prev == Prev::Ambiguous && self.context.newline
+    }
+
+    /// A StatementListItem (§14) starts at the next token, where Boa may
+    /// read a declaration: at the top level or in a block or body, at the
+    /// start, after a `;`, a block's `{`, a `case` clause's `:` or a
+    /// statement's `}`, or after an expression and a line break (automatic
+    /// semicolon insertion). Not after a label (whose item is a statement),
+    /// a control statement's head, `else` or `do`, nor inside an expression.
+    /// (After a `}` the scanner cannot classify, or that of an arrow
+    /// function's body, the next statement starts or, on the same line,
+    /// the parse fails. In a class body, a declaration's comma is a
+    /// SyntaxError.)
+    fn starts_statement_list_item(&self) -> bool {
+        let statements = self
+            .levels
+            .last()
+            .is_some_and(|level| matches!(level.kind, Kind::Top | Kind::Block));
+        statements
+            && match self.context.prev {
+                Prev::Start | Prev::CloseStatement | Prev::CloseUnknown => true,
+                Prev::Statement => !self.context.label,
+                Prev::Value => self.context.newline,
+                _ => false,
+            }
+    }
+
+    /// The innermost level is the head of a control statement (where a
+    /// declaration may stand only in a `for`).
+    fn in_control_head(&self) -> bool {
+        self.levels
+            .last()
+            .is_some_and(|level| matches!(level.kind, Kind::Paren { control: true, .. }))
     }
 
     /// The next token is the `while` of a `do` statement whose body just
@@ -1126,6 +1247,7 @@ impl<'a> Track<'a> {
         let newline = self.context.newline;
         let mut prev = Prev::Operator;
         let mut statement = false;
+        let mut label = false;
         let points = match found {
             "=>" => {
                 prev = Prev::Arrow;
@@ -1168,6 +1290,7 @@ impl<'a> Track<'a> {
                         Kind::Top | Kind::Block => {
                             // A label.
                             statement = true;
+                            label = true;
                             prev = Prev::Statement;
                             HEAVY
                         }
@@ -1188,6 +1311,7 @@ impl<'a> Track<'a> {
             _ => HEAVY,
         };
         self.token(prev);
+        self.context.label = label;
         if statement {
             self.charge_statement(points)?;
         } else {
@@ -1250,11 +1374,19 @@ impl<'a> Track<'a> {
         }
         // `let` and a name on one line: a declaration (Boa reads one
         // wherever a declaration may stand) or a SyntaxError, unless the
-        // name is an operator.
-        if self.context.after_let
-            && !self.context.newline
-            && !(maybe_keyword && ["in", "instanceof", "of"].iter().any(is))
-        {
+        // name is an operator. Across a line break, a declaration where one
+        // may start, unless the name is a keyword or a private name, which
+        // bind nothing (elsewhere `let` is a name, and a semicolon is
+        // inserted after it).
+        let declares = if self.context.newline {
+            self.context.let_item
+                && !escaped
+                && word.first() != Some(&ascii(b'#'))
+                && !(maybe_keyword && KEYWORDS.iter().any(is))
+        } else {
+            !(maybe_keyword && ["in", "instanceof", "of"].iter().any(is))
+        };
+        if self.context.after_let && declares {
             self.top().declarators = true;
         }
         if !maybe_keyword {
@@ -1279,8 +1411,11 @@ impl<'a> Track<'a> {
             self.token(Prev::Ambiguous);
             self.charge(HEAVY)?;
         } else if is(&"of") {
-            // A `for … of` head's expression follows.
-            self.top().declarators = false;
+            if self.in_control_head() {
+                // A `for … of` head's expression follows. (Elsewhere `of`
+                // is a name.)
+                self.top().declarators = false;
+            }
             let points = self.binary_points();
             self.token(Prev::Ambiguous);
             self.charge(points)?;
@@ -1297,12 +1432,16 @@ impl<'a> Track<'a> {
             } else {
                 0
             };
+            let control_head = self.in_control_head();
             let level = self.top();
             if (is(&"case") || is(&"default")) && matches!(level.kind, Kind::Top | Kind::Block) {
                 level.case_pending = true;
             }
-            if is(&"in") {
-                // A `for … in` head's expression follows.
+            if is(&"in") && control_head {
+                // A `for … in` head's expression follows: an initializer
+                // there may not hold `in` unparenthesized (§14.7.4). (In
+                // any other declaration's initializer, `in` is an
+                // operator.)
                 level.declarators = false;
             }
             self.token(Prev::ExpressionKeyword);
@@ -1341,8 +1480,10 @@ impl<'a> Track<'a> {
         } else if OTHER_KEYWORDS.iter().any(is) {
             self.token(Prev::OtherKeyword);
         } else if is(&"let") {
+            let item = self.starts_statement_list_item();
             self.token(Prev::Value);
             self.context.after_let = true;
+            self.context.let_item = item;
         } else if is(&"async") {
             let close = self.body_position();
             self.token(Prev::Value);
@@ -1433,15 +1574,25 @@ impl<'a> Track<'a> {
     }
 
     /// A regular expression literal (§12.9.5) starting at `pos`; classes
-    /// may contain `/`. Where it ends, and whether it is terminated. Its
-    /// own recursion is bounded by the regular expression parser, but one
-    /// whose groups nest deeper than [`MAX_REGEX_NESTING`] is rejected
-    /// here, before that parser spends time on it.
+    /// may contain `/`. Where it ends, and whether it is terminated.
+    ///
+    /// Boa's lexer has regress validate every terminated literal it reads,
+    /// and evaluating the literal compiles it. regress rejects groups
+    /// nested deeper than its limit, but recurses over alternations however
+    /// long. So a terminated literal is rejected here, at its first
+    /// offending character, if its groups nest deeper than
+    /// [`MAX_REGEX_NESTING`], or if it holds more than
+    /// [`MAX_REGEX_ALTERNATIONS`] `|`s, [`MAX_REGEX_GROUPS`] groups or
+    /// [`MAX_REGEX_NAMED_GROUPS`] named groups, which take regress time.
+    /// (Escaped characters, and those in classes, do not count.)
     fn scan_regex(&self) -> Result<(usize, bool), TooDeep> {
         let at = |i: usize| self.src.get(i).copied();
         let mut i = self.pos + 1;
         let mut class = false;
+        let mut depth: u32 = 0;
         let mut groups: u32 = 0;
+        let mut named: u32 = 0;
+        let mut alternations: u32 = 0;
         let mut too_deep = None;
         let terminated = loop {
             let Some(c) = at(i) else {
@@ -1463,12 +1614,29 @@ impl<'a> Track<'a> {
             } else if c == ascii(b'/') && !class {
                 break true;
             } else if c == ascii(b'(') && !class {
+                depth = depth.saturating_add(1);
                 groups = groups.saturating_add(1);
-                if groups > MAX_REGEX_NESTING && too_deep.is_none() {
+                // `(?<name>`, not a lookbehind (`(?<=`, `(?<!`).
+                if at(i) == Some(ascii(b'?'))
+                    && at(i + 1) == Some(ascii(b'<'))
+                    && !at(i + 2).is_some_and(|next| next == ascii(b'=') || next == ascii(b'!'))
+                {
+                    named = named.saturating_add(1);
+                }
+                if (depth > MAX_REGEX_NESTING
+                    || groups > MAX_REGEX_GROUPS
+                    || named > MAX_REGEX_NAMED_GROUPS)
+                    && too_deep.is_none()
+                {
                     too_deep = Some(TooDeep { offset: i - 1 });
                 }
             } else if c == ascii(b')') && !class {
-                groups = groups.saturating_sub(1);
+                depth = depth.saturating_sub(1);
+            } else if c == ascii(b'|') && !class {
+                alternations = alternations.saturating_add(1);
+                if alternations > MAX_REGEX_ALTERNATIONS && too_deep.is_none() {
+                    too_deep = Some(TooDeep { offset: i - 1 });
+                }
             }
         };
         // Boa validates only terminated literals.
@@ -1624,13 +1792,73 @@ mod tests {
             "var of = 1; x = of /'{}'/ 1",
             nested("(", ")", 300)
         )));
-        // Only nesting counts, not groups in classes or escaped.
+        // Only nesting counts here, not groups one after another (see
+        // `bounds_regular_expression_group_counts`), in classes or escaped.
         assert!(ok(&format!("x = /{}/", "()".repeat(5000))));
         assert!(ok(&format!("x = /[{}]/", "(".repeat(5000))));
         assert!(ok(&format!("x = /{}/", "\\(".repeat(5000))));
         // An unterminated reading (whose parentheses here are a string's
         // in Boa's reading) is no regular expression.
         assert!(ok(&format!("x = a\n/ 2 + '{}';", "(".repeat(300))));
+    }
+
+    #[test]
+    fn bounds_regular_expression_alternations() {
+        // regress builds an alternation as a chain as deep as it is long,
+        // and walks it by recursing: as Boa lexes the literal (270,000 `|`s
+        // overflow unexecuted), and as it compiles it.
+        let bars = "|".repeat(270_000);
+        assert!(!ok(&format!("/{bars}/")));
+        assert!(!ok(&format!("if (0) x = /{bars}/;")));
+        assert!(!ok(&format!("x = /a{}/;", "|a".repeat(110_000))));
+        // Nesting the alternation in groups, or spreading it over them,
+        // does not hide it.
+        let (open, close) = ("(?:".repeat(250), ")".repeat(250));
+        assert!(!ok(&format!(
+            "x = /{open}a{}{close}/;",
+            "|a".repeat(270_000)
+        )));
+        assert!(!ok(&format!("x = /{}/;", "(?:a|a|a|a|a)".repeat(3_000))));
+        // A literal may hold 10,000 `|`s.
+        let alternatives = vec!["a"; 10_000].join("|");
+        assert!(ok(&format!("x = /{alternatives}/;")));
+        assert!(ok(&format!("x = /{open}{alternatives}{close}/;")));
+        assert!(ok(&format!("x = /{}/;", "|".repeat(10_000))));
+        assert!(!ok(&format!("x = /{}/;", "|".repeat(10_001))));
+        // Literals do not add up, and neither do `|`s in classes or
+        // escaped ones.
+        assert!(ok(&format!("x = /{alternatives}/;").repeat(20)));
+        assert!(ok(&format!("x = /[{bars}]/;")));
+        assert!(ok(&format!("x = /{}/;", "\\|".repeat(20_000))));
+        // In the reading where `/` starts one, too (Boa divides here).
+        assert!(!ok(&format!("var of = 1; x = of /'{bars}'/ 1")));
+        // An unterminated literal is no regular expression.
+        assert!(ok(&format!("x = a\n/ 2 + '{bars}';")));
+    }
+
+    #[test]
+    fn bounds_regular_expression_group_counts() {
+        // regress copies the rest of a literal at every `(`: a literal may
+        // hold 5,000 groups.
+        assert!(ok(&format!("x = /{}/;", "(?:a)".repeat(5_000))));
+        assert!(!ok(&format!("x = /{}/;", "()".repeat(5_001))));
+        assert!(!ok(&format!("x = /{}/;", "(?:a)".repeat(40_000))));
+        assert!(!ok(&format!("x = /a|{}/;", "(?=a)".repeat(40_000))));
+        // It compares every two groups of one name: a literal may hold
+        // 1,000 named groups (lookbehinds are not named).
+        let named = vec!["(?<a>a)"; 1_000].join("|");
+        assert!(ok(&format!("x = /{named}/;")));
+        let (open, close) = ("(?:".repeat(250), ")".repeat(250));
+        assert!(ok(&format!("x = /{open}{named}{close}/;")));
+        let named = vec!["(?<a>a)"; 1_001].join("|");
+        assert!(!ok(&format!("x = /{named}/;")));
+        assert!(!ok(&format!("x = /{open}{named}{close}/;")));
+        assert!(ok(&format!("x = /{}/;", "(?<=a)(?<!b)".repeat(2_000))));
+        // Literals do not add up, and neither do groups in classes or
+        // escaped ones.
+        assert!(ok(&format!("x = /{}/;", "()".repeat(5_000)).repeat(20)));
+        assert!(ok(&format!("x = /[{}]/;", "()".repeat(20_000))));
+        assert!(ok(&format!("x = /{}/;", "\\(\\)".repeat(20_000))));
     }
 
     #[test]
@@ -2059,6 +2287,73 @@ mod tests {
             format!("x = let in b{commas}"),
             format!("x = let [b]{commas}"),
             format!("if (a) let\nb{commas}"),
+        ] {
+            assert!(!ok(&source), "{:.40}", source);
+        }
+    }
+
+    #[test]
+    fn declarators_stay_siblings_after_in_and_of() {
+        // Outside a `for` head, `in` is an operator and `of` a name: the
+        // declarators after them are still siblings.
+        let ins: Vec<String> = (0..4000).map(|i| format!("a{i}=\"x\" in o")).collect();
+        let ins = ins.join(",");
+        assert!(ok(&format!("var o={{}},{ins};")));
+        assert!(ok(&format!("let o={{}},{ins};")));
+        assert!(ok(&format!("function f() {{ const o={{}},{ins}; }}")));
+        let ofs: Vec<String> = (0..4000).map(|i| format!("a{i}=of")).collect();
+        let ofs = ofs.join(",");
+        assert!(ok(&format!("var of=1,{ofs};")));
+        assert!(ok(&format!("function f() {{ var of=1,{ofs}; }}")));
+        // A `for` head's `in` or `of` ends the declaration.
+        let commas = ",1".repeat(20_000);
+        for source in [
+            format!("for (var a in b{commas});"),
+            format!("for (let a in b{commas});"),
+            format!("for (var a = 1 in b{commas});"),
+            format!("for (var a of b{commas});"),
+            format!("for (const [a] of b{commas});"),
+            format!("function f() {{ for (var a in b{commas}); }}"),
+        ] {
+            assert!(!ok(&source), "{:.40}", source);
+        }
+    }
+
+    #[test]
+    fn let_and_a_line_break_declare_where_declarations_start() {
+        // Boa reads `let`, a line break and a name as a declaration where
+        // a statement list item starts.
+        let declarators: Vec<String> = (0..10_000).map(|i| format!("a{i}=0")).collect();
+        let list = declarators.join(",");
+        for source in [
+            format!("let\n{list};"),
+            format!("x = 1;\nlet\n{list};"),
+            format!("x = 1\nlet\n{list}"),
+            format!("{{ let\n{list} }}"),
+            format!("if (a) {{}}\nlet /* c */\n{list};"),
+            format!("function f() {{ let\n{list}; }}"),
+            format!("switch (a) {{ case 1: let\n{list}; }}"),
+        ] {
+            assert!(ok(&source), "{:.40}", source);
+        }
+        // Elsewhere `let` is a name, and a semicolon is inserted after it:
+        // the commas that follow are operators. So they are after a
+        // keyword, or an escaped name, which the scanner takes for no
+        // binding.
+        let commas = ",1".repeat(20_000);
+        for source in [
+            format!("l: let\nb{commas}"),
+            format!("if (a) b; else let\nb{commas}"),
+            format!("while (a) let\nb{commas}"),
+            format!("do let\nb{commas}"),
+            format!("x = a ? let\nb{commas} : c"),
+            format!("x = let\nb{commas}"),
+            format!("let\nif (a) b{commas}"),
+            format!("let\nthis{commas}"),
+            format!("let\nyield{commas}"),
+            format!("function* g() {{ let\nyield{commas} }}"),
+            format!("let\nl\\u0065t{commas}"),
+            format!("class A {{ #x; m(o) {{ let\n#x in o{commas} }} }}"),
         ] {
             assert!(!ok(&source), "{:.40}", source);
         }
