@@ -1775,27 +1775,101 @@ impl Engine {
     // Input
     // ------------------------------------------------------------------
 
+    /// UI input. Without a realm (scripting disabled) it only drives the
+    /// engine's own behaviour (`:hover`/`:active`, cursors, links,
+    /// scrolling); with one, the input is first dispatched as DOM events
+    /// (`crate::script::bindings::interaction::input`) and the default
+    /// actions run only when the events were not canceled.
     fn input(&mut self, event: InputEvent) {
         match event {
-            InputEvent::MouseMove { position, .. } => self.mouse_move(position),
+            InputEvent::MouseMove {
+                position,
+                modifiers,
+            } => self.mouse_move(position, modifiers),
             InputEvent::MouseLeave => self.mouse_leave(),
             InputEvent::MouseDown {
-                position, button, ..
-            } => self.mouse_down(position, button),
+                position,
+                button,
+                modifiers,
+                click_count,
+            } => self.mouse_down(position, button, modifiers, click_count),
             InputEvent::MouseUp {
                 position,
                 button,
                 modifiers,
             } => self.mouse_up(position, button, modifiers),
             InputEvent::Wheel {
-                position, delta, ..
-            } => self.wheel(position, delta),
-            InputEvent::KeyDown { key, modifiers, .. } => self.key_down(&key, modifiers),
-            InputEvent::KeyUp { .. } | InputEvent::TextInput { .. } => {}
+                position,
+                delta,
+                modifiers,
+            } => self.wheel(position, delta, modifiers),
+            InputEvent::KeyDown {
+                key,
+                modifiers,
+                repeat,
+            } => self.key_down(&key, modifiers, repeat),
+            InputEvent::KeyUp { key, modifiers } => self.key_up(&key, modifiers),
+            InputEvent::TextInput { .. } => {}
         }
     }
 
-    fn mouse_move(&mut self, position: Point) {
+    /// A mouse input event at `position` (page coordinates) over `hit`, as
+    /// the DOM sees it (viewport coordinates).
+    fn dom_pointer(
+        &self,
+        position: Point,
+        hit: Option<ferrite_dom::NodeId>,
+        modifiers: Modifiers,
+    ) -> crate::script::bindings::interaction::input::Pointer {
+        crate::script::bindings::interaction::input::Pointer {
+            hit,
+            client: Point::new(position.x - self.scroll.x, position.y - self.scroll.y),
+            modifiers,
+        }
+    }
+
+    /// The element under `position` (text hits report their parent).
+    fn hit_element_at(&self, position: Point) -> Option<ferrite_dom::NodeId> {
+        let page = self.page.borrow();
+        let hit = page.hit_test(position)?;
+        page.hit_element(&hit)
+    }
+
+    /// Follow the hyperlinks whose activation behaviour ran during the
+    /// events just dispatched (a click, or `click()` from a listener), in
+    /// order, while the document stays the same (HTML §4.6.4 "follow the
+    /// hyperlink"; each navigation replaces the one before). Returns
+    /// whether any was followed. Engine code that runs script outside input
+    /// (tasks, timers) calls this afterwards too.
+    pub(crate) fn follow_activations(&mut self, modifiers: Modifiers) -> bool {
+        let Some(runtime) = self.script.as_ref() else {
+            return false;
+        };
+        let pending =
+            crate::script::bindings::interaction::take_hyperlink_activations(&runtime.host);
+        let page_id = self.page.borrow().id;
+        let mut followed = false;
+        for activation in pending {
+            if self.page.borrow().id != page_id {
+                break;
+            }
+            let link = self.page.borrow().link_for(activation.link);
+            let Some((link, url)) = link.filter(|(n, _)| *n == activation.link) else {
+                continue;
+            };
+            self.follow_link_with(
+                link,
+                url,
+                MouseButton::Left,
+                modifiers,
+                activation.user_involved,
+            );
+            followed = true;
+        }
+        followed
+    }
+
+    fn mouse_move(&mut self, position: Point, modifiers: Modifiers) {
         let hit = self.page.borrow().hit_test(position);
         let element = hit.as_ref().and_then(|h| self.page.borrow().hit_element(h));
         let chain = self.page.borrow().element_chain(element);
@@ -1821,6 +1895,17 @@ impl Engine {
             self.cursor = cursor;
             self.send(EngineEvent::CursorChanged(cursor));
         }
+        if self.script.is_some() {
+            let pointer = self.dom_pointer(position, element, modifiers);
+            if let Some(rt) = self.script.as_mut() {
+                crate::script::bindings::interaction::input::pointer_move(
+                    &mut *rt.realm,
+                    &rt.host,
+                    &pointer,
+                );
+            }
+            self.follow_activations(modifiers);
+        }
     }
 
     fn mouse_leave(&mut self) {
@@ -1835,17 +1920,58 @@ impl Engine {
             self.cursor = CursorKind::Default;
             self.send(EngineEvent::CursorChanged(CursorKind::Default));
         }
+        if let Some(rt) = self.script.as_mut() {
+            crate::script::bindings::interaction::input::pointer_leave(&mut *rt.realm, &rt.host);
+            self.follow_activations(Modifiers::default());
+        }
     }
 
-    fn mouse_down(&mut self, position: Point, button: MouseButton) {
+    fn mouse_down(
+        &mut self,
+        position: Point,
+        button: MouseButton,
+        modifiers: Modifiers,
+        click_count: u32,
+    ) {
+        let element = self.hit_element_at(position);
+        if self.script.is_some() {
+            let page_id = self.page.borrow().id;
+            let pointer = self.dom_pointer(position, element, modifiers);
+            if let Some(rt) = self.script.as_mut() {
+                let not_canceled = crate::script::bindings::interaction::input::pointer_down(
+                    &mut *rt.realm,
+                    &rt.host,
+                    &pointer,
+                    button,
+                    click_count,
+                );
+                // UI Events §5.3: moving the focus is a default action of
+                // `mousedown` (HTML §6.6.4: activating a click focusable
+                // area focuses it).
+                if not_canceled != Some(false)
+                    && matches!(
+                        button,
+                        MouseButton::Left | MouseButton::Middle | MouseButton::Right
+                    )
+                {
+                    crate::script::bindings::interaction::focus::focus_for_pointer(
+                        &mut *rt.realm,
+                        &rt.host,
+                        element,
+                    );
+                }
+            }
+            self.follow_activations(modifiers);
+            if self.page.borrow().id != page_id {
+                return;
+            }
+        }
         match button {
             MouseButton::Back => return self.traverse(-1),
             MouseButton::Forward => return self.traverse(1),
             MouseButton::Right => return,
             MouseButton::Left | MouseButton::Middle => {}
         }
-        let hit = self.page.borrow().hit_test(position);
-        let element = hit.as_ref().and_then(|h| self.page.borrow().hit_element(h));
         if button == MouseButton::Left {
             let chain = self.page.borrow().element_chain(element);
             let old = std::mem::take(&mut self.active);
@@ -1866,14 +1992,37 @@ impl Engine {
                 .borrow_mut()
                 .move_state(&old, &[], ElementState::ACTIVE);
         }
-        let Some((pressed, pressed_button)) = self.pressed_link.take() else {
+        let pressed_link = self.pressed_link.take();
+        let element = self.hit_element_at(position);
+        if self.script.is_some() {
+            let page_id = self.page.borrow().id;
+            let pointer = self.dom_pointer(position, element, modifiers);
+            let mut release = crate::script::bindings::interaction::input::Release::default();
+            if let Some(rt) = self.script.as_mut() {
+                release = crate::script::bindings::interaction::input::pointer_up(
+                    &mut *rt.realm,
+                    &rt.host,
+                    &pointer,
+                    button,
+                );
+            }
+            // A hyperlink's activation behaviour asked to be followed: that
+            // is the click's default action, done.
+            if self.follow_activations(modifiers) || self.page.borrow().id != page_id {
+                return;
+            }
+            // A canceled `click` (or `auxclick`) follows nothing (DOM §2.9
+            // "dispatch": activation behaviour runs only if not canceled).
+            if release.click == Some(false) {
+                return;
+            }
+        }
+        let Some((pressed, pressed_button)) = pressed_link else {
             return;
         };
         if pressed_button != button {
             return;
         }
-        let hit = self.page.borrow().hit_test(position);
-        let element = hit.as_ref().and_then(|h| self.page.borrow().hit_element(h));
         let Some((link, url)) = element.and_then(|e| self.page.borrow().link_for(e)) else {
             return;
         };
@@ -1883,13 +2032,27 @@ impl Engine {
         self.follow_link(link, url, button, modifiers);
     }
 
-    /// HTML §4.6.4 "follow the hyperlink".
+    /// HTML §4.6.4 "follow the hyperlink" for a user click.
     pub(crate) fn follow_link(
         &mut self,
         link: ferrite_dom::NodeId,
         url: Url,
         button: MouseButton,
         modifiers: Modifiers,
+    ) {
+        self.follow_link_with(link, url, button, modifiers, true);
+    }
+
+    /// HTML §4.6.4 "follow the hyperlink"; `user_activated`: the user
+    /// clicked (HTML "user navigation involvement" is "activation"), not a
+    /// script.
+    fn follow_link_with(
+        &mut self,
+        link: ferrite_dom::NodeId,
+        url: Url,
+        button: MouseButton,
+        modifiers: Modifiers,
+        user_activated: bool,
     ) {
         let link_target = self.page.borrow().link_target(link);
         if let Some(target) = link_target {
@@ -1950,14 +2113,16 @@ impl Engine {
             kind: NavKind::Push,
             initiator,
             cache_mode: CacheMode::Default,
-            user_activated: true,
+            user_activated,
             restore_scroll: None,
         });
     }
 
     /// Scroll nested scroll containers under the pointer (innermost first,
-    /// chaining outward while a container is at its limit).
-    fn wheel(&mut self, position: Point, delta: Point) {
+    /// chaining outward while a container is at its limit), unless a
+    /// `wheel` listener canceled the event. The root is scrolled by the UI
+    /// without a round trip, so canceling cannot stop root scrolling.
+    fn wheel(&mut self, position: Point, delta: Point, modifiers: Modifiers) {
         let clean = |v: f32| {
             if v.is_finite() {
                 v.clamp(-1.0e5, 1.0e5)
@@ -1968,6 +2133,24 @@ impl Engine {
         let mut remaining = Point::new(clean(delta.x), clean(delta.y));
         if remaining == Point::ZERO {
             return;
+        }
+        if self.script.is_some() {
+            let page_id = self.page.borrow().id;
+            let element = self.hit_element_at(position);
+            let pointer = self.dom_pointer(position, element, modifiers);
+            let mut not_canceled = None;
+            if let Some(rt) = self.script.as_mut() {
+                not_canceled = crate::script::bindings::interaction::input::wheel(
+                    &mut *rt.realm,
+                    &rt.host,
+                    &pointer,
+                    remaining,
+                );
+            }
+            self.follow_activations(modifiers);
+            if not_canceled == Some(false) || self.page.borrow().id != page_id {
+                return;
+            }
         }
         let containers = self.page.borrow_mut().scroll_containers().to_vec();
         if containers.is_empty() {
@@ -2019,8 +2202,27 @@ impl Engine {
         }
     }
 
-    /// Keyboard scrolling of the root (no focusable content before M5).
-    fn key_down(&mut self, key: &str, modifiers: Modifiers) {
+    /// A key was pressed: `keydown`/`keypress` at the focused element,
+    /// then, unless canceled, keyboard scrolling of the root (no focusable
+    /// text controls before Milestone 5).
+    fn key_down(&mut self, key: &str, modifiers: Modifiers, repeat: bool) {
+        if self.script.is_some() {
+            let page_id = self.page.borrow().id;
+            let mut not_canceled = None;
+            if let Some(rt) = self.script.as_mut() {
+                not_canceled = crate::script::bindings::interaction::input::key_down(
+                    &mut *rt.realm,
+                    &rt.host,
+                    key,
+                    modifiers,
+                    repeat,
+                );
+            }
+            self.follow_activations(modifiers);
+            if not_canceled == Some(false) || self.page.borrow().id != page_id {
+                return;
+            }
+        }
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
@@ -2044,6 +2246,19 @@ impl Engine {
         if target != self.scroll {
             self.pending_scroll = None;
             self.scroll_root_to(target);
+        }
+    }
+
+    /// A key was released: `keyup` at the focused element.
+    fn key_up(&mut self, key: &str, modifiers: Modifiers) {
+        if let Some(rt) = self.script.as_mut() {
+            crate::script::bindings::interaction::input::key_up(
+                &mut *rt.realm,
+                &rt.host,
+                key,
+                modifiers,
+            );
+            self.follow_activations(modifiers);
         }
     }
 
