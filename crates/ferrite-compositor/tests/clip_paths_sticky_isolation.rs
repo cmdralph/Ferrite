@@ -13,7 +13,7 @@ use ferrite_compositor::software::{
 };
 use ferrite_compositor::{Capabilities, Compositor, Driver, FrameParams, RasterLayer};
 use ferrite_gfx::test_font::AhemFont;
-use ferrite_gfx::{Color, CornerRadii, Point, Rect, Transform2D};
+use ferrite_gfx::{Color, CornerRadii, Point, Rect, Size, Transform2D};
 use ferrite_paint::display_list::{ClipPath, FillRule, PathVerb, StickyFrame};
 use ferrite_paint::{
     BlendMode, Border, BoxShadow, ConicGradient, DisplayItem, DisplayList, Filter, GlyphRun,
@@ -469,4 +469,184 @@ fn isolation_keeps_blend_modes_inside() {
     let p = params(60.0, 60.0);
     let layered = via_driver(&isolated_scene(true), &p, &HashMap::new(), GPUI_LIKE);
     assert_eq!(diff_images(&isolated, &layered, 1).differing_pixels, 0);
+}
+
+/// A blend mode outside any isolated group blends with the page (CSS
+/// Compositing 1 §3.2). Backends without blend modes rasterize the context
+/// into a layer together with that backdrop; a layer of the context alone
+/// blended with nothing and showed plain red over the blue (the GPUI
+/// discrepancy `--compare-backends` found on the Milestone 3 showcase).
+#[test]
+fn blend_modes_without_backend_support_blend_with_the_page() {
+    let open = draw(&isolated_scene(false));
+    let p = params(60.0, 60.0);
+    let layered = via_driver(&isolated_scene(false), &p, &HashMap::new(), GPUI_LIKE);
+    assert_px(&layered, 40, 20, BLACK, 0);
+    assert_px(&layered, 20, 20, RED, 0);
+    assert_eq!(diff_images(&open, &layered, 1).differing_pixels, 0);
+    // The difference blend mode shows the backdrop the layer starts from:
+    // the clear color (white) where the page paints nothing.
+    let mut dl = list(60.0, 60.0);
+    dl.push(rect(Rect::new(0.0, 0.0, 30.0, 60.0), BLUE));
+    dl.push(group(
+        Rect::new(10.0, 10.0, 40.0, 40.0),
+        1.0,
+        BlendMode::Difference,
+        vec![],
+    ));
+    dl.push(rect(Rect::new(10.0, 10.0, 40.0, 40.0), RED));
+    dl.push(DisplayItem::PopStackingContext);
+    let native = draw(&dl);
+    assert_px(&native, 40, 20, [0, 255, 255, 255], 0);
+    let layered = via_driver(&dl, &p, &HashMap::new(), GPUI_LIKE);
+    assert_eq!(diff_images(&native, &layered, 1).differing_pixels, 0);
+}
+
+/// The backdrop of a blending context nested in a scrolled scroll frame
+/// and a translated stacking context, under content painted outside them:
+/// the layer is built in the page's space (the frames in between are
+/// reopened in it), at the UI's scroll offset, and drawn back where the
+/// context is. Content painted after the context stays on top, and
+/// translucent, group-forming ancestors keep working.
+#[test]
+fn blend_mode_backdrops_follow_scrolling_and_translations() {
+    let scene = |opacity: f32| {
+        let mut dl = list(80.0, 80.0);
+        dl.push(rect(Rect::new(0.0, 0.0, 80.0, 40.0), BLUE));
+        dl.push(rect(Rect::new(0.0, 40.0, 80.0, 40.0), YELLOW));
+        dl.push(DisplayItem::PushScrollFrame {
+            id: ScrollId(7),
+            clip: Rect::new(0.0, 0.0, 80.0, 80.0),
+            content_size: Size::new(80.0, 200.0),
+            offset: Point::new(0.0, 10.0),
+        });
+        dl.push(context(
+            Rect::new(0.0, 0.0, 70.0, 200.0),
+            Transform2D::translation(6.0, 0.0),
+            opacity,
+            BlendMode::Normal,
+            vec![],
+        ));
+        dl.push(rect(Rect::new(0.0, 20.0, 20.0, 60.0), WHITE));
+        dl.push(DisplayItem::PushStackingContext(StackingContext {
+            bounds: Rect::new(10.0, 30.0, 40.0, 40.0),
+            transform: Transform2D::IDENTITY,
+            opacity: 1.0,
+            blend_mode: BlendMode::Multiply,
+            filters: Vec::new(),
+            id: 9,
+            fixed: false,
+            isolate: false,
+        }));
+        dl.push(rect(Rect::new(10.0, 30.0, 40.0, 40.0), RED));
+        dl.push(DisplayItem::PopStackingContext);
+        dl.push(DisplayItem::PopStackingContext);
+        dl.push(DisplayItem::PopScrollFrame);
+        dl.push(rect(Rect::new(30.0, 30.0, 6.0, 6.0), GREEN));
+        dl
+    };
+    let p = params(80.0, 80.0);
+    for offsets in [
+        HashMap::new(),
+        HashMap::from([(ScrollId(7), Point::new(0.0, 25.0))]),
+    ] {
+        for opacity in [1.0, 0.5] {
+            let dl = scene(opacity);
+            // The reference: every effect done natively.
+            let native = via_driver(&dl, &p, &offsets, Capabilities::ALL);
+            for caps in [
+                GPUI_LIKE,
+                Capabilities {
+                    group_opacity: true,
+                    ..GPUI_LIKE
+                },
+            ] {
+                let layered = via_driver(&dl, &p, &offsets, caps);
+                let diff = diff_images(&native, &layered, 1);
+                assert_eq!(
+                    diff.differing_pixels, 0,
+                    "opacity {opacity}, offsets {offsets:?}, group opacity {}",
+                    caps.group_opacity
+                );
+            }
+        }
+    }
+    // Spot checks at offset 10: red × blue = black, red × yellow = red,
+    // red × white = red, and the green square on top.
+    let layered = via_driver(&scene(1.0), &p, &HashMap::new(), GPUI_LIKE);
+    assert_px(&layered, 50, 25, BLACK, 0);
+    assert_px(&layered, 50, 50, RED, 0);
+    assert_px(&layered, 20, 25, RED, 0);
+    assert_px(&layered, 32, 32, GREEN, 0);
+}
+
+/// Sticky and fixed content painted before a blending context is part of
+/// its backdrop where it is this frame: the stuck header and the
+/// viewport-pinned bar, not where they were laid out.
+#[test]
+fn blend_mode_backdrops_hold_stuck_and_fixed_content() {
+    let mut dl = list(100.0, 400.0);
+    dl.push(rect(Rect::new(0.0, 0.0, 100.0, 400.0), BLUE));
+    let header = Rect::new(0.0, 0.0, 100.0, 20.0);
+    dl.push(sticky_header(
+        None,
+        header,
+        Rect::new(0.0, 0.0, 100.0, 400.0),
+    ));
+    dl.push(rect(header, YELLOW));
+    dl.push(DisplayItem::PopStickyFrame);
+    let bar = Rect::new(0.0, 70.0, 100.0, 20.0);
+    dl.push(DisplayItem::PushStackingContext(StackingContext {
+        bounds: bar,
+        transform: Transform2D::IDENTITY,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        filters: Vec::new(),
+        id: 5,
+        fixed: true,
+        isolate: false,
+    }));
+    dl.push(rect(bar, WHITE));
+    dl.push(DisplayItem::PopStackingContext);
+    dl.push(DisplayItem::PushStackingContext(StackingContext {
+        bounds: Rect::new(10.0, 0.0, 60.0, 400.0),
+        transform: Transform2D::IDENTITY,
+        opacity: 1.0,
+        blend_mode: BlendMode::Multiply,
+        filters: Vec::new(),
+        id: 6,
+        fixed: false,
+        isolate: false,
+    }));
+    dl.push(rect(Rect::new(10.0, 0.0, 60.0, 400.0), RED));
+    dl.push(DisplayItem::PopStackingContext);
+    let shared = Arc::new(dl);
+    let mut driver = Driver::new();
+    let mut gpui = Limited(SoftwareCompositor::new(Arc::new(AhemFont)), GPUI_LIKE);
+    let mut raster = SoftwareRasterizer::new(Arc::new(AhemFont));
+    for y in [0.0, 40.0, 130.0, 300.0] {
+        let p = FrameParams {
+            viewport: Rect::new(0.0, y, 100.0, 100.0),
+            ..params(100.0, 100.0)
+        };
+        let native = via_driver(&shared, &p, &HashMap::new(), Capabilities::ALL);
+        // Red × yellow = red at the stuck header, red × white = red on
+        // the bar, red × blue = black elsewhere.
+        assert_px(&native, 40, 10, RED, 0);
+        assert_px(&native, 40, 80, RED, 0);
+        assert_px(&native, 40, 50, BLACK, 0);
+        assert_px(&native, 90, 80, WHITE, 0);
+        // One driver across frames, as the GPUI view does (cached layers).
+        driver.composite_shared(&shared, &p, &HashMap::new(), &mut gpui, &mut raster);
+        let layered = gpui
+            .0
+            .pixmap()
+            .map(Rgba8Image::from_pixmap)
+            .unwrap_or_else(|| Rgba8Image::new(1, 1));
+        assert_eq!(
+            diff_images(&native, &layered, 1).differing_pixels,
+            0,
+            "scroll {y}"
+        );
+    }
 }
