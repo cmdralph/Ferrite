@@ -5,7 +5,9 @@
 //! for `sample`/`perf` when a hostile document (or a saved page) is slow;
 //! `FERRITE_PAINT_LOOP=N` repeats the display list build N times per round
 //! to profile paint; `FERRITE_PAINT_DUMP=FILE` writes the last display
-//! list (`Debug`, one item per line) to compare paint changes.
+//! list (`Debug`, one item per line) to compare paint changes;
+//! `FERRITE_RESIZE_LOOP=N` then relays the page out N times at
+//! alternating viewport widths (window resizes) to profile layout.
 //!
 //! ```sh
 //! cargo run --release --manifest-path fuzz/Cargo.toml --example layout_html -- FILE [ROUNDS] [CSS]
@@ -58,6 +60,10 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
         .max(1);
+    let resize_loop: usize = std::env::var("FERRITE_RESIZE_LOOP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let viewport = Size::new(800.0, 600.0);
     for round in 0..rounds {
         let mut t = [Duration::ZERO; 5];
@@ -94,6 +100,25 @@ fn main() {
             },
         );
         t[2] = start.elapsed();
+        if resize_loop > 0 {
+            let start = Instant::now();
+            for i in 0..resize_loop {
+                let width = if i % 2 == 0 { 780.0 } else { 800.0 };
+                tree.layout(
+                    &mut doc,
+                    &LayoutContext {
+                        styles: &styles,
+                        text: &AhemFont,
+                        images: &images,
+                        viewport: Size::new(width, viewport.height),
+                    },
+                );
+            }
+            println!(
+                "round {round}: resize relayout {:.2?} (average of {resize_loop})",
+                start.elapsed() / resize_loop as u32
+            );
+        }
 
         let start = Instant::now();
         let decoded = BTreeMap::new();
