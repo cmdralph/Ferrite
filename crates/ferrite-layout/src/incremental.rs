@@ -10,11 +10,13 @@
 //!    which do not set ancestor bits but still change the styles fragments
 //!    carry), elements that gained a box, and images marked `LAYOUT_DIRTY`.
 //!    The walk compares pointers; only when a style `Arc` changed are the
-//!    values compared (memoized per style group): a full restyle, such as
-//!    the one after a viewport change, gives every element a new `Arc`
-//!    with mostly unchanged values, and those elements keep their boxes
-//!    and cached fragments (see `pseudo_boxes_unchanged` for the
-//!    pseudo-element conditions).
+//!    values compared (memoized per style group): a full restyle (new
+//!    stylesheets, a media query whose result changed) gives every element
+//!    a new `Arc` with mostly unchanged values, and those elements keep
+//!    their boxes and cached fragments (see `pseudo_boxes_unchanged` for
+//!    the pseudo-element conditions). A plain viewport resize restyles
+//!    only the elements whose styles resolved viewport units
+//!    (`ferrite_css::Stylist`), so the other styles keep their `Arc`s.
 //! 2. Each stale node maps to a *rebuild target*: the nearest element whose
 //!    principal box is a block container (or table part) that keeps its
 //!    box type. Its children are rebuilt by the box builder, reusing the
@@ -84,6 +86,8 @@ pub(crate) fn update(
     doc: &Document,
     styles: &StyleMap,
     images: &ImageResources,
+    // Font metrics for form-control intrinsic sizes (box_tree::build).
+    text: &dyn ferrite_gfx::TextMeasurer,
     // Elements whose generated content (markers, ::before/::after,
     // counters, quotes) changed: their boxes are stale too.
     generated_changed: &[NodeId],
@@ -261,6 +265,7 @@ pub(crate) fn update(
         };
         let depth = doc.ancestors(t).count();
         let mut builder = Builder::new(doc, styles, images, tree);
+        builder.text = Some(text);
         builder.reuse = true;
         builder.stale_paths = Some(&stale_paths);
         builder.rebuild_children(b, t, depth);

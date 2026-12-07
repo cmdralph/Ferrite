@@ -47,10 +47,8 @@
 //!
 //! Limits and unsupported features: vertical writing modes are laid out as
 //! `horizontal-tb` (reported); masonry / `grid-lanes` is rejected by the
-//! style system (reported there); `safe`/`unsafe` overflow alignment is not
-//! kept by the style system (the unsafe default is used); the line name
-//! list after `subgrid` is not kept by the style system (inherited names
-//! work); baseline alignment in the inline axis falls back to
+//! style system (reported there); baseline alignment in the inline axis
+//! falls back to
 //! `start`/`end`; a nested grid's last baseline is its first one (the
 //! layout output has one slot for inline alignment); column contributions
 //! do not see block sizes except through aspect ratios (§12.1 step 1);
@@ -172,6 +170,30 @@ struct Item {
     replaced: bool,
     justify: SelfAlign,
     align: SelfAlign,
+    /// `safe` overflow alignment (Box Alignment 3 §4.4) per axis.
+    justify_safe: bool,
+    align_safe: bool,
+}
+
+/// Whether an item's `justify-self` / `align-self` carries the `safe`
+/// overflow position: its own, or the container's `justify-items` /
+/// `align-items` one for `auto` (Box Alignment 3 §4.4, §6.1, §6.2).
+fn safe_flags(
+    st: &ComputedStyle,
+    container: &ferrite_css::computed::FlexGridGroup,
+) -> (bool, bool) {
+    let fg = &st.flex_grid;
+    let j = if fg.justify_self == Align::Auto {
+        container.justify_items_safe
+    } else {
+        fg.justify_self_safe
+    };
+    let a = if fg.align_self == Align::Auto {
+        container.align_items_safe
+    } else {
+        fg.align_self_safe
+    };
+    (j, a)
 }
 
 /// A grid container's items and their placement.
@@ -226,7 +248,7 @@ fn template_areas(st: &ComputedStyle) -> (AreaLines, AreaLines) {
 /// The track list of one axis of a container that is not a subgrid in it.
 fn own_template(t: &GridTemplate) -> &GridTemplate {
     match t {
-        GridTemplate::Subgrid => &GridTemplate::None,
+        GridTemplate::Subgrid(_) => &GridTemplate::None,
         t => t,
     }
 }
@@ -316,18 +338,23 @@ fn build_grid(
         .as_ref()
         .and_then(|i| i.rows.as_ref())
         .filter(|_| sub_r);
-    // A subgrid's own template areas still name its lines (§7.3.2).
-    let own_names = |a: &subgrid::SubgridAxis, areas: &[(Arc<str>, i32, i32)]| {
+    // A subgrid's own template areas and `<line-name-list>` still name its
+    // lines, in addition to the inherited names (§7.2, §7.3.2, §9).
+    let own_names = |a: &subgrid::SubgridAxis, areas: &[(Arc<str>, i32, i32)], t: &GridTemplate| {
         let n = i32::try_from(a.count).unwrap_or(template::MAX_LINE);
         let mut names = a.names.clone();
         for (name, s, e) in areas {
             names.push((Arc::from(format!("{name}-start")), (*s).min(n)));
             names.push((Arc::from(format!("{name}-end")), (*e).min(n)));
         }
+        names.extend(subgrid::own_line_names(t, a.count));
         names
     };
     let cols = match sub_cols {
-        Some(a) => AxisTemplate::subgrid(a.count, &own_names(a, &col_areas)),
+        Some(a) => AxisTemplate::subgrid(
+            a.count,
+            &own_names(a, &col_areas, &fg.grid_template_columns),
+        ),
         None => AxisTemplate::new(
             own_template(&fg.grid_template_columns),
             n_area_cols,
@@ -337,7 +364,9 @@ fn build_grid(
         ),
     };
     let rows = match sub_rows {
-        Some(a) => AxisTemplate::subgrid(a.count, &own_names(a, &row_areas)),
+        Some(a) => {
+            AxisTemplate::subgrid(a.count, &own_names(a, &row_areas, &fg.grid_template_rows))
+        }
         None => AxisTemplate::new(
             own_template(&fg.grid_template_rows),
             n_area_rows,
@@ -361,9 +390,23 @@ fn build_grid(
     let inputs: Vec<PlaceInput> = order
         .iter()
         .map(|&(_, _, c)| {
+            // A subgrid with an automatic span takes its span from its
+            // `<line-name-list>` (§9).
+            let (sc, sr) = subgrid::flags(l, c);
             let s = &l.b(c).style.flex_grid;
-            let col = placement::resolve_axis(&cols, &s.grid_column_start, &s.grid_column_end);
-            let row = placement::resolve_axis(&rows, &s.grid_row_start, &s.grid_row_end);
+            let span_c = if sc {
+                subgrid::auto_span(&s.grid_template_columns)
+            } else {
+                1
+            };
+            let span_r = if sr {
+                subgrid::auto_span(&s.grid_template_rows)
+            } else {
+                1
+            };
+            let col =
+                placement::resolve_axis(&cols, &s.grid_column_start, &s.grid_column_end, span_c);
+            let row = placement::resolve_axis(&rows, &s.grid_row_start, &s.grid_row_end, span_r);
             // Subgridded axes have no implicit tracks: lines past the
             // explicit grid are clamped into it before auto-placement (§9).
             PlaceInput {
@@ -388,8 +431,11 @@ fn build_grid(
             let cs = l.b(c).style.clone();
             let start = normal_is_start(l, c);
             let item_rtl = cs.inherited.direction == Direction::Rtl;
+            let (justify_safe, align_safe) = safe_flags(&cs, fg);
             Item {
                 id: c,
+                justify_safe,
+                align_safe,
                 replaced: matches!(l.b(c).kind, BoxKind::Replaced(_)),
                 justify: resolve_self(
                     cs.flex_grid.justify_self,
@@ -773,9 +819,20 @@ impl AxisLayout {
 }
 
 /// Content distribution offset and extra gutter (Box Alignment 3 §5.1)
-/// for `free` space over `n` (non-collapsed) tracks.
-fn content_distribution(a: Align, free: f32, n: usize, inline_axis: bool, rtl: bool) -> (f32, f32) {
+/// for `free` space over `n` (non-collapsed) tracks. With `safe` (§4.4),
+/// overflowing tracks are aligned as `start`.
+fn content_distribution(
+    a: Align,
+    safe: bool,
+    free: f32,
+    n: usize,
+    inline_axis: bool,
+    rtl: bool,
+) -> (f32, f32) {
     let n = n.max(1);
+    if safe && free < 0.0 {
+        return (0.0, 0.0);
+    }
     match a {
         Align::End | Align::FlexEnd | Align::LastBaseline => (free, 0.0),
         Align::Center => (free / 2.0, 0.0),
@@ -794,9 +851,13 @@ fn content_distribution(a: Align, free: f32, n: usize, inline_axis: bool, rtl: b
 }
 
 /// Offset of a box of outer size `outer` in an area of size `size`
-/// (self-alignment, unsafe by default as in Blink).
-fn self_offset(a: SelfAlign, size: f32, outer: f32) -> f32 {
+/// (self-alignment; unsafe by default as in Blink, and with `safe` an
+/// overflowing box is aligned as `start`, Box Alignment 3 §4.4).
+fn self_offset(a: SelfAlign, safe: bool, size: f32, outer: f32) -> f32 {
     let free = size - outer;
+    if safe && free < 0.0 {
+        return 0.0;
+    }
     match a {
         SelfAlign::End | SelfAlign::LastBaseline => free,
         SelfAlign::Center => free / 2.0,
@@ -893,7 +954,14 @@ fn size_columns(
         Some(w) => {
             let n = cols.iter().filter(|t| !t.collapsed).count();
             let free = w - sizing::grid_size(&cols, col_gap);
-            content_distribution(fg.justify_content, free, n, true, rtl)
+            content_distribution(
+                fg.justify_content,
+                fg.justify_content_safe,
+                free,
+                n,
+                true,
+                rtl,
+            )
         }
         None => (0.0, 0.0),
     };
@@ -1223,6 +1291,7 @@ pub(crate) fn layout_grid_container(
         let n_rows = rows.iter().filter(|t| !t.collapsed).count();
         let (r_off, r_extra) = content_distribution(
             fg.align_content,
+            fg.align_content_safe,
             content_h - rows_total,
             n_rows,
             false,
@@ -1305,7 +1374,7 @@ pub(crate) fn layout_grid_container(
             (None, None) => (free_w / 2.0).max(0.0),
             (None, Some(_)) => free_w.max(0.0),
             (Some(_), None) => 0.0,
-            (Some(_), Some(_)) => self_offset(it.justify, aw, outer_w),
+            (Some(_), Some(_)) => self_offset(it.justify, it.justify_safe, aw, outer_w),
         };
         let lx = ax + off_x + ms.unwrap_or(0.0);
         let x = to_phys_x(lx, bw);
@@ -1332,7 +1401,7 @@ pub(crate) fn layout_grid_container(
             (Some(_), Some(_)) => match it.align {
                 SelfAlign::Baseline => groups[i],
                 SelfAlign::LastBaseline => free_h - groups[i],
-                a => self_offset(a, ah, outer_h),
+                a => self_offset(a, it.align_safe, ah, outer_h),
             },
         };
         finals[i].origin.y = content_top + ay + off_y + mt.unwrap_or(0.0);
@@ -1877,11 +1946,11 @@ fn abspos_static_position(
         SelfAlign::Stretch | SelfAlign::Baseline => SelfAlign::Start,
         a => a,
     };
-    let off_x = self_offset(align_of(j), rect.width(), outer_w);
-    let off_y = self_offset(align_of(al), rect.height(), outer_h);
+    let (j_safe, al_safe) = safe_flags(&st, fg);
+    let off_x = self_offset(align_of(j), j_safe, rect.width(), outer_w);
+    let off_y = self_offset(align_of(al), al_safe, rect.height(), outer_h);
     // Overflow alignment is unsafe by default, as in Blink and Gecko
-    // (css/css-grid/abspos/grid-abspos-staticpos-*); `safe` would need a
-    // flag the style system does not keep.
+    // (css/css-grid/abspos/grid-abspos-staticpos-*).
     let x = if rtl {
         rect.max_x() - off_x - outer_w
     } else {

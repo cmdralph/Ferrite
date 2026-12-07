@@ -31,7 +31,7 @@ use super::font::{
     parse_font_variation_settings, parse_font_weight, parse_keyword_groups, parse_line_height,
 };
 use super::grid::{
-    AlignProp, SpecGridTemplate, SpecTrackSize, parse_align, parse_align_safe, parse_custom_ident,
+    AlignProp, SpecGridTemplate, SpecTrackSize, parse_align_safe, parse_custom_ident,
     parse_grid_auto_flow, parse_grid_line, parse_grid_template, parse_grid_template_areas,
     parse_track_sizes,
 };
@@ -2431,11 +2431,18 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
             }
         }
         L::Order => S::Integer(parse_integer(i, cx, None)?),
-        L::JustifyContent | L::AlignContent | L::AlignItems | L::AlignSelf => {
+        L::JustifyContent
+        | L::AlignContent
+        | L::AlignItems
+        | L::AlignSelf
+        | L::JustifyItems
+        | L::JustifySelf => {
             let prop = match l {
                 L::JustifyContent => AlignProp::JustifyContent,
                 L::AlignContent => AlignProp::AlignContent,
                 L::AlignItems => AlignProp::AlignItems,
+                L::JustifyItems => AlignProp::JustifyItems,
+                L::JustifySelf => AlignProp::JustifySelf,
                 _ => AlignProp::AlignSelf,
             };
             match parse_align_safe(i, prop)? {
@@ -2443,8 +2450,6 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
                 (a, false) => S::Align(a),
             }
         }
-        L::JustifyItems => S::Align(parse_align(i, AlignProp::JustifyItems)?),
-        L::JustifySelf => S::Align(parse_align(i, AlignProp::JustifySelf)?),
         L::RowGap | L::ColumnGap => {
             if i.try_ident("normal") {
                 S::LengthOrNormal(None)

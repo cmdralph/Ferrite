@@ -451,6 +451,10 @@ pub struct FlexGridGroup {
     pub align_content_safe: bool,
     pub align_items_safe: bool,
     pub align_self_safe: bool,
+    /// The same for `justify-items` / `justify-self` (a `justify-self:
+    /// auto` resolved from the parent's `justify-items` takes its flag).
+    pub justify_items_safe: bool,
+    pub justify_self_safe: bool,
 }
 
 impl Default for FlexGridGroup {
@@ -485,6 +489,8 @@ impl Default for FlexGridGroup {
             align_content_safe: false,
             align_items_safe: false,
             align_self_safe: false,
+            justify_items_safe: false,
+            justify_self_safe: false,
         }
     }
 }

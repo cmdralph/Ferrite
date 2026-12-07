@@ -30,12 +30,12 @@
 use std::sync::Arc;
 
 use ferrite_css::ComputedStyle;
-use ferrite_css::values::{Align, Direction, FlexDirection, FlexWrap, Gap, WritingMode};
+use ferrite_css::values::{Align, Direction, FlexDirection, FlexWrap, Gap, Size, WritingMode};
 use ferrite_gfx::compat::{self, CompatArea};
 use ferrite_gfx::{Point, Rect};
 
 use super::item::FlexItem;
-use super::layout_item;
+use super::{layout_item, layout_item_indefinite};
 use crate::box_tree::{BoxId, BoxKind, Outer};
 use crate::flow::{BoxOutput, Cb, Children, Hoisted, Layouter, Placed, WidthMode, relative_offset};
 use crate::style::{
@@ -555,6 +555,7 @@ pub(super) fn content_height(l: &mut Layouter<'_>, id: BoxId, cb: Cb, bw: f32) -
         cb_h: crate::style::key_opt(cb.height),
         mode: super::mode_key(WidthMode::Exact(bw)),
         forced: 0,
+        indefinite: false,
     };
     if let Some(fc) = l.cache(id).flex.as_deref()
         && let Some((_, h)) = fc.heights.iter().find(|(ck, _)| *ck == k)
@@ -1080,18 +1081,26 @@ fn final_layout(l: &mut Layouter<'_>, ctx: &Ctx, it: &mut FlexItem, line_cross: 
         };
         // §9.8: the post-flexing main size is definite when the container's
         // main size or the item's flex basis is. Otherwise percentages
-        // inside the item stay indefinite: when the item keeps its natural
-        // height, lay it out without forcing that height.
+        // inside the item stay indefinite, even against the item's own
+        // specified `height` (WPT css-flexbox/percentage-heights-016): the
+        // height is forced without being definite. An item keeping its
+        // natural height with an auto `height` reuses its measuring
+        // layout, which is the same.
         let indefinite = ctx.def_h.is_none() && !it.basis_definite;
         let natural = it
             .natural_bw
             .is_some_and(|(w, h)| w == bw && (h - main_bw).abs() < 0.01);
-        let forced = if indefinite && natural {
+        let own_height = match &l.b(it.id).style.box_.height {
+            Size::Length(lp) => lp_opt(lp, None).is_some(),
+            _ => false,
+        };
+        let forced = if indefinite && natural && !own_height {
             None
         } else {
             Some(main_bw)
         };
-        let out = layout_item(l, it.id, ctx.cb(), WidthMode::Exact(bw), forced);
+        let out =
+            layout_item_indefinite(l, it.id, ctx.cb(), WidthMode::Exact(bw), forced, indefinite);
         it.cross_bw = out.frag.border_box.width();
         it.baseline = out.frag.baseline;
         it.last_baseline = out.last_baseline;

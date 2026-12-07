@@ -183,11 +183,13 @@ pub(crate) fn intrinsic_width(
 
 /// The height of the containing block of `id` when it is definite from
 /// styles alone: the nearest non-anonymous ancestor's fixed `height`
-/// (anonymous block boxes are skipped for percentages, CSS 2.1 §9.2.1.1).
+/// (anonymous block boxes are skipped for percentages, CSS 2.1 §9.2.1.1),
+/// or its stretched height as a flex item (crate::flex).
 fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
     let mut p = layouter.b(id).parent;
     for _ in 0..64 {
-        let pb = layouter.b(p?);
+        let pid = p?;
+        let pb = layouter.b(pid);
         if pb.node.is_none() && pb.pseudo.is_none() {
             p = pb.parent;
             continue;
@@ -198,7 +200,9 @@ fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
                 let pbv = pb_v(&padding(st, 0.0), &border(st));
                 Some(to_content(st, l.resolve(0.0), pbv))
             }
-            _ => None,
+            // Added for the Milestone 3 integration round (flex §9.8,
+            // WPT css-flexbox/aspect-ratio-intrinsic-size-001).
+            _ => crate::flex::stretched_item_height(layouter, pid),
         };
     }
     None

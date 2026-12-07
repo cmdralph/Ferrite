@@ -48,7 +48,15 @@ pub(super) fn item_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSi
     let plain = matches!(st.box_.width, Size::Auto)
         && matches!(st.box_.min_width, Size::Auto)
         && matches!(st.box_.max_width, MaxSize::None);
-    let c = if plain || !matches!(b.kind, BoxKind::Block { .. }) || is_table_cell(st) {
+    let c = if matches!(b.kind, BoxKind::Table) {
+        // A table's own width is a minimum in table layout, but not part
+        // of its content sizes (WPT table-as-item-specified-width).
+        let i = crate::table::intrinsic_content(l, id);
+        IntrinsicSizes {
+            min: non_neg(i.min - pbh),
+            max: non_neg(i.max - pbh),
+        }
+    } else if plain || !matches!(b.kind, BoxKind::Block { .. }) || is_table_cell(st) {
         let i = l.intrinsic(id);
         IntrinsicSizes {
             min: non_neg(i.min - pbh),

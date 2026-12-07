@@ -3,7 +3,8 @@
 //! matters more than fidelity.
 //!
 //! Every character is one glyph (glyph id = Unicode scalar value) with an
-//! advance of exactly 1em. Ascent is 0.8em, descent 0.2em. Glyph shapes:
+//! advance of exactly 1em, except the space characters below. Ascent is
+//! 0.8em, descent 0.2em. Glyph shapes:
 //! - U+0020 SPACE, U+00A0 NO-BREAK SPACE and other whitespace: blank
 //! - `p` (U+0070): only the descender box (baseline to +0.2em)
 //! - `É` (U+00C9): only the ascender box (−0.8em to baseline)
@@ -11,6 +12,15 @@
 //!
 //! Zero-width characters (combining marks in U+0300..U+036F, ZWJ/ZWNJ, U+200B)
 //! get a zero advance and no ink.
+//!
+//! The typographic spaces follow the real Ahem font (WPT `fonts/Ahem.ttf`,
+//! 1000 units per em): U+2002 EN SPACE 500, U+2003 EM SPACE 1000, U+2004
+//! THREE-PER-EM 333, U+2005 FOUR-PER-EM 250, U+2006 SIX-PER-EM 167, U+2009
+//! THIN SPACE 200, U+200A HAIR SPACE 100 units. Ahem has no U+2000 EN QUAD or
+//! U+2001 EM QUAD; browsers render them with their canonical equivalents
+//! U+2002 / U+2003 (Unicode decompositions; CSS Fonts 4 §5.4 cluster
+//! matching), so they take those advances (WPT
+//! css/CSS2/text/white-space-processing-054).
 
 use crate::text::{
     FontDescriptor, FontId, FontMetrics, GlyphBitmap, GlyphId, GlyphRasterRequest, GlyphRasterizer,
@@ -27,6 +37,20 @@ pub const DESCENT: f32 = 0.2;
 
 fn is_zero_width(c: char) -> bool {
     matches!(c, '\u{0300}'..='\u{036F}' | '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{00AD}')
+}
+
+/// Advance in em (see the module docs).
+fn advance_em(c: char) -> f32 {
+    match c {
+        _ if is_zero_width(c) => 0.0,
+        '\u{2000}' | '\u{2002}' => 0.5,
+        '\u{2004}' => 0.333,
+        '\u{2005}' => 0.25,
+        '\u{2006}' => 0.167,
+        '\u{2009}' => 0.2,
+        '\u{200A}' => 0.1,
+        _ => 1.0,
+    }
 }
 
 fn is_blank(c: char) -> bool {
@@ -56,7 +80,7 @@ impl TextMeasurer for AhemFont {
         let mut glyphs = Vec::with_capacity(text.len());
         let mut x = 0.0;
         for (i, c) in text.char_indices() {
-            let advance = if is_zero_width(c) { 0.0 } else { size };
+            let advance = advance_em(c) * size;
             glyphs.push(ShapedGlyph {
                 id: GlyphId(c as u32),
                 font,
@@ -141,5 +165,17 @@ mod tests {
             .unwrap_or_else(|| panic!("no bitmap"));
         assert_eq!((p.top, p.height), (0, 2));
         assert!(AhemFont.rasterize(&req(' ')).is_none());
+    }
+
+    #[test]
+    fn typographic_spaces_follow_the_real_ahem_font() {
+        let w = |s: &str| AhemFont.shape(s, AHEM_FONT_ID, 100.0).width;
+        // U+2000 EN QUAD is missing from Ahem: its canonical equivalent
+        // U+2002 EN SPACE (half an em) is used.
+        assert_eq!(w("\u{2000}"), 50.0);
+        assert_eq!(w("\u{2001}"), 100.0);
+        assert_eq!(w("\u{2002}\u{2003}"), 150.0);
+        assert!((w("\u{2004}\u{2005}\u{2006}\u{2009}\u{200A}") - 105.0).abs() < 1e-3);
+        assert_eq!(w(" \u{a0}\u{3000}"), 300.0);
     }
 }

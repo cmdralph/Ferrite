@@ -72,6 +72,8 @@ struct LayoutKey {
     cb_h: u64,
     mode: (u8, u32),
     forced: u64,
+    /// The forced height is not definite (§9.8).
+    indefinite: bool,
 }
 
 /// Layouts kept per item: a measuring and a final layout per container
@@ -95,11 +97,27 @@ pub(crate) fn layout_item(
     mode: WidthMode,
     forced_height: Option<f32>,
 ) -> BoxOutput {
+    layout_item_indefinite(l, id, cb, mode, forced_height, false)
+}
+
+/// [`layout_item`] through `Layouter::layout_independent_indefinite`:
+/// with `indefinite`, the forced height is the item's used main size but
+/// not a definite one (§9.8).
+pub(crate) fn layout_item_indefinite(
+    l: &mut Layouter<'_>,
+    id: BoxId,
+    cb: Cb,
+    mode: WidthMode,
+    forced_height: Option<f32>,
+    indefinite: bool,
+) -> BoxOutput {
+    let indefinite = indefinite && forced_height.is_some();
     let k = LayoutKey {
         cb_w: key(cb.width),
         cb_h: key_opt(cb.height),
         mode: mode_key(mode),
         forced: key_opt(forced_height),
+        indefinite,
     };
     if let Some(fc) = l.cache(id).flex.as_deref()
         && let Some((_, out)) = fc.layouts.iter().rev().find(|(ck, _)| *ck == k)
@@ -108,7 +126,7 @@ pub(crate) fn layout_item(
         l.stats.boxes_reused += 1;
         return out;
     }
-    let out = l.layout_independent(id, cb, mode, forced_height);
+    let out = l.layout_independent_indefinite(id, cb, mode, forced_height, indefinite);
     let fc = l.cache(id).flex.get_or_insert_with(Default::default);
     if fc.layouts.len() >= LAYOUT_CACHE_SIZE {
         fc.layouts.remove(0);
@@ -128,6 +146,77 @@ pub(crate) fn layout_flex_container(
     forced_height: Option<f32>,
 ) -> BoxOutput {
     algo::layout(l, id, cb, mode, forced_height)
+}
+
+/// The content-box height of `id` when, from styles alone, it is a
+/// stretched item of a single-line row flex container with a fixed
+/// height: §9.8 makes such an item's stretched cross size definite, so
+/// percentage heights inside it resolve against it, in its intrinsic size
+/// contributions too (CSS Sizing 3 §5.1; WPT css-flexbox/aspect-ratio-
+/// intrinsic-size-001, where a `height: 100%` canvas gives its flex item
+/// its width through its aspect ratio). Like `replaced`'s fixed
+/// containing-block heights, it ignores sizes known only from layout.
+pub(crate) fn stretched_item_height(l: &Layouter<'_>, id: BoxId) -> Option<f32> {
+    use ferrite_css::values::{Align, DisplayInside, FlexDirection, FlexWrap, Size, WritingMode};
+
+    use crate::style::{border, clamp_min_max, margins, padding, pb_v, to_content};
+    let b = l.b(id);
+    if matches!(
+        b.outer,
+        crate::box_tree::Outer::Abspos | crate::box_tree::Outer::OutsideMarker
+    ) {
+        return None;
+    }
+    let p = l.b(b.parent?);
+    let pst = &p.style;
+    let fg = &pst.flex_grid;
+    if crate::flow::inner_display(pst) != Some(DisplayInside::Flex)
+        || !matches!(
+            fg.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        )
+        || fg.flex_wrap != FlexWrap::NoWrap
+        || pst.inherited.writing_mode != WritingMode::HorizontalTb
+    {
+        return None;
+    }
+    let st = &b.style;
+    let align = match st.flex_grid.align_self {
+        Align::Auto => fg.align_items,
+        a => a,
+    };
+    if !matches!(align, Align::Stretch | Align::Normal) || st.box_.height != Size::Auto {
+        return None;
+    }
+    let fixed = |s: &ferrite_css::ComputedStyle, v: &Size, pb: f32| match v {
+        Size::Length(lp) if !lp.has_percentage() => Some(to_content(s, lp.resolve(0.0), pb)),
+        _ => None,
+    };
+    let max = |s: &ferrite_css::ComputedStyle, v: &ferrite_css::values::MaxSize, pb: f32| match v {
+        ferrite_css::values::MaxSize::Length(lp) if !lp.has_percentage() => {
+            Some(to_content(s, lp.resolve(0.0), pb))
+        }
+        _ => None,
+    };
+    let ppbv = pb_v(&padding(pst, 0.0), &border(pst));
+    let inner = fixed(pst, &pst.box_.height, ppbv)?;
+    let inner = clamp_min_max(
+        inner,
+        fixed(pst, &pst.box_.min_height, ppbv).unwrap_or(0.0),
+        max(pst, &pst.box_.max_height, ppbv),
+    );
+    let m = margins(st, 0.0);
+    let (Some(mt), Some(mb)) = (m[0], m[2]) else {
+        // Auto margins take the free space instead (§8.1).
+        return None;
+    };
+    let pbv = pb_v(&padding(st, 0.0), &border(st));
+    let h = crate::style::non_neg(inner - mt - mb - pbv);
+    Some(clamp_min_max(
+        h,
+        fixed(st, &st.box_.min_height, pbv).unwrap_or(0.0),
+        max(st, &st.box_.max_height, pbv),
+    ))
 }
 
 /// Min-content and max-content content sizes of the flex container `id`

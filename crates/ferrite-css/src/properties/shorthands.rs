@@ -12,8 +12,8 @@ use super::border_image::parse_border_image_shorthand;
 use super::color::parse_color;
 use super::font::{parse_font_shorthand, parse_font_variant};
 use super::grid::{
-    AlignProp, SpecGridTemplate, SpecTrackItem, SpecTrackSize, areas_from_strings, parse_align,
-    parse_grid_line, parse_grid_template, parse_track_size, parse_track_sizes,
+    AlignProp, SpecGridTemplate, SpecTrackItem, SpecTrackSize, areas_from_strings,
+    parse_align_safe, parse_grid_line, parse_grid_template, parse_track_size, parse_track_sizes,
 };
 use super::image::{SpecImage, parse_image, parse_position};
 use super::input::{Input, PResult, ParseError};
@@ -609,34 +609,29 @@ pub(crate) fn parse_shorthand(sh: Sh, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PR
                 Sh::PlaceItems => (AlignProp::AlignItems, AlignProp::JustifyItems),
                 _ => (AlignProp::AlignSelf, AlignProp::JustifySelf),
             };
-            let a = parse_align(i, ap)?;
-            let j = if i.is_exhausted() {
+            // The `safe` overflow position is kept per longhand (Box
+            // Alignment 3 §4.4); a single value sets both.
+            let (a, a_safe) = parse_align_safe(i, ap)?;
+            let (j, j_safe) = if i.is_exhausted() {
                 match (sh, a) {
                     // justify-content does not accept baseline values
                     // (Box Alignment 3 §5.3).
-                    (Sh::PlaceContent, Align::Baseline | Align::LastBaseline) => Align::Start,
-                    (
-                        Sh::PlaceContent,
-                        Align::Stretch
-                        | Align::SpaceBetween
-                        | Align::SpaceAround
-                        | Align::SpaceEvenly
-                        | Align::Normal
-                        | Align::Center
-                        | Align::Start
-                        | Align::End
-                        | Align::FlexStart
-                        | Align::FlexEnd,
-                    ) => a,
-                    _ => a,
+                    (Sh::PlaceContent, Align::Baseline | Align::LastBaseline) => {
+                        (Align::Start, false)
+                    }
+                    _ => (a, a_safe),
                 }
             } else {
-                parse_align(i, jp)?
+                parse_align_safe(i, jp)?
             };
-            vec![
-                val(ls[0], Specified::Align(a)),
-                val(ls[1], Specified::Align(j)),
-            ]
+            let spec = |v: Align, safe: bool| {
+                if safe {
+                    Specified::SafeAlign(v)
+                } else {
+                    Specified::Align(v)
+                }
+            };
+            vec![val(ls[0], spec(a, a_safe)), val(ls[1], spec(j, j_safe))]
         }
         Sh::GridTemplate => parse_grid_template_shorthand(i, cx)?,
         Sh::Grid => parse_grid_shorthand(i, cx)?,

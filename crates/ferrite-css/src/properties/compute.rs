@@ -1075,8 +1075,16 @@ impl<'a> Computer<'a> {
                 let safe = matches!(v, S::SafeAlign(_));
                 set!(self.style, flex_grid, [align_self_safe], safe);
             }
-            (L::JustifyItems, S::Align(a)) => set!(self.style, flex_grid, [justify_items], *a),
-            (L::JustifySelf, S::Align(a)) => set!(self.style, flex_grid, [justify_self], *a),
+            (L::JustifyItems, S::Align(a) | S::SafeAlign(a)) => {
+                set!(self.style, flex_grid, [justify_items], *a);
+                let safe = matches!(v, S::SafeAlign(_));
+                set!(self.style, flex_grid, [justify_items_safe], safe);
+            }
+            (L::JustifySelf, S::Align(a) | S::SafeAlign(a)) => {
+                set!(self.style, flex_grid, [justify_self], *a);
+                let safe = matches!(v, S::SafeAlign(_));
+                set!(self.style, flex_grid, [justify_self_safe], safe);
+            }
             (L::RowGap | L::ColumnGap, S::LengthOrNormal(g)) => {
                 let v = g
                     .as_ref()
@@ -1406,8 +1414,14 @@ impl<'a> Computer<'a> {
                 cp!(dst, src, flex_grid, [align_self]);
                 cp!(dst, src, flex_grid, [align_self_safe]);
             }
-            L::JustifyItems => cp!(dst, src, flex_grid, [justify_items]),
-            L::JustifySelf => cp!(dst, src, flex_grid, [justify_self]),
+            L::JustifyItems => {
+                cp!(dst, src, flex_grid, [justify_items]);
+                cp!(dst, src, flex_grid, [justify_items_safe]);
+            }
+            L::JustifySelf => {
+                cp!(dst, src, flex_grid, [justify_self]);
+                cp!(dst, src, flex_grid, [justify_self_safe]);
+            }
             L::RowGap => cp!(dst, src, flex_grid, [row_gap]),
             L::ColumnGap => cp!(dst, src, flex_grid, [column_gap]),
             L::GridTemplateRows => cp!(dst, src, flex_grid, [grid_template_rows]),
@@ -1795,6 +1809,8 @@ impl<'a> Computer<'a> {
             let items = self.parent.flex_grid.justify_items;
             if self.style.flex_grid.justify_self == Align::Auto && items != Align::Normal {
                 set!(self.style, flex_grid, [justify_self], items);
+                let safe = self.parent.flex_grid.justify_items_safe;
+                set!(self.style, flex_grid, [justify_self_safe], safe);
             }
         }
     }

@@ -13,8 +13,8 @@ use super::{CompCx, ParseCx};
 use crate::computed::GridTemplateAreas;
 use crate::syntax::{BlockKind, ComponentValue};
 use crate::values::{
-    Align, GridAutoFlow, GridLine, GridTemplate, RepeatCount, TrackBreadth, TrackListItem,
-    TrackSize,
+    Align, GridAutoFlow, GridLine, GridTemplate, RepeatCount, SubgridLineNames, TrackBreadth,
+    TrackListItem, TrackSize,
 };
 
 /// Upper bound on explicit repetition counts and line numbers, so hostile
@@ -49,7 +49,8 @@ pub(crate) enum SpecTrackItem {
 pub(crate) enum SpecGridTemplate {
     None,
     Tracks(Vec<SpecTrackItem>),
-    Subgrid,
+    /// `subgrid <line-name-list>?` (names are already computed values).
+    Subgrid(Vec<SubgridLineNames>),
 }
 
 impl SpecBreadth {
@@ -104,7 +105,7 @@ impl SpecGridTemplate {
     pub(crate) fn compute(&self, cx: &CompCx<'_>) -> GridTemplate {
         match self {
             SpecGridTemplate::None => GridTemplate::None,
-            SpecGridTemplate::Subgrid => GridTemplate::Subgrid,
+            SpecGridTemplate::Subgrid(names) => GridTemplate::Subgrid(names.clone()),
             SpecGridTemplate::Tracks(items) => GridTemplate::Tracks(compute_items(items, cx)),
         }
     }
@@ -272,13 +273,7 @@ pub(crate) fn parse_grid_template(
         return Ok(SpecGridTemplate::None);
     }
     if i.try_ident("subgrid") {
-        while parse_line_names(i).is_ok() {}
-        report(
-            CompatArea::Css,
-            "subgrid",
-            "laid out as an independent grid",
-        );
-        return Ok(SpecGridTemplate::Subgrid);
+        return Ok(SpecGridTemplate::Subgrid(parse_line_name_list(i, cx)?));
     }
     if i.try_ident("masonry") {
         report(CompatArea::Css, "masonry layout", "grid-template: masonry");
@@ -287,6 +282,78 @@ pub(crate) fn parse_grid_template(
     let items = parse_track_list_items(i, cx, true, false)?;
     validate_track_list(&items)?;
     Ok(SpecGridTemplate::Tracks(items))
+}
+
+/// Upper bound on the expanded entries of a subgrid's `<line-name-list>`:
+/// a subgrid has at most `MAX_GRID_LINE` tracks, so later names would be
+/// ignored anyway (Grid 2 §7.2 "excess `<line-names>` are ignored").
+const MAX_SUBGRID_NAMES: usize = MAX_GRID_LINE as usize + 1;
+
+/// `<line-name-list> = [ <line-names> | <name-repeat> ]+` with
+/// `<name-repeat> = repeat( [ <integer [1,∞]> | auto-fill ], <line-names>+ )`
+/// (Grid 2 §7.2), optional after `subgrid`. Integer repetitions are
+/// expanded; `auto-fill` is valid once per list (§7.2.3.2).
+fn parse_line_name_list(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Vec<SubgridLineNames>> {
+    let mut out = Vec::new();
+    let mut expanded = 0usize;
+    let mut auto_fill = false;
+    loop {
+        if let Ok(names) = parse_line_names(i) {
+            if expanded < MAX_SUBGRID_NAMES {
+                out.push(SubgridLineNames::Names(names));
+                expanded += 1;
+            }
+            continue;
+        }
+        if !i
+            .peek_function_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("repeat"))
+        {
+            break;
+        }
+        let (_, args) = i.expect_function()?;
+        let (count, inner) = Input::parse_nested(args, |a| {
+            let count = if a.try_ident("auto-fill") {
+                None
+            } else {
+                let n = parse_integer(a, cx, Some(1))?
+                    .constant()
+                    .ok_or(ParseError)?;
+                Some((n as u32).min(MAX_GRID_REPEAT))
+            };
+            a.expect_comma()?;
+            let mut inner = Vec::new();
+            while let Ok(names) = parse_line_names(a) {
+                inner.push(names);
+                if inner.len() > MAX_LIST_ITEMS {
+                    return Err(ParseError);
+                }
+            }
+            if inner.is_empty() {
+                return Err(ParseError);
+            }
+            Ok((count, inner))
+        })?;
+        match count {
+            None if auto_fill => return Err(ParseError),
+            None => {
+                auto_fill = true;
+                out.push(SubgridLineNames::AutoFill(inner));
+            }
+            Some(n) => {
+                for _ in 0..n {
+                    for names in &inner {
+                        if expanded >= MAX_SUBGRID_NAMES {
+                            break;
+                        }
+                        out.push(SubgridLineNames::Names(names.clone()));
+                        expanded += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn validate_track_list(items: &[SpecTrackItem]) -> PResult<()> {
@@ -497,7 +564,7 @@ fn overflow_position(i: &mut Input<'_>) -> Option<bool> {
         report(
             CompatArea::Css,
             "safe alignment",
-            "honoured by flex layout; treated as the plain alignment elsewhere",
+            "honoured by flex and grid layout; treated as the plain alignment elsewhere",
         );
         Some(true)
     } else if i.try_ident("unsafe") {
@@ -508,7 +575,8 @@ fn overflow_position(i: &mut Input<'_>) -> Option<bool> {
 }
 
 /// Parse one of the alignment properties (Box Alignment 3 §5.1, §6.1,
-/// §6.2, plus the `legacy` form of `justify-items`).
+/// §6.2, plus the `legacy` form of `justify-items`), dropping `safe`.
+#[cfg(test)]
 pub(crate) fn parse_align(i: &mut Input<'_>, prop: AlignProp) -> PResult<Align> {
     parse_align_safe(i, prop).map(|(a, _)| a)
 }
@@ -672,6 +740,47 @@ mod tests {
         assert!(with("[a] [b] 10px", parse_grid_template).is_some());
         assert!(with("[span] 10px", parse_grid_template).is_none());
         assert!(with("fit-content(100px) 1fr", parse_grid_template).is_some());
+    }
+
+    #[test]
+    fn subgrid_line_name_lists() {
+        use SubgridLineNames::{AutoFill, Names};
+        let n = |v: &[&str]| v.iter().map(|s| Arc::from(*s)).collect::<Vec<Arc<str>>>();
+        let sub = |s: &str| match with(s, parse_grid_template) {
+            Some(SpecGridTemplate::Subgrid(v)) => Some(v),
+            _ => None,
+        };
+        assert_eq!(sub("subgrid"), Some(vec![]));
+        assert_eq!(
+            sub("subgrid [a] [] [b c]"),
+            Some(vec![Names(n(&["a"])), Names(n(&[])), Names(n(&["b", "c"]))])
+        );
+        // Integer repetitions are expanded (Grid 2 §7.2 `<name-repeat>`).
+        assert_eq!(
+            sub("subgrid repeat(2, [x] [y]) [z]"),
+            Some(vec![
+                Names(n(&["x"])),
+                Names(n(&["y"])),
+                Names(n(&["x"])),
+                Names(n(&["y"])),
+                Names(n(&["z"])),
+            ])
+        );
+        assert_eq!(
+            sub("subgrid [a] repeat(auto-fill, [b] [c])"),
+            Some(vec![Names(n(&["a"])), AutoFill(vec![n(&["b"]), n(&["c"])])])
+        );
+        // auto-fill only once; no track sizes; no empty repeat().
+        assert_eq!(
+            sub("subgrid repeat(auto-fill, [a]) repeat(auto-fill, [b])"),
+            None
+        );
+        assert_eq!(sub("subgrid [a] [a] 30px"), None);
+        assert_eq!(sub("subgrid repeat(2, 10px)"), None);
+        assert_eq!(sub("subgrid repeat(0, [a])"), None);
+        // Huge repetitions stay bounded.
+        let big = sub("subgrid repeat(10000, [a] [b] [c])").unwrap_or_default();
+        assert_eq!(big.len(), MAX_SUBGRID_NAMES);
     }
 
     #[test]

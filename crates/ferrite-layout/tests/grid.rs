@@ -470,6 +470,78 @@ fn subgrid_rows_share_parent_rows() {
     assert_eq!(l.rect("s").height(), 55.0);
 }
 
+#[test]
+fn subgrid_line_name_lists_name_the_subgrid_lines() {
+    // Grid 2 §9.5: `subgrid [a] [b] [c]` names the subgrid's own lines
+    // (merged with the parent's); the list also gives an auto-placed
+    // subgrid its span (§9: two tracks here).
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: repeat(4, 50px); width: 200px }
+                #s { display: grid; grid-template-columns: subgrid [a] [b] [c] }
+                #x { grid-column: b / c; height: 10px }</style>
+         <div id=g><div id=s><div id=x></div></div></div>",
+    );
+    assert_eq!(l.rect("s").width(), 100.0, "the name list spans two tracks");
+    assert_eq!(l.rect("x"), r(50.0, 0.0, 50.0, 10.0));
+}
+
+#[test]
+fn subgrid_auto_fill_line_names_repeat_to_fill_the_span() {
+    // Grid 2 §7.2: `repeat(auto-fill, [x])` repeats to name every line of
+    // the three-track span left after `[a]`.
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: repeat(4, 50px); width: 200px }
+                #s { display: grid; grid-column: 1 / 4;
+                     grid-template-columns: subgrid [a] repeat(auto-fill, [x]) }
+                #p { grid-column: x 2 / span 1; height: 10px }
+                #q { grid-column: a; grid-row: 2; height: 10px }</style>
+         <div id=g><div id=s><div id=p></div><div id=q></div></div></div>",
+    );
+    // Lines: 1 = a, 2 = x, 3 = x, 4 = x; `x 2` is line 3.
+    assert_eq!(l.rect("p"), r(100.0, 0.0, 50.0, 10.0));
+    assert_eq!(l.rect("q").x(), 0.0);
+}
+
+#[test]
+fn safe_alignment_keeps_overflowing_grid_items_at_the_start() {
+    // Box Alignment 3 §4.4: `safe center` aligns an item overflowing its
+    // grid area as `start`; plain `center` overflows both sides. The
+    // place-self shorthand keeps `safe`.
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: 50px; grid-template-rows: 20px 20px }
+                #a { width: 80px; height: 10px; justify-self: safe center }
+                #b { width: 80px; height: 10px; place-self: safe center }
+                #c { width: 80px; height: 10px; justify-self: center }</style>
+         <div id=g><div id=a></div><div id=b></div><div id=c></div></div>",
+    );
+    assert_eq!(l.rect("a").x(), 0.0);
+    assert_eq!(l.rect("b").x(), 0.0);
+    assert_eq!(l.rect("c").x(), -15.0);
+}
+
+#[test]
+fn safe_justify_items_applies_to_auto_justify_self() {
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: 50px; justify-items: safe end }
+                #a { width: 80px; height: 10px }
+                #b { width: 20px; height: 10px }</style>
+         <div id=g><div id=a></div><div id=b></div></div>",
+    );
+    assert_eq!(l.rect("a").x(), 0.0, "overflowing: start");
+    assert_eq!(l.rect("b").x(), 30.0, "fitting: end");
+}
+
+#[test]
+fn safe_content_distribution_keeps_overflowing_tracks_at_the_start() {
+    let l = grid(
+        "<style>#g { display: grid; width: 50px; grid-template-columns: 80px;
+                     justify-content: safe center }
+                #a { height: 10px }</style>
+         <div id=g><div id=a></div></div>",
+    );
+    assert_eq!(l.rect("a").x(), 0.0);
+}
+
 /// Debugging aid: `GRID_DUMP=path.html cargo test --test grid dump -- --ignored --nocapture`
 /// prints the fragment tree of a file.
 #[test]

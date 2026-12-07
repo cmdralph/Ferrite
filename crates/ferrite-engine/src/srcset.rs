@@ -4,14 +4,11 @@
 //! ("update the source set"), normalizing densities (§4.8.4.3.12) and
 //! selecting a source for the device pixel ratio (§4.8.4.3.7).
 
-use ferrite_css::{Device, MediaList};
+use ferrite_css::syntax::BlockKind;
+use ferrite_css::{
+    ComponentValue, Device, MediaList, eval_length, parse_comma_separated_component_values,
+};
 use ferrite_dom::{Document, NodeId, atoms};
-use ferrite_gfx::compat::{CompatArea, report};
-
-/// Font size for `em`-based lengths in `sizes` (HTML §4.8.4.3.11: the
-/// lengths are evaluated like media query values, whose relative units
-/// use the initial `font-size`, Media Queries 4 §1.3).
-const SIZES_FONT_SIZE: f32 = 16.0;
 
 /// Maximum candidates kept from one `srcset` (hostile pages).
 const MAX_CANDIDATES: usize = 256;
@@ -239,111 +236,44 @@ fn parse_float(s: &str) -> Option<f32> {
 }
 
 /// HTML §4.8.4.3.11 "parse a sizes attribute": the source size in CSS px.
+/// Each comma-separated entry is `<media-condition>? <source-size-value>`;
+/// the size is a non-negative `<length>` (math functions allowed),
+/// evaluated like media query values by [`ferrite_css::eval_length`]
+/// (relative units against the initial font size, viewport units against
+/// the viewport). Without a matching entry the size is `100vw`.
 pub(crate) fn parse_sizes(sizes: Option<&str>, device: &Device) -> f32 {
     let vw = device.viewport.width.max(0.0);
     let Some(sizes) = sizes else {
         return vw;
     };
-    for entry in split_commas(sizes).into_iter().take(64) {
-        let entry = entry.trim_matches(|c: char| c.is_ascii_whitespace());
-        if entry.is_empty() || entry.eq_ignore_ascii_case("auto") {
+    for mut entry in parse_comma_separated_component_values(sizes)
+        .into_iter()
+        .take(64)
+    {
+        trim_trailing_whitespace(&mut entry);
+        let Some(last) = entry.pop() else {
+            continue;
+        };
+        if last.as_token().is_some_and(|t| t.is_ident("auto")) {
             // `auto` needs lazy-loading layout integration (not in M2).
             continue;
         }
-        let (rest, last) = match entry.rfind(|c: char| c.is_ascii_whitespace()) {
-            Some(i) if !entry.ends_with(')') => (
-                entry.get(..i).unwrap_or(""),
-                entry.get(i + 1..).unwrap_or(""),
-            ),
-            _ => ("", entry),
-        };
-        if last.ends_with(')') {
-            // A math function or a bare media condition: not supported here.
-            if last.contains("calc(")
-                || last.contains("min(")
-                || last.contains("max(")
-                || last.contains("clamp(")
-            {
-                report(
-                    CompatArea::Html,
-                    "sizes with math functions (entry skipped)",
-                    entry,
-                );
-            }
-            continue;
-        }
-        let Some(size) = sizes_length(last, device) else {
+        let Some(size) = eval_length(std::slice::from_ref(&last), device).filter(|v| *v >= 0.0)
+        else {
             continue;
         };
-        let condition = rest.trim();
-        if condition.is_empty() {
-            return size;
-        }
-        if media_condition_matches(condition, device) {
+        trim_trailing_whitespace(&mut entry);
+        if entry.is_empty() || media_condition_values_match(&entry, device) {
             return size;
         }
     }
     vw
 }
 
-fn split_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth <= 0 => {
-                out.push(s.get(start..i).unwrap_or(""));
-                start = i + 1;
-            }
-            _ => {}
-        }
+fn trim_trailing_whitespace(values: &mut Vec<ComponentValue>) {
+    while values.last().is_some_and(ComponentValue::is_whitespace) {
+        values.pop();
     }
-    out.push(s.get(start..).unwrap_or(""));
-    out
-}
-
-/// A non-negative `<length>` for `sizes` (viewport units allowed).
-fn sizes_length(s: &str, device: &Device) -> Option<f32> {
-    let split = s
-        .find(|c: char| c.is_ascii_alphabetic() || c == '%')
-        .unwrap_or(s.len());
-    let (num, unit) = s.split_at(split);
-    let n = parse_float(num)?;
-    if n < 0.0 {
-        return None;
-    }
-    let unit = unit.to_ascii_lowercase();
-    let vw = device.viewport.width / 100.0;
-    let vh = device.viewport.height / 100.0;
-    let px = match unit.as_str() {
-        "vw" | "svw" | "lvw" | "dvw" => n * vw,
-        "vh" | "svh" | "lvh" | "dvh" => n * vh,
-        "vmin" => n * vw.min(vh),
-        "vmax" => n * vw.max(vh),
-        _ => length_px(n, &unit)?,
-    };
-    px.is_finite().then_some(px)
-}
-
-/// An absolute length or a font-relative one at the initial font size.
-fn length_px(n: f32, unit: &str) -> Option<f32> {
-    let px = match unit {
-        "px" => n,
-        "" if n == 0.0 => 0.0,
-        "em" | "rem" => n * SIZES_FONT_SIZE,
-        "ex" | "ch" => n * SIZES_FONT_SIZE / 2.0,
-        "in" => n * 96.0,
-        "cm" => n * 96.0 / 2.54,
-        "mm" => n * 96.0 / 25.4,
-        "q" => n * 96.0 / 101.6,
-        "pt" => n * 96.0 / 72.0,
-        "pc" => n * 16.0,
-        _ => return None,
-    };
-    px.is_finite().then_some(px)
 }
 
 /// Whether a `media` attribute (a `<media-query-list>`) matches `device`
@@ -358,15 +288,30 @@ pub(crate) fn media_list_matches(list: &str, device: &Device) -> bool {
 /// media type, so anything that does not start like one (`(`, `not (`)
 /// fails here; the rest is parsed and evaluated by [`MediaList`] (a
 /// condition that does not parse is `not all`).
+#[cfg(test)]
 fn media_condition_matches(condition: &str, device: &Device) -> bool {
-    let c = condition.trim_matches(|ch: char| ch.is_ascii_whitespace());
-    let starts_condition = c.starts_with('(')
-        || c.get(..3).is_some_and(|k| k.eq_ignore_ascii_case("not"))
-            && c.get(3..).is_some_and(|rest| {
-                rest.trim_start_matches(|ch: char| ch.is_ascii_whitespace())
-                    .starts_with('(')
-            });
-    starts_condition && MediaList::parse(c).evaluate(device)
+    media_condition_values_match(&ferrite_css::parse_component_values(condition), device)
+}
+
+/// [`media_condition_matches`] over component values.
+fn media_condition_values_match(values: &[ComponentValue], device: &Device) -> bool {
+    let mut it = values.iter().filter(|v| !v.is_whitespace());
+    let is_paren = |v: Option<&ComponentValue>| {
+        matches!(
+            v,
+            Some(ComponentValue::Block {
+                kind: BlockKind::Paren,
+                ..
+            })
+        )
+    };
+    let first = it.next();
+    let starts_condition = is_paren(first)
+        || first
+            .and_then(ComponentValue::as_token)
+            .is_some_and(|t| t.is_ident("not"))
+            && is_paren(it.next());
+    starts_condition && MediaList::parse_values(values).evaluate(device)
 }
 
 /// Whether `<source type>` names an image format we decode.
@@ -565,8 +510,15 @@ mod tests {
             parse_sizes(Some("(min-width: 600px) 20em, 300px"), &d),
             320.0
         );
-        assert_eq!(parse_sizes(Some("calc(100vw - 10px), 200px"), &d), 200.0);
+        // Math functions are lengths too (ferrite_css::eval_length).
+        assert_eq!(parse_sizes(Some("calc(100vw - 10px), 200px"), &d), 790.0);
+        assert_eq!(
+            parse_sizes(Some("(min-width: 900px) 10px, min(50vw, 300px)"), &d),
+            300.0
+        );
         assert_eq!(parse_sizes(Some("-1px, bogus, "), &d), 800.0);
+        assert_eq!(parse_sizes(Some("-5em, 5em"), &d), 80.0);
+        assert_eq!(parse_sizes(Some("screen 10px, 20px"), &d), 20.0);
     }
 
     #[test]
