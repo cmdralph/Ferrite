@@ -111,7 +111,7 @@ pub(crate) struct PageInit {
     /// The document's character encoding (HTML "document's character
     /// encoding"): the environment encoding of its style sheets.
     pub encoding: &'static Encoding,
-    /// Scripting is enabled for the document (HTML §8.1.3.? "scripting is
+    /// Scripting is enabled for the document (HTML §8.1 "scripting is
     /// enabled"): the engine has a script engine and the document may run
     /// script.
     pub scripting: bool,
@@ -222,7 +222,7 @@ struct SheetBlocking {
     /// Render-blocking (HTML §4.2.4 "implicitly potentially
     /// render-blocking": parser-inserted, before `<body>`).
     render: bool,
-    /// HTML §4.2.4? "contributes a script-blocking style sheet":
+    /// HTML §4.2 "contributes a script-blocking style sheet":
     /// parser-inserted, enabled and matching its media when inserted.
     scripts: bool,
 }
@@ -829,7 +829,7 @@ impl Page {
         self.update_title();
     }
 
-    /// HTML §3.1.? `document.title`: the first `title` element's child text
+    /// HTML §3.1 `document.title`: the first `title` element's child text
     /// content, ASCII whitespace stripped and collapsed; documents without
     /// one (or with an empty one) keep their fallback title.
     fn update_title(&mut self) {
@@ -1057,7 +1057,7 @@ impl Page {
 
     /// Re-process the sheet of a `<style>`, `<link>` or `xml-stylesheet`
     /// processing instruction after its text or attributes changed (HTML
-    /// §4.2.6 "update a style block", §4.6.7.? "process the linked
+    /// §4.2.6 "update a style block", §4.2.4 "process the linked
     /// resource"). Not parser-inserted any more: nothing blocks.
     fn resync_sheet(&mut self, node: NodeId) {
         self.remove_sheet(node);
@@ -1215,7 +1215,7 @@ impl Page {
     }
 
     /// Start fetching the source of an external classic script (HTML
-    /// §8.1.3.? "fetch a classic script": destination "script", no-cors);
+    /// §8.1 "fetch a classic script": destination "script", no-cors);
     /// `encoding` is the fallback encoding.
     pub(crate) fn fetch_script(&mut self, node: NodeId, url: Url, encoding: &'static Encoding) {
         let url_arc: Arc<str> = Arc::from(url.as_str());
@@ -1903,7 +1903,7 @@ impl Page {
         self.blocking_pending = 0;
         self.script_blocking_pending = 0;
         self.loads_done = self.loads_total;
-        // HTML §7.? "stop document loading" aborts the parser; scripts
+        // HTML §7.4 "stop document loading" aborts the parser; scripts
         // waiting for their source never run.
         self.abort_parser();
         if dropped > 0 {

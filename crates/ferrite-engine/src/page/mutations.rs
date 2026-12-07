@@ -550,7 +550,7 @@ impl Page {
         } else if local == atoms::SCRIPT {
             self.script_children_changed(parent, parser);
         } else if local == atoms::PICTURE {
-            // HTML §4.8.4.3.? "relevant mutations": a `source` added or
+            // HTML §4.8.4.3 "relevant mutations": a `source` added or
             // removed changes the image's source set.
             self.rebind_picture(parent);
         }
@@ -586,7 +586,7 @@ impl Page {
             return;
         }
         if local == atoms::IMG {
-            // HTML §4.8.4.3.? "relevant mutations".
+            // HTML §4.8.4.3 "relevant mutations".
             if matches!(
                 attr,
                 "src" | "srcset" | "sizes" | "crossorigin" | "referrerpolicy"

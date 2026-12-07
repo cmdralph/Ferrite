@@ -151,19 +151,19 @@ impl ScriptHost {
         true
     }
 
-    /// HTML §3.1.? `document.currentScript`.
+    /// HTML §3.1 `document.currentScript`.
     pub fn current_script(&self) -> Option<NodeId> {
         self.page.try_borrow()?.current_script()
     }
 
-    /// HTML §3.1.? `document.readyState`.
+    /// HTML §3.1 `document.readyState`.
     pub fn ready_state(&self) -> DocumentReadyState {
         self.page
             .try_borrow()
             .map_or(DocumentReadyState::Loading, |p| p.ready_state())
     }
 
-    /// Add a console message (Console Standard §2.? "Printer"), attributed
+    /// Add a console message (Console Standard §2.3 "Printer"), attributed
     /// to the running script.
     pub fn console_message(&self, level: ConsoleLevel, message: impl Into<String>) {
         if let Some(mut page) = self.page.try_borrow_mut() {

@@ -17,7 +17,7 @@
 //! Input is fed to the tokenizer in pieces that end just after each script
 //! end tag candidate, so when a script runs everything after its end tag
 //! is still in this driver's input stream: the insertion point (HTML
-//! §13.2.4.? "insertion point") is the front of the unfed input, and
+//! §13.2 "insertion point") is the front of the unfed input, and
 //! `document.write` (HTML §8.4.3) inserts there. Nested writes keep a stack
 //! of insertion points, each measured as the number of input bytes after
 //! it (feeding from the front and inserting before it leave that count
@@ -45,7 +45,7 @@ const MAX_WRITTEN_BYTES: usize = 64 << 20;
 /// this large.
 const COMPACT_WRITTEN_BYTES: usize = 64 << 10;
 
-/// HTML §3.1.? "current document readiness" (`document.readyState`).
+/// HTML §3.1 "current document readiness" (`document.readyState`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DocumentReadyState {
     Loading,
@@ -431,7 +431,7 @@ impl Page {
         self.timings.load = self.since_created();
     }
 
-    /// HTML §13.2.? "abort a parser" (stop document loading): the input is
+    /// HTML §13.2.7 "abort a parser" (stop document loading): the input is
     /// discarded, queued scripts never run, readiness becomes "complete".
     pub(crate) fn abort_parser(&mut self) {
         self.parser = None;

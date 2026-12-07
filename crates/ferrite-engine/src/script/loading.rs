@@ -46,7 +46,7 @@ pub enum DocumentWriteError {
     InvalidState,
 }
 
-/// A classic script ready to run (HTML §8.1.3.? "classic script").
+/// A classic script ready to run (HTML §8.1 "classic script").
 #[derive(Clone, Debug)]
 struct ClassicScript {
     source: String,
@@ -106,7 +106,7 @@ impl ScriptElement {
 /// A document's script elements and execution queues (HTML §4.12.1.1).
 #[derive(Debug, Default)]
 pub(crate) struct ScriptState {
-    /// Scripting is enabled for the document (HTML §8.1.3.? "scripting is
+    /// Scripting is enabled for the document (HTML §8.1 "scripting is
     /// enabled"). Without it script elements are only reported.
     enabled: bool,
     elements: HashMap<NodeId, ScriptElement>,
@@ -216,7 +216,7 @@ fn script_type(type_attr: Option<&str>, language: Option<&str>) -> Option<Script
     }
 }
 
-/// Whether a script response may run (Fetch §4.? "should response to
+/// Whether a script response may run (Fetch "should response to
 /// request be blocked due to its MIME type?" and "due to nosniff?").
 fn script_mime_allowed(response: &Response) -> Result<(), String> {
     let essence = response.head.mime_type().map(|m| m.essence());
@@ -509,7 +509,7 @@ impl Page {
     }
 
     /// The source of an external classic script arrived (or failed): HTML
-    /// §8.1.3.? "fetch a classic script" (the response's `charset`, else
+    /// §8.1 "fetch a classic script" (the response's `charset`, else
     /// `encoding`, decodes it; a BOM wins) and "mark as ready".
     pub(crate) fn script_fetched(
         &mut self,
