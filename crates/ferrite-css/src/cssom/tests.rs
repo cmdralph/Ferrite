@@ -1170,15 +1170,19 @@ fn var_values_keep_their_tokens() {
 
 #[test]
 fn custom_properties() {
+    // A custom property keeps the author's text, trimmed (CSS Variables 1 §2).
     let mut d = block("--A:  1px   2px ; --b: {a: b}; --empty:;");
-    assert_eq!(d.property_value("--A"), "1px 2px");
+    assert_eq!(d.property_value("--A"), "1px   2px");
     assert_eq!(d.property_value("--a"), "");
     assert_eq!(d.property_value("--b"), "{a: b}");
     assert_eq!(d.property_value("--empty"), "");
     assert_eq!(d.len(), 3);
     assert!(d.set_property("--x", "Foo  Bar", false, &cx()));
-    assert_eq!(d.property_value("--x"), "Foo Bar");
-    assert!(!d.set_property("--x", "Foo Bar", false, &cx()), "unchanged");
+    assert_eq!(d.property_value("--x"), "Foo  Bar");
+    assert!(
+        !d.set_property("--x", "Foo  Bar", false, &cx()),
+        "unchanged"
+    );
     assert!(
         !d.set_property("--y", "a; b", false, &cx()),
         "semicolon is invalid"
@@ -1186,10 +1190,53 @@ fn custom_properties() {
     assert!(!d.set_property("--y", "1 !important", false, &cx()));
     assert!(d.remove_property("--x"));
     assert!(!d.remove_property("--x"));
-    assert_eq!(d.css_text(), "--A: 1px 2px; --b: {a: b}; --empty: ;");
+    assert_eq!(d.css_text(), "--A: 1px   2px; --b: {a: b}; --empty: ;");
 }
 
 #[test]
+fn cssom_core_12_custom_property_values_keep_the_authors_text() {
+    assert_eq!(value("--j: '{\"a\":1}'", "--j"), "'{\"a\":1}'");
+    assert_eq!(value("--bp: 'md'", "--bp"), "'md'");
+    assert_eq!(value("--n: 1.50", "--n"), "1.50");
+    assert_eq!(value("--n: 1e3", "--n"), "1e3");
+    assert_eq!(value("--a: a  b", "--a"), "a  b");
+    assert_eq!(value("--c: a /* c */ b", "--c"), "a /* c */ b");
+    assert_eq!(value("--i:   x y  !important ", "--i"), "x y");
+    assert_eq!(
+        block("--i: x !important").property_priority("--i"),
+        "important"
+    );
+    assert_eq!(value("--u: url(a.png)", "--u"), "url(a.png)");
+    assert_eq!(value("--s:\n\t{ a : b }\n", "--s"), "{ a : b }");
+    let mut d = StyleDeclaration::default();
+    assert!(d.set_property("--bp", "'md'", false, &cx()));
+    assert_eq!(d.property_value("--bp"), "'md'");
+    assert!(d.set_property("--sp", "  1.50  ", false, &cx()));
+    assert_eq!(d.property_value("--sp"), "1.50");
+    assert_eq!(d.css_text(), "--bp: 'md'; --sp: 1.50;");
+}
+
+#[test]
+fn cssom_core_12_text_that_needs_the_end_of_input_is_closed() {
+    // Written verbatim these would swallow the declarations after them.
+    for css in [
+        "--x: \"abc",
+        "--x: (a",
+        "--x: url(a",
+        "--x: a\\",
+        "--x: a /* c",
+        "--x: {a: b",
+        "--x: f(1, 2",
+    ] {
+        let mut d = block(css);
+        assert_eq!(d.len(), 1, "{css}");
+        d.set_property("color", "red", false, &cx());
+        let text = d.css_text();
+        let b = block(&text);
+        assert_eq!(b.property_value("color"), "rgb(255, 0, 0)", "{css}: {text}");
+        assert_eq!(b.len(), 2, "{css}: {text}");
+    }
+}
 fn css_wide_keywords() {
     let d = block("margin: inherit; color: INITIAL; width: unset; --x: revert");
     assert_eq!(d.property_value("margin"), "inherit");

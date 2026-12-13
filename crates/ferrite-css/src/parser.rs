@@ -184,6 +184,19 @@ pub fn parse_declaration_list(css: &str) -> Vec<RawDeclaration> {
     Parser::run(css, |p| p.parse_list_of_declarations())
 }
 
+/// [`parse_declaration_list`] that also returns, for each custom property,
+/// its value as the author wrote it (CSS Variables 1 §2: the value is kept
+/// as written, without the surrounding whitespace and `!important`). The
+/// text is cut from the source, so it is no longer than the input.
+pub fn parse_declaration_list_with_text(css: &str) -> Vec<(RawDeclaration, Option<Arc<str>>)> {
+    Parser::run(css, |p| {
+        p.keep_text = true;
+        let mut out = Vec::new();
+        p.parse_list_of_declarations_into(&mut |d, text| out.push((d, text)));
+        out
+    })
+}
+
 /// "Consume a block's contents" (§5.5.5) over a whole string: declarations
 /// interleaved with nested rules, as inside a style rule's `{}`. (The
 /// spec's former "parse a block's contents" entry point.) Parsing stops at
@@ -308,6 +321,10 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     depth_reported: bool,
+    /// Whether [`Self::consume_declaration`] records the source text of a
+    /// custom property's value in `value_text`.
+    keep_text: bool,
+    value_text: Option<Arc<str>>,
 }
 
 impl<'a> Parser<'a> {
@@ -318,6 +335,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             depth,
             depth_reported: false,
+            keep_text: false,
+            value_text: None,
         }
     }
 
@@ -547,16 +566,27 @@ impl<'a> Parser<'a> {
     /// "Parse a list of declarations" (§5.4.5), the loop part.
     fn parse_list_of_declarations(&mut self) -> Vec<RawDeclaration> {
         let mut decls = Vec::new();
+        self.parse_list_of_declarations_into(&mut |d, _| decls.push(d));
+        decls
+    }
+
+    fn parse_list_of_declarations_into(
+        &mut self,
+        sink: &mut dyn FnMut(RawDeclaration, Option<Arc<str>>),
+    ) {
         loop {
             self.discard_whitespace();
             match self.peek() {
-                None => return decls,
+                None => return,
                 Some(Token::Semicolon) => self.pos += 1,
                 Some(Token::AtKeyword(_)) => {
                     let _ = self.consume_at_rule(false);
                 }
                 Some(_) => match self.consume_declaration(false) {
-                    Some(decl) => decls.push(decl),
+                    Some(decl) => {
+                        let text = self.value_text.take();
+                        sink(decl, text);
+                    }
                     // Equivalent to the spec's remnant consumption at the
                     // point of failure: component values are skipped
                     // whole, so the end point is the same.
@@ -624,6 +654,11 @@ impl<'a> Parser<'a> {
         let value_end = self.pos;
         let mut important = strip_important(&mut value);
         trim_trailing_whitespace(&mut value);
+        if self.keep_text {
+            self.value_text = custom
+                .then(|| self.custom_value_text(value_start, value_end, important))
+                .flatten();
+        }
         if !custom && name.eq_ignore_ascii_case("unicode-range") {
             value = self.unicode_range_value(value_start, value_end);
             important = strip_important(&mut value);
@@ -635,6 +670,40 @@ impl<'a> Parser<'a> {
             important,
             line: self.line_at(name_index),
         })
+    }
+
+    /// The source text of the value that spans tokens `start..end`, without
+    /// trailing whitespace and the `!important` that `important` says it
+    /// ends in; `None` when it is empty or does not have the expected
+    /// shape.
+    fn custom_value_text(&self, start: usize, end: usize, important: bool) -> Option<Arc<str>> {
+        let tokens = &self.ts.tokens;
+        let mut end = end;
+        let skip_ws = |end: &mut usize| {
+            while *end > start && matches!(tokens.get(*end - 1), Some(Token::Whitespace)) {
+                *end -= 1;
+            }
+        };
+        skip_ws(&mut end);
+        if important {
+            if end <= start || !tokens.get(end - 1).is_some_and(|t| t.is_ident("important")) {
+                return None;
+            }
+            end -= 1;
+            skip_ws(&mut end);
+            if end <= start || !matches!(tokens.get(end - 1), Some(Token::Delim('!'))) {
+                return None;
+            }
+            end -= 1;
+            skip_ws(&mut end);
+        }
+        if end <= start {
+            return Some(Arc::from(""));
+        }
+        let from = *self.ts.offsets.get(start)? as usize;
+        let to = *self.ts.offsets.get(end)? as usize;
+        let text = self.src.get(from..to)?;
+        Some(Arc::from(text.trim_end_matches([' ', '\t', '\n'])))
     }
 
     /// For a `{` at `pos` starting a declaration value: is the block the

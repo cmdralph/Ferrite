@@ -39,7 +39,9 @@ mod tokens;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use crate::parser::{parse_component_values, parse_declaration_list};
+use crate::parser::{
+    parse_component_values, parse_declaration_list, parse_declaration_list_with_text,
+};
 use crate::properties::longhands::{L, Specified};
 use crate::properties::shorthands::{SHORTHANDS, Sh};
 use crate::properties::{
@@ -256,8 +258,8 @@ impl StyleDeclaration {
     pub fn parse(css: &str, cx: &ParserContext) -> Self {
         let cx = &as_written(cx);
         let mut out = StyleDeclaration::default();
-        for raw in parse_declaration_list(css) {
-            if let Some(entries) = declaration_entries(&raw, cx) {
+        for (raw, text) in parse_declaration_list_with_text(css) {
+            if let Some(entries) = declaration_entries(&raw, text.as_deref(), cx) {
                 out.apply(entries, Mode::Parse);
             }
         }
@@ -352,7 +354,9 @@ impl StyleDeclaration {
             important,
             line: 0,
         };
-        match declaration_entries(&raw, cx) {
+        let text = matches!(kind, PropKind::Custom(_))
+            .then(|| value.trim_matches([' ', '\t', '\n', '\r', '\x0C']));
+        match declaration_entries(&raw, text, cx) {
             Some(entries) => self.apply(entries, Mode::Set),
             None => false,
         }
@@ -982,8 +986,28 @@ fn as_written(cx: &ParserContext) -> ParserContext {
     }
 }
 
+/// Whether `text`, written as the value of a custom property and followed
+/// by more declarations, is the same value `tokens` and ends where it
+/// should: text that relies on the end of the input to close a string, a
+/// block or a comment would swallow what follows it.
+fn custom_text_is_closed(text: &str, tokens: &[ComponentValue]) -> bool {
+    let probe = format!("--a:{text};--b:1");
+    matches!(
+        parse_declaration_list(&probe).as_slice(),
+        [a, b] if &*a.name == "--a"
+            && &*b.name == "--b"
+            && !a.important
+            && tokens::trimmed_text(&a.value) == tokens::trimmed_text(tokens)
+    )
+}
+
 /// Turn a parsed declaration into declaration entries (`None`: invalid).
-fn declaration_entries(raw: &RawDeclaration, cx: &ParserContext) -> Option<Vec<Entry>> {
+/// `custom_text` is the value of a custom property as written.
+fn declaration_entries(
+    raw: &RawDeclaration,
+    custom_text: Option<&str>,
+    cx: &ParserContext,
+) -> Option<Vec<Entry>> {
     let decls = crate::properties::parse_declaration(raw, cx).ok()?;
     let id = if raw.name.starts_with("--") {
         None
@@ -1043,7 +1067,15 @@ fn declaration_entries(raw: &RawDeclaration, cx: &ParserContext) -> Option<Vec<E
             } => {
                 let (stored, text) = match (keyword, value) {
                     (Some(k), _) => (Stored::Wide(k), wide_keyword(k).to_string()),
-                    (None, Some(v)) => (Stored::Tokens, tokens::trimmed_text(&v)),
+                    // The author's text (CSS Variables 1 §2), unless it
+                    // cannot stand in a block without the input's end.
+                    (None, Some(v)) => (
+                        Stored::Tokens,
+                        match custom_text {
+                            Some(t) if custom_text_is_closed(t, &v) => t.to_string(),
+                            _ => tokens::trimmed_text(&v),
+                        },
+                    ),
                     (None, None) => (Stored::Tokens, String::new()),
                 };
                 out.push(Entry {
