@@ -34,6 +34,8 @@ pub(crate) mod interaction;
 )]
 pub(crate) mod iterable;
 pub(crate) mod node;
+#[expect(dead_code, reason = "used once `history` is merged")]
+pub(crate) mod structured_clone;
 pub(crate) mod webidl;
 pub(crate) mod window;
 pub(crate) mod wrap;
