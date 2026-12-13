@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use ferrite_compositor::gpui_backend::GpuiTextSystem;
 use ferrite_engine::messages::CursorKind;
-use ferrite_engine::{EngineConfig, SecurityState};
+use ferrite_engine::{EngineConfig, SecurityState, WebStorage};
 use ferrite_gfx::test_font::AhemFont;
 use ferrite_gfx::{CompatLog, Size};
 use ferrite_net::{NetConfig, NetService, Url};
@@ -121,6 +121,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<BrowserWindow>, &mut VisualTestConte
         device_pixel_ratio: 1.0,
         compat: CompatLog::new(),
         script: None,
+        storage: WebStorage::in_memory(),
     };
     let text = Arc::new(GpuiTextSystem::new(Arc::new(NoopTextSystem::new())));
     let (view, cx) = cx.add_window_view(|window, cx| {

@@ -1,6 +1,7 @@
 //! Conversions between the contract's values and Boa's.
 
 use std::any::Any;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use boa_engine::error::{EngineError, RuntimeLimitError};
@@ -26,6 +27,10 @@ impl Handle for ObjectHandle {
             .downcast_ref::<ObjectHandle>()
             .is_some_and(|o| JsObject::equals(&self.0, &o.0))
     }
+
+    fn hash_identity(&self, mut state: &mut dyn Hasher) {
+        self.0.hash(&mut state);
+    }
 }
 
 /// A Boa Symbol or BigInt behind an [`Opaque`] handle.
@@ -43,6 +48,11 @@ impl Handle for PrimitiveHandle {
             .downcast_ref::<PrimitiveHandle>()
             .is_some_and(|o| self.0.strict_equals(&o.0))
     }
+
+    /// Symbols and BigInts compare by identity or value, which a hash
+    /// cannot follow cheaply: one bucket is correct, and primitives are
+    /// not hash keys anywhere.
+    fn hash_identity(&self, _state: &mut dyn Hasher) {}
 }
 
 /// Wrap a Boa object as an [`Object`] handle.
@@ -131,6 +141,8 @@ pub(crate) fn new_error(kind: ErrorKind, message: &str, context: &mut Context) -
         ErrorKind::RangeError => constructors.range_error(),
         ErrorKind::SyntaxError => constructors.syntax_error(),
         ErrorKind::ReferenceError => constructors.reference_error(),
+        ErrorKind::EvalError => constructors.eval_error(),
+        ErrorKind::UriError => constructors.uri_error(),
     }
     .constructor();
     let message_value = JsValue::from(js_string(message));
@@ -147,6 +159,8 @@ pub(crate) fn new_error(kind: ErrorKind, message: &str, context: &mut Context) -
                 ErrorKind::RangeError => JsNativeError::range(),
                 ErrorKind::SyntaxError => JsNativeError::syntax(),
                 ErrorKind::ReferenceError => JsNativeError::reference(),
+                ErrorKind::EvalError => JsNativeError::eval(),
+                ErrorKind::UriError => JsNativeError::uri(),
             };
             let error = native
                 .with_message(message.to_string())

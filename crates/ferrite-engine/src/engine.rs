@@ -6,6 +6,8 @@ mod fetching;
 mod navigation;
 mod scrolling;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -104,6 +106,8 @@ pub(crate) struct EngineSetup {
     /// The JavaScript engine (`None`: scripting is disabled and
     /// `<noscript>` content renders).
     pub script: Option<Arc<dyn ferrite_script::ScriptEngine>>,
+    /// `localStorage` and the `storage` event channels.
+    pub storage: Arc<crate::WebStorage>,
 }
 
 /// How a navigation updates session history.
@@ -207,6 +211,9 @@ pub(crate) struct Engine {
     /// An [`EngineEvent::AnimationFrameRequested`] was sent and not yet
     /// answered with [`EngineCommand::AnimationFrame`].
     animation_frame_requested: bool,
+    /// The tab's `sessionStorage` areas (HTML §12.2.3): they outlive the
+    /// documents and a crash recovery.
+    session: Rc<RefCell<ferrite_store::SessionStorage>>,
 }
 
 fn sanitize_viewport(s: Size) -> Size {
@@ -292,6 +299,7 @@ impl Engine {
             shutdown: false,
             clock: Clock::default(),
             animation_frame_requested: false,
+            session: Rc::default(),
         }
     }
 
@@ -370,6 +378,11 @@ impl Engine {
                 self.page.borrow_mut().decoded(token, output);
             }
             Msg::Script { token, event } => self.script_fetch_event(token, event),
+            Msg::Storage(notice) => {
+                if let Some(runtime) = &self.script {
+                    crate::script::bindings::storage::receive(&runtime.host, &notice);
+                }
+            }
         }
     }
 
@@ -517,6 +530,11 @@ impl Engine {
     /// on.
     pub(crate) fn set_script(&mut self, engine: Option<Arc<dyn ferrite_script::ScriptEngine>>) {
         self.setup.script = engine;
+    }
+
+    /// Use `storage` for the documents committed from now on.
+    pub(crate) fn set_web_storage(&mut self, storage: Arc<crate::WebStorage>) {
+        self.setup.storage = storage;
     }
 
     /// Script work is left over from the last turn (the engine wakes up
@@ -708,8 +726,14 @@ impl Engine {
         };
         let clock = self.clock.clone();
         let hidden = !self.visible;
+        let storage = crate::script::bindings::storage::StorageEnv {
+            tab: self.tab,
+            web: self.setup.storage.clone(),
+            session: self.session.clone(),
+        };
         if let Some(runtime) = self.script.as_mut() {
             runtime.attach(clock, navigator, hidden);
+            crate::script::bindings::storage::attach(&runtime.host, storage);
         }
         self.sync_script_view();
     }
@@ -1423,6 +1447,7 @@ impl Engine {
         let tx = self.env.loader.sender().clone();
         let mut engine = Self::new(self.tab, self.setup.clone(), self.sink.clone(), tx);
         engine.clock = self.clock.clone();
+        engine.session = self.session.clone();
         engine
     }
 }

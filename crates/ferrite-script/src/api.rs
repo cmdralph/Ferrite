@@ -29,6 +29,7 @@
 
 use std::any::Any;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 /// Rust data attached to a platform object or native function.
@@ -165,6 +166,10 @@ pub trait Handle: Any {
     /// Whether both handles refer to the same JavaScript object (or the
     /// same Symbol/BigInt).
     fn same(&self, other: &dyn Handle) -> bool;
+    /// Feed the object's identity to `state`: handles that are
+    /// [`same`](Handle::same) hash equally, so [`Object`] can key a hash
+    /// map (the structured clone's memory).
+    fn hash_identity(&self, state: &mut dyn Hasher);
 }
 
 /// A handle to a JavaScript object of some realm.
@@ -185,6 +190,15 @@ impl PartialEq for Object {
 }
 
 impl Eq for Object {}
+
+impl Hash for Object {
+    /// By identity, consistently with [`PartialEq`]. A handle keeps its
+    /// object alive, so the hash is stable while the handle is held.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut state = state;
+        self.0.hash_identity(&mut state);
+    }
+}
 
 impl fmt::Debug for Object {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -214,6 +228,88 @@ pub enum ErrorKind {
     RangeError,
     SyntaxError,
     ReferenceError,
+    EvalError,
+    UriError,
+}
+
+/// The element type of a typed array, or a `DataView`: the kinds of
+/// [`Builtin::View`] (ECMA-262 §23.2 Table 71, §25.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+    DataView,
+}
+
+impl ViewKind {
+    /// Bytes per element (1 for a `DataView`).
+    pub fn element_size(self) -> u64 {
+        match self {
+            ViewKind::Int8 | ViewKind::Uint8 | ViewKind::Uint8Clamped | ViewKind::DataView => 1,
+            ViewKind::Int16 | ViewKind::Uint16 => 2,
+            ViewKind::Int32 | ViewKind::Uint32 | ViewKind::Float32 => 4,
+            ViewKind::Float64 | ViewKind::BigInt64 | ViewKind::BigUint64 => 8,
+        }
+    }
+}
+
+/// What an object is, by its internal slots (ECMA-262 §10.4, §20–§25):
+/// the answer of [`Realm::builtin`], with the shallow data a host needs
+/// to copy the object (structured cloning, HTML §2.7).
+#[derive(Clone, Debug)]
+pub enum Builtin {
+    /// An ordinary object with no internal slots (including instances of
+    /// script classes): its own properties are all there is to it.
+    Ordinary,
+    /// An Array exotic object (§10.4.2).
+    Array,
+    /// An object with an `[[ErrorData]]` slot.
+    Error,
+    /// A `Map` (its entries: [`Realm::map_entries`]).
+    Map,
+    /// A `Set` (its values: [`Realm::set_values`]).
+    Set,
+    /// Anything else: functions, proxies, platform objects, promises,
+    /// weak collections, Symbol wrappers, detached or shared buffers and
+    /// views on them, and the like.
+    Other,
+    /// A `Boolean`, `Number`, `String` or `BigInt` wrapper object and its
+    /// `[[BooleanData]]`, `[[NumberData]]`, `[[StringData]]` or
+    /// `[[BigIntData]]` (as [`Realm::bigint_digits`] writes it).
+    Boolean(bool),
+    Number(f64),
+    String(String),
+    BigInt(String),
+    /// A `Date` and its `[[DateValue]]` (NaN for an invalid date).
+    Date(f64),
+    /// A `RegExp`: `[[OriginalSource]]` (escaped as `source` shows it) and
+    /// `[[OriginalFlags]]`.
+    RegExp {
+        source: String,
+        flags: String,
+    },
+    /// An attached, non-shared `ArrayBuffer`. Its bytes:
+    /// [`Realm::buffer_source_bytes`].
+    ArrayBuffer {
+        byte_length: u64,
+    },
+    /// A typed array or `DataView` on an attached, non-shared buffer,
+    /// within the buffer's bounds.
+    View {
+        kind: ViewKind,
+        buffer: Object,
+        byte_offset: u64,
+        byte_length: u64,
+    },
 }
 
 /// A thrown value described for reporting (console, `window.onerror`,
@@ -661,6 +757,57 @@ pub trait Realm {
     /// A copy of the bytes of an ArrayBuffer, typed array or DataView
     /// (WebIDL BufferSource); `None` for anything else.
     fn buffer_source_bytes(&mut self, v: &Value) -> Option<Vec<u8>>;
+
+    // ----- built-in objects (what structured cloning copies) -----
+    //
+    // None of the readers runs script (no getter, proxy trap or
+    // overridable method): they read internal slots. The constructors use
+    // the realm's own intrinsics, never the global names a page may have
+    // replaced, and a `*_insert` appends to the internal slot without
+    // calling `Map.prototype.set` or `Set.prototype.add`.
+
+    /// What `obj` is: see [`Builtin`].
+    fn builtin(&mut self, obj: &Object) -> Builtin;
+    /// A snapshot of a `Map`'s entries in insertion order (empty for any
+    /// other object).
+    fn map_entries(&mut self, obj: &Object) -> Vec<(Value, Value)>;
+    /// A snapshot of a `Set`'s values in insertion order (empty for any
+    /// other object).
+    fn set_values(&mut self, obj: &Object) -> Vec<Value>;
+    /// The hexadecimal digits of a BigInt, with a leading `-` when it is
+    /// negative; `None` for a Symbol. (Hexadecimal because converting a
+    /// BigInt of millions of bits to decimal takes quadratic time.)
+    fn bigint_digits(&self, v: &Opaque) -> Option<String>;
+    /// The BigInt with these hexadecimal digits (optionally signed); a
+    /// SyntaxError if `digits` is not a hexadecimal integer.
+    fn new_bigint(&mut self, digits: &str) -> Result<Value, Throw>;
+    /// The wrapper object of a Boolean, Number, String or BigInt
+    /// primitive (ECMA-262 §7.1.18 ToObject); a TypeError for any other
+    /// value.
+    fn new_wrapper(&mut self, primitive: &Value) -> Result<Object, Throw>;
+    /// A `Date` with this time value.
+    fn new_date(&mut self, time: f64) -> Result<Object, Throw>;
+    /// A `RegExp` with this pattern and flags (SyntaxError if either is
+    /// invalid); its `lastIndex` is 0.
+    fn new_regexp(&mut self, source: &str, flags: &str) -> Result<Object, Throw>;
+    /// A typed array or `DataView` of `kind` on the `ArrayBuffer`
+    /// `buffer`: `byte_length` bytes from `byte_offset` (a multiple of the
+    /// element size; a RangeError if they exceed the buffer).
+    fn new_view(
+        &mut self,
+        kind: ViewKind,
+        buffer: &Object,
+        byte_offset: u64,
+        byte_length: u64,
+    ) -> Result<Object, Throw>;
+    /// An empty `Map`.
+    fn new_map(&mut self) -> Object;
+    /// Append an entry to `map` (a `Map`; ignored for any other object).
+    fn map_insert(&mut self, map: &Object, key: Value, value: Value) -> Result<(), Throw>;
+    /// An empty `Set`.
+    fn new_set(&mut self) -> Object;
+    /// Add a value to `set` (a `Set`; ignored for any other object).
+    fn set_insert(&mut self, set: &Object, value: Value) -> Result<(), Throw>;
 
     // ----- JSON (ECMA-262 §25.5) -----
 

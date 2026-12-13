@@ -36,9 +36,9 @@ use ferrite_engine::{ConsoleLevel, DocumentReadyState, HeadlessPage};
 use ferrite_gfx::Size;
 use ferrite_gfx::test_font::AhemFont;
 use ferrite_script::{
-    Deferred, ErrorKind, ErrorReport, Handle, HostData, InterfaceDef, LegacyHooks, Microtask,
-    NativeFn, Object, OwnProperty, PropertyDef, Realm, RealmOptions, ScriptEngine, ScriptOrigin,
-    Throw, Value,
+    Builtin, Deferred, ErrorKind, ErrorReport, Handle, HostData, InterfaceDef, LegacyHooks,
+    Microtask, NativeFn, Object, Opaque, OwnProperty, PropertyDef, Realm, RealmOptions,
+    ScriptEngine, ScriptOrigin, Throw, Value, ViewKind,
 };
 
 type Log = Arc<Mutex<Vec<(String, Instant)>>>;
@@ -72,6 +72,8 @@ impl Handle for Dummy {
     fn same(&self, _other: &dyn Handle) -> bool {
         false
     }
+
+    fn hash_identity(&self, _state: &mut dyn std::hash::Hasher) {}
 }
 
 fn object() -> Object {
@@ -390,6 +392,51 @@ impl Realm for FakeRealm {
     }
     fn buffer_source_bytes(&mut self, _v: &Value) -> Option<Vec<u8>> {
         None
+    }
+    fn builtin(&mut self, _obj: &Object) -> Builtin {
+        Builtin::Other
+    }
+    fn map_entries(&mut self, _obj: &Object) -> Vec<(Value, Value)> {
+        Vec::new()
+    }
+    fn set_values(&mut self, _obj: &Object) -> Vec<Value> {
+        Vec::new()
+    }
+    fn bigint_digits(&self, _v: &Opaque) -> Option<String> {
+        None
+    }
+    fn new_bigint(&mut self, _digits: &str) -> Result<Value, Throw> {
+        fail()
+    }
+    fn new_wrapper(&mut self, _primitive: &Value) -> Result<Object, Throw> {
+        fail()
+    }
+    fn new_date(&mut self, _time: f64) -> Result<Object, Throw> {
+        fail()
+    }
+    fn new_regexp(&mut self, _source: &str, _flags: &str) -> Result<Object, Throw> {
+        fail()
+    }
+    fn new_view(
+        &mut self,
+        _kind: ViewKind,
+        _buffer: &Object,
+        _byte_offset: u64,
+        _byte_length: u64,
+    ) -> Result<Object, Throw> {
+        fail()
+    }
+    fn new_map(&mut self) -> Object {
+        object()
+    }
+    fn map_insert(&mut self, _map: &Object, _key: Value, _value: Value) -> Result<(), Throw> {
+        fail()
+    }
+    fn new_set(&mut self) -> Object {
+        object()
+    }
+    fn set_insert(&mut self, _set: &Object, _value: Value) -> Result<(), Throw> {
+        fail()
     }
     fn json_parse(&mut self, _text: &str) -> Result<Value, Throw> {
         fail()

@@ -18,6 +18,7 @@ use super::super::webidl::{boolean, dictionary_member, dom_string, require_args,
 use super::super::wrap::this_node;
 use super::super::{define_members, host, with_doc};
 use super::misc::{Message, freeze};
+use super::storage_event::Storage;
 use super::ui::{
     Keyboard, Modifiers, Mouse, Pointer, Ui, Wheel, legacy_char_code, legacy_key_code,
 };
@@ -79,6 +80,7 @@ pub(super) enum Fields {
         total: f64,
     },
     Message(Message),
+    Storage(Storage),
 }
 
 impl Fields {
@@ -103,6 +105,7 @@ impl Fields {
             Fields::PopState { .. } => "PopStateEvent",
             Fields::Progress { .. } => "ProgressEvent",
             Fields::Message(_) => "MessageEvent",
+            Fields::Storage(_) => "StorageEvent",
         }
     }
 
@@ -608,13 +611,13 @@ fn create_event_interface(name: &str) -> Option<Option<&'static str>> {
         "keyboardevent" => Some("KeyboardEvent"),
         "messageevent" => Some("MessageEvent"),
         "mouseevent" | "mouseevents" => Some("MouseEvent"),
+        "storageevent" => Some("StorageEvent"),
         "uievent" | "uievents" => Some("UIEvent"),
-        // DeviceMotionEvent, DeviceOrientationEvent, DragEvent,
-        // StorageEvent, TextEvent and TouchEvent are not implemented.
+        // DeviceMotionEvent, DeviceOrientationEvent, DragEvent, TextEvent
+        // and TouchEvent are not implemented.
         "devicemotionevent"
         | "deviceorientationevent"
         | "dragevent"
-        | "storageevent"
         | "textevent"
         | "touchevent" => None,
         _ => return None,
@@ -641,6 +644,7 @@ fn default_fields(realm: &mut dyn Realm, interface: &str) -> Result<Fields, Thro
         "KeyboardEvent" => Fields::Keyboard(Ui::default(), Keyboard::default()),
         "MessageEvent" => Fields::Message(Message::empty(realm)?),
         "MouseEvent" => Fields::Mouse(Ui::default(), Mouse::default()),
+        "StorageEvent" => Fields::Storage(Storage::empty()),
         "UIEvent" => Fields::Ui(Ui::default()),
         _ => Fields::Plain,
     })
@@ -786,6 +790,19 @@ pub(super) fn trusted_event(
             message.source_window = source_window;
             Fields::Message(message)
         }
+        EventInit::StorageEvent {
+            key,
+            old_value,
+            new_value,
+            url,
+            storage_area,
+        } => Fields::Storage(Storage {
+            key,
+            old_value,
+            new_value,
+            url,
+            storage_area: Some(storage_area),
+        }),
         EventInit::CustomEvent { detail } => Fields::Custom { detail },
         EventInit::InputEvent {
             data,

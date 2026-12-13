@@ -16,6 +16,7 @@ use std::time::Instant;
 use crate::engine::{Engine, EngineSetup};
 use crate::loader::Msg;
 use crate::messages::{EngineCommand, EngineEvent, TabId};
+use crate::web_storage::Registration;
 use crate::{EngineConfig, EventSink};
 
 /// Messages handled before a frame gets a chance to be produced.
@@ -62,6 +63,8 @@ pub(crate) fn run(
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
 ) {
+    // Unregisters the tab from the storage service when the thread ends.
+    let _registration = Registration::new(&config.storage, id, tx.clone());
     let setup = EngineSetup {
         net: Some(config.net),
         text: config.text,
@@ -71,6 +74,7 @@ pub(crate) fn run(
         compat: config.compat,
         headless: false,
         script: config.script,
+        storage: config.storage,
     };
     let created = catch_unwind(AssertUnwindSafe(|| {
         Engine::new(id, setup, events.clone(), tx)

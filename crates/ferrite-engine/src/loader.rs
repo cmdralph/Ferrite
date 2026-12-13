@@ -71,6 +71,9 @@ pub(crate) enum Msg {
         token: u64,
         event: ScriptEvent,
     },
+    /// Another tab changed `localStorage` (HTML §12.2.4): fire `storage`
+    /// events at this tab's same-origin document.
+    Storage(std::sync::Arc<crate::web_storage::StorageNotice>),
 }
 
 /// One step of a script-initiated fetch, in order: the head, then any

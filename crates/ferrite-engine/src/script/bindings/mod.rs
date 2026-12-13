@@ -33,6 +33,7 @@ pub(crate) mod iterable;
 pub(crate) mod mutation_observer;
 pub(crate) mod navigation;
 pub(crate) mod node;
+pub(crate) mod storage;
 pub(crate) mod structured_clone;
 pub(crate) mod url;
 pub(crate) mod webidl;
@@ -94,6 +95,7 @@ pub(crate) struct State {
     pub mutation_observer: mutation_observer::MutationObserverState,
     pub geometry: geometry::GeometryState,
     pub navigation: navigation::NavigationState,
+    pub storage: storage::StorageState,
 }
 
 impl State {
@@ -116,6 +118,7 @@ impl State {
             mutation_observer: mutation_observer::MutationObserverState::default(),
             geometry: geometry::GeometryState::default(),
             navigation: navigation::NavigationState::default(),
+            storage: storage::StorageState::default(),
         }
     }
 }
@@ -140,6 +143,8 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     mutation_observer::install(realm)?;
     geometry::install(realm)?;
     navigation::install(realm)?;
+    structured_clone::install(realm)?;
+    storage::install(realm)?;
     // The named properties object (`window.someId`) between
     // `Window.prototype` and `EventTarget.prototype` (WebIDL §3.7.4).
     node::install_window_named_properties(realm)?;

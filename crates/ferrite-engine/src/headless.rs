@@ -85,6 +85,7 @@ impl HeadlessPage {
             compat: compat.clone(),
             headless: true,
             script: None,
+            storage: crate::WebStorage::in_memory(),
         };
         let engine = Engine::new(TabId(0), setup, sink.clone(), tx);
         Self {
@@ -103,6 +104,12 @@ impl HeadlessPage {
     /// (`None`: disabled, the default; `<noscript>` content renders).
     pub fn set_script_engine(&mut self, engine: Option<Arc<dyn ferrite_script::ScriptEngine>>) {
         self.engine.set_script(engine);
+    }
+
+    /// Use `storage` for `localStorage` (the default is a private in-memory
+    /// store, so pages do not share it).
+    pub fn set_web_storage(&mut self, storage: Arc<crate::WebStorage>) {
+        self.engine.set_web_storage(storage);
     }
 
     /// Load an HTML string as if fetched from `base_url`; blocks until all

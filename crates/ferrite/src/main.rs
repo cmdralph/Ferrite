@@ -22,7 +22,7 @@ use std::sync::Arc;
 use ferrite::cli::{self, Command, Options};
 use ferrite::{EXIT_ERROR, EXIT_USAGE, SEARCH_URL};
 use ferrite_compositor::gpui_backend::GpuiTextSystem;
-use ferrite_engine::EngineConfig;
+use ferrite_engine::{EngineConfig, WebStorage};
 use ferrite_gfx::{CompatLog, Size, TextMeasurer};
 use ferrite_net::{NetConfig, NetService};
 use ferrite_ui::theme::metrics;
@@ -105,6 +105,9 @@ fn engine_config(
         device_pixel_ratio: 1.0,
         compat,
         script: None,
+        // Profiles (and with them an on-disk `localStorage`) arrive in
+        // Milestone 6: until then `WebStorage::open(path)` is the only change.
+        storage: WebStorage::in_memory(),
     }
 }
 

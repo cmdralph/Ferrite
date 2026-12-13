@@ -1025,8 +1025,7 @@ fn absent_members_stay_absent() {
         assert_eq!(
             eval(
                 &mut page,
-                "['structuredClone', 'matchMedia', 'getComputedStyle', \
-                  'localStorage', 'open', 'postMessage'].filter(n => n in window).join()"
+                "['matchMedia', 'getComputedStyle', 'open', 'postMessage'].filter(n => n in window).join()"
             ),
             ""
         );

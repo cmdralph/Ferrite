@@ -556,6 +556,44 @@ fn state_values_round_trip() {
 }
 
 #[test]
+fn state_objects_are_copies_kept_with_their_entry() {
+    js::on_tab_thread(|| {
+        let mut page = offline("<!doctype html>");
+        assert_eq!(
+            eval(
+                &mut page,
+                "var o = { a: [1, { b: new Date(5) }], m: new Map([['k', new Uint8Array([1, 2])]]) }; o.self = o;\
+                 history.pushState(o, ''); var s = history.state; o.a[0] = 9;\
+                 [s !== o, s === history.state, s.self === s, s.a[0], s.a[1].b.getTime(), s.m.get('k').join('+')].join()"
+            ),
+            "true,true,true,1,5,1+2"
+        );
+        // Changing the copy does not change the entry's state, which a
+        // traversal reads again and `popstate` hands out.
+        run(
+            &mut page,
+            "s.a.length = 0; var seen; addEventListener('popstate', e => { seen = e.state; });\
+             history.pushState(null, ''); history.back()",
+        );
+        assert_eq!(
+            eval(
+                &mut page,
+                "[seen.a.length, seen === history.state, seen !== s, seen.self === seen].join()"
+            ),
+            "2,true,true,true"
+        );
+        // Objects count towards the size limit.
+        let fail = throws(
+            &mut page,
+            "history.pushState(new Uint8Array(17 * 1024 * 1024), '')",
+        );
+        assert!(fail.starts_with("QuotaExceededError:"), "{fail}");
+        let fail = throws(&mut page, "history.pushState(Array(600000).fill(0), '')");
+        assert!(fail.starts_with("QuotaExceededError:"), "{fail}");
+    });
+}
+
+#[test]
 fn state_cannot_be_cloned_when_it_holds_functions_or_symbols() {
     js::on_tab_thread(|| {
         let mut page = offline("<!doctype html>");
