@@ -1465,3 +1465,249 @@ pub enum BoxDecorationBreak {
     /// radii, shadows and backgrounds wrap every fragment).
     Clone,
 }
+
+// ---------------------------------------------------------------------------
+// Keyword serialization (CSSOM 6.7.2: the keyword a value is written with)
+// ---------------------------------------------------------------------------
+
+/// Define `as_css` for a fieldless enum. The `match` is exhaustive, so a new
+/// variant fails to compile until it has a keyword.
+macro_rules! css_keywords {
+    ($($ty:ident { $($v:ident => $s:literal),* $(,)? })*) => {$(
+        impl $ty {
+            /// The CSS keyword of the value (canonical spelling, lower case).
+            pub fn as_css(self) -> &'static str {
+                match self { $($ty::$v => $s,)* }
+            }
+        }
+    )*};
+}
+
+css_keywords! {
+    DisplayOutside { Block => "block", Inline => "inline", RunIn => "run-in" }
+    DisplayInside {
+        Flow => "flow", FlowRoot => "flow-root", Table => "table", Flex => "flex",
+        Grid => "grid", Ruby => "ruby"
+    }
+    DisplayInternal {
+        TableRowGroup => "table-row-group", TableHeaderGroup => "table-header-group",
+        TableFooterGroup => "table-footer-group", TableRow => "table-row",
+        TableCell => "table-cell", TableColumnGroup => "table-column-group",
+        TableColumn => "table-column", TableCaption => "table-caption",
+        RubyBase => "ruby-base", RubyText => "ruby-text",
+        RubyBaseContainer => "ruby-base-container", RubyTextContainer => "ruby-text-container"
+    }
+    Position {
+        Static => "static", Relative => "relative", Absolute => "absolute",
+        Fixed => "fixed", Sticky => "sticky"
+    }
+    Float {
+        None => "none", Left => "left", Right => "right", InlineStart => "inline-start",
+        InlineEnd => "inline-end"
+    }
+    Clear {
+        None => "none", Left => "left", Right => "right", Both => "both",
+        InlineStart => "inline-start", InlineEnd => "inline-end"
+    }
+    Overflow {
+        Visible => "visible", Hidden => "hidden", Clip => "clip", Scroll => "scroll",
+        Auto => "auto"
+    }
+    Visibility { Visible => "visible", Hidden => "hidden", Collapse => "collapse" }
+    BoxSizing { ContentBox => "content-box", BorderBox => "border-box" }
+    LineStyle {
+        None => "none", Hidden => "hidden", Dotted => "dotted", Dashed => "dashed",
+        Solid => "solid", Double => "double", Groove => "groove", Ridge => "ridge",
+        Inset => "inset", Outset => "outset"
+    }
+    BackgroundRepeatKeyword {
+        Repeat => "repeat", Space => "space", Round => "round", NoRepeat => "no-repeat"
+    }
+    BackgroundAttachment { Scroll => "scroll", Fixed => "fixed", Local => "local" }
+    BoxArea {
+        BorderBox => "border-box", PaddingBox => "padding-box", ContentBox => "content-box",
+        Text => "text"
+    }
+    RadialShape { Circle => "circle", Ellipse => "ellipse" }
+    WhiteSpaceCollapse {
+        Collapse => "collapse", Preserve => "preserve", PreserveBreaks => "preserve-breaks",
+        BreakSpaces => "break-spaces"
+    }
+    TextWrapMode { Wrap => "wrap", NoWrap => "nowrap" }
+    TextAlign {
+        Start => "start", End => "end", Left => "left", Right => "right", Center => "center",
+        Justify => "justify", MatchParent => "match-parent", Auto => "auto",
+        WebkitLeft => "-webkit-left", WebkitRight => "-webkit-right",
+        WebkitCenter => "-webkit-center"
+    }
+    Appearance {
+        Auto => "auto", None => "none", Base => "base", Textfield => "textfield",
+        MenulistButton => "menulist-button"
+    }
+    TextTransform {
+        None => "none", Capitalize => "capitalize", Uppercase => "uppercase",
+        Lowercase => "lowercase", FullWidth => "full-width"
+    }
+    TextDecorationStyle {
+        Solid => "solid", Double => "double", Dotted => "dotted", Dashed => "dashed",
+        Wavy => "wavy"
+    }
+    Direction { Ltr => "ltr", Rtl => "rtl" }
+    UnicodeBidi {
+        Normal => "normal", Embed => "embed", Isolate => "isolate",
+        BidiOverride => "bidi-override", IsolateOverride => "isolate-override",
+        Plaintext => "plaintext"
+    }
+    WritingMode {
+        HorizontalTb => "horizontal-tb", VerticalRl => "vertical-rl", VerticalLr => "vertical-lr"
+    }
+    WordBreak {
+        Normal => "normal", BreakAll => "break-all", KeepAll => "keep-all",
+        BreakWord => "break-word"
+    }
+    OverflowWrap { Normal => "normal", BreakWord => "break-word", Anywhere => "anywhere" }
+    TextOverflow { Clip => "clip", Ellipsis => "ellipsis" }
+    ListStylePosition { Outside => "outside", Inside => "inside" }
+    FlexDirection {
+        Row => "row", RowReverse => "row-reverse", Column => "column",
+        ColumnReverse => "column-reverse"
+    }
+    FlexWrap { NoWrap => "nowrap", Wrap => "wrap", WrapReverse => "wrap-reverse" }
+    Align {
+        Normal => "normal", Auto => "auto", Stretch => "stretch", Start => "start",
+        End => "end", FlexStart => "flex-start", FlexEnd => "flex-end", Center => "center",
+        Left => "left", Right => "right", SelfStart => "self-start", SelfEnd => "self-end",
+        Baseline => "baseline", LastBaseline => "last baseline",
+        SpaceBetween => "space-between", SpaceAround => "space-around",
+        SpaceEvenly => "space-evenly"
+    }
+    BlendModeValue {
+        Normal => "normal", Multiply => "multiply", Screen => "screen", Overlay => "overlay",
+        Darken => "darken", Lighten => "lighten", ColorDodge => "color-dodge",
+        ColorBurn => "color-burn", HardLight => "hard-light", SoftLight => "soft-light",
+        Difference => "difference", Exclusion => "exclusion", Hue => "hue",
+        Saturation => "saturation", Color => "color", Luminosity => "luminosity"
+    }
+    ObjectFit {
+        Fill => "fill", Contain => "contain", Cover => "cover", None => "none",
+        ScaleDown => "scale-down"
+    }
+    ImageRenderingValue {
+        Auto => "auto", Smooth => "smooth", HighQuality => "high-quality",
+        CrispEdges => "crisp-edges", Pixelated => "pixelated"
+    }
+    PointerEvents { Auto => "auto", None => "none" }
+    UserSelect { Auto => "auto", Text => "text", None => "none", All => "all" }
+    BorderCollapse { Separate => "separate", Collapse => "collapse" }
+    TableLayout { Auto => "auto", Fixed => "fixed" }
+    CaptionSide { Top => "top", Bottom => "bottom" }
+    EmptyCells { Show => "show", Hide => "hide" }
+    GeometryBox {
+        BorderBox => "border-box", PaddingBox => "padding-box", ContentBox => "content-box",
+        MarginBox => "margin-box", FillBox => "fill-box", StrokeBox => "stroke-box",
+        ViewBox => "view-box"
+    }
+    FillRule { NonZero => "nonzero", EvenOdd => "evenodd" }
+    BorderImageRepeat {
+        Stretch => "stretch", Repeat => "repeat", Round => "round", Space => "space"
+    }
+    TextDecorationSkipInk { Auto => "auto", None => "none", All => "all" }
+    BoxDecorationBreak { Slice => "slice", Clone => "clone" }
+}
+
+impl Cursor {
+    /// The CSS keyword of the value.
+    pub fn as_css(&self) -> &'static str {
+        match self {
+            Cursor::Auto => "auto",
+            Cursor::Default => "default",
+            Cursor::None => "none",
+            Cursor::Pointer => "pointer",
+            Cursor::Text => "text",
+            Cursor::VerticalText => "vertical-text",
+            Cursor::Move => "move",
+            Cursor::Wait => "wait",
+            Cursor::Progress => "progress",
+            Cursor::Help => "help",
+            Cursor::Crosshair => "crosshair",
+            Cursor::NotAllowed => "not-allowed",
+            Cursor::Grab => "grab",
+            Cursor::Grabbing => "grabbing",
+            Cursor::ColResize => "col-resize",
+            Cursor::RowResize => "row-resize",
+            Cursor::EResize => "e-resize",
+            Cursor::NResize => "n-resize",
+            Cursor::NeResize => "ne-resize",
+            Cursor::NwResize => "nw-resize",
+            Cursor::SResize => "s-resize",
+            Cursor::SeResize => "se-resize",
+            Cursor::SwResize => "sw-resize",
+            Cursor::WResize => "w-resize",
+            Cursor::EwResize => "ew-resize",
+            Cursor::NsResize => "ns-resize",
+            Cursor::NeswResize => "nesw-resize",
+            Cursor::NwseResize => "nwse-resize",
+            Cursor::ZoomIn => "zoom-in",
+            Cursor::ZoomOut => "zoom-out",
+            Cursor::ContextMenu => "context-menu",
+            Cursor::Cell => "cell",
+            Cursor::Copy => "copy",
+            Cursor::Alias => "alias",
+            Cursor::NoDrop => "no-drop",
+            Cursor::AllScroll => "all-scroll",
+        }
+    }
+}
+
+impl OutlineStyle {
+    /// The CSS keyword of the value.
+    pub fn as_css(self) -> &'static str {
+        match self {
+            OutlineStyle::None => "none",
+            OutlineStyle::Auto => "auto",
+            OutlineStyle::Line(l) => l.as_css(),
+        }
+    }
+}
+
+impl VerticalAlign {
+    /// The keyword of a keyword value; `None` for a length.
+    pub fn keyword(&self) -> Option<&'static str> {
+        Some(match self {
+            VerticalAlign::Baseline => "baseline",
+            VerticalAlign::Sub => "sub",
+            VerticalAlign::Super => "super",
+            VerticalAlign::TextTop => "text-top",
+            VerticalAlign::TextBottom => "text-bottom",
+            VerticalAlign::Middle => "middle",
+            VerticalAlign::Top => "top",
+            VerticalAlign::Bottom => "bottom",
+            VerticalAlign::Length(_) => return None,
+        })
+    }
+}
+
+impl ListStyleType {
+    /// The counter-style name of a predefined style; `None` for strings
+    /// and custom counter styles.
+    pub fn keyword(&self) -> Option<&'static str> {
+        Some(match self {
+            ListStyleType::None => "none",
+            ListStyleType::Disc => "disc",
+            ListStyleType::Circle => "circle",
+            ListStyleType::Square => "square",
+            ListStyleType::Decimal => "decimal",
+            ListStyleType::DecimalLeadingZero => "decimal-leading-zero",
+            ListStyleType::LowerRoman => "lower-roman",
+            ListStyleType::UpperRoman => "upper-roman",
+            ListStyleType::LowerAlpha => "lower-alpha",
+            ListStyleType::UpperAlpha => "upper-alpha",
+            ListStyleType::LowerGreek => "lower-greek",
+            ListStyleType::LowerLatin => "lower-latin",
+            ListStyleType::UpperLatin => "upper-latin",
+            ListStyleType::DisclosureOpen => "disclosure-open",
+            ListStyleType::DisclosureClosed => "disclosure-closed",
+            ListStyleType::String(_) | ListStyleType::Other(_) => return None,
+        })
+    }
+}

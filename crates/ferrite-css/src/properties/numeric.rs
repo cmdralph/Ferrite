@@ -55,6 +55,33 @@ pub(crate) enum LengthUnit {
     Vmax,
 }
 
+impl LengthUnit {
+    /// The unit's CSS name.
+    pub(crate) fn as_css(self) -> &'static str {
+        match self {
+            LengthUnit::Px => "px",
+            LengthUnit::Em => "em",
+            LengthUnit::Rem => "rem",
+            LengthUnit::Ex => "ex",
+            LengthUnit::Rex => "rex",
+            LengthUnit::Ch => "ch",
+            LengthUnit::Rch => "rch",
+            LengthUnit::Cap => "cap",
+            LengthUnit::Rcap => "rcap",
+            LengthUnit::Ic => "ic",
+            LengthUnit::Ric => "ric",
+            LengthUnit::Lh => "lh",
+            LengthUnit::Rlh => "rlh",
+            LengthUnit::Vw => "vw",
+            LengthUnit::Vh => "vh",
+            LengthUnit::Vi => "vi",
+            LengthUnit::Vb => "vb",
+            LengthUnit::Vmin => "vmin",
+            LengthUnit::Vmax => "vmax",
+        }
+    }
+}
+
 /// `(unit, px factor or relative unit)`. Viewport variants (`sv*`, `lv*`,
 /// `dv*`) all resolve against the one desktop viewport (CSS Values 4
 /// §6.1.2: without dynamic UI the small, large and dynamic viewports are
