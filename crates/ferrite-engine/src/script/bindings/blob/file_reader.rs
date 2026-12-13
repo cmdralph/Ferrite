@@ -269,7 +269,7 @@ fn read_as_text(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thr
 }
 
 /// `abort()` (File API §6.2.2): an unfinished read ends with `abort` and
-/// `loadend`; otherwise the result is cleared.
+/// (unless a handler started a new read) `loadend`; otherwise the result is cleared.
 fn abort(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let (id, reader) = this_reader(realm, args)?;
     *reader.result.borrow_mut() = Value::Null;
@@ -281,7 +281,10 @@ fn abort(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
         .generation
         .set(reader.generation.get().wrapping_add(1));
     fire_progress(realm, id, "abort", 0, 0);
-    fire_progress(realm, id, "loadend", 0, 0);
+    // An `abort` handler may have started another read.
+    if reader.state.get() != LOADING {
+        fire_progress(realm, id, "loadend", 0, 0);
+    }
     Ok(Value::Undefined)
 }
 

@@ -139,8 +139,8 @@ fn url_construction_parse_and_can_parse() {
         ),
         (
             "var p = URL.parse('/x', 'https://a.test'); \
-             [p instanceof URL, p.href, URL.parse('/x'), throws(() => URL.parse())].join()",
-            "true,https://a.test/x,,TypeError",
+             [p instanceof URL, p.href, URL.parse('/x') === null, throws(() => URL.parse())].join()",
+            "true,https://a.test/x,true,TypeError",
         ),
         // The `href` setter throws on a bad URL and keeps the old one.
         (
@@ -253,9 +253,9 @@ fn search_params_methods_follow_the_url_standard() {
         (THROWS, "undefined"),
         (
             "var sp = new URLSearchParams('a=1&b=2&a=3&c=4'); \
-             [sp.get('a'), sp.get('nope'), sp.getAll('a'), sp.getAll('nope').length, sp.has('a'), \
+             [sp.get('a'), sp.get('nope') === null, sp.getAll('a'), sp.getAll('nope').length, sp.has('a'), \
               sp.has('a', '3'), sp.has('a', '9'), sp.has('z', undefined), sp.size].join('|')",
-            "1||1,3|0|true|true|false|false|4",
+            "1|true|1,3|0|true|true|false|false|4",
         ),
         (
             "sp.delete('a', '3'); var one = sp.toString(); sp.delete('a'); [one, sp.toString()].join('|')",
@@ -312,11 +312,11 @@ fn search_params_iterate_live_and_survive_mutation() {
              seen2.join()",
             "a1,n11,n21",
         ),
-        // An iterator that reached the end stays done, even after more are added.
+        // An iterator is an index into the live list (WebIDL §3.7.10.2): pairs added after the end show.
         (
             "var s3 = new URLSearchParams('a=1'); var it = s3.entries(); it.next(); var end = it.next().done; \
              s3.append('b', '2'); [end, it.next().done].join()",
-            "true,true",
+            "true,false",
         ),
         // `set` during iteration.
         (
@@ -751,7 +751,7 @@ fn file_reader_rejects_misuse_and_aborts() {
         );
         assert_eq!(
             eval(&mut page, "log.join('|')"),
-            "c:abort/2true0/0|c:loadend/1true0/0|c:loadstart/1true0/1|c:progress/1true1/1|\
+            "c:abort/2true0/0|c:loadstart/1true0/1|c:progress/1true1/1|\
              c:load/2+true1/1|c:loadend/2+true1/1"
         );
         // A load handler that starts another read suppresses this read's loadend.
@@ -781,9 +781,9 @@ fn form_data_methods_follow_the_xhr_standard() {
         (THROWS, "undefined"),
         (
             "var fd = new FormData(); fd.append('a', '1'); fd.append('b', 2); fd.append('a', {toString() { return 'x'; }}); \
-             [fd.get('a'), fd.getAll('a'), fd.get('none'), fd.getAll('none').length, fd.has('b'), fd.has('z'), \
+             [fd.get('a'), fd.getAll('a'), fd.get('none') === null, fd.getAll('none').length, fd.has('b'), fd.has('z'), \
               Array.from(fd, ([k, v]) => k + v).join('+')].join('|')",
-            "1|1,x||0|true|false|a1+b2+ax",
+            "1|1,x|true|0|true|false|a1+b2+ax",
         ),
         (
             "fd.set('a', 'new'); fd.set('c', 'last'); fd.delete('b'); Array.from(fd).join(';')",
