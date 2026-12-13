@@ -205,6 +205,13 @@ pub(crate) fn with_unload_counter<R>(host: &ScriptHost, f: impl FnOnce() -> R) -
     result
 }
 
+/// Whether the document's unload counter is raised: its `beforeunload`,
+/// `pagehide` or `unload` listeners are running, and navigations they
+/// start are ignored (HTML §7.4.2.2 "navigate").
+pub(crate) fn unloading(host: &ScriptHost) -> bool {
+    host.bindings.events.unload_counter.get() > 0
+}
+
 /// Whether `node`'s node document is the realm's document, its Window's
 /// active (and fully active) document, rather than a document script
 /// created (`createHTMLDocument()`, `new Document()`) or a template's

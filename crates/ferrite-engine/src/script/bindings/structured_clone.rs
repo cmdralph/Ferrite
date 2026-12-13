@@ -20,6 +20,18 @@ enum Record {
     String(String),
 }
 
+impl Serialized {
+    /// The memory the serialized value holds, in bytes (what
+    /// `history.state` is bounded by).
+    pub(crate) fn byte_size(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match &self.0 {
+                Record::String(s) => s.len(),
+                _ => 0,
+            }
+    }
+}
+
 /// HTML §2.7.5 "StructuredSerializeForStorage". A "DataCloneError"
 /// `DOMException` for a value that cannot be serialized.
 pub(crate) fn serialize(realm: &mut dyn Realm, value: &Value) -> Result<Serialized, Throw> {

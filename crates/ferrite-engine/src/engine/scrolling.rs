@@ -40,7 +40,7 @@ impl Engine {
     pub(super) fn set_scroll(&mut self, p: Point) {
         self.scroll = p;
         self.sync_script_view();
-        if let Some(e) = self.history.current_mut() {
+        if let Some(mut e) = self.history.current_mut() {
             e.scroll = p;
         }
         if let Some(region) = self.frame.painted_region

@@ -317,6 +317,21 @@ pub(crate) const fn unforgeable(name: &'static str, get: NativeFn) -> GlobalAttr
     }
 }
 
+/// `[LegacyUnforgeable, PutForwards=…]`: a non-configurable accessor
+/// whose setter forwards the assignment.
+pub(crate) const fn unforgeable_forwarding(
+    name: &'static str,
+    get: NativeFn,
+    set: NativeFn,
+) -> GlobalAttribute {
+    GlobalAttribute {
+        name,
+        get,
+        set: Some(set),
+        unforgeable: true,
+    }
+}
+
 pub(crate) const fn writable(name: &'static str, get: NativeFn, set: NativeFn) -> GlobalAttribute {
     GlobalAttribute {
         name,

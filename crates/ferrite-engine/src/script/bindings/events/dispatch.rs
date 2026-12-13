@@ -343,6 +343,8 @@ impl DispatchHost<Object> for RealmDispatch<'_> {
             modifiers,
             user_activated: event.is_trusted(),
         });
+        // A later navigation replaces an earlier one a script requested.
+        super::super::navigation::cancel_request(&self.host);
     }
 }
 

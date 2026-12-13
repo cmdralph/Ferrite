@@ -2,12 +2,47 @@
 //! entries and the index of the current one. Entries that differ only by
 //! fragment share a document (`doc_id`), so traversing between them scrolls
 //! instead of reloading (HTML §7.4.6 "traverse the history").
+//!
+//! The history is shared single-threaded state: the engine owns it, and
+//! the current document's `history` and `location` bindings read and
+//! change it through a [`HistoryHandle`], so `history.pushState()`,
+//! `history.length` and `location.hash = …` take effect before the
+//! script's next statement. Nobody holds a borrow across a call into
+//! JavaScript or into the engine.
+
+use std::cell::{Ref, RefCell, RefMut};
+use std::rc::Rc;
 
 use ferrite_gfx::Point;
 use url::Url;
 
+use crate::internal_pages::ellipsize;
+use crate::page::{DocKind, Page};
+use crate::script::bindings::structured_clone::Serialized;
+
 /// Entries kept per tab; the oldest are dropped beyond this.
 pub(crate) const MAX_ENTRIES: usize = 100;
+
+/// The longest title a history entry or the UI shows.
+const MAX_TITLE_LEN: usize = 1024;
+
+/// The largest serialized `history.state` one entry may hold (browsers
+/// refuse state beyond a similar size: Firefox's default is 16 MiB).
+pub(crate) const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most serialized state the whole session history may hold, so a page
+/// cannot pin [`MAX_ENTRIES`] entries of [`MAX_STATE_BYTES`] each.
+pub(crate) const MAX_TOTAL_STATE_BYTES: usize = 64 * 1024 * 1024;
+
+/// HTML §7.4.1 "scroll restoration mode" (`history.scrollRestoration`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScrollRestoration {
+    /// The user agent restores the scroll position on traversal.
+    #[default]
+    Auto,
+    /// The page restores it (or not) itself.
+    Manual,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HistoryEntry {
@@ -17,12 +52,52 @@ pub(crate) struct HistoryEntry {
     pub scroll: Point,
     /// The page that showed this entry (0 once that page is gone).
     pub doc_id: u64,
+    /// The "classic history API state": what `history.state` returns,
+    /// serialized (HTML §7.4.1), so it outlives the document's realm and
+    /// survives a reload or a traversal back to a discarded document.
+    pub state: Option<Serialized>,
+    /// Memory `state` holds, in bytes (0 without state).
+    pub state_bytes: usize,
+    pub scroll_restoration: ScrollRestoration,
+    /// Identifies this version of the entry: [`History::push`],
+    /// [`History::replace`] and [`History::replace_at`] give it a fresh
+    /// number, so a cached `history.state` is valid only while the
+    /// current entry's serial is unchanged. 0 until the entry is stored.
+    pub serial: u64,
+}
+
+impl HistoryEntry {
+    /// An entry without script state.
+    pub(crate) fn new(url: Url, title: String, scroll: Point, doc_id: u64) -> Self {
+        Self {
+            url,
+            title,
+            scroll,
+            doc_id,
+            state: None,
+            state_bytes: 0,
+            scroll_restoration: ScrollRestoration::Auto,
+            serial: 0,
+        }
+    }
+
+    /// Keep what a reload or traversal does not reset: the scroll
+    /// position, the script state and the scroll restoration mode of
+    /// `old`, the entry this one replaces (HTML §7.4.6.1 "reload" keeps
+    /// the entry's state; traversal restores it).
+    pub(crate) fn inherit(&mut self, old: &HistoryEntry) {
+        self.scroll = old.scroll;
+        self.state = old.state.clone();
+        self.state_bytes = old.state_bytes;
+        self.scroll_restoration = old.scroll_restoration;
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct History {
     entries: Vec<HistoryEntry>,
     index: Option<usize>,
+    next_serial: u64,
 }
 
 impl History {
@@ -40,7 +115,7 @@ impl History {
         self.index
     }
 
-    #[cfg(test)]
+    /// The number of entries (`history.length`).
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -64,8 +139,19 @@ impl History {
         (target < self.entries.len()).then_some(target)
     }
 
+    fn stamp(&mut self, entry: &mut HistoryEntry) {
+        self.next_serial = self.next_serial.wrapping_add(1);
+        entry.serial = self.next_serial;
+    }
+
+    /// The serialized state every entry holds, in bytes.
+    pub(crate) fn total_state_bytes(&self) -> usize {
+        self.entries.iter().map(|e| e.state_bytes).sum()
+    }
+
     /// Push an entry after the current one, dropping forward entries.
-    pub(crate) fn push(&mut self, entry: HistoryEntry) {
+    pub(crate) fn push(&mut self, mut entry: HistoryEntry) {
+        self.stamp(&mut entry);
         if let Some(i) = self.index {
             self.entries.truncate(i + 1);
         } else {
@@ -80,10 +166,21 @@ impl History {
     }
 
     /// Replace the current entry (or push the first one).
-    pub(crate) fn replace(&mut self, entry: HistoryEntry) {
+    pub(crate) fn replace(&mut self, mut entry: HistoryEntry) {
+        self.stamp(&mut entry);
         match self.current_mut() {
             Some(current) => *current = entry,
             None => self.push(entry),
+        }
+    }
+
+    /// Make entry `i` current and replace it with `entry` (a traversal
+    /// that loaded a new document for it).
+    pub(crate) fn replace_at(&mut self, i: usize, mut entry: HistoryEntry) {
+        if i < self.entries.len() {
+            self.stamp(&mut entry);
+            self.entries[i] = entry;
+            self.index = Some(i);
         }
     }
 
@@ -92,10 +189,6 @@ impl History {
         if i < self.entries.len() {
             self.index = Some(i);
         }
-    }
-
-    pub(crate) fn entry_mut(&mut self, i: usize) -> Option<&mut HistoryEntry> {
-        self.entries.get_mut(i)
     }
 
     /// Forget which page showed each entry except `keep` (entries whose
@@ -109,17 +202,98 @@ impl History {
     }
 }
 
+/// The session history shared by the engine and the document's bindings
+/// (both run on the tab thread). Methods borrow for their own duration.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HistoryHandle(Rc<RefCell<History>>);
+
+impl HistoryHandle {
+    pub(crate) fn current(&self) -> Option<Ref<'_, HistoryEntry>> {
+        Ref::filter_map(self.0.borrow(), History::current).ok()
+    }
+
+    pub(crate) fn current_mut(&self) -> Option<RefMut<'_, HistoryEntry>> {
+        RefMut::filter_map(self.0.borrow_mut(), History::current_mut).ok()
+    }
+
+    /// The entry at `i`, copied.
+    pub(crate) fn get(&self, i: usize) -> Option<HistoryEntry> {
+        self.0.borrow().get(i).cloned()
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.0.borrow().can_go_back()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        self.0.borrow().can_go_forward()
+    }
+
+    pub(crate) fn offset(&self, delta: isize) -> Option<usize> {
+        self.0.borrow().offset(delta)
+    }
+
+    pub(crate) fn push(&self, entry: HistoryEntry) {
+        self.0.borrow_mut().push(entry);
+    }
+
+    pub(crate) fn replace(&self, entry: HistoryEntry) {
+        self.0.borrow_mut().replace(entry);
+    }
+
+    pub(crate) fn replace_at(&self, i: usize, entry: HistoryEntry) {
+        self.0.borrow_mut().replace_at(i, entry);
+    }
+
+    pub(crate) fn set_index(&self, i: usize) {
+        self.0.borrow_mut().set_index(i);
+    }
+
+    pub(crate) fn retain_doc(&self, keep: u64) {
+        self.0.borrow_mut().retain_doc(keep);
+    }
+
+    /// Borrow for a read the methods above do not cover; `None` if the
+    /// history is being changed (which the no-borrow-across-calls rule
+    /// rules out).
+    pub(crate) fn try_borrow(&self) -> Option<Ref<'_, History>> {
+        self.0.try_borrow().ok()
+    }
+}
+
+/// The title shown for `page`: its `<title>`, else its URL (empty for
+/// `about:blank`).
+pub(crate) fn display_title(page: &Page) -> String {
+    let title = match &page.title {
+        Some(t) => t.clone(),
+        None if page.kind == DocKind::Blank => String::new(),
+        None => page.url.to_string(),
+    };
+    ellipsize(&title, MAX_TITLE_LEN)
+}
+
+/// Whether `a` and `b` are equal when fragments are ignored (URL Standard
+/// "equals" with the exclude fragments flag).
+pub(crate) fn equal_except_fragment(a: &Url, b: &Url) -> bool {
+    let strip = |u: &Url| {
+        let mut u = u.clone();
+        u.set_fragment(None);
+        u
+    };
+    strip(a) == strip(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn entry(path: &str) -> HistoryEntry {
-        HistoryEntry {
-            url: Url::parse(&format!("https://a.test/{path}")).unwrap(),
-            title: path.to_string(),
-            scroll: Point::ZERO,
-            doc_id: 1,
-        }
+        HistoryEntry::new(
+            Url::parse(&format!("https://a.test/{path}")).unwrap(),
+            path.to_string(),
+            Point::ZERO,
+            1,
+        )
     }
 
     #[test]
