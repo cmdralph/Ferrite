@@ -24,6 +24,7 @@
 //! copies once the journal has given up or would coalesce the record.
 
 use crate::document::Document;
+use crate::document::observers::RecordKind;
 use crate::node::{NodeData, NodeId, QualName};
 
 /// Records kept between drains before the journal gives up and reports
@@ -160,26 +161,88 @@ impl Document {
         mutations
     }
 
-    /// Append a record (no-op while not recording). For the mutation
-    /// algorithms layered on the primitives, which record combined
-    /// records themselves.
+    /// Whether a record made now would reach the journal or a
+    /// `MutationObserver` queue. Check before building a record.
+    #[inline]
+    pub(crate) fn wants_records(&self) -> bool {
+        self.journal.accepts() || self.observers.queuing()
+    }
+
+    /// Record a change (DOM §4.3.2 "queue a mutation record"): append it
+    /// to the queue of every interested `MutationObserver`, and to the
+    /// journal (no-op while not recording; consecutive CharacterData
+    /// records for one node coalesce there). For the mutation algorithms
+    /// layered on the primitives, which record combined records
+    /// themselves.
     pub fn record(&mut self, m: Mutation) {
+        self.queue_for_observers(&m);
         self.journal.push(m);
     }
 
-    /// Append a record without coalescing it into a preceding
-    /// CharacterData record for the same node (no-op while not recording).
+    /// [`Document::record`] without coalescing a CharacterData record into
+    /// a preceding one for the same node in the journal.
     pub(crate) fn record_exact(&mut self, m: Mutation) {
+        self.queue_for_observers(&m);
         self.journal.push_exact(m);
     }
 
-    /// Run `f` with recording suspended (DOM's "suppress observers flag"),
-    /// for algorithms that record one combined record for several
-    /// primitive steps.
+    /// Record that attribute `name` of `element` changed from `old` (`None`:
+    /// it was absent). The old value is copied only if the journal or an
+    /// interested observer wants it.
+    pub(crate) fn record_attribute(&mut self, element: NodeId, name: QualName, old: Option<&str>) {
+        let journal = self.journal.accepts();
+        let interest = self.observer_interest(RecordKind::Attributes, element, Some(&name));
+        if !(journal || interest.any) {
+            return;
+        }
+        let old = if journal || interest.old_value {
+            old.map(str::to_owned)
+        } else {
+            None
+        };
+        self.record(Mutation::Attribute { element, name, old });
+    }
+
+    /// Record that the data of `node` is about to change, copying the old
+    /// data only if the journal (which coalesces unless `exact`) or an
+    /// interested observer wants it.
+    pub(crate) fn record_character_data(&mut self, node: NodeId, exact: bool) {
+        let journal = if exact {
+            self.journal.accepts()
+        } else {
+            self.journal.wants_character_data(node)
+        };
+        let interest = self.observer_interest(RecordKind::CharacterData, node, None);
+        if !(journal || interest.any) {
+            return;
+        }
+        let Some(data) = self.character_data(node) else {
+            return;
+        };
+        let old = if journal || interest.old_value {
+            data.to_owned()
+        } else {
+            String::new()
+        };
+        let m = Mutation::CharacterData { node, old };
+        if exact {
+            self.record_exact(m);
+        } else {
+            self.record(m);
+        }
+    }
+
+    /// Run `f` with recording suspended (DOM's "suppress observers flag":
+    /// neither the journal nor `MutationObserver`s see the changes), for
+    /// algorithms that record one combined record for several primitive
+    /// steps. Transient registered observers are still added by removals
+    /// (DOM §4.2.3 "remove" step 15).
     pub fn without_recording<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
         let was = std::mem::replace(&mut self.journal.recording, false);
+        let was_suppressed = std::mem::replace(&mut self.observers.suppressed, true);
         let r = f(self);
         self.journal.recording = was;
+        self.observers.suppressed = was_suppressed;
         r
     }
 

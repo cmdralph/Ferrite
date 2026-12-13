@@ -10,6 +10,7 @@
 
 mod attr_index;
 mod changes;
+pub mod observers;
 mod owners;
 
 pub use changes::ChangeStamps;
@@ -65,6 +66,8 @@ pub struct Document {
     pub content_type: Option<std::sync::Arc<str>>,
     /// The mutation journal (see [`crate::mutation`]).
     pub(crate) journal: Journal,
+    /// `MutationObserver` registrations and queues ([`observers`]).
+    pub(crate) observers: observers::Observers,
     /// Node documents and the documents script created ([`owners`]).
     owners: owners::Owners,
     /// Elements by `id` and `name` attribute value ([`attr_index`]).
@@ -115,6 +118,7 @@ impl Document {
             kind: DocumentKind::Html,
             content_type: None,
             journal: Journal::default(),
+            observers: observers::Observers::default(),
             owners: owners::Owners::default(),
             attr_index: attr_index::AttrIndex::default(),
             changes: changes::Changes::default(),
@@ -323,7 +327,7 @@ impl Document {
         // DOM §4.9 "append an attribute" queues a mutation record per
         // attribute (consumers such as event handler content attributes
         // need the parser's merges too).
-        let names: Vec<QualName> = if self.journal.accepts() {
+        let names: Vec<QualName> = if self.journal.accepts() || self.observers.queuing() {
             attrs.iter().map(|a| a.name.clone()).collect()
         } else {
             Vec::new()
@@ -336,11 +340,7 @@ impl Document {
             element.append_new_attrs(attrs);
         }
         for name in names {
-            self.journal.push(Mutation::Attribute {
-                element: id,
-                name,
-                old: None,
-            });
+            self.record_attribute(id, name, None);
         }
     }
 
@@ -660,13 +660,20 @@ impl Document {
             (n.parent, n.prev_sibling, n.next_sibling)
         };
         let Some(parent) = parent else { return };
-        self.journal.push(Mutation::ChildList {
-            parent,
-            added: Vec::new(),
-            removed: vec![child],
-            prev,
-            next,
-        });
+        // DOM §4.2.3 "remove" steps 15–16: transient registered observers
+        // (even with observers suppressed), then the record.
+        if self.observers.live() {
+            self.observers.add_transients(&self.nodes, parent, child);
+        }
+        if self.wants_records() {
+            self.record(Mutation::ChildList {
+                parent,
+                added: Vec::new(),
+                removed: vec![child],
+                prev,
+                next,
+            });
+        }
         self.detach_count = self.detach_count.wrapping_add(1);
         self.bump_tree();
         self.record_child_list_change(parent);
@@ -738,13 +745,15 @@ impl Document {
             Some(r) => self.nodes[r.index()].prev_sibling = Some(child),
             None => self.nodes[parent.index()].last_child = Some(child),
         }
-        self.journal.push(Mutation::ChildList {
-            parent,
-            added: vec![child],
-            removed: Vec::new(),
-            prev,
-            next: reference,
-        });
+        if self.wants_records() {
+            self.record(Mutation::ChildList {
+                parent,
+                added: vec![child],
+                removed: Vec::new(),
+                prev,
+                next: reference,
+            });
+        }
         self.bump_tree();
         self.record_child_list_change(parent);
         let connected = self.nodes[parent.index()].in_document;
@@ -819,11 +828,7 @@ impl Document {
         if let Some(prev) = before
             && matches!(self.nodes[prev.index()].data, NodeData::Text(_))
         {
-            if self.journal.wants_character_data(prev) {
-                let old = self.character_data(prev).unwrap_or_default().to_string();
-                self.journal
-                    .push(Mutation::CharacterData { node: prev, old });
-            }
+            self.record_character_data(prev, false);
             if let NodeData::Text(t) = &mut self.nodes[prev.index()].data {
                 t.push_str(text);
             }
@@ -841,12 +846,7 @@ impl Document {
 
     /// Replace the data of a Text/Comment/PI node.
     pub fn set_character_data(&mut self, id: NodeId, value: String) {
-        if self.journal.wants_character_data(id)
-            && let Some(old) = self.character_data(id)
-        {
-            let old = old.to_string();
-            self.journal.push(Mutation::CharacterData { node: id, old });
-        }
+        self.record_character_data(id, false);
         match &mut self.nodes[id.index()].data {
             NodeData::Text(t) | NodeData::Comment(t) => *t = value,
             NodeData::ProcessingInstruction { data, .. } => *data = value,
@@ -872,7 +872,7 @@ impl Document {
             }
         });
         if !added.is_empty() || !removed.is_empty() {
-            self.journal.push(Mutation::ChildList {
+            self.record(Mutation::ChildList {
                 parent,
                 added,
                 removed,
@@ -905,13 +905,7 @@ impl Document {
                 .attribute_changed(id, &name.local, old.as_deref(), new);
         }
         self.record_change(id, changes::Change::Attribute(&name.ns, &name.local));
-        if self.journal.accepts() {
-            self.journal.push(Mutation::Attribute {
-                element: id,
-                name,
-                old: old.clone(),
-            });
-        }
+        self.record_attribute(id, name, old.as_deref());
         old
     }
 
@@ -938,13 +932,7 @@ impl Document {
                 .attribute_changed(id, local, old.as_deref(), None);
         }
         self.record_change(id, changes::Change::Attribute(ns, local));
-        if self.journal.accepts() {
-            self.journal.push(Mutation::Attribute {
-                element: id,
-                name,
-                old: old.clone(),
-            });
-        }
+        self.record_attribute(id, name, old.as_deref());
         old
     }
 

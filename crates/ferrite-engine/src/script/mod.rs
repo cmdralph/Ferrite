@@ -351,6 +351,9 @@ impl ScriptHost {
         if self.in_checkpoint.replace(true) {
             return;
         }
+        // Mutations the parser or the engine made since the last script
+        // (DOM §4.3.1 "queue a mutation observer microtask").
+        bindings::mutation_observer::flush(realm, self);
         for _ in 0..MAX_MICROTASK_ROUNDS {
             self.depth.set(self.depth.get() + 1);
             let errors = realm.run_microtasks();
