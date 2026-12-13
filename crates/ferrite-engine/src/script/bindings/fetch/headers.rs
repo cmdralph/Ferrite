@@ -414,13 +414,16 @@ pub(crate) fn delete_guarded(
 
 // ----- the interface -----
 
+/// The sorted and combined entries of a list, shared by iterators.
+type SortedPairs = Rc<Vec<(String, String)>>;
+
 /// The host data of a `Headers` object: its list and guard.
 pub(crate) struct HeadersData {
     list: RefCell<HeaderList>,
     guard: Cell<Guard>,
     /// `list`'s sorted and combined entries (what iteration shows),
     /// dropped when the list changes, so iterating costs one sort.
-    sorted: RefCell<Option<Rc<Vec<(String, String)>>>>,
+    sorted: RefCell<Option<SortedPairs>>,
 }
 
 impl HeadersData {
@@ -460,7 +463,7 @@ impl HeadersData {
         self.mutate(|list, guard| append_guarded(list, guard, name, value))
     }
 
-    fn sorted(&self) -> Rc<Vec<(String, String)>> {
+    fn sorted(&self) -> SortedPairs {
         let mut cache = self.sorted.borrow_mut();
         Rc::clone(cache.get_or_insert_with(|| Rc::new(self.list.borrow().sorted_combined())))
     }

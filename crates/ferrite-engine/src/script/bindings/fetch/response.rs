@@ -77,9 +77,8 @@ fn is_reason_phrase(text: &str) -> bool {
     })
 }
 
-/// A response with the given parts and a new `Headers` object.
-fn make(
-    realm: &mut dyn Realm,
+/// What a new response is made of.
+struct Parts {
     kind: Kind,
     url: Option<Url>,
     status: u16,
@@ -88,7 +87,20 @@ fn make(
     guard: Guard,
     body: Option<Body>,
     redirected: bool,
-) -> Result<Rc<ResponseData>, Throw> {
+}
+
+/// A response with the given parts and a new `Headers` object.
+fn make(realm: &mut dyn Realm, parts: Parts) -> Result<Rc<ResponseData>, Throw> {
+    let Parts {
+        kind,
+        url,
+        status,
+        status_text,
+        headers,
+        guard,
+        body,
+        redirected,
+    } = parts;
     let (headers_object, headers) = new_headers(realm, headers, guard)?;
     Ok(Rc::new(ResponseData {
         kind,
@@ -151,14 +163,16 @@ pub(super) fn from_head(
         .then(SharedBody::loading);
     let data = make(
         realm,
-        kind,
-        url,
-        status,
-        status_text,
-        headers,
-        Guard::Immutable,
-        shared.clone().map(Body::new),
-        head.redirected && matches!(kind, Kind::Basic | Kind::Cors),
+        Parts {
+            kind,
+            url,
+            status,
+            status_text,
+            headers,
+            guard: Guard::Immutable,
+            body: shared.clone().map(Body::new),
+            redirected: head.redirected && matches!(kind, Kind::Basic | Kind::Cors),
+        },
     )?;
     Ok((response_object(realm, None, data)?, shared))
 }
@@ -257,14 +271,16 @@ fn construct(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw>
 fn static_error(realm: &mut dyn Realm, _: &CallArgs<'_>) -> Result<Value, Throw> {
     let data = make(
         realm,
-        Kind::Error,
-        None,
-        0,
-        String::new(),
-        HeaderList::new(),
-        Guard::Immutable,
-        None,
-        false,
+        Parts {
+            kind: Kind::Error,
+            url: None,
+            status: 0,
+            status_text: String::new(),
+            headers: HeaderList::new(),
+            guard: Guard::Immutable,
+            body: None,
+            redirected: false,
+        },
     )?;
     Ok(Value::Object(response_object(realm, None, data)?))
 }
@@ -302,14 +318,16 @@ fn static_redirect(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, 
     headers.append("location", url.as_str());
     let data = make(
         realm,
-        Kind::Default,
-        None,
-        status as u16,
-        String::new(),
-        headers,
-        Guard::Immutable,
-        None,
-        false,
+        Parts {
+            kind: Kind::Default,
+            url: None,
+            status: status as u16,
+            status_text: String::new(),
+            headers,
+            guard: Guard::Immutable,
+            body: None,
+            redirected: false,
+        },
     )?;
     Ok(Value::Object(response_object(realm, None, data)?))
 }
@@ -392,14 +410,16 @@ fn clone(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     }
     let data = make(
         realm,
-        this.kind,
-        this.url.clone(),
-        this.status,
-        this.status_text.clone(),
-        this.headers.snapshot(),
-        this.headers.guard(),
-        this.body.borrow().as_ref().map(Body::tee),
-        this.redirected,
+        Parts {
+            kind: this.kind,
+            url: this.url.clone(),
+            status: this.status,
+            status_text: this.status_text.clone(),
+            headers: this.headers.snapshot(),
+            guard: this.headers.guard(),
+            body: this.body.borrow().as_ref().map(Body::tee),
+            redirected: this.redirected,
+        },
     )?;
     Ok(Value::Object(response_object(realm, None, data)?))
 }

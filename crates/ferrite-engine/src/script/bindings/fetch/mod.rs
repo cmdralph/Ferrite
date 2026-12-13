@@ -104,14 +104,6 @@ pub(crate) struct FetchState {
     helpers: RefCell<Option<Helpers>>,
 }
 
-impl FetchState {
-    /// How many script fetches are in flight.
-    #[cfg(test)]
-    pub(crate) fn in_flight(&self) -> usize {
-        self.inflight.borrow().len()
-    }
-}
-
 /// Define the interfaces and `fetch()`.
 pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     capture_helpers(realm)?;
@@ -294,16 +286,13 @@ fn new_object(
 
 /// Whether the script value `v` has a `Symbol.iterator` method.
 fn is_iterable(realm: &mut dyn Realm, v: &Object) -> Result<bool, Throw> {
-    let function = {
-        let helpers = host(realm)?
-            .bindings
-            .fetch
-            .helpers
-            .borrow()
-            .as_ref()
-            .map(|h| h.is_iterable.clone());
-        helpers
-    };
+    let function = host(realm)?
+        .bindings
+        .fetch
+        .helpers
+        .borrow()
+        .as_ref()
+        .map(|h| h.is_iterable.clone());
     let Some(function) = function else {
         return Ok(false);
     };

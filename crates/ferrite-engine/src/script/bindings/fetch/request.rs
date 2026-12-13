@@ -77,8 +77,8 @@ string_enum!(
         Default => "default",
         NoStore => "no-store",
         Reload => "reload",
-        NoCache => "no-cache",
-        ForceCache => "force-cache",
+        Revalidate => "no-cache",
+        Force => "force-cache",
         OnlyIfCached => "only-if-cached",
     }
 );
@@ -608,8 +608,8 @@ impl RequestData {
             Cache::Default => CacheMode::Default,
             Cache::NoStore => CacheMode::NoStore,
             Cache::Reload => CacheMode::Reload,
-            Cache::NoCache => CacheMode::NoCache,
-            Cache::ForceCache => CacheMode::ForceCache,
+            Cache::Revalidate => CacheMode::NoCache,
+            Cache::Force => CacheMode::ForceCache,
             Cache::OnlyIfCached => CacheMode::OnlyIfCached,
         };
         request.redirect = match self.redirect {
