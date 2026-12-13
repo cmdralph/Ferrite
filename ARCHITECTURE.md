@@ -352,6 +352,30 @@ script only the filtered response, and refuse a cross-origin response that
 claims to be `basic`. Loader events go through one inbox per fetch and one
 networking task at a time, so many chunks cannot flood the event loop.
 
+**Style from script.** `element.style` parses the style attribute lazily
+and caches it by the attribute's text; every write that changes something
+goes through `Document::set_attribute`, so invalidation, the journal and
+observers see an ordinary attribute change. Serialization, shorthand
+composition and resolved values are pure code in `ferrite_css::cssom`.
+`getComputedStyle` updates style on every read, and layout only for
+properties whose resolved value depends on it.
+
+**Structured cloning** turns a value into a flat table of records that
+refer to each other by index and hold no JavaScript handles, so it can
+outlive its realm (`history.state` survives reloads) and neither direction
+recurses. The serializer charges every record as it goes; the limits of
+its callers (256 MiB for a clone, 16 MiB per history entry and 64 MiB for
+the list) use that count. What kind of built-in an object is comes from the
+contract (`Realm::builtin`), not from the engine's types.
+
+**Web Storage** (`ferrite_engine::web_storage`) belongs to the browser:
+all tabs share one `WebStorage` from `EngineConfig`, whose lock is never
+held while script runs. A change is posted to the other open tabs as a
+message, and each fires `storage` at its same-origin document from its own
+event loop. `sessionStorage` belongs to the tab and survives navigations
+and crash recovery. Until profiles arrive (Milestone 6) `localStorage`
+lives in memory.
+
 **Runaway scripts.** Boa's loop-iteration, recursion and stack limits throw
 uncatchable errors; a source pre-scan rejects nesting deep enough to
 overflow the parser's Rust stack. A hung script can stall only its own tab
