@@ -52,7 +52,7 @@ use ferrite_dom::{Atom, NodeId};
 use ferrite_script::{Object, Realm, Throw, Value};
 use url::Url;
 
-use super::{host, with_doc};
+use super::{host, webidl, with_doc};
 use crate::messages::Modifiers;
 use crate::script::ScriptHost;
 
@@ -191,6 +191,41 @@ pub(crate) fn take_link_activation(host: &ScriptHost) -> Option<LinkActivation> 
     host.bindings.events.activation.borrow_mut().take()
 }
 
+/// Whether a hyperlink activation waits for the engine.
+pub(crate) fn has_link_activation(host: &ScriptHost) -> bool {
+    host.bindings.events.activation.borrow().is_some()
+}
+
+/// Whether the listener running now handles a trusted event the user's
+/// input caused (a click, a key press, a touch or a submission): the
+/// approximation of HTML "history-action activation" / transient user
+/// activation for navigations a script starts from an event handler. Trusted
+/// events the user agent fires on its own (`load`, `popstate`, ...) do not
+/// count.
+pub(crate) fn handling_user_input_event(realm: &dyn Realm, host: &ScriptHost) -> bool {
+    const INPUT: &[&str] = &[
+        "click",
+        "auxclick",
+        "dblclick",
+        "mousedown",
+        "mouseup",
+        "pointerdown",
+        "pointerup",
+        "keydown",
+        "keyup",
+        "touchend",
+        "submit",
+    ];
+    let current = host.bindings.events.current_event.borrow().clone();
+    current
+        .and_then(|event| webidl::data_of::<event::EventData>(realm, &Value::Object(event)))
+        .is_some_and(|data| {
+            data.core
+                .try_borrow()
+                .is_ok_and(|core| core.is_trusted() && INPUT.contains(&core.type_()))
+        })
+}
+
 /// Run `f` (firing `beforeunload`, or `pagehide` and `unload`) with the
 /// document's unload counter raised: HTML §7.4.2.3 "checking if unloading
 /// is canceled" and §7.4.6.3 "unload a document" increase it around those
@@ -203,6 +238,13 @@ pub(crate) fn with_unload_counter<R>(host: &ScriptHost, f: impl FnOnce() -> R) -
     let result = f();
     counter.set(counter.get().saturating_sub(1));
     result
+}
+
+/// Whether the document's unload counter is raised: its `beforeunload`,
+/// `pagehide` or `unload` listeners are running, and navigations they
+/// start are ignored (HTML §7.4.2.2 "navigate").
+pub(crate) fn unloading(host: &ScriptHost) -> bool {
+    host.bindings.events.unload_counter.get() > 0
 }
 
 /// Whether `node`'s node document is the realm's document, its Window's

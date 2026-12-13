@@ -645,6 +645,32 @@ fn scroll_into_view(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
             Logical::Nearest,
         ),
     };
+    scroll_node_into_view(realm, node, block, inline)?;
+    Ok(Value::Undefined)
+}
+
+/// Scroll `node` into view with its start at the top of the viewport, as a
+/// fragment navigation does (HTML §7.4.6.4 "scroll to the fragment").
+pub(crate) fn scroll_element_into_view(realm: &mut dyn Realm, node: NodeId) -> Result<(), Throw> {
+    scroll_node_into_view(realm, node, Logical::Start, Logical::Nearest)
+}
+
+/// Scroll the viewport to the top of the document.
+pub(crate) fn scroll_to_top(realm: &mut dyn Realm) -> Result<(), Throw> {
+    let top = ScrollArgs {
+        left: Some(0.0),
+        top: Some(0.0),
+    };
+    scroll_node(realm, None, top, false)
+}
+
+/// CSSOM View §6 "scroll an element into view".
+fn scroll_node_into_view(
+    realm: &mut dyn Realm,
+    node: NodeId,
+    block: Logical,
+    inline: Logical,
+) -> Result<(), Throw> {
     let (moved, root) = measure(realm, |page, index, view| {
         let Some(first) = index.first(node) else {
             return (Vec::new(), None);
@@ -692,7 +718,7 @@ fn scroll_into_view(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
     if let Some(p) = root {
         set_root_position(&host, p);
     }
-    Ok(Value::Undefined)
+    Ok(())
 }
 
 /// The scroll deltas `(x, y)` that align `rect` in `port` (both

@@ -31,8 +31,8 @@ pub(crate) mod html_elements;
 pub(crate) mod interaction;
 pub(crate) mod iterable;
 pub(crate) mod mutation_observer;
+pub(crate) mod navigation;
 pub(crate) mod node;
-#[expect(dead_code, reason = "used once `history` is merged")]
 pub(crate) mod structured_clone;
 pub(crate) mod url;
 pub(crate) mod webidl;
@@ -93,6 +93,7 @@ pub(crate) struct State {
     pub fetch: fetch::FetchState,
     pub mutation_observer: mutation_observer::MutationObserverState,
     pub geometry: geometry::GeometryState,
+    pub navigation: navigation::NavigationState,
 }
 
 impl State {
@@ -114,6 +115,7 @@ impl State {
             fetch: fetch::FetchState::default(),
             mutation_observer: mutation_observer::MutationObserverState::default(),
             geometry: geometry::GeometryState::default(),
+            navigation: navigation::NavigationState::default(),
         }
     }
 }
@@ -137,6 +139,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     fetch::install(realm)?;
     mutation_observer::install(realm)?;
     geometry::install(realm)?;
+    navigation::install(realm)?;
     // The named properties object (`window.someId`) between
     // `Window.prototype` and `EventTarget.prototype` (WebIDL §3.7.4).
     node::install_window_named_properties(realm)?;

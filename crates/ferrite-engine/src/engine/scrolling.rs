@@ -49,7 +49,7 @@ impl Engine {
         if moved && let Some(runtime) = &self.script {
             geometry::note_root_scrolled(&runtime.host);
         }
-        if let Some(e) = self.history.current_mut() {
+        if let Some(mut e) = self.history.current_mut() {
             e.scroll = p;
         }
         if let Some(region) = self.frame.painted_region

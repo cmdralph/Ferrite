@@ -26,7 +26,7 @@ use crate::documents::{
     svg_document, text_document, xml_document,
 };
 use crate::fixup::fixup_input;
-use crate::history::{History, HistoryEntry};
+use crate::history::{HistoryEntry, HistoryHandle, equal_except_fragment};
 use crate::internal_pages::{self, ellipsize};
 use crate::loader::{Loader, MAX_DOCUMENT_BYTES, Msg, SinkMode};
 use crate::messages::{
@@ -52,8 +52,6 @@ const PAINT_VIEWPORTS_BEFORE: f32 = 2.0;
 const PAINT_VIEWPORTS_AFTER: f32 = 4.0;
 /// Line step for arrow-key scrolling (CSS px).
 const KEY_SCROLL_STEP: f32 = 40.0;
-/// Longest title sent to the UI.
-const MAX_TITLE_LEN: usize = 1024;
 
 /// Test-only panic trigger: navigations whose URL contains this string
 /// panic while processing the response (crash-recovery tests).
@@ -183,7 +181,7 @@ pub(crate) struct Engine {
     /// The current document's JavaScript (scripting enabled only). Dropped
     /// with the document.
     script: Option<ScriptRuntime>,
-    history: History,
+    history: HistoryHandle,
     nav: Option<Navigation>,
     window_viewport: Size,
     window_dpr: f32,
@@ -246,16 +244,6 @@ pub(crate) fn security_for(url: &Url, info: Option<&SecurityInfo>) -> SecuritySt
     }
 }
 
-/// Whether two URLs are equal ignoring fragments.
-fn equal_except_fragment(a: &Url, b: &Url) -> bool {
-    let strip = |u: &Url| {
-        let mut u = u.clone();
-        u.set_fragment(None);
-        u
-    };
-    strip(a) == strip(b)
-}
-
 impl Engine {
     pub(crate) fn new(
         tab: TabId,
@@ -282,7 +270,7 @@ impl Engine {
             env,
             page,
             script: None,
-            history: History::default(),
+            history: HistoryHandle::default(),
             nav: None,
             window_viewport,
             window_dpr,
@@ -485,7 +473,7 @@ impl Engine {
         }
         if self.page.borrow_mut().take_title_changed() {
             let title = self.display_title();
-            if let Some(e) = self.history.current_mut() {
+            if let Some(mut e) = self.history.current_mut() {
                 e.title = title.clone();
             }
             self.send(EngineEvent::TitleChanged(title));
@@ -534,9 +522,10 @@ impl Engine {
     /// Script work is left over from the last turn (the engine wakes up
     /// again at once).
     pub(crate) fn has_script_work(&self) -> bool {
-        self.script
-            .as_ref()
-            .is_some_and(ScriptRuntime::has_more_work)
+        self.script.as_ref().is_some_and(|runtime| {
+            runtime.has_more_work()
+                || crate::script::bindings::navigation::has_pending(&runtime.host)
+        })
     }
 
     /// HTML §13.2.3.4 "change the encoding" step 6 after scripts ran:
@@ -808,7 +797,12 @@ impl Engine {
         };
         let more = log.scope(Some(url), || runtime.run_turn());
         self.apply_script_requests();
-        more
+        // Requests may have queued tasks (`hashchange`) or left more
+        // requests (a `popstate` listener navigating again).
+        more || self.script.as_ref().is_some_and(|runtime| {
+            runtime.has_runnable_work()
+                || crate::script::bindings::navigation::has_pending(&runtime.host)
+        })
     }
 
     /// Animation frame callbacks wait for a rendering opportunity.
@@ -1029,6 +1023,11 @@ impl Engine {
     /// tasks, timers, animation frames) calls this afterwards too.
     pub(crate) fn apply_script_requests(&mut self) -> bool {
         self.apply_geometry_requests();
+        // `location`, `history` and `pushState` (a later one replaces an
+        // earlier hyperlink activation, and the other way round).
+        if self.apply_navigation_requests() {
+            return true;
+        }
         let Some(runtime) = self.script.as_ref() else {
             return false;
         };

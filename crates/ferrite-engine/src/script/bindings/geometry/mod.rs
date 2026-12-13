@@ -18,8 +18,8 @@ use std::rc::Rc;
 use ferrite_script::{Realm, Throw};
 
 pub(crate) use scroll::{
-    note_element_scrolled, note_resized, note_root_scrolled, run_steps, steps_pending,
-    take_root_scroll_request,
+    note_element_scrolled, note_resized, note_root_scrolled, run_steps, scroll_element_into_view,
+    scroll_to_top, steps_pending, take_root_scroll_request,
 };
 
 /// This area's per-realm state ([`super::State`]).
