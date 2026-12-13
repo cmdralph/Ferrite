@@ -22,6 +22,7 @@
 //!   even when the removal queued no record, so the transient observer
 //!   it created is cleared promptly.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -37,8 +38,9 @@ pub type ObserverId = u64;
 /// Records one observer may hold before further records are dropped.
 pub const MAX_OBSERVER_RECORDS: usize = 1 << 20;
 
-/// Bytes of old values (and node lists) one observer's queue may hold
-/// before further records are dropped.
+/// Bytes of old values and node lists all the observers' queues of a
+/// document may hold before further records are dropped. The records of
+/// one mutation share one copy of these, counted once.
 pub const MAX_OBSERVER_BYTES: usize = 64 << 20;
 
 /// The options of `observe()` after WebIDL defaulting (DOM §4.3.1
@@ -79,32 +81,38 @@ impl RecordKind {
 pub struct ObserverRecord {
     pub kind: RecordKind,
     pub target: NodeId,
-    pub added: Vec<NodeId>,
-    pub removed: Vec<NodeId>,
+    /// Shared by the records the mutation queued in every observer.
+    pub added: Arc<[NodeId]>,
+    pub removed: Arc<[NodeId]>,
     pub previous_sibling: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
     pub attribute_name: Option<Atom>,
     /// `None`: the null namespace.
     pub attribute_namespace: Option<Namespace>,
-    pub old_value: Option<String>,
+    /// Shared by the records the mutation queued in every observer.
+    pub old_value: Option<Arc<str>>,
 }
 
-impl ObserverRecord {
-    /// Bytes the record holds beyond its fixed size.
-    fn weight(&self) -> usize {
-        self.old_value.as_ref().map_or(0, String::len)
-            + (self.added.len() + self.removed.len()) * size_of::<NodeId>()
-    }
-}
+/// A registered observer (DOM §4.3 "registered observer") is one entry of
+/// a node's registrations, keyed by the observer and its `source`: `None`
+/// for a regular registration, the node whose registration it stands in
+/// for for a transient registered observer. A node holds at most one of
+/// each, so adding and removing them is a lookup.
+type Key = (ObserverId, Option<NodeId>);
 
-/// A registered observer (DOM §4.3 "registered observer"); `source` makes
-/// it a transient registered observer: the node whose registration it
-/// stands in for.
+/// A queued record, and the shared payload (old value and node lists)
+/// it keeps alive.
 #[derive(Clone, Debug)]
-struct Registration {
-    observer: ObserverId,
-    options: Arc<ObserveOptions>,
-    source: Option<NodeId>,
+struct Queued {
+    record: ObserverRecord,
+    payload: Option<u64>,
+}
+
+/// How many bytes a payload holds, and how many queues still hold it.
+#[derive(Clone, Copy, Debug)]
+struct Payload {
+    bytes: usize,
+    holders: usize,
 }
 
 /// One observer's queue and the nodes it is registered on.
@@ -112,11 +120,10 @@ struct Registration {
 struct ObserverState {
     /// Nodes with a (non-transient) registration of this observer.
     nodes: Vec<NodeId>,
-    /// Nodes holding a transient registration of this observer.
-    transient: Vec<NodeId>,
-    queue: Vec<ObserverRecord>,
-    /// Weight of `queue`.
-    bytes: usize,
+    /// Nodes holding a transient registration of this observer, by the
+    /// node whose registration each derives from.
+    transient: HashMap<NodeId, Vec<NodeId>>,
+    queue: Vec<Queued>,
     /// The queue overflowed since it was last emptied.
     full: bool,
 }
@@ -132,9 +139,14 @@ pub(crate) struct Interest {
 /// The document's registered observers and their queues.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Observers {
-    registrations: HashMap<NodeId, Vec<Registration>>,
+    registrations: HashMap<NodeId, HashMap<Key, Arc<ObserveOptions>>>,
     /// In creation order.
     observers: BTreeMap<ObserverId, ObserverState>,
+    /// Payloads of the queued records, by id; their bytes make `bytes`.
+    payloads: HashMap<u64, Payload>,
+    next_payload: u64,
+    /// Bytes held by `payloads`.
+    bytes: usize,
     /// DOM's "suppress observers flag".
     pub(crate) suppressed: bool,
     /// DOM's surrounding agent's "mutation observer microtask queued".
@@ -193,23 +205,13 @@ impl Observers {
         target: NodeId,
         options: Arc<ObserveOptions>,
     ) {
-        let existing = self.registrations.get_mut(&target).and_then(|list| {
-            list.iter_mut()
-                .find(|r| r.observer == observer && r.source.is_none())
-        });
-        if let Some(registered) = existing {
-            registered.options = options;
+        let registered = self.registrations.entry(target).or_default();
+        if let Some(existing) = registered.get_mut(&(observer, None)) {
+            *existing = options;
             self.remove_transients(observer, Some(target));
             return;
         }
-        self.registrations
-            .entry(target)
-            .or_default()
-            .push(Registration {
-                observer,
-                options,
-                source: None,
-            });
+        registered.insert((observer, None), options);
         self.observers
             .entry(observer)
             .or_default()
@@ -223,8 +225,16 @@ impl Observers {
         let Some(state) = self.observers.remove(&observer) else {
             return;
         };
-        for node in state.nodes.iter().chain(&state.transient) {
-            self.drop_registrations(*node, |r| r.observer == observer);
+        for node in state.nodes {
+            self.drop_registration(node, (observer, None));
+        }
+        for (source, nodes) in state.transient {
+            for node in nodes {
+                self.drop_registration(node, (observer, Some(source)));
+            }
+        }
+        for queued in state.queue {
+            self.release(queued.payload);
         }
     }
 
@@ -233,9 +243,29 @@ impl Observers {
         let Some(state) = self.observers.get_mut(&observer) else {
             return Vec::new();
         };
-        state.bytes = 0;
         state.full = false;
-        std::mem::take(&mut state.queue)
+        let queue = std::mem::take(&mut state.queue);
+        queue
+            .into_iter()
+            .map(|queued| {
+                self.release(queued.payload);
+                queued.record
+            })
+            .collect()
+    }
+
+    /// A queue no longer holds `payload`; its bytes are free once no queue
+    /// does.
+    fn release(&mut self, payload: Option<u64>) {
+        let Some(id) = payload else { return };
+        let Some(entry) = self.payloads.get_mut(&id) else {
+            return;
+        };
+        entry.holders -= 1;
+        if entry.holders == 0 {
+            self.bytes -= entry.bytes;
+            self.payloads.remove(&id);
+        }
     }
 
     /// DOM §4.3.3 "notify mutation observers" steps 1–2: allow the next
@@ -264,30 +294,26 @@ impl Observers {
         let Some(state) = self.observers.get_mut(&observer) else {
             return;
         };
-        let nodes = std::mem::take(&mut state.transient);
-        let mut kept = Vec::new();
-        for node in nodes {
-            let matches = |r: &Registration| {
-                r.observer == observer && r.source.is_some_and(|s| source.is_none_or(|t| t == s))
-            };
-            self.drop_registrations(node, matches);
-            let holds_more = self.registrations.get(&node).is_some_and(|list| {
-                list.iter()
-                    .any(|r| r.observer == observer && r.source.is_some())
-            });
-            if holds_more {
-                kept.push(node);
+        let removed: Vec<(NodeId, Vec<NodeId>)> = match source {
+            Some(source) => state
+                .transient
+                .remove(&source)
+                .map(|n| (source, n))
+                .into_iter()
+                .collect(),
+            None => std::mem::take(&mut state.transient).into_iter().collect(),
+        };
+        for (source, nodes) in removed {
+            for node in nodes {
+                self.drop_registration(node, (observer, Some(source)));
             }
-        }
-        if let Some(state) = self.observers.get_mut(&observer) {
-            state.transient = kept;
         }
     }
 
-    /// Remove the registrations of `node` that satisfy `matches`.
-    fn drop_registrations(&mut self, node: NodeId, matches: impl Fn(&Registration) -> bool) {
+    /// Remove the registration `key` of `node`.
+    fn drop_registration(&mut self, node: NodeId, key: Key) {
         if let Some(list) = self.registrations.get_mut(&node) {
-            list.retain(|r| !matches(r));
+            list.remove(&key);
             if list.is_empty() {
                 self.registrations.remove(&node);
             }
@@ -301,16 +327,12 @@ impl Observers {
     /// until the next notification. Runs even when observers are
     /// suppressed.
     pub(crate) fn add_transients(&mut self, nodes: &[Node], parent: NodeId, removed: NodeId) {
-        let mut added: Vec<Registration> = Vec::new();
+        let mut added: Vec<(Key, Arc<ObserveOptions>)> = Vec::new();
         let mut cur = Some(parent);
         while let Some(n) = cur {
             if let Some(list) = self.registrations.get(&n) {
-                for r in list.iter().filter(|r| r.options.subtree) {
-                    added.push(Registration {
-                        observer: r.observer,
-                        options: Arc::clone(&r.options),
-                        source: Some(r.source.unwrap_or(n)),
-                    });
+                for (&(observer, source), options) in list.iter().filter(|(_, o)| o.subtree) {
+                    added.push(((observer, Some(source.unwrap_or(n))), Arc::clone(options)));
                 }
             }
             cur = nodes.get(n.index()).and_then(|node| node.parent);
@@ -318,24 +340,16 @@ impl Observers {
         if added.is_empty() {
             return;
         }
-        for new in added {
-            let list = self.registrations.entry(removed).or_default();
+        let list = self.registrations.entry(removed).or_default();
+        for (key, options) in added {
             // A node removed and reinserted again and again before the
             // next notification must not pile up identical entries.
-            let duplicate = list.iter().any(|r| {
-                r.observer == new.observer
-                    && r.source == new.source
-                    && Arc::ptr_eq(&r.options, &new.options)
-            });
-            if duplicate {
+            if list.insert(key, options).is_some() {
                 continue;
             }
-            let observer = new.observer;
-            list.push(new);
-            if let Some(state) = self.observers.get_mut(&observer)
-                && state.transient.last() != Some(&removed)
-            {
-                state.transient.push(removed);
+            let (observer, source) = key;
+            if let (Some(state), Some(source)) = (self.observers.get_mut(&observer), source) {
+                state.transient.entry(source).or_default().push(removed);
             }
         }
         self.request_schedule();
@@ -373,8 +387,8 @@ impl Observers {
         let mut cur = Some(target);
         while let Some(n) = cur {
             if let Some(list) = self.registrations.get(&n) {
-                for r in list {
-                    let o = &*r.options;
+                for (&(observer, _), options) in list {
+                    let o = &**options;
                     if n != target && !o.subtree {
                         continue;
                     }
@@ -393,7 +407,7 @@ impl Observers {
                         RecordKind::CharacterData => (o.character_data, o.character_data_old_value),
                     };
                     if wanted {
-                        f(r.observer, old);
+                        f(observer, old);
                     }
                 }
             }
@@ -405,7 +419,9 @@ impl Observers {
     /// `m`: append one record to each interested observer's queue.
     /// `old` values in `m` are used for the observers that asked for
     /// them, so the caller copies one only when [`Observers::interest`]
-    /// or the journal wants it.
+    /// or the journal wants it. The records share one copy of the old
+    /// value and the node lists, counted once against
+    /// [`MAX_OBSERVER_BYTES`] before it is made.
     pub(crate) fn queue(&mut self, nodes: &[Node], m: &Mutation) {
         let (kind, target, name) = match m {
             Mutation::ChildList { parent, .. } => (RecordKind::ChildList, *parent, None),
@@ -415,84 +431,124 @@ impl Observers {
             Mutation::CharacterData { node, .. } => (RecordKind::CharacterData, *node, None),
         };
         // Observer → whether any of its matching registrations wants the
-        // old value.
+        // old value, in the order they were first found.
         let mut interested: Vec<(ObserverId, bool)> = Vec::new();
-        self.for_interested(nodes, kind, target, name, |observer, old| match interested
-            .iter_mut()
-            .find(|(o, _)| *o == observer)
-        {
-            Some(entry) => entry.1 |= old,
-            None => interested.push((observer, old)),
+        let mut index: HashMap<ObserverId, usize> = HashMap::new();
+        self.for_interested(nodes, kind, target, name, |observer, old| {
+            match index.entry(observer) {
+                Entry::Occupied(at) => interested[*at.get()].1 |= old,
+                Entry::Vacant(slot) => {
+                    slot.insert(interested.len());
+                    interested.push((observer, old));
+                }
+            }
         });
         if interested.is_empty() {
             return;
         }
+        self.request_schedule();
+        // The observers with room in their queue.
+        interested.retain(|(observer, _)| {
+            let Some(state) = self.observers.get_mut(observer) else {
+                return false;
+            };
+            if state.queue.len() < MAX_OBSERVER_RECORDS {
+                return true;
+            }
+            if !state.full {
+                state.full = true;
+                self.overflow_note = true;
+            }
+            false
+        });
+        if interested.is_empty() {
+            return;
+        }
+        let wants_old = interested.iter().any(|(_, old)| *old);
+        let weight = match m {
+            Mutation::ChildList { added, removed, .. } => {
+                (added.len() + removed.len()) * size_of::<NodeId>()
+            }
+            Mutation::Attribute { old, .. } if wants_old => old.as_ref().map_or(0, String::len),
+            Mutation::CharacterData { old, .. } if wants_old => old.len(),
+            _ => 0,
+        };
+        if self.bytes.saturating_add(weight) > MAX_OBSERVER_BYTES {
+            for (observer, _) in &interested {
+                if let Some(state) = self.observers.get_mut(observer)
+                    && !state.full
+                {
+                    state.full = true;
+                    self.overflow_note = true;
+                }
+            }
+            return;
+        }
+        let payload = (weight > 0).then(|| {
+            self.next_payload += 1;
+            self.payloads.insert(
+                self.next_payload,
+                Payload {
+                    bytes: weight,
+                    holders: interested.len(),
+                },
+            );
+            self.bytes += weight;
+            self.next_payload
+        });
+        let (added, removed): (Arc<[NodeId]>, Arc<[NodeId]>) = match m {
+            Mutation::ChildList { added, removed, .. } => {
+                (Arc::from(added.as_slice()), Arc::from(removed.as_slice()))
+            }
+            _ => (Arc::from([]), Arc::from([])),
+        };
+        let old_value: Option<Arc<str>> = match m {
+            Mutation::Attribute { old, .. } if wants_old => old.as_deref().map(Arc::from),
+            Mutation::CharacterData { old, .. } if wants_old => Some(Arc::from(old.as_str())),
+            _ => None,
+        };
         for (observer, old) in interested {
             let record = match m {
                 Mutation::ChildList {
-                    parent,
-                    added,
-                    removed,
-                    prev,
-                    next,
+                    parent, prev, next, ..
                 } => ObserverRecord {
                     kind,
                     target: *parent,
-                    added: added.clone(),
-                    removed: removed.clone(),
+                    added: Arc::clone(&added),
+                    removed: Arc::clone(&removed),
                     previous_sibling: *prev,
                     next_sibling: *next,
                     attribute_name: None,
                     attribute_namespace: None,
                     old_value: None,
                 },
-                Mutation::Attribute {
-                    element,
-                    name,
-                    old: old_value,
-                } => ObserverRecord {
+                Mutation::Attribute { element, name, .. } => ObserverRecord {
                     kind,
                     target: *element,
-                    added: Vec::new(),
-                    removed: Vec::new(),
+                    added: Arc::clone(&added),
+                    removed: Arc::clone(&removed),
                     previous_sibling: None,
                     next_sibling: None,
                     attribute_name: Some(name.local.clone()),
                     attribute_namespace: (name.ns != Namespace::None).then(|| name.ns.clone()),
                     old_value: if old { old_value.clone() } else { None },
                 },
-                Mutation::CharacterData {
-                    node,
-                    old: old_value,
-                } => ObserverRecord {
+                Mutation::CharacterData { node, .. } => ObserverRecord {
                     kind,
                     target: *node,
-                    added: Vec::new(),
-                    removed: Vec::new(),
+                    added: Arc::clone(&added),
+                    removed: Arc::clone(&removed),
                     previous_sibling: None,
                     next_sibling: None,
                     attribute_name: None,
                     attribute_namespace: None,
-                    old_value: old.then(|| old_value.clone()),
+                    old_value: if old { old_value.clone() } else { None },
                 },
             };
-            let Some(state) = self.observers.get_mut(&observer) else {
-                continue;
-            };
-            let weight = record.weight();
-            if state.queue.len() >= MAX_OBSERVER_RECORDS
-                || state.bytes.saturating_add(weight) > MAX_OBSERVER_BYTES
-            {
-                if !state.full {
-                    state.full = true;
-                    self.overflow_note = true;
-                }
-                continue;
+            if let Some(state) = self.observers.get_mut(&observer) {
+                state.queue.push(Queued { record, payload });
             }
-            state.bytes += weight;
-            state.queue.push(record);
         }
-        self.request_schedule();
     }
 }
 
@@ -649,7 +705,7 @@ mod tests {
         let records = d.observer_take_records(1);
         let summary: Vec<_> = records
             .iter()
-            .map(|r| (r.kind, r.target, r.old_value.clone()))
+            .map(|r| (r.kind, r.target, r.old_value.as_deref().map(str::to_string)))
             .collect();
         assert_eq!(
             summary,
@@ -754,6 +810,7 @@ mod tests {
 
     #[test]
     fn queues_stop_at_the_old_value_limit() {
+        let _serial = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
         let (mut d, a, _, t) = tree();
         d.observer_observe(1, a, options());
         let chunk = "x".repeat(1 << 20);
@@ -763,9 +820,203 @@ mod tests {
         let kept = d.observer_take_records(1);
         let bytes: usize = kept
             .iter()
-            .map(|r| r.old_value.as_ref().map_or(0, String::len))
+            .map(|r| r.old_value.as_ref().map_or(0, |v| v.len()))
             .sum();
         assert!(bytes <= MAX_OBSERVER_BYTES && kept.len() < 80);
         assert!(d.take_observer_events().overflow);
+    }
+
+    /// Time `f`, best of two runs.
+    fn best_of_two(mut f: impl FnMut()) -> std::time::Duration {
+        (0..2)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                f();
+                start.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    }
+
+    /// Timing tests and the tests of the byte limit run one at a time, so
+    /// that they do not disturb each other's measurements.
+    static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Work that is linear in `n` must take about four times as long for
+    /// `4n`; quadratic work takes sixteen times as long.
+    fn assert_linear(mut run: impl FnMut(usize)) {
+        let _serial = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let small = best_of_two(|| run(2_000)).max(std::time::Duration::from_millis(4));
+        let large = best_of_two(|| run(8_000));
+        assert!(
+            large < small * 10,
+            "4x the input took {large:?}, 1x took {small:?}"
+        );
+    }
+
+    #[test]
+    fn records_of_one_mutation_share_their_old_value() {
+        let _serial = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut d, a, _, t) = tree();
+        for id in 1..=64 {
+            d.observer_observe(id, a, options());
+        }
+        d.append_data(t, &"z".repeat(1 << 20)).unwrap();
+        d.append_data(t, "y").unwrap();
+        let pointers: Vec<_> = (1..=64)
+            .map(|id| {
+                let records = d.observer_take_records(id);
+                assert_eq!(records.len(), 2);
+                records[1].old_value.as_deref().map(str::as_ptr)
+            })
+            .collect();
+        assert!(pointers[0].is_some());
+        assert!(
+            pointers.iter().all(|p| *p == pointers[0]),
+            "every observer got its own copy"
+        );
+    }
+
+    #[test]
+    fn records_of_one_mutation_share_their_node_lists() {
+        let (mut d, a, b, _) = tree();
+        for id in 1..=8 {
+            d.observer_observe(id, a, options());
+        }
+        d.detach(b);
+        let pointers: Vec<_> = (1..=8)
+            .map(|id| d.observer_take_records(id)[0].removed.as_ptr())
+            .collect();
+        assert!(pointers.iter().all(|p| *p == pointers[0]));
+    }
+
+    #[test]
+    fn the_old_value_limit_covers_the_document_not_each_observer() {
+        let _serial = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = |observers: u64| {
+            let (mut d, a, _, _) = tree();
+            for id in 1..=observers {
+                d.observer_observe(id, a, options());
+            }
+            let chunk = "x".repeat(1 << 20);
+            for _ in 0..80 {
+                d.set_attribute(a, name("k"), chunk.clone());
+            }
+            let counts: Vec<_> = (1..=observers)
+                .map(|id| d.observer_take_records(id).len())
+                .collect();
+            // Reading everything gives the room back.
+            d.set_attribute(a, name("k"), chunk.clone());
+            assert_eq!(d.observer_take_records(1).len(), 1);
+            counts
+        };
+        let one = kept(1)[0];
+        assert!(one > 1 && one < 80);
+        assert_eq!(kept(4), vec![one; 4], "the bytes are counted once");
+    }
+
+    #[test]
+    fn the_limit_gives_room_back_when_every_holder_has_read() {
+        let _serial = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut d, a, _, _) = tree();
+        d.observer_observe(1, a, options());
+        d.observer_observe(2, a, options());
+        let chunk = "x".repeat(1 << 20);
+        for _ in 0..80 {
+            d.set_attribute(a, name("k"), chunk.clone());
+        }
+        // Observer 2 still holds the old values: no room yet.
+        let first = d.observer_take_records(1).len();
+        assert!(first < 80);
+        d.set_attribute(a, name("k"), chunk.clone());
+        assert!(d.observer_take_records(1).is_empty());
+        d.observer_take_records(2);
+        d.set_attribute(a, name("k"), chunk.clone());
+        assert_eq!(d.observer_take_records(1).len(), 1);
+    }
+
+    #[test]
+    fn many_observers_on_one_node_cost_linear_time_per_mutation() {
+        assert_linear(|n| {
+            let (mut d, a, _, _) = tree();
+            for id in 1..=n as u64 {
+                d.observer_observe(
+                    id,
+                    a,
+                    ObserveOptions {
+                        attributes: true,
+                        ..ObserveOptions::default()
+                    },
+                );
+            }
+            for i in 0..4 {
+                d.set_attribute(a, name("k"), i.to_string());
+            }
+            assert_eq!(d.observer_take_records(1).len(), 4);
+        });
+    }
+
+    #[test]
+    fn many_observers_with_transients_cost_linear_time_per_removal() {
+        assert_linear(|n| {
+            let (mut d, a, b, _) = tree();
+            for id in 1..=n as u64 {
+                d.observer_observe(id, a, options());
+            }
+            for _ in 0..3 {
+                d.detach(b);
+                d.append_child(a, b).unwrap();
+            }
+            for id in d.observers_begin_notification() {
+                d.observer_take_for_notification(id);
+            }
+        });
+    }
+
+    #[test]
+    fn reobserving_a_node_does_not_rescan_unrelated_transients() {
+        assert_linear(|n| {
+            let (mut d, a, _, _) = tree();
+            let other = d.create_html_element("section", &[]);
+            d.append_child(d.root(), other).unwrap();
+            let children: Vec<_> = (0..n)
+                .map(|_| {
+                    let c = d.create_html_element("i", &[]);
+                    d.append_child(a, c).unwrap();
+                    c
+                })
+                .collect();
+            d.observer_observe(1, a, options());
+            d.observer_observe(1, other, options());
+            for c in children {
+                d.detach(c);
+            }
+            for _ in 0..n {
+                d.observer_observe(1, other, options());
+            }
+        });
+    }
+
+    #[test]
+    fn reobserving_a_node_drops_only_the_transients_derived_from_it() {
+        let (mut d, a, b, _) = tree();
+        let other = d.create_html_element("section", &[]);
+        d.append_child(d.root(), other).unwrap();
+        let moved = d.create_html_element("i", &[]);
+        d.append_child(other, moved).unwrap();
+        d.observer_observe(1, a, options());
+        d.observer_observe(1, other, options());
+        d.detach(b);
+        d.detach(moved);
+        d.observer_observe(1, a, options());
+        d.set_attribute(b, name("k"), "v".into());
+        d.set_attribute(moved, name("k"), "v".into());
+        let targets: Vec<_> = d
+            .observer_take_records(1)
+            .iter()
+            .filter(|r| r.kind == RecordKind::Attributes)
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(targets, vec![moved]);
     }
 }
