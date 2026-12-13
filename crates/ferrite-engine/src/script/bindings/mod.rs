@@ -34,7 +34,6 @@ pub(crate) mod interaction;
 )]
 pub(crate) mod iterable;
 pub(crate) mod node;
-#[expect(dead_code, reason = "used once `history` is merged")]
 pub(crate) mod structured_clone;
 pub(crate) mod webidl;
 pub(crate) mod window;
@@ -126,6 +125,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     element::install_mixins(realm)?;
     events::install_event_handlers(realm)?;
     interaction::install(realm)?;
+    structured_clone::install(realm)?;
     // The named properties object (`window.someId`) between
     // `Window.prototype` and `EventTarget.prototype` (WebIDL §3.7.4).
     node::install_window_named_properties(realm)?;

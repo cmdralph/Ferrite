@@ -20,16 +20,17 @@ use boa_engine::{
 };
 
 use crate::api::{
-    Deferred, ErrorKind, ErrorReport, HostData, InterfaceDef, LegacyHooks, Microtask, NativeFn,
-    Object, OwnProperty, PropertyDef, Realm, ScriptOrigin, Throw, Value,
+    Builtin, Deferred, ErrorKind, ErrorReport, HostData, InterfaceDef, LegacyHooks, Microtask,
+    NativeFn, Object, Opaque, OwnProperty, PropertyDef, Realm, ScriptOrigin, Throw, Value,
+    ViewKind,
 };
 
 use super::convert::{
-    expect_object, js_object, js_string, js_to_throw, new_error, object, rust_string, throw_to_js,
-    to_js, to_value,
+    PrimitiveHandle, expect_object, js_object, js_string, js_to_throw, new_error, object,
+    rust_string, throw_to_js, to_js, to_value,
 };
 use super::state::{Pending, shared};
-use super::{errors, guard, interfaces, jobs, legacy, nesting, props};
+use super::{errors, guard, interfaces, jobs, legacy, nesting, props, structured};
 
 /// Inline scripts deeper into a document than this many lines report
 /// positions relative to this line (the newline padding that shifts Boa's
@@ -768,6 +769,73 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
             return buffer_bytes(&buffer, offset, len);
         }
         None
+    }
+
+    // ----- built-in objects -----
+
+    fn builtin(&mut self, obj: &Object) -> Builtin {
+        let context = self.cx();
+        match js_object(obj) {
+            Some(target) => structured::builtin(&target, context),
+            None => Builtin::Other,
+        }
+    }
+
+    fn map_entries(&mut self, obj: &Object) -> Vec<(Value, Value)> {
+        js_object(obj).map_or_else(Vec::new, |target| structured::map_entries(&target))
+    }
+
+    fn set_values(&mut self, obj: &Object) -> Vec<Value> {
+        js_object(obj).map_or_else(Vec::new, |target| structured::set_values(&target))
+    }
+
+    fn bigint_digits(&self, v: &Opaque) -> Option<String> {
+        let handle = v.0.as_any().downcast_ref::<PrimitiveHandle>()?;
+        structured::bigint_digits(&handle.0)
+    }
+
+    fn new_bigint(&mut self, digits: &str) -> Result<Value, Throw> {
+        structured::new_bigint(digits, self.cx())
+    }
+
+    fn new_wrapper(&mut self, primitive: &Value) -> Result<Object, Throw> {
+        attempt(self.cx(), |cx| structured::new_wrapper(primitive, cx))
+    }
+
+    fn new_date(&mut self, time: f64) -> Result<Object, Throw> {
+        attempt(self.cx(), |cx| structured::new_date(time, cx))
+    }
+
+    fn new_regexp(&mut self, source: &str, flags: &str) -> Result<Object, Throw> {
+        attempt(self.cx(), |cx| structured::new_regexp(source, flags, cx))
+    }
+
+    fn new_view(
+        &mut self,
+        kind: ViewKind,
+        buffer: &Object,
+        byte_offset: u64,
+        byte_length: u64,
+    ) -> Result<Object, Throw> {
+        structured::new_view(kind, buffer, byte_offset, byte_length, self.cx())
+    }
+
+    fn new_map(&mut self) -> Object {
+        structured::new_map(self.cx())
+    }
+
+    fn map_insert(&mut self, map: &Object, key: Value, value: Value) -> Result<(), Throw> {
+        attempt(self.cx(), |cx| {
+            structured::map_insert(map, &key, &value, cx)
+        })
+    }
+
+    fn new_set(&mut self) -> Object {
+        structured::new_set(self.cx())
+    }
+
+    fn set_insert(&mut self, set: &Object, value: Value) -> Result<(), Throw> {
+        attempt(self.cx(), |cx| structured::set_insert(set, &value, cx))
     }
 
     // ----- JSON -----

@@ -21,6 +21,7 @@
 //!   that a failing entry cannot leave values on Boa's value stack.
 //! - [`props`]: property reads that run no script (fast paths, error
 //!   reports, the console).
+//! - [`structured`]: built-in objects for the host's structured clone.
 //! - [`nesting`]: the pre-parse nesting bound that keeps Boa's recursive
 //!   parser and compiler from overflowing the tab thread's stack.
 
@@ -34,6 +35,7 @@ mod nesting;
 mod props;
 mod realm;
 mod state;
+mod structured;
 
 use std::borrow::{Borrow, BorrowMut};
 use std::rc::Rc;

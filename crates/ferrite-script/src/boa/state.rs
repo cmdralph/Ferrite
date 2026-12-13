@@ -93,6 +93,9 @@ pub(crate) struct Originals {
     pub(crate) reflect_define_property: JsObject,
     /// The `Error.prototype.stack` getter (Boa's stack traces).
     pub(crate) error_stack: Option<JsObject>,
+    /// The `RegExp.prototype.unicodeSets` getter: JsRegExp has no reader
+    /// for the `v` flag, and `flags` would run page-replaceable getters.
+    pub(crate) regexp_unicode_sets: Option<JsObject>,
     /// `Error.prototype.toString` and `Object.prototype.toString`: error
     /// reports recognize objects that still use them, and the latter
     /// computes built-in tags (see [`super::errors`] and [`super::props`]).
@@ -390,6 +393,15 @@ fn capture(context: &mut Context) -> Option<Originals> {
     .ok()
     .and_then(|d| d.as_object());
     let error_stack = stack_descriptor.and_then(|d| method(&d, js_string!("get"), context));
+    let regexp_proto = context.intrinsics().constructors().regexp().prototype();
+    let regexp_unicode_sets = OrdinaryObject::get_own_property_descriptor(
+        &JsValue::undefined(),
+        &[regexp_proto.into(), js_string!("unicodeSets").into()],
+        context,
+    )
+    .ok()
+    .and_then(|d| d.as_object())
+    .and_then(|d| method(&d, js_string!("get"), context));
     let object_proto = context.intrinsics().constructors().object().prototype();
     Some(Originals {
         json_parse: method(&json, js_string!("parse"), context)?,
@@ -400,6 +412,7 @@ fn capture(context: &mut Context) -> Option<Originals> {
         reflect_set: method(&reflect, js_string!("set"), context)?,
         reflect_define_property: method(&reflect, js_string!("defineProperty"), context)?,
         error_stack,
+        regexp_unicode_sets,
         error_to_string: method(&error_proto, js_string!("toString"), context)?,
         object_to_string: method(&object_proto, js_string!("toString"), context)?,
     })
