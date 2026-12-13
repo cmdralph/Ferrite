@@ -11,9 +11,10 @@ mod common;
 mod js;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use common::{FakeSink, Resp, Server, config, net};
+use common::{FakeSink, Resp, Server, address_bar, config, net};
 use ferrite_engine::{ConsoleLevel, EngineCommand, EngineEvent, HeadlessPage, TabId, spawn_tab};
 use ferrite_gfx::Size;
 use ferrite_gfx::test_font::AhemFont;
@@ -1300,12 +1301,14 @@ fn script_tab(sink: &Arc<FakeSink>) -> ferrite_engine::TabHandle {
     spawn_tab(TabId(3), cfg, None, sink.clone()).unwrap()
 }
 
-/// `Committed` and `HistoryChanged`, as `url` and `back/forward`.
+/// `Committed`, `DocumentUrlChanged` and `HistoryChanged`, as `url` and
+/// `back/forward`.
 fn ui_events(sink: &FakeSink) -> Vec<String> {
     sink.events()
         .into_iter()
         .filter_map(|e| match e {
             EngineEvent::Committed { url, .. } => Some(format!("committed {url}")),
+            EngineEvent::DocumentUrlChanged { url, .. } => Some(format!("url {url}")),
             EngineEvent::HistoryChanged {
                 can_go_back,
                 can_go_forward,
@@ -1337,7 +1340,7 @@ fn many_push_states_in_one_turn_make_one_notification() {
         vec![
             format!("committed {}", server.url("/app")),
             "history false/false".to_string(),
-            format!("committed {}", server.url("/app/final")),
+            format!("url {}", server.url("/app/final")),
             "history true/false".to_string(),
         ]
     );
@@ -1365,7 +1368,7 @@ fn script_navigations_and_the_back_button_reach_listeners_and_the_ui() {
     let hashed = server.url("/app/a#h");
     sink.wait_for("the timer's navigations", |events| {
         events.iter().any(
-            |e| matches!(e, EngineEvent::Committed { url, .. } if url.as_str() == hashed.as_str()),
+            |e| matches!(e, EngineEvent::DocumentUrlChanged { url, .. } if url.as_str() == hashed.as_str()),
         )
     });
     assert_eq!(
@@ -1373,7 +1376,7 @@ fn script_navigations_and_the_back_button_reach_listeners_and_the_ui() {
         vec![
             format!("committed {}", server.url("/app")),
             "history false/false".to_string(),
-            format!("committed {}", server.url("/app/a#h")),
+            format!("url {}", server.url("/app/a#h")),
             "history true/false".to_string(),
         ]
     );
@@ -1389,8 +1392,500 @@ fn script_navigations_and_the_back_button_reach_listeners_and_the_ui() {
     assert_eq!(
         ui_events(&sink),
         vec![
-            format!("committed {}", server.url("/app/a")),
+            format!("url {}", server.url("/app/a")),
             "history true/true".to_string(),
         ]
     );
+}
+
+#[test]
+fn same_document_changes_are_not_new_documents() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/app" => Resp::html(
+            "<!doctype html><title>app</title><style>body { margin: 0 }</style>\
+             <div style='height:3000px'></div><p id=t>t</p><script>\
+             addEventListener('load', function () { setTimeout(function () {\
+               history.replaceState(null, '', '#s2'); history.pushState('a', '', '/app/a');\
+               location.hash = 't';\
+             }, 0); });</script>",
+        ),
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = script_tab(&sink);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/app")
+    }));
+    sink.wait_finished();
+    let hashed = server.url("/app/a#t");
+    let events = sink.wait_for("the timer's changes", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DocumentUrlChanged { url, .. } if *url == hashed))
+    });
+    let committed = |events: &[EngineEvent]| {
+        events
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::Committed { .. }))
+            .count()
+    };
+    assert_eq!(committed(&events), 1, "only the document itself commits");
+    sink.clear();
+    assert!(t.send(EngineCommand::GoBack));
+    let events = sink.wait_for("the traversal", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DocumentUrlChanged { .. }))
+    });
+    assert_eq!(committed(&events), 0);
+}
+
+#[test]
+fn a_script_navigation_that_ends_without_content_leaves_the_address_bar_alone() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/evil" => Resp::html(
+            "<!doctype html><title>evil</title><script>\
+             setTimeout(function () { location.href = '/nocontent'; }, 0);</script>",
+        ),
+        "/nocontent" => Resp::new(204, "text/html", ""),
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = script_tab(&sink);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/evil")
+    }));
+    sink.wait_for("the script's navigation to end", |events| {
+        server.count("/nocontent") == 1
+            && events
+                .iter()
+                .rposition(|e| matches!(e, EngineEvent::LoadFinished))
+                .zip(events.iter().rposition(|e| {
+                    matches!(e, EngineEvent::NavigationStarted { url, .. } if url.ends_with("/nocontent"))
+                }))
+                .is_some_and(|(done, started)| done > started)
+    });
+    let events = sink.events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        EngineEvent::NavigationStarted { url, browser_initiated: false } if url.ends_with("/nocontent")
+    )));
+    assert_eq!(address_bar(&events), Some(server.url("/evil")));
+    // A page that never answers: the bar names the page, and Stop changes
+    // nothing.
+    let hang = Server::start(|req| match req.path.as_str() {
+        "/evil" => Resp::html(
+            "<!doctype html><script>\
+             setTimeout(function () { location.href = '/hang'; }, 0);</script>",
+        ),
+        _ => Resp::hang(),
+    });
+    sink.clear();
+    assert!(t.send(EngineCommand::Navigate {
+        input: hang.url("/evil")
+    }));
+    sink.wait_for("the hanging request", |_| hang.count("/hang") == 1);
+    assert_eq!(address_bar(&sink.events()), Some(hang.url("/evil")));
+    assert!(t.send(EngineCommand::Stop));
+    sink.wait_finished();
+    assert_eq!(address_bar(&sink.events()), Some(hang.url("/evil")));
+}
+
+/// `/trap` runs a listener that starts a script navigation from a timer
+/// every time the page is left; `/dest` answers after 100 ms.
+fn trap_site(start: &'static str) -> Server {
+    Server::start(move |req| match req.path.split('?').next().unwrap_or("") {
+        "/trap" => Resp::html(&format!(
+            "<!doctype html><a id=l href=/other>x</a><script>\
+             onbeforeunload = function () {{ setTimeout(function () {{ {start} }}, 0); }};\
+             </script>"
+        )),
+        "/dest" => {
+            Resp::html("<!doctype html><title>dest</title>").delay(Duration::from_millis(100))
+        }
+        _ => Resp::new(200, "text/html", "<!doctype html><title>other</title>"),
+    })
+}
+
+#[test]
+fn a_page_cannot_cancel_the_navigation_the_user_started() {
+    for start in [
+        "location.href = '/trap?' + Math.random();",
+        "document.getElementById('l').click();",
+        "history.go(0);",
+        "location.reload();",
+        "history.pushState(0, ''); history.back();",
+    ] {
+        let server = trap_site(start);
+        let sink = FakeSink::new();
+        let t = script_tab(&sink);
+        assert!(t.send(EngineCommand::Navigate {
+            input: server.url("/trap")
+        }));
+        sink.wait_finished();
+        sink.clear();
+        assert!(t.send(EngineCommand::Navigate {
+            input: server.url("/dest")
+        }));
+        sink.wait_for(&format!("the user's navigation ({start})"), |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Committed { url, .. } if url.ends_with("/dest")))
+        });
+    }
+}
+
+#[test]
+fn a_link_the_user_clicks_is_not_ignored_while_the_user_navigates() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/" => Resp::html(
+            "<!doctype html><style>body { margin: 0; font: 20px/20px Ahem }</style>\
+             <a href=/next>link</a>",
+        ),
+        "/next" => Resp::html("<!doctype html><title>next</title>"),
+        "/slow" => Resp::hang(),
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = script_tab(&sink);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/")
+    }));
+    sink.wait_finished();
+    sink.wait_for("a frame", |events| {
+        events.iter().any(|e| matches!(e, EngineEvent::Frame(_)))
+    });
+    sink.clear();
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/slow")
+    }));
+    sink.wait_for("the slow request", |_| server.count("/slow") == 1);
+    let position = ferrite_gfx::Point::new(10.0, 10.0);
+    for event in [
+        ferrite_engine::messages::InputEvent::MouseDown {
+            position,
+            button: ferrite_engine::messages::MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 1,
+        },
+        ferrite_engine::messages::InputEvent::MouseUp {
+            position,
+            button: ferrite_engine::messages::MouseButton::Left,
+            modifiers: Default::default(),
+        },
+    ] {
+        assert!(t.send(EngineCommand::Input(event)));
+    }
+    sink.wait_for("the clicked link's document", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Committed { url, .. } if url.ends_with("/next")))
+    });
+}
+
+// ----------------------------------------------------------------------
+// Inheriting history state
+// ----------------------------------------------------------------------
+
+/// `/p` answers once with a page, then with `second`; `/other` is a page.
+fn flaky_origin(second: impl Fn() -> Resp + Send + Sync + 'static) -> Server {
+    let hits = AtomicUsize::new(0);
+    Server::start(move |req| match req.path.as_str() {
+        "/p" if hits.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Resp::html("<!doctype html><title>p</title>").header("Cache-Control", "no-store")
+        }
+        "/p" => second(),
+        "/other" => Resp::html("<!doctype html><title>other</title>"),
+        _ => Resp::not_found(),
+    })
+}
+
+#[test]
+fn a_reload_that_is_redirected_inherits_no_state() {
+    js::on_tab_thread(|| {
+        let victim = Server::start(|req| match req.path.as_str() {
+            "/app" => Resp::html("<!doctype html><title>app</title>"),
+            _ => Resp::not_found(),
+        });
+        let target = victim.url("/app");
+        // Another origin.
+        let evil = flaky_origin(move || Resp::redirect(302, &target));
+        let mut page = net_page();
+        load(&mut page, &evil, "/p");
+        run(&mut page, "history.replaceState('attacker data', '')");
+        run(&mut page, "location.reload()");
+        assert_eq!(page.url(), victim.url("/app"));
+        assert_eq!(eval(&mut page, "String(history.state)"), "null");
+        // The same origin: HTML resets the state on every redirect.
+        let same = flaky_origin(|| Resp::redirect(302, "/other"));
+        load(&mut page, &same, "/p");
+        run(
+            &mut page,
+            "history.replaceState('mine', ''); history.scrollRestoration = 'manual'",
+        );
+        run(&mut page, "location.reload()");
+        assert_eq!(page.url(), same.url("/other"));
+        assert_eq!(
+            eval(
+                &mut page,
+                "String(history.state) + history.scrollRestoration"
+            ),
+            "nullauto"
+        );
+    });
+}
+
+#[test]
+fn a_traversal_that_is_redirected_inherits_no_state() {
+    js::on_tab_thread(|| {
+        let victim = Server::start(|req| match req.path.as_str() {
+            "/app" => Resp::html("<!doctype html><title>app</title>"),
+            _ => Resp::not_found(),
+        });
+        let target = victim.url("/app");
+        let evil = flaky_origin(move || Resp::redirect(302, &target));
+        let mut page = net_page();
+        load(&mut page, &evil, "/p");
+        run(&mut page, "history.replaceState('attacker data', '')");
+        run(&mut page, "location.href = '/other'");
+        assert_eq!(page.url(), evil.url("/other"));
+        run(&mut page, "history.back()");
+        assert_eq!(page.url(), victim.url("/app"));
+        assert_eq!(eval(&mut page, "String(history.state)"), "null");
+    });
+}
+
+#[test]
+fn an_error_page_for_the_requested_url_keeps_the_state_for_a_retry() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let server = Server::start(move |req| match req.path.as_str() {
+        "/p" => match counter.fetch_add(1, Ordering::SeqCst) {
+            1 => Resp::new(500, "text/html", ""),
+            _ => Resp::html(
+                "<!doctype html><title>p</title><script>\
+                 if (!history.state) history.replaceState('kept', '');\
+                 document.title = 'state:' + history.state;</script>",
+            ),
+        },
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = script_tab(&sink);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/p")
+    }));
+    let kept = |events: &[EngineEvent]| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::TitleChanged(t) if t == "state:kept"))
+    };
+    sink.wait_for("the state", kept);
+    sink.clear();
+    assert!(t.send(EngineCommand::Reload {
+        bypass_cache: false
+    }));
+    sink.wait_for("the error page", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::LoadFailed { .. }))
+    });
+    sink.clear();
+    assert!(t.send(EngineCommand::Reload {
+        bypass_cache: false
+    }));
+    sink.wait_for("the retry finds the state", kept);
+}
+
+#[test]
+fn a_traversal_remembers_its_entry_not_an_index() {
+    js::on_tab_thread(|| {
+        let a = Server::start(|req| match req.path.split('?').next().unwrap_or("") {
+            "/b" => Resp::html("<!doctype html><title>b</title>"),
+            _ => Resp::not_found(),
+        });
+        let c = Server::start(|req| match req.path.as_str() {
+            "/c" => Resp::html("<!doctype html><title>c</title>").delay(Duration::from_millis(200)),
+            _ => Resp::not_found(),
+        });
+        let mut page = net_page();
+        load(&mut page, &a, "/b");
+        load(&mut page, &c, "/c");
+        run(&mut page, "history.back()");
+        assert_eq!(page.url(), a.url("/b"));
+        run(
+            &mut page,
+            "history.forward(); setTimeout(function () {\
+               history.pushState('attacker', '', location.pathname + '?x'); }, 0);",
+        );
+        assert_eq!(page.url(), c.url("/c"));
+        assert_eq!(
+            eval(&mut page, "String(history.state) + history.length"),
+            "null3",
+            "C inherits nothing, and the entry pushed meanwhile stays"
+        );
+        run(&mut page, "history.back()");
+        assert_eq!(page.url(), a.url("/b?x"));
+        assert_eq!(eval(&mut page, "history.state"), "attacker");
+    });
+}
+
+// ----------------------------------------------------------------------
+// Links and recorded navigations, scroll restoration
+// ----------------------------------------------------------------------
+
+#[test]
+fn a_links_activation_keeps_the_navigation_a_listener_recorded_unless_it_navigates() {
+    js::on_tab_thread(|| {
+        let server = site();
+        let mut page = net_page();
+        // `javascript:void(0)` and `#` links are the usual carriers of a
+        // click handler that navigates.
+        for href in ["javascript:void(0)", "#"] {
+            load(&mut page, &server, "/a");
+            run(
+                &mut page,
+                &format!(
+                    "document.body.innerHTML = `<a id=j href=\"{href}\" \
+                     onclick=\"location.href='/b'\">n</a>`; \
+                     document.getElementById('j').click();"
+                ),
+            );
+            assert_eq!(page.url(), server.url("/b"), "{href}");
+        }
+        // A fragment link also navigates, then the recorded request: the
+        // fragment's entry stays behind it.
+        assert_eq!(eval(&mut page, "history.length"), "5");
+        run(&mut page, "history.back()");
+        assert_eq!(page.url(), server.url("/a#"));
+        // `history.back()` from a `javascript:` link.
+        load(&mut page, &server, "/a");
+        load(&mut page, &server, "/b");
+        run(
+            &mut page,
+            "document.body.innerHTML = '<a id=j href=\"javascript:void(0)\" \
+             onclick=\"history.back()\">n</a>'; document.getElementById('j').click();",
+        );
+        assert_eq!(page.url(), server.url("/a"));
+        // A link to another document still replaces the request.
+        load(&mut page, &server, "/a");
+        run(
+            &mut page,
+            "document.getElementById('l').addEventListener('click', function () {\
+               location.href = '/c'; });\
+             document.getElementById('l').click();",
+        );
+        assert_eq!(page.url(), server.url("/b"));
+    });
+}
+
+const TALL: &str = "<!doctype html><style>body { margin: 0 }</style>\
+                    <div id=v style='height:5000px'></div>";
+
+#[test]
+fn traversal_restores_the_scroll_against_the_layout_the_listener_made() {
+    js::on_tab_thread(|| {
+        let mut page = offline(TALL);
+        page.render();
+        run(
+            &mut page,
+            "scrollTo(0, 3000); history.pushState('b', ''); v.style.height = '10px';\
+             onpopstate = function () { v.style.height = '5000px'; };",
+        );
+        page.render();
+        run(&mut page, "history.back()");
+        page.render();
+        assert_eq!(page.scroll_position().y, 3000.0);
+        assert_eq!(eval(&mut page, "String(scrollY)"), "3000");
+    });
+}
+
+#[test]
+fn a_popstate_listener_that_replaces_the_state_does_not_lose_the_scroll_position() {
+    js::on_tab_thread(|| {
+        let mut page = offline(TALL);
+        page.render();
+        run(
+            &mut page,
+            "scrollTo(0, 1200); history.pushState('b', '', '#b'); scrollTo(0, 300);\
+             onpopstate = function (e) { history.replaceState(e.state, '', location.href); };\
+             history.back();",
+        );
+        page.render();
+        assert_eq!(page.scroll_position().y, 1200.0);
+        // And again.
+        run(&mut page, "history.forward()");
+        page.render();
+        run(&mut page, "history.back()");
+        page.render();
+        assert_eq!(page.scroll_position().y, 1200.0);
+        // A listener that switches to manual restoration is obeyed.
+        run(
+            &mut page,
+            "history.forward(); onpopstate = function () {\
+               history.scrollRestoration = 'manual'; scrollTo(0, 50); };",
+        );
+        run(&mut page, "history.back()");
+        page.render();
+        assert_eq!(page.scroll_position().y, 50.0);
+    });
+}
+
+#[test]
+fn a_fragment_navigation_while_parsing_scrolls_once_its_element_exists() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|req| match req.path.as_str() {
+            "/late" => Resp::html(
+                "<!doctype html><head><style>body { margin: 0 } #late:target { color: red }</style>\
+                 <script>location.hash = 'late'</script></head><body>\
+                 <div style='height:3000px'></div><p id=late style='margin:0'>x</p>\
+                 <div style='height:3000px'></div>",
+            ),
+            _ => Resp::not_found(),
+        });
+        let mut page = net_page();
+        load(&mut page, &server, "/late");
+        page.render();
+        assert_eq!(page.scroll_position().y, 3000.0);
+        assert_eq!(
+            eval(&mut page, "String(document.querySelector(':target')?.id)"),
+            "late"
+        );
+    });
+}
+
+#[test]
+fn an_encoding_restart_keeps_what_the_request_inherits() {
+    js::on_tab_thread(|| {
+        // No charset in the header, and the declaration after the
+        // prescanned bytes and a script: the document is committed again.
+        let body = format!(
+            "<!doctype html><script>1</script><!--{}--><meta charset=iso-8859-2>\
+             <div style='height:3000px'></div>",
+            "x".repeat(1100)
+        );
+        let server = Server::start(move |req| match req.path.as_str() {
+            "/p" => Resp::new(200, "text/html", body.clone()),
+            _ => Resp::not_found(),
+        });
+        let mut page = net_page();
+        load(&mut page, &server, "/p");
+        run(
+            &mut page,
+            "history.replaceState('s', ''); history.scrollRestoration = 'manual'",
+        );
+        run(&mut page, "location.reload()");
+        assert_eq!(
+            eval(&mut page, "history.state + ',' + history.scrollRestoration"),
+            "s,manual"
+        );
+        // The restored position survives it too.
+        load(&mut page, &server, "/p");
+        page.render();
+        run(&mut page, "scrollTo(0, 500)");
+        page.render();
+        run(&mut page, "location.reload()");
+        page.render();
+        assert_eq!(page.scroll_position().y, 500.0);
+    });
 }

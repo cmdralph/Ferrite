@@ -322,12 +322,20 @@ impl PageState {
                 self.frame_after_load = !self.loading;
                 changes.frame = true;
             }
-            EngineEvent::NavigationStarted { url } => {
+            EngineEvent::NavigationStarted {
+                url,
+                browser_initiated,
+            } => {
                 self.loading = true;
                 self.frame_after_load = false;
                 self.progress = INITIAL_PROGRESS;
                 self.load_error = None;
-                if self.url != url {
+                // Only the user's own navigations (typed URL, Reload, Back
+                // and Forward) put the pending URL in the address bar: a
+                // page's navigation may never come to anything (`204`, a
+                // hanging server), and the bar must keep naming the
+                // document on screen.
+                if browser_initiated && self.url != url {
                     self.url = url;
                     changes.url = true;
                     changes.title = self.title.is_empty();
@@ -347,6 +355,18 @@ impl PageState {
                 changes.favicon = true;
                 changes.committed = true;
                 changes.chrome = true;
+            }
+            EngineEvent::DocumentUrlChanged { url, security } => {
+                // The same document: only where it says it is changes.
+                if self.url != url {
+                    self.url = url;
+                    changes.url = true;
+                }
+                if self.security.as_ref() != Some(&security) {
+                    self.security = Some(security);
+                    changes.url = true;
+                }
+                changes.chrome = changes.url;
             }
             EngineEvent::TitleChanged(title) => {
                 let title = sanitize_title(&title);
@@ -725,6 +745,7 @@ mod tests {
         assert_eq!(p.display_title(), NEW_TAB_TITLE);
         let c = p.apply(EngineEvent::NavigationStarted {
             url: "https://example.com/".into(),
+            browser_initiated: true,
         });
         assert!(c.url && c.chrome && c.title);
         assert!(p.loading);
@@ -762,10 +783,91 @@ mod tests {
     }
 
     #[test]
+    fn only_the_users_navigations_put_their_url_in_the_address_bar() {
+        let mut p = PageState::new("https://a.test/");
+        p.apply(EngineEvent::Committed {
+            url: "https://a.test/".into(),
+            security: SecurityState::Insecure,
+        });
+        // A page's own navigation (a script, a clicked link) is loading,
+        // but the bar keeps naming the document on screen.
+        let c = p.apply(EngineEvent::NavigationStarted {
+            url: "https://evil.test/".into(),
+            browser_initiated: false,
+        });
+        assert!(p.loading && c.chrome);
+        assert!(!c.url);
+        assert_eq!(p.url, "https://a.test/");
+        // The user's own (typed URL, Reload, Back, Forward) shows at once.
+        let c = p.apply(EngineEvent::NavigationStarted {
+            url: "https://b.test/".into(),
+            browser_initiated: true,
+        });
+        assert!(c.url);
+        assert_eq!(p.url, "https://b.test/");
+        // It ended without a commit (`204`, Stop): the document's URL and
+        // security state are shown again.
+        let c = p.apply(EngineEvent::DocumentUrlChanged {
+            url: "https://a.test/".into(),
+            security: SecurityState::Insecure,
+        });
+        assert!(c.url && !c.committed);
+        assert_eq!(p.url, "https://a.test/");
+        assert_eq!(p.security, Some(SecurityState::Insecure));
+    }
+
+    #[test]
+    fn a_same_document_change_updates_the_url_and_nothing_else() {
+        let mut p = PageState::new("https://a.test/");
+        p.apply(EngineEvent::Committed {
+            url: "https://a.test/".into(),
+            security: SecurityState::Insecure,
+        });
+        p.apply(EngineEvent::TitleChanged("Title".into()));
+        p.apply(EngineEvent::Favicon(
+            ImageData::new(1, 1, vec![1, 2, 3, 4]).map(Arc::new),
+        ));
+        p.apply(EngineEvent::HoveredLink(Some("https://a.test/x".into())));
+        p.apply(EngineEvent::CursorChanged(CursorKind::Pointer));
+        p.apply(EngineEvent::LoadFailed {
+            url: "https://a.test/".into(),
+            error: "boom".into(),
+        });
+        p.apply(EngineEvent::ScrolledTo(Point::new(0.0, 1000.0)));
+        let c = p.apply(EngineEvent::DocumentUrlChanged {
+            url: "https://a.test/#s2".into(),
+            security: SecurityState::Insecure,
+        });
+        assert!(c.url && !c.committed && !c.title && !c.favicon);
+        assert_eq!(c.scroll_to, None, "the window keeps its scroll position");
+        assert_eq!(p.url, "https://a.test/#s2");
+        assert_eq!(p.title, "Title");
+        assert!(p.favicon.is_some());
+        assert_eq!(p.hovered_link.as_deref(), Some("https://a.test/x"));
+        assert_eq!(p.cursor, CursorKind::Pointer);
+        assert!(p.load_error.is_some());
+        // Nothing changed: nothing to redraw.
+        let c = p.apply(EngineEvent::DocumentUrlChanged {
+            url: "https://a.test/#s2".into(),
+            security: SecurityState::Insecure,
+        });
+        assert!(!c.any());
+        // Only a new document starts afresh.
+        let c = p.apply(EngineEvent::Committed {
+            url: "https://a.test/other".into(),
+            security: SecurityState::Insecure,
+        });
+        assert!(c.committed);
+        assert_eq!(p.title, "");
+        assert!(p.favicon.is_none());
+    }
+
+    #[test]
     fn load_failure_and_crash() {
         let mut p = PageState::new("https://a.test/");
         p.apply(EngineEvent::NavigationStarted {
             url: "https://b.test/".into(),
+            browser_initiated: true,
         });
         let c = p.apply(EngineEvent::LoadFailed {
             url: "https://c.test/".into(),
@@ -782,6 +884,7 @@ mod tests {
         );
         p.apply(EngineEvent::NavigationStarted {
             url: "https://d.test/".into(),
+            browser_initiated: true,
         });
         assert_eq!(p.load_error, None);
         let c = p.apply(EngineEvent::Crashed {
@@ -828,6 +931,7 @@ mod tests {
         let mut p = PageState::default();
         p.apply(EngineEvent::NavigationStarted {
             url: "https://a.test/".into(),
+            browser_initiated: true,
         });
         p.apply(frame(1));
         assert!(!p.frame_after_load);
@@ -838,6 +942,7 @@ mod tests {
         // A new load starts over.
         p.apply(EngineEvent::NavigationStarted {
             url: "https://b.test/".into(),
+            browser_initiated: true,
         });
         assert!(!p.frame_after_load);
         p.apply(EngineEvent::LoadFailed {

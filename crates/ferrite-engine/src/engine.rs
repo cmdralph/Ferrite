@@ -90,6 +90,11 @@ pub(crate) struct DocExtras {
     pub scripting: bool,
     /// The HTML parser of a document still being parsed (scripting only).
     pub parser: Option<ParserState>,
+    /// A document committed again for an encoding change takes the state,
+    /// scroll position and scroll restoration mode from this entry (what
+    /// the first commit's request inherited), not from what the aborted
+    /// first run left in the session history.
+    pub inherit: Option<HistoryEntry>,
 }
 
 /// What the engine needs besides the event sink.
@@ -115,8 +120,12 @@ pub(crate) struct EngineSetup {
 pub(crate) enum NavKind {
     Push,
     Replace,
-    Reload,
-    Traverse(usize),
+    /// Reload the session history entry with this id
+    /// ([`crate::history::HistoryEntry::id`]).
+    Reload(u64),
+    /// Traverse to the entry with this id (not an index: the history may
+    /// change while the document loads).
+    Traverse(u64),
 }
 
 /// Who started a navigation.
@@ -145,6 +154,10 @@ pub(crate) struct NavRequest {
     pub cache_mode: CacheMode,
     pub user_activated: bool,
     pub restore_scroll: Option<Point>,
+    /// The user started it from the browser's own UI (a typed URL, the
+    /// Reload, Back and Forward buttons), as opposed to a page (a link
+    /// the user clicked included) or the engine itself.
+    pub browser_initiated: bool,
 }
 
 /// A navigation waiting for its response.
@@ -187,6 +200,9 @@ pub(crate) struct Engine {
     script: Option<ScriptRuntime>,
     history: HistoryHandle,
     nav: Option<Navigation>,
+    /// The entry the document last committed inherited its state from
+    /// (before its scripts ran), for [`Engine::restart_with_encoding`].
+    inherited_entry: Option<HistoryEntry>,
     window_viewport: Size,
     window_dpr: f32,
     zoom: f32,
@@ -296,6 +312,7 @@ impl Engine {
             pressed_link: None,
             progress: 1.0,
             load_finished_sent: true,
+            inherited_entry: None,
             shutdown: false,
             clock: Clock::default(),
             animation_frame_requested: false,
@@ -391,8 +408,8 @@ impl Engine {
             EngineCommand::Navigate { input } => self.navigate_input(&input),
             EngineCommand::Reload { bypass_cache } => self.reload(bypass_cache),
             EngineCommand::Stop => self.stop(),
-            EngineCommand::GoBack => self.traverse(-1),
-            EngineCommand::GoForward => self.traverse(1),
+            EngineCommand::GoBack => self.traverse(-1, true),
+            EngineCommand::GoForward => self.traverse(1, true),
             EngineCommand::Resize {
                 viewport,
                 device_pixel_ratio,
@@ -567,6 +584,7 @@ impl Engine {
             cache_mode,
             user_activated: false,
             restore_scroll: None,
+            browser_initiated: false,
         };
         let (doc, parser, encoding) = start_html_bytes(bytes, None, Some(encoding));
         let extras = DocExtras {
@@ -574,6 +592,7 @@ impl Engine {
             encoding: Some(encoding),
             scripting: true,
             parser: Some(parser),
+            inherit: self.inherited_entry.take(),
             ..DocExtras::default()
         };
         self.commit_page(req, doc, url, DocKind::Html, security, extras);
@@ -1065,18 +1084,38 @@ impl Engine {
     /// tasks, timers, animation frames) calls this afterwards too.
     pub(crate) fn apply_script_requests(&mut self) -> bool {
         self.apply_geometry_requests();
+        // A hyperlink that does not start a document navigation of its own
+        // (a fragment of this document, `javascript:`) happened before a
+        // navigation the script recorded after or before it, and does not
+        // cancel it.
+        let mut acted = false;
+        if let Some(runtime) = self.script.as_ref()
+            && let Some(activation) =
+                crate::script::bindings::events::take_link_activation_unless_navigating(
+                    &runtime.host,
+                )
+        {
+            self.follow_activation(activation);
+            acted = true;
+        }
         // `location`, `history` and `pushState` (a later one replaces an
-        // earlier hyperlink activation, and the other way round).
+        // earlier hyperlink activation that navigates, and the other way
+        // round).
         if self.apply_navigation_requests() {
             return true;
         }
         let Some(runtime) = self.script.as_ref() else {
-            return false;
+            return acted;
         };
         let Some(activation) = crate::script::bindings::events::take_link_activation(&runtime.host)
         else {
-            return false;
+            return acted;
         };
+        self.follow_activation(activation);
+        true
+    }
+
+    fn follow_activation(&mut self, activation: crate::script::bindings::events::LinkActivation) {
         let button = if activation.button == 1 {
             MouseButton::Middle
         } else {
@@ -1089,7 +1128,6 @@ impl Engine {
             activation.modifiers,
             activation.user_activated,
         );
-        true
     }
 
     fn mouse_move(&mut self, position: Point, modifiers: Modifiers) {
@@ -1191,8 +1229,8 @@ impl Engine {
             }
         }
         match button {
-            MouseButton::Back => return self.traverse(-1),
-            MouseButton::Forward => return self.traverse(1),
+            MouseButton::Back => return self.traverse(-1, true),
+            MouseButton::Forward => return self.traverse(1, true),
             MouseButton::Right => return,
             MouseButton::Left | MouseButton::Middle => {}
         }
@@ -1283,6 +1321,11 @@ impl Engine {
         modifiers: Modifiers,
         user_activated: bool,
     ) {
+        // A page's own link activation (`a.click()` from a timer) is not
+        // the user's: it cannot cancel what the user started.
+        if !user_activated && self.browser_navigation_in_flight() {
+            return;
+        }
         let link_target = self.page.borrow().link_target(link);
         if let Some(target) = link_target {
             let t = target.trim().to_ascii_lowercase();
@@ -1344,6 +1387,7 @@ impl Engine {
             cache_mode: CacheMode::Default,
             user_activated,
             restore_scroll: None,
+            browser_initiated: false,
         });
     }
 

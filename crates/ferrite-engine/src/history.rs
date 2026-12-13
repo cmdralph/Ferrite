@@ -64,6 +64,12 @@ pub(crate) struct HistoryEntry {
     /// number, so a cached `history.state` is valid only while the
     /// current entry's serial is unchanged. 0 until the entry is stored.
     pub serial: u64,
+    /// Names the entry for as long as it exists: [`History::push`] gives it
+    /// a number, [`History::replace`] and [`History::replace_at`] keep the
+    /// number of the entry they replace. A navigation in flight remembers
+    /// the entry it is for by this (an index would name another entry
+    /// after a `pushState()`). 0 until the entry is stored.
+    pub id: u64,
 }
 
 impl HistoryEntry {
@@ -78,6 +84,7 @@ impl HistoryEntry {
             state_bytes: 0,
             scroll_restoration: ScrollRestoration::Auto,
             serial: 0,
+            id: 0,
         }
     }
 
@@ -98,6 +105,7 @@ pub(crate) struct History {
     entries: Vec<HistoryEntry>,
     index: Option<usize>,
     next_serial: u64,
+    next_id: u64,
 }
 
 impl History {
@@ -122,6 +130,15 @@ impl History {
 
     pub(crate) fn get(&self, i: usize) -> Option<&HistoryEntry> {
         self.entries.get(i)
+    }
+
+    /// The index of the entry numbered `id` (see [`HistoryEntry::id`]), if
+    /// it still exists.
+    pub(crate) fn index_of(&self, id: u64) -> Option<usize> {
+        if id == 0 {
+            return None;
+        }
+        self.entries.iter().position(|e| e.id == id)
     }
 
     pub(crate) fn can_go_back(&self) -> bool {
@@ -152,6 +169,8 @@ impl History {
     /// Push an entry after the current one, dropping forward entries.
     pub(crate) fn push(&mut self, mut entry: HistoryEntry) {
         self.stamp(&mut entry);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        entry.id = self.next_id;
         if let Some(i) = self.index {
             self.entries.truncate(i + 1);
         } else {
@@ -169,7 +188,10 @@ impl History {
     pub(crate) fn replace(&mut self, mut entry: HistoryEntry) {
         self.stamp(&mut entry);
         match self.current_mut() {
-            Some(current) => *current = entry,
+            Some(current) => {
+                entry.id = current.id;
+                *current = entry;
+            }
             None => self.push(entry),
         }
     }
@@ -179,6 +201,7 @@ impl History {
     pub(crate) fn replace_at(&mut self, i: usize, mut entry: HistoryEntry) {
         if i < self.entries.len() {
             self.stamp(&mut entry);
+            entry.id = self.entries[i].id;
             self.entries[i] = entry;
             self.index = Some(i);
         }
@@ -214,6 +237,10 @@ impl HistoryHandle {
 
     pub(crate) fn current_mut(&self) -> Option<RefMut<'_, HistoryEntry>> {
         RefMut::filter_map(self.0.borrow_mut(), History::current_mut).ok()
+    }
+
+    pub(crate) fn index_of(&self, id: u64) -> Option<usize> {
+        self.0.borrow().index_of(id)
     }
 
     /// The entry at `i`, copied.
@@ -353,6 +380,28 @@ mod tests {
         // Out of range: nothing changes.
         h.replace_at(9, entry("z"));
         assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn entries_keep_their_id_when_replaced() {
+        let mut h = History::default();
+        h.push(entry("a"));
+        h.push(entry("b"));
+        let (a, b) = (h.get(0).unwrap().id, h.get(1).unwrap().id);
+        assert!(a != 0 && b != 0 && a != b);
+        h.replace(entry("b2"));
+        assert_eq!(h.current().unwrap().id, b);
+        h.replace_at(0, entry("a2"));
+        assert_eq!(h.get(0).unwrap().id, a);
+        assert_eq!(h.index_of(b), Some(1));
+        // Pushing after going back drops the forward entry and its id; ids
+        // are never reused.
+        assert_eq!(h.index(), Some(0));
+        h.push(entry("d"));
+        assert_eq!(h.index_of(b), None);
+        assert_eq!(h.index_of(0), None);
+        assert_eq!(h.len(), 2);
+        assert!(h.current().unwrap().id > b);
     }
 
     #[test]

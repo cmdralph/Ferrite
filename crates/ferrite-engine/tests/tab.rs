@@ -9,7 +9,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{FakeSink, Resp, Server, config, net, png, summarize};
+use common::{FakeSink, Resp, Server, address_bar, config, net, png, summarize};
 use ferrite_engine::messages::{CursorKind, MouseButton};
 use ferrite_engine::{EngineCommand, EngineEvent, SecurityState, TabHandle, TabId, spawn_tab};
 use ferrite_gfx::Size;
@@ -61,7 +61,7 @@ fn navigation_commits_and_finishes() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, EngineEvent::NavigationStarted { url: u } if *u == url))
+            .any(|e| matches!(e, EngineEvent::NavigationStarted { url: u, .. } if *u == url))
     );
     assert!(events.iter().any(|e| matches!(
         e,
@@ -237,6 +237,33 @@ fn no_content_keeps_the_current_page() {
 }
 
 #[test]
+fn no_content_and_stop_show_the_document_in_the_address_bar_again() {
+    let server = site();
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    navigate(&t, &server.url("/a"));
+    sink.wait_finished();
+    // 204: the typed URL showed while it loaded, then the document's own
+    // URL is back.
+    sink.clear();
+    navigate(&t, &server.url("/nocontent"));
+    let events = sink.wait_finished();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        EngineEvent::NavigationStarted { url, browser_initiated: true } if url.ends_with("/nocontent")
+    )));
+    assert_eq!(address_bar(&events), Some(server.url("/a")));
+    // Stop.
+    sink.clear();
+    navigate(&t, &server.url("/slow"));
+    sink.wait_for("request", |_| server.count("/slow") == 1);
+    t.send(EngineCommand::Stop);
+    let events = sink.wait_finished();
+    assert_eq!(address_bar(&events), Some(server.url("/a")));
+    assert!(sink.committed_urls().is_empty());
+}
+
+#[test]
 fn stop_cancels_a_pending_navigation() {
     let server = site();
     let sink = FakeSink::new();
@@ -263,7 +290,7 @@ fn javascript_urls_are_ignored_and_reported() {
     sink.wait_finished();
     let events = sink.events();
     assert!(!events.iter().any(
-        |e| matches!(e, EngineEvent::NavigationStarted { url } if url.starts_with("javascript"))
+        |e| matches!(e, EngineEvent::NavigationStarted { url, .. } if url.starts_with("javascript"))
     ));
     assert!(
         compat
@@ -328,7 +355,7 @@ fn fragment_navigation_stays_in_the_document() {
             )
         })
     });
-    assert_eq!(sink.committed_urls(), vec![server.url("/a#sec")]);
+    assert_eq!(sink.document_urls(), vec![server.url("/a#sec")]);
     let events = sink.events();
     // Same document: no new load, no NavigationStarted.
     assert!(
@@ -350,7 +377,7 @@ fn fragment_navigation_stays_in_the_document() {
             )
         })
     });
-    assert_eq!(sink.committed_urls(), vec![server.url("/a")]);
+    assert_eq!(sink.document_urls(), vec![server.url("/a")]);
     assert!(
         sink.events()
             .iter()
@@ -905,7 +932,7 @@ fn fragment_links_scroll_and_set_target() {
         scrolled_to(e).is_some() && newest_frame_has(e, LIME)
     });
     assert_eq!(scrolled_to(&events), Some(Point::new(0.0, 2040.0)));
-    assert_eq!(sink.committed_urls(), vec![server.url("/#t")]);
+    assert_eq!(sink.document_urls(), vec![server.url("/#t")]);
     let rects = rects_of(&events, LIME).unwrap();
     assert!(
         rects
@@ -926,7 +953,7 @@ fn fragment_links_scroll_and_set_target() {
             && e.iter().any(|e| matches!(e, EngineEvent::Frame(_)))
             && !newest_frame_has(e, LIME)
     });
-    assert_eq!(sink.committed_urls(), vec![server.url("/")]);
+    assert_eq!(sink.document_urls(), vec![server.url("/")]);
     assert_eq!(sink.last_history(), Some((false, true)));
     // Forward: the target again.
     sink.clear();

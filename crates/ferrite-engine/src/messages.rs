@@ -206,13 +206,32 @@ pub enum CursorKind {
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Frame(Frame),
+    /// A navigation to `url` started. `browser_initiated`: the user started
+    /// it from the browser's own UI (a typed URL, the Reload, Back and
+    /// Forward buttons); only then does the address bar show the pending
+    /// `url`. A page's own navigations and clicked links leave it alone, so
+    /// a page cannot make the bar name another site while it stays on
+    /// screen.
     NavigationStarted {
         url: String,
+        browser_initiated: bool,
     },
-    /// The new document was committed (URL bar and security indicator
-    /// update). Also sent for same-document navigations (fragments, history
-    /// traversal between fragments), which keep the document.
+    /// A new document was committed: the UI starts afresh (URL bar,
+    /// security indicator, title, favicon, scroll position). Same-document
+    /// navigations send [`EngineEvent::DocumentUrlChanged`] instead.
     Committed {
+        url: String,
+        security: SecurityState,
+    },
+    /// The current document's URL and security state, with the document
+    /// itself unchanged: after a fragment navigation, `pushState()` and
+    /// `replaceState()`, a traversal within the document, and whenever a
+    /// navigation ends without a commit (`204`/`205`, Stop, one a
+    /// same-document navigation cancelled), so the address bar shows the
+    /// document on screen again. The UI updates the URL and the security
+    /// indicator and nothing else (title, favicon, hovered link, cursor,
+    /// load error and scroll stay).
+    DocumentUrlChanged {
         url: String,
         security: SecurityState,
     },

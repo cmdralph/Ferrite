@@ -299,6 +299,19 @@ impl FakeSink {
             .collect()
     }
 
+    /// The URLs the UI was told the document is at: new documents
+    /// (`Committed`) and same-document changes (`DocumentUrlChanged`).
+    pub fn document_urls(&self) -> Vec<String> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                EngineEvent::Committed { url, .. }
+                | EngineEvent::DocumentUrlChanged { url, .. } => Some(url),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn titles(&self) -> Vec<String> {
         self.events()
             .into_iter()
@@ -325,6 +338,22 @@ impl FakeSink {
             _ => None,
         })
     }
+}
+
+/// What the address bar shows after `events`, as the UI keeps it: the URL
+/// of the newest `Committed` or `DocumentUrlChanged`, or of a
+/// `NavigationStarted` the user started.
+pub fn address_bar(events: &[EngineEvent]) -> Option<String> {
+    events.iter().fold(None, |bar, e| match e {
+        EngineEvent::Committed { url, .. } | EngineEvent::DocumentUrlChanged { url, .. } => {
+            Some(url.clone())
+        }
+        EngineEvent::NavigationStarted {
+            url,
+            browser_initiated: true,
+        } => Some(url.clone()),
+        _ => bar,
+    })
 }
 
 /// A one-line description of each event (frames are large).

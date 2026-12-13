@@ -19,6 +19,17 @@ fn content_may_open(url: &Url, local_access: bool, privileged: bool) -> bool {
     }
 }
 
+/// Whether the documents at `a` and `b` are of one origin (a document of an
+/// opaque origin, such as a `file:` or `data:` page, only of itself: the
+/// same URL but for its query and fragment).
+fn same_origin(a: &Url, b: &Url) -> bool {
+    let (oa, ob) = (a.origin(), b.origin());
+    if oa.is_tuple() || ob.is_tuple() {
+        return oa == ob;
+    }
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.path() == b.path()
+}
+
 impl Engine {
     /// Address-bar input (see [`crate::fixup`]).
     pub(crate) fn navigate_input(&mut self, input: &str) {
@@ -33,6 +44,7 @@ impl Engine {
             cache_mode: CacheMode::Default,
             user_activated: true,
             restore_scroll: None,
+            browser_initiated: true,
         });
     }
 
@@ -46,6 +58,7 @@ impl Engine {
             cache_mode: CacheMode::Default,
             user_activated: false,
             restore_scroll: None,
+            browser_initiated: true,
         });
     }
 
@@ -73,6 +86,7 @@ impl Engine {
             cache_mode: CacheMode::Default,
             user_activated: false,
             restore_scroll: None,
+            browser_initiated: false,
         };
         self.load_finished_sent = false;
         let extras = DocExtras {
@@ -114,6 +128,7 @@ impl Engine {
             cache_mode: CacheMode::Default,
             user_activated: false,
             restore_scroll: None,
+            browser_initiated: false,
         };
         let mut headers = HeaderMap::new();
         if let Ok(value) = HeaderValue::from_str(content_type) {
@@ -167,6 +182,7 @@ impl Engine {
         self.cancel_navigation();
         self.send(EngineEvent::NavigationStarted {
             url: url.to_string(),
+            browser_initiated: req.browser_initiated,
         });
         self.load_finished_sent = false;
         self.progress = 0.05;
@@ -279,8 +295,7 @@ impl Engine {
             {
                 c.cancel();
             }
-            self.send(EngineEvent::LoadFinished);
-            self.load_finished_sent = true;
+            self.end_without_commit();
             return;
         }
         if (attachment || known_unsupported) && head.ok() {
@@ -339,8 +354,7 @@ impl Engine {
         }
         let status = head.status.as_u16();
         if status == 204 || status == 205 {
-            self.send(EngineEvent::LoadFinished);
-            self.load_finished_sent = true;
+            self.end_without_commit();
             return;
         }
         check_panic_trigger(url.as_str());
@@ -484,6 +498,7 @@ impl Engine {
             cache_mode: req.cache_mode,
             user_activated: false,
             restore_scroll: None,
+            browser_initiated: req.browser_initiated,
         };
         self.commit_page(
             request,
@@ -517,6 +532,7 @@ impl Engine {
             cache_mode: req.cache_mode,
             user_activated: false,
             restore_scroll: req.restore_scroll,
+            browser_initiated: req.browser_initiated,
         };
         let extras = DocExtras {
             title,
@@ -535,7 +551,7 @@ impl Engine {
         url: Url,
         kind: DocKind,
         security: SecurityState,
-        extras: DocExtras,
+        mut extras: DocExtras,
     ) {
         self.nav = None;
         let init = PageInit {
@@ -575,33 +591,55 @@ impl Engine {
             Point::ZERO,
             self.page.borrow().id,
         );
+        // What the entry brings from the one it replaces: its state, scroll
+        // position and scroll restoration mode (HTML §7.4.6.1 "reload" keeps
+        // them, traversal restores them), but not when the response was
+        // redirected (HTML "create navigation params by fetching" resets
+        // the classic history API state on every redirect, and a redirect
+        // may lead to another origin) or the entry's URL is another
+        // origin's.
+        let inheritable = |old: HistoryEntry| {
+            (equal_except_fragment(&url, &req.url) && same_origin(&old.url, &url)).then_some(old)
+        };
+        let mut inherited = None;
         match req.kind {
             NavKind::Push => self.history.push(entry),
-            NavKind::Replace => self.history.replace(entry),
-            NavKind::Reload => {
-                // HTML §7.4.6.1 "reload": the entry keeps its scroll
-                // position, its state and its scroll restoration mode.
-                let old = self.history.current().map(|e| e.clone());
-                if let Some(old) = old {
-                    entry.inherit(&old);
-                }
-                if entry.scroll_restoration == ScrollRestoration::Auto {
-                    self.pending_scroll = Some(PendingScroll::Restore(entry.scroll));
+            NavKind::Replace => {
+                // A document committed again after an encoding change.
+                inherited = extras.inherit.take();
+                if let Some(old) = &inherited {
+                    entry.inherit(old);
                 }
                 self.history.replace(entry);
             }
-            NavKind::Traverse(i) => match self.history.get(i) {
-                Some(old) => {
-                    entry.inherit(&old);
-                    if entry.scroll_restoration == ScrollRestoration::Auto {
-                        self.pending_scroll = Some(PendingScroll::Restore(entry.scroll));
+            NavKind::Reload(id) | NavKind::Traverse(id) => {
+                match self
+                    .history
+                    .index_of(id)
+                    .and_then(|i| self.history.get(i).map(|old| (i, old)))
+                {
+                    Some((i, old)) => {
+                        inherited = inheritable(old);
+                        if let Some(old) = &inherited {
+                            entry.inherit(old);
+                        }
+                        self.history.replace_at(i, entry);
                     }
-                    self.history.replace_at(i, entry);
+                    // The entry is gone (a `pushState()` or another
+                    // navigation dropped it): a new one, with nothing from
+                    // another.
+                    None => self.history.push(entry),
                 }
-                None => self.history.push(entry),
-            },
+            }
         }
-        if let Some(p) = req.restore_scroll {
+        if let Some(old) = &inherited
+            && old.scroll_restoration == ScrollRestoration::Auto
+        {
+            self.pending_scroll = Some(PendingScroll::Restore(old.scroll));
+        }
+        if inherited.is_some()
+            && let Some(p) = req.restore_scroll
+        {
             self.pending_scroll = Some(PendingScroll::Restore(p));
         }
         if self.pending_scroll.is_none()
@@ -609,6 +647,7 @@ impl Engine {
         {
             self.pending_scroll = Some(PendingScroll::Fragment(f.to_string()));
         }
+        self.inherited_entry = inherited;
         self.history.retain_doc(self.page.borrow().id);
         self.load_finished_sent = false;
         self.send(EngineEvent::Committed {
@@ -679,18 +718,28 @@ impl Engine {
         self.pending_scroll = None;
         let fragment = url.fragment().unwrap_or("").to_string();
         self.scroll_to_fragment(&fragment);
-        self.send_committed();
+        self.send_document_url_changed();
         self.send_history();
         self.fire_history_events(&old_url, &url);
     }
 
-    /// Tell the UI the document's URL (and security state) as they are now.
-    pub(super) fn send_committed(&self) {
+    /// Tell the UI the document's URL (and security state) as they are
+    /// now, the document itself being the one it shows.
+    pub(super) fn send_document_url_changed(&self) {
         let (url, security) = {
             let page = self.page.borrow();
             (page.url.to_string(), page.security.clone())
         };
-        self.send(EngineEvent::Committed { url, security });
+        self.send(EngineEvent::DocumentUrlChanged { url, security });
+    }
+
+    /// A navigation ended without a document to commit (`204`, `205`):
+    /// the load is over, and the address bar, which may show the URL it
+    /// was going to, names the document on screen again.
+    fn end_without_commit(&mut self) {
+        self.send_document_url_changed();
+        self.send(EngineEvent::LoadFinished);
+        self.load_finished_sent = true;
     }
 
     /// HTML §7.4.6.3 "update document for history step application" for a
@@ -720,7 +769,7 @@ impl Engine {
         };
         let pending = bindings::navigation::take_pending(&runtime.host);
         if pending.committed {
-            self.send_committed();
+            self.send_document_url_changed();
             self.send_history();
             if self.page.borrow().title.is_none() {
                 // Without a `<title>` the URL is the title.
@@ -729,19 +778,48 @@ impl Engine {
             }
         }
         if pending.scrolled_to_fragment {
-            self.pending_scroll = None;
+            // A restored position is void. If the fragment named nothing yet
+            // (the parser has not reached the element), HTML §7.4.6.4 "try
+            // to scroll to the fragment" goes on trying with the
+            // document's URL fragment: after the next layouts, until the
+            // document has loaded. (The hook runs after the script, by
+            // which time the parser may have finished: whether the
+            // document is "still loading" cannot decide this.)
+            let fragment = pending
+                .fragment_unresolved
+                .then(|| self.page.borrow().url.fragment().map(str::to_string))
+                .flatten();
+            self.pending_scroll = fragment.map(PendingScroll::Fragment);
         }
         let Some(request) = pending.request else {
             return false;
         };
         let log = self.setup.compat.clone();
         let url = self.page.borrow().url_arc();
+        let gesture = pending.activated;
         log.scope(Some(url), || match request {
-            NavigationRequest::Navigate { url, replace } => self.navigate_from_script(url, replace),
-            NavigationRequest::Reload => self.reload_with(false, false),
-            NavigationRequest::Traverse(delta) => self.traverse_from_script(delta),
+            NavigationRequest::Navigate { url, replace } => {
+                self.navigate_from_script(url, replace, gesture);
+            }
+            NavigationRequest::Reload => {
+                if gesture || !self.browser_navigation_in_flight() {
+                    self.reload_with(false, false);
+                }
+            }
+            NavigationRequest::Traverse(delta) => self.traverse_from_script(delta, gesture),
         });
         true
+    }
+
+    /// Whether a navigation the user started from the browser's UI waits
+    /// for its response. A page's navigation without a user gesture is
+    /// ignored meanwhile (HTML §7.4.2.2 "navigate": a navigation the
+    /// browser started is not the page's to cancel), or a page could keep
+    /// the user from ever leaving it.
+    pub(super) fn browser_navigation_in_flight(&self) -> bool {
+        self.nav
+            .as_ref()
+            .is_some_and(|nav| nav.request.browser_initiated)
     }
 
     /// Start the navigation a script requested (`location.href = …`,
@@ -749,7 +827,10 @@ impl Engine {
     /// referrer and policy, so every check on content navigations applies;
     /// a script is never trusted to open `ferrite:`, `file:` (unless it
     /// runs from a `file:` page) or `data:` URLs.
-    fn navigate_from_script(&mut self, url: Url, replace: bool) {
+    fn navigate_from_script(&mut self, url: Url, replace: bool, gesture: bool) {
+        if !gesture && self.browser_navigation_in_flight() {
+            return;
+        }
         let initiator = {
             let page = self.page.borrow();
             Initiator::Content {
@@ -772,12 +853,15 @@ impl Engine {
             cache_mode: CacheMode::Default,
             user_activated: false,
             restore_scroll: None,
+            browser_initiated: false,
         });
     }
 
     /// Scroll to the indicated part of the document and set `:target`.
     /// Returns false when the target has no box yet.
     pub(super) fn scroll_to_fragment(&mut self, fragment: &str) -> bool {
+        // Where the element is depends on what script changed so far.
+        self.page.borrow_mut().flush_layout();
         let indicated = self.page.borrow().indicated_part(fragment);
         match indicated {
             Indicated::Top => {
@@ -810,15 +894,14 @@ impl Engine {
     /// Reload the current entry; `user_activated`: the user asked for it
     /// (not a script).
     fn reload_with(&mut self, bypass_cache: bool, user_activated: bool) {
-        let url = self
-            .history
-            .current()
-            .map(|e| e.url.clone())
-            .unwrap_or_else(|| self.page.borrow().url.clone());
+        let (url, id) = self.history.current().map_or_else(
+            || (self.page.borrow().url.clone(), 0),
+            |e| (e.url.clone(), e.id),
+        );
         self.begin_navigation(NavRequest {
             url,
             fallback: None,
-            kind: NavKind::Reload,
+            kind: NavKind::Reload(id),
             initiator: Initiator::Browser,
             // A normal reload revalidates; a hard reload bypasses the cache.
             cache_mode: if bypass_cache {
@@ -828,11 +911,15 @@ impl Engine {
             },
             user_activated,
             restore_scroll: None,
+            browser_initiated: user_activated,
         });
     }
 
     pub(super) fn stop(&mut self) {
-        self.cancel_navigation();
+        if self.nav.is_some() {
+            self.cancel_navigation();
+            self.send_document_url_changed();
+        }
         self.page.borrow_mut().cancel_all();
         if !self.load_finished_sent {
             self.load_finished_sent = true;
@@ -844,8 +931,11 @@ impl Engine {
     /// it is always fine; to another document it must pass the checks a
     /// content navigation to that entry's URL would, so a web page cannot
     /// reach `ferrite:`, `data:` or (from the web) `file:` entries.
-    fn traverse_from_script(&mut self, delta: isize) {
-        let Some(entry) = self.history.offset(delta).and_then(|i| self.history.get(i)) else {
+    fn traverse_from_script(&mut self, delta: isize, gesture: bool) {
+        let Some(target) = self.history.offset(delta) else {
+            return;
+        };
+        let Some(entry) = self.history.get(target) else {
             return;
         };
         let same_document = entry.doc_id == self.page.borrow().id && entry.doc_id != 0;
@@ -854,11 +944,21 @@ impl Engine {
             tracing::debug!("blocked a script traversal to {}", entry.url);
             return;
         }
-        self.traverse(delta);
+        if !gesture && self.browser_navigation_in_flight() {
+            // The page may not cancel what the user started. A traversal
+            // to another document is ignored; one within the document
+            // happens, and the user's navigation goes on.
+            if same_document {
+                self.traverse_in_document(target, entry);
+            }
+            return;
+        }
+        self.traverse(delta, false);
     }
 
     /// HTML §7.4.6 "traverse the history by a delta".
-    pub(super) fn traverse(&mut self, delta: isize) {
+    /// `browser_initiated`: from the Back and Forward buttons, not a script.
+    pub(super) fn traverse(&mut self, delta: isize, browser_initiated: bool) {
         let Some(target) = self.history.offset(delta) else {
             return;
         };
@@ -873,14 +973,16 @@ impl Engine {
         }
         let restore_scroll =
             (entry.scroll_restoration == ScrollRestoration::Auto).then_some(entry.scroll);
+        let id = entry.id;
         self.begin_navigation(NavRequest {
             url: entry.url,
             fallback: None,
-            kind: NavKind::Traverse(target),
+            kind: NavKind::Traverse(id),
             initiator: Initiator::Browser,
             cache_mode: CacheMode::ForceCache,
             user_activated: false,
             restore_scroll,
+            browser_initiated,
         });
     }
 
@@ -899,20 +1001,27 @@ impl Engine {
             Indicated::Element(n) => self.page.borrow_mut().set_target(Some(n)),
             _ => self.page.borrow_mut().set_target(None),
         }
-        self.send_committed();
+        self.send_document_url_changed();
         self.send_history();
         let page_id = self.page.borrow().id;
+        // Where to restore, as the entry had it before the listeners ran:
+        // they may replace the state of this very entry, which saves the
+        // scroll position the page has by then.
+        let (entry_id, position) = (entry.id, entry.scroll);
         self.fire_history_events(&old_url, &entry.url);
         // Where a listener scrolled, before the position is restored.
         self.apply_geometry_requests();
-        // A listener may have navigated again; its entry decides then.
-        let unchanged = self.page.borrow().id == page_id
-            && self
-                .history
-                .current()
-                .is_some_and(|e| e.serial == entry.serial);
-        if unchanged && entry.scroll_restoration == ScrollRestoration::Auto {
-            self.scroll_root_to(entry.scroll);
+        // A listener may have navigated again; then its entry decides. The
+        // mode may have changed too (`history.scrollRestoration`).
+        let restore = self.page.borrow().id == page_id
+            && self.history.current().is_some_and(|e| {
+                e.id == entry_id && e.scroll_restoration == ScrollRestoration::Auto
+            });
+        if restore {
+            // The position is clamped to what the listeners made of the
+            // layout.
+            self.page.borrow_mut().flush_layout();
+            self.scroll_root_to(position);
         }
     }
 }

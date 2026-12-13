@@ -366,6 +366,7 @@ fn engine_events_update_the_chrome() {
         id,
         EngineEvent::NavigationStarted {
             url: "https://example.com/".into(),
+            browser_initiated: true,
         },
         cx,
     );
@@ -499,6 +500,7 @@ fn failed_loads_show_the_engine_error_page_without_an_overlay() {
         id,
         EngineEvent::NavigationStarted {
             url: "https://unreachable.test/".into(),
+            browser_initiated: true,
         },
         cx,
     );
