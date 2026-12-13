@@ -177,6 +177,45 @@ fn hostile_sources() -> Vec<(&'static str, String)> {
                 ")".repeat(250)
             ),
         ),
+        // Boa's lexer reads these as regular expressions while the parser
+        // peeks, before the parse fails (the other reading divides a
+        // string).
+        (
+            "regular expression after a key",
+            format!("if (0) x = {{ x /'{}'/ }};", "|".repeat(270_000)),
+        ),
+        (
+            "regular expression after a parameter of a method",
+            format!("class A {{ return(a /'{}'/) {{}} }}", "|".repeat(270_000)),
+        ),
+        (
+            "regular expression after another in a binding pattern",
+            format!("let {{ x /'/ /{}/ ' }} = y;", "|".repeat(270_000)),
+        ),
+        (
+            "regular expression after a stray bracket",
+            format!("x = y\n/= {{ ] /'{}'/", "|".repeat(270_000)),
+        ),
+        // regress makes each reference to a name that n groups share a chain
+        // of n nodes: 3.6 GB here.
+        (
+            "references to duplicate named groups",
+            format!(
+                "if (0) x = /(?:{}){}/;",
+                vec!["(?<a>a)"; 1_000].join("|"),
+                "\\k<a>".repeat(40_000)
+            ),
+        ),
+        // regress copies the rest of the literal at each `{`: 16 s here.
+        (
+            "braces in a regular expression",
+            format!("if (0) x = /{}/;", "{".repeat(400_000)),
+        ),
+        // An unclosed `\u{` has it read the rest: minutes here.
+        (
+            "unclosed escapes in a regular expression",
+            format!("if (0) x = /{}/;", "\\u{".repeat(200_000)),
+        ),
     ]);
     sources
 }
@@ -494,12 +533,21 @@ fn regular_expressions_at_the_bounds_run() {
         let mut realm = realm();
         let (open, close) = ("(?:".repeat(250), ")".repeat(250));
         let alternatives = vec!["a"; 10_000].join("|");
-        let named = format!("{}\\k<a>", vec!["(?<a>a)"; 1_000].join("|"));
+        let names = vec!["(?<a>a)"; 1_000].join("|");
+        let named = format!("{names}\\k<a>");
+        let long = "a".repeat(101);
         for (literal, input) in [
             (format!("/{alternatives}/"), "a"),
             (format!("/{open}{alternatives}{close}/"), "a"),
             (format!("/{open}{named}{close}/"), "aa"),
             (format!("/{}/", "()".repeat(5_000)), ""),
+            (
+                format!("/(?:{names}){}/", "\\k<a>".repeat(100)),
+                long.as_str(),
+            ),
+            (format!("/{}|/", "{".repeat(22_000)), ""),
+            (format!("/{}|/", "\\u{".repeat(4_000)), ""),
+            (format!("/|{}/u", "\\p{L}".repeat(240)), ""),
         ] {
             let test = format!("{literal}.test('{input}')");
             assert_eq!(eval_str(realm.as_mut(), &format!("{test} + ''")), "true");
