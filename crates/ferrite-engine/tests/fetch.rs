@@ -232,9 +232,16 @@ fn redirects_are_followed_and_reported() {
             &mut page,
             "fetch('/redirect').then(r => { log.push(r.redirected, r.url.endsWith('/text'), r.status);
                return fetch('/redirect', { redirect: 'error' }); })
-               .catch(e => { log.push(e instanceof TypeError, e.message); done = true; });",
+               .catch(e => { log.push(e instanceof TypeError, e.message);
+                 return fetch('/redirect', { redirect: 'manual' }); })
+               .then(r => { log.push(r.type, r.status, r.ok, r.statusText === '', r.url.endsWith('/redirect'), [...r.headers].length);
+                 return r.text(); })
+               .then(t => { log.push(JSON.stringify(t)); done = true; });",
         );
-        assert_eq!(log, "true|true|200|true|Failed to fetch");
+        assert_eq!(
+            log,
+            "true|true|200|true|Failed to fetch|opaqueredirect|0|false|true|true|0|\"\""
+        );
     });
 }
 
@@ -1147,5 +1154,94 @@ fn too_many_fetches_in_flight_are_refused() {
             std::thread::sleep(Duration::from_millis(20));
         }
         js::run_clean(&mut page, "window.stop()");
+    });
+}
+
+// ----------------------------------------------------------------------
+// Cross-origin responses
+// ----------------------------------------------------------------------
+
+/// A second server: another origin than the page's.
+fn other_origin() -> Server {
+    Server::start(|req| match req.path.as_str() {
+        "/secret" => Resp::new(200, "text/plain", "secret").header("X-Secret", "1"),
+        "/redirect" => Resp::redirect(302, "/secret"),
+        _ => Resp::not_found(),
+    })
+}
+
+#[test]
+fn cross_origin_fetch_without_cors_headers_is_a_network_error() {
+    js::on_tab_thread(|| {
+        let server = echo_server();
+        let other = other_origin();
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            &format!(
+                "fetch('{}').then(r => {{ log.push('resolved', r.type); done = true; }},
+                   e => {{ log.push(e instanceof TypeError, e.message); done = true; }});",
+                other.url("/secret")
+            ),
+        );
+        assert_eq!(log, "true|Failed to fetch");
+        // The console says why, with the URL and the origin.
+        let console = page.console();
+        assert!(
+            console
+                .iter()
+                .any(|e| e.level == ferrite_engine::ConsoleLevel::Error
+                    && e.message.contains(&other.url("/secret"))
+                    && e.message
+                        .contains(&server.url("/")[..server.url("/").len() - 1])),
+            "{console:?}"
+        );
+    });
+}
+
+#[test]
+fn cross_origin_no_cors_fetch_is_opaque() {
+    js::on_tab_thread(|| {
+        let server = echo_server();
+        let other = other_origin();
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            &format!(
+                "fetch('{}', {{ mode: 'no-cors' }}).then(r => {{
+                   log.push(r.type, r.status, r.statusText === '', r.ok, r.url === '', [...r.headers].length, r.headers.get('x-secret'), r.bodyUsed);
+                   return r.text(); }})
+                 .then(t => {{ log.push(JSON.stringify(t)); done = true; }});",
+                other.url("/secret")
+            ),
+        );
+        assert_eq!(log, "opaque|0|true|false|true|0||false|\"\"");
+    });
+}
+
+#[test]
+fn cross_origin_xhr_without_cors_headers_errors() {
+    js::on_tab_thread(|| {
+        let server = echo_server();
+        let other = other_origin();
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            &format!(
+                "{LOG_EVENTS} xhr.open('GET', '{}'); xhr.send();",
+                other.url("/secret")
+            ),
+        );
+        assert_eq!(
+            log,
+            "readystatechange:1|loadstart:1(0/0,false)|readystatechange:4|error:4(0/0,false)|loadend:4(0/0,false)"
+        );
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "[xhr.status, xhr.responseText === '', xhr.getAllResponseHeaders() === ''].join()"
+            ),
+            "0,true,true"
+        );
     });
 }

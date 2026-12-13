@@ -42,7 +42,7 @@ use super::headers::{
 };
 use super::payload::SharedBody;
 use super::request::normalize_method;
-use super::{Queued, Receiver, finish, report_network_error, start, type_error};
+use super::{Context, Queued, Receiver, finish, report_network_error, start, type_error};
 use crate::script::ScriptHost;
 use crate::script::bindings::window;
 
@@ -274,6 +274,7 @@ struct XhrOp {
     url: String,
     method: String,
     origin: String,
+    context: Context,
 }
 
 impl XhrOp {
@@ -394,7 +395,14 @@ impl Receiver for XhrOp {
             return;
         }
         match event {
-            Queued::Head(head) => self.on_head(realm, token, &head),
+            Queued::Head(head) => match self.context.filter(*head) {
+                Ok(head) => self.on_head(realm, token, &head),
+                Err(error) => {
+                    // Not same-origin and not CORS-checked: a network error.
+                    finish(host, token, true);
+                    self.on_done(realm, host, token, Err(error));
+                }
+            },
             Queued::Data(chunks) => self.on_data(realm, host, token, chunks),
             Queued::Done(result) => self.on_done(realm, host, token, result),
         }
@@ -670,12 +678,14 @@ fn send(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let Value::Object(object) = args.this.clone() else {
         return Err(type_error(realm, "Illegal invocation"));
     };
+    let context = Context::of(&net);
     let op = Rc::new(XhrOp {
         xhr: Rc::clone(&xhr),
         _object: object,
         url: url.to_string(),
         method,
         origin,
+        context,
     });
     let Some(token) = start(realm, net, op.clone())? else {
         return Err(dom_error(

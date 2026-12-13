@@ -48,7 +48,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use ferrite_net::{Bytes, NetError, ResponseHead};
+use ferrite_net::{
+    Bytes, NetError, Origin, RedirectMode, Request, RequestMode, ResponseHead, ResponseType,
+};
 use ferrite_script::{CallArgs, Deferred, ErrorKind, Object, Realm, ScriptOrigin, Throw, Value};
 
 use super::events::abort::SignalRef;
@@ -102,6 +104,59 @@ struct Helpers {
 pub(crate) struct FetchState {
     inflight: RefCell<HashMap<u64, Rc<Inflight>>>,
     helpers: RefCell<Option<Helpers>>,
+}
+
+/// The context a response head is judged in: what its request asked for.
+#[derive(Clone)]
+pub(super) struct Context {
+    origin: Option<Origin>,
+    mode: RequestMode,
+    redirect: RedirectMode,
+}
+
+impl Context {
+    pub(super) fn of(request: &Request) -> Self {
+        Self {
+            origin: request.origin.clone(),
+            mode: request.mode.unwrap_or_else(|| request.destination.mode()),
+            redirect: request.redirect,
+        }
+    }
+
+    /// Fetch §4.1 "main fetch" and §4.4 "HTTP fetch": the response type
+    /// script gets. The loader applies the CORS checks and sets the type
+    /// ([`ResponseHead::response_type`]); this keeps the engine from
+    /// trusting a `basic` response that is not same-origin:
+    /// - `redirect: "manual"` turns a redirect status into an
+    ///   opaque-redirect response;
+    /// - a `no-cors` cross-origin response is opaque;
+    /// - any other cross-origin `basic` response did not go through the
+    ///   CORS check, which is a network error.
+    pub(super) fn filter(&self, mut head: ResponseHead) -> Result<ResponseHead, NetError> {
+        if self.redirect == RedirectMode::Manual
+            && matches!(head.status.as_u16(), 301 | 302 | 303 | 307 | 308)
+        {
+            head.response_type = ResponseType::OpaqueRedirect;
+            return Ok(head);
+        }
+        if head.response_type != ResponseType::Basic {
+            return Ok(head);
+        }
+        let same_origin = |url: &url::Url| {
+            url.scheme() == "data" || self.origin.as_ref().is_some_and(|o| url.origin() == *o)
+        };
+        if head.url_list.iter().chain([&head.url]).all(same_origin) {
+            return Ok(head);
+        }
+        if self.mode == RequestMode::NoCors {
+            head.response_type = ResponseType::Opaque;
+            return Ok(head);
+        }
+        Err(NetError::Cors {
+            reason: "the response is cross-origin and the loader did not apply the CORS check"
+                .into(),
+        })
+    }
 }
 
 /// Define the interfaces and `fetch()`.

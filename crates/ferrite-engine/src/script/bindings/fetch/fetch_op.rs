@@ -13,7 +13,9 @@ use super::super::webidl::require_args;
 use super::super::window::{define_window_members, this_window};
 use super::super::{host, with_page};
 use super::payload::{Failure, SharedBody};
-use super::{Queued, Receiver, finish, report_network_error, response, settle, start, type_error};
+use super::{
+    Context, Queued, Receiver, finish, report_network_error, response, settle, start, type_error,
+};
 use crate::script::ScriptHost;
 
 /// Where a `fetch()` is.
@@ -33,6 +35,7 @@ struct FetchOp {
     method: String,
     url: String,
     origin: String,
+    context: Context,
 }
 
 impl FetchOp {
@@ -57,11 +60,34 @@ impl FetchOp {
         finish(&host, self.token.get(), true);
     }
 
-    fn on_head(&self, realm: &mut dyn Realm, head: &ferrite_net::ResponseHead) {
+    fn on_head(
+        &self,
+        realm: &mut dyn Realm,
+        host: &ScriptHost,
+        token: u64,
+        head: ferrite_net::ResponseHead,
+    ) {
         if !matches!(*self.phase.borrow(), Phase::AwaitingHead) {
             return;
         }
-        match response::from_head(realm, head) {
+        let head = match self.context.filter(head) {
+            Ok(head) => head,
+            Err(error) => {
+                // Stop the body, then fail like any network error.
+                finish(host, token, true);
+                self.on_done(realm, host, token, Err(error));
+                return;
+            }
+        };
+        let hidden_body = matches!(
+            head.response_type,
+            ferrite_net::ResponseType::Opaque | ferrite_net::ResponseType::OpaqueRedirect
+        );
+        if hidden_body {
+            // Script never sees this body: do not download it.
+            finish(host, token, true);
+        }
+        match response::from_head(realm, &head) {
             Ok((object, shared)) => {
                 *self.phase.borrow_mut() = Phase::Streaming(shared);
                 let _ = settle(realm, &self.deferred, Ok(Value::Object(object)));
@@ -117,7 +143,7 @@ impl FetchOp {
 impl Receiver for FetchOp {
     fn receive(&self, realm: &mut dyn Realm, host: &Rc<ScriptHost>, token: u64, event: Queued) {
         match event {
-            Queued::Head(head) => self.on_head(realm, &head),
+            Queued::Head(head) => self.on_head(realm, host, token, *head),
             Queued::Data(chunks) => {
                 if let Phase::Streaming(Some(shared)) = &*self.phase.borrow() {
                     for chunk in chunks {
@@ -166,6 +192,7 @@ fn begin(realm: &mut dyn Realm, args: &CallArgs<'_>, deferred: &Deferred) -> Res
     let net = with_page(realm, |page| {
         request.net_request(page, Destination::Fetch, None, false)
     })?;
+    let context = Context::of(&net);
     let op = Rc::new(FetchOp {
         deferred: deferred.clone(),
         phase: RefCell::new(Phase::AwaitingHead),
@@ -173,6 +200,7 @@ fn begin(realm: &mut dyn Realm, args: &CallArgs<'_>, deferred: &Deferred) -> Res
         method: request.method.clone(),
         url: request.url.to_string(),
         origin,
+        context,
     });
     let Some(token) = start(realm, net, op.clone())? else {
         return Err(type_error(
