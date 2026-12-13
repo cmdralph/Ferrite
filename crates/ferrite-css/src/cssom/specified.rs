@@ -584,6 +584,9 @@ const RESERVED_FAMILY_WORDS: &[&str] = &[
     "revert-layer",
     "default",
     "none",
+    // Written bare, the parser reads these as the system font generic.
+    "-apple-system",
+    "BlinkMacSystemFont",
 ];
 
 /// Whether a family name can be written without quotes (CSS Fonts 4
@@ -595,6 +598,21 @@ fn family_is_ident_sequence(name: &str) -> bool {
     if RESERVED_FAMILY_WORDS
         .iter()
         .any(|k| name.eq_ignore_ascii_case(k))
+    {
+        return false;
+    }
+    // The parser refuses these as the first word of an unquoted name.
+    let first_word = name.split(' ').next().unwrap_or("");
+    if [
+        "initial",
+        "inherit",
+        "unset",
+        "revert",
+        "revert-layer",
+        "default",
+    ]
+    .iter()
+    .any(|k| first_word.eq_ignore_ascii_case(k))
     {
         return false;
     }

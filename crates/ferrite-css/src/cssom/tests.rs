@@ -2430,3 +2430,99 @@ fn cssom_core_7_many_moves_stay_fast() {
         t0.elapsed()
     );
 }
+
+#[test]
+fn cssom_core_19_grid_line_names_that_look_like_keywords() {
+    for css in [
+        "grid-column: span-start / auto",
+        "grid-column: --main / auto",
+        "grid-row: spanner / auto",
+        "grid-area: -x / auto / -y / auto",
+    ] {
+        let d = block(css);
+        let b = block(&d.css_text());
+        for p in [
+            "grid-row-start",
+            "grid-row-end",
+            "grid-column-start",
+            "grid-column-end",
+        ] {
+            assert_eq!(b.property_value(p), d.property_value(p), "{css}: {p}");
+        }
+    }
+    assert_eq!(
+        value("grid-column: span-start / auto", "grid-column"),
+        "span-start / auto"
+    );
+    // Numbers, `span` and lone names keep their forms.
+    assert_eq!(value("grid-column: 2 / auto", "grid-column"), "2");
+    assert_eq!(value("grid-column: span 2 / auto", "grid-column"), "span 2");
+    assert_eq!(value("grid-column: -1 / auto", "grid-column"), "-1");
+    assert_eq!(value("grid-column: a / a", "grid-column"), "a");
+    assert_eq!(value("grid-column: a 2 / auto", "grid-column"), "2 a");
+}
+
+#[test]
+fn cssom_core_20_contain_intrinsic_size_groups_auto_with_its_length() {
+    let d = block("contain-intrinsic-size: auto 300px");
+    assert_eq!(d.property_value("contain-intrinsic-width"), "auto 300px");
+    assert_eq!(d.property_value("contain-intrinsic-height"), "auto 300px");
+    assert_eq!(d.property_value("contain-intrinsic-size"), "auto 300px");
+    let d = block("contain-intrinsic-size: auto 300px none");
+    assert_eq!(d.property_value("contain-intrinsic-width"), "auto 300px");
+    assert_eq!(d.property_value("contain-intrinsic-height"), "none");
+    let d = block("contain-intrinsic-size: 10px auto 20px");
+    assert_eq!(d.property_value("contain-intrinsic-width"), "10px");
+    assert_eq!(d.property_value("contain-intrinsic-height"), "auto 20px");
+    assert_eq!(d.property_value("contain-intrinsic-size"), "10px auto 20px");
+    let mut d = block("contain-intrinsic-size: auto 300px");
+    assert!(d.set_property("contain-intrinsic-height", "5px", false, &cx()));
+    assert_eq!(d.property_value("contain-intrinsic-size"), "auto 300px 5px");
+    assert_eq!(
+        value("contain-intrinsic-size: 3px 4px", "contain-intrinsic-size"),
+        "3px 4px"
+    );
+}
+
+#[test]
+fn cssom_core_26_break_spaces_with_a_wrap_mode_parses() {
+    let d = block("white-space: break-spaces; text-wrap-mode: nowrap");
+    assert_eq!(d.css_text(), "white-space: break-spaces nowrap;");
+    assert_eq!(block(&d.css_text()).len(), 3);
+    assert_eq!(
+        value("white-space: break-spaces nowrap", "white-space-collapse"),
+        "break-spaces"
+    );
+    assert_eq!(
+        value("white-space: break-spaces nowrap", "text-wrap-mode"),
+        "nowrap"
+    );
+    assert_eq!(
+        value("white-space: break-spaces", "white-space"),
+        "break-spaces"
+    );
+    assert_eq!(value("white-space: pre-line", "white-space"), "pre-line");
+}
+
+#[test]
+fn cssom_core_27_family_names_that_would_not_read_back() {
+    let d = block("font-family: \"Default Sans\", serif");
+    assert_eq!(d.property_value("font-family"), "\"Default Sans\", serif");
+    assert_eq!(block(&d.css_text()).len(), 1);
+    for name in [
+        "BlinkMacSystemFont",
+        "-apple-system",
+        "initial thing",
+        "inherit",
+    ] {
+        let css = format!("font-family: \"{name}\"");
+        let v = value(&css, "font-family");
+        assert_eq!(v, format!("\"{name}\""), "{name}");
+        assert_eq!(value(&format!("font-family: {v}"), "font-family"), v);
+    }
+    // A name made of identifiers stays unquoted.
+    assert_eq!(
+        value("font-family: \"Helvetica Neue\"", "font-family"),
+        "Helvetica Neue"
+    );
+}
