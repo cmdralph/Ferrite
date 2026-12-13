@@ -343,13 +343,14 @@ impl LayoutTree {
     }
 
     /// Topmost box at `point` (page coordinates), honouring z-order,
-    /// `visibility`, `pointer-events` and clipping. Nested scroll
-    /// containers are assumed unscrolled; see
+    /// `visibility`, `pointer-events` and clipping. The root and nested
+    /// scroll containers are assumed unscrolled; see
     /// [`LayoutTree::hit_test_scrolled`].
     pub fn hit_test(&self, point: Point) -> Option<HitTestResult> {
         hit::hit_test(
             &self.fragments,
             point,
+            Point::ZERO,
             &HashMap::new(),
             self.propagated_overflow,
             &self.text,
@@ -359,15 +360,18 @@ impl LayoutTree {
     /// [`LayoutTree::hit_test`] with the scroll offsets of nested scroll
     /// containers, keyed by `BoxFragment::scroll_id` (the same map paint
     /// uses). `point` is in page coordinates (viewport point plus the root
-    /// scroll offset).
+    /// scroll offset `root_scroll`); boxes fixed to the viewport are
+    /// tested at the point minus `root_scroll`.
     pub fn hit_test_scrolled(
         &self,
         point: Point,
+        root_scroll: Point,
         scroll_offsets: &HashMap<u64, Point>,
     ) -> Option<HitTestResult> {
         hit::hit_test(
             &self.fragments,
             point,
+            root_scroll,
             scroll_offsets,
             self.propagated_overflow,
             &self.text,
@@ -380,11 +384,13 @@ impl LayoutTree {
     pub fn hit_test_stack(
         &self,
         point: Point,
+        root_scroll: Point,
         scroll_offsets: &HashMap<u64, Point>,
     ) -> Vec<HitTestResult> {
         hit::hit_test_stack(
             &self.fragments,
             point,
+            root_scroll,
             scroll_offsets,
             self.propagated_overflow,
             &self.text,

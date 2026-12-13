@@ -21,17 +21,27 @@
 //! children are containing-block descendants, so this is the clip chain
 //! paint uses).
 //!
-//! Scroll offsets: the fragment tree is laid out at scroll position 0. The
-//! root scroller is handled by the caller (convert viewport points to page
-//! points by adding the root scroll offset before calling). Offsets of
-//! nested scroll containers are passed in `scroll`, keyed by
-//! `BoxFragment::scroll_id`: a container's descendants are tested at
-//! `point + offset`, mirroring how paint translates scrolled content.
+//! Scroll offsets: the fragment tree is laid out at scroll position 0.
+//! `point` is in page coordinates (the viewport point plus the root scroll
+//! offset `root_scroll`). Offsets of nested scroll containers are passed
+//! in `scroll`, keyed by `BoxFragment::scroll_id`: a container's
+//! descendants are tested at `point + offset`, mirroring how paint
+//! translates scrolled content.
+//!
+//! Fixed-position boxes are laid out in viewport coordinates and the root
+//! scroll does not move them. Paint pins a `position: fixed` child of the
+//! root fragment to the viewport, with its whole subtree, unless the root
+//! itself is faded, transformed, filtered or blended (then it scrolls with
+//! the page); a fixed box inside a transformed, filtered or contained
+//! ancestor is a child of that ancestor instead and scrolls with it. Hits
+//! follow: a pinned box and its descendants are tested at `point -
+//! root_scroll`.
 
 use std::collections::HashMap;
 
 use ferrite_css::values::{
-    Display, DisplayInside, DisplayInternal, Overflow, PointerEvents, Position, Visibility, ZIndex,
+    BlendModeValue, Display, DisplayInside, DisplayInternal, Overflow, PointerEvents, Position,
+    Visibility, ZIndex,
 };
 use ferrite_dom::NodeId;
 use ferrite_gfx::{Point, Rect};
@@ -53,6 +63,7 @@ const MAX_STACK: usize = 100_000;
 pub(crate) fn hit_test(
     tree: &FragmentTree,
     point: Point,
+    root_scroll: Point,
     scroll: &HashMap<u64, Point>,
     propagated: Option<NodeId>,
     text: &TextCache,
@@ -62,6 +73,7 @@ pub(crate) fn hit_test(
         return None;
     }
     let mut w = Walker {
+        root_scroll: finite_or_zero(root_scroll),
         scroll,
         propagated,
         text,
@@ -75,6 +87,7 @@ pub(crate) fn hit_test(
         owner: None,
         flex_parent: false,
         node_depth: 0,
+        pin: false,
     };
     w.visit_box(root, ctx, true, 0);
     w.search(0, 0)
@@ -87,6 +100,7 @@ pub(crate) fn hit_test(
 pub(crate) fn hit_test_stack(
     tree: &FragmentTree,
     point: Point,
+    root_scroll: Point,
     scroll: &HashMap<u64, Point>,
     propagated: Option<NodeId>,
     text: &TextCache,
@@ -99,6 +113,7 @@ pub(crate) fn hit_test_stack(
         return out;
     }
     let mut w = Walker {
+        root_scroll: finite_or_zero(root_scroll),
         scroll,
         propagated,
         text,
@@ -112,6 +127,7 @@ pub(crate) fn hit_test_stack(
         owner: None,
         flex_parent: false,
         node_depth: 0,
+        pin: false,
     };
     w.visit_box(root, ctx, true, 0);
     w.collect(0, 0, &mut out);
@@ -151,6 +167,9 @@ struct Ctx {
     /// inline blocks and stack with `z-index` without being positioned).
     flex_parent: bool,
     node_depth: u16,
+    /// A `position: fixed` box here is pinned to the viewport: the parent
+    /// is the root fragment and paint pins its fixed children.
+    pin: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,12 +181,34 @@ enum NewNode {
 }
 
 struct Walker<'a> {
+    /// The root scroll offset (what pinned fixed boxes do not move with).
+    root_scroll: Point,
     scroll: &'a HashMap<u64, Point>,
     propagated: Option<NodeId>,
     /// Glyph clusters of text fragments (inline layout's side table).
     text: &'a TextCache,
     point: Point,
     nodes: Vec<Node>,
+}
+
+fn finite_or_zero(p: Point) -> Point {
+    if p.x.is_finite() && p.y.is_finite() {
+        p
+    } else {
+        Point::ZERO
+    }
+}
+
+/// Whether paint pins the `position: fixed` children of `root` (the root
+/// fragment) to the viewport: only when the root opens no group of its own
+/// (`ferrite-paint`'s `StackingContext::is_passthrough`). Otherwise they
+/// scroll with the page.
+pub fn root_pins_fixed(root: &BoxFragment) -> bool {
+    let b = &root.style.box_;
+    b.opacity >= 1.0
+        && b.transform.is_empty()
+        && b.filter.is_empty()
+        && b.mix_blend_mode == BlendModeValue::Normal
 }
 
 fn is_table_column(b: &BoxFragment) -> bool {
@@ -211,6 +252,13 @@ impl Walker<'_> {
         if style.display().is_none() {
             return;
         }
+        let position = style.position();
+        let mut ctx = ctx;
+        if ctx.pin && position == Position::Fixed {
+            // Laid out in viewport coordinates: testing the subtree at
+            // `point - root_scroll` is moving its origin by the scroll.
+            ctx.origin = ctx.origin.translate(self.root_scroll.x, self.root_scroll.y);
+        }
         let bb = b.border_box.translate(ctx.origin.x, ctx.origin.y);
         if !bb.is_finite() {
             return;
@@ -219,8 +267,9 @@ impl Walker<'_> {
         let clips = self.clips(b);
         // Quick reject: nothing of this subtree can contain the point.
         // (Scrollable overflow includes positioned descendants, which are
-        // children of their containing block's fragment.)
-        if !bb.contains(p) {
+        // children of their containing block's fragment.) Not for the root:
+        // its pinned fixed children are outside its page-space overflow.
+        if !bb.contains(p) && !is_root {
             if clips {
                 return;
             }
@@ -232,7 +281,6 @@ impl Walker<'_> {
                 return;
             }
         }
-        let position = style.position();
         let positioned = position != Position::Static;
         let flex_item = ctx.flex_parent && !position.is_absolutely_positioned();
         let z = match style.box_.z_index {
@@ -314,6 +362,7 @@ impl Walker<'_> {
             owner,
             flex_parent: is_flex_or_grid(b),
             node_depth: ctx.node_depth,
+            pin: is_root && root_pins_fixed(b),
         };
         if let Some(n) = node {
             child.node_depth = ctx.node_depth.saturating_add(1);
@@ -329,6 +378,7 @@ impl Walker<'_> {
                     let line = Ctx {
                         origin: lo,
                         flex_parent: false,
+                        pin: false,
                         ..child
                     };
                     for lc in &l.children {

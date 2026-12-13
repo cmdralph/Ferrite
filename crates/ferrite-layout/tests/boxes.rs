@@ -325,6 +325,46 @@ fn hit_testing_finds_innermost_and_respects_z_order() {
 }
 
 #[test]
+fn hit_test_pins_fixed_boxes_to_the_viewport() {
+    let l = layout(
+        "<body><div id=f><div id=in></div></div><div id=tall></div></body>",
+        &[
+            rule("#f", |s| {
+                abs(s, Some(0.0), None, None, Some(0.0));
+                b(s).position = Position::Fixed;
+                width(s, 100.0);
+                height(s, 50.0);
+            }),
+            rule("#in", |s| {
+                width(s, 20.0);
+                height(s, 20.0);
+            }),
+            rule("#tall", |s| height(s, 3000.0)),
+        ],
+    );
+    let hit = |x: f32, y: f32, scroll: f32| {
+        l.tree
+            .hit_test_scrolled(
+                Point::new(x, y + scroll),
+                Point::new(0.0, scroll),
+                &std::collections::HashMap::new(),
+            )
+            .map(|h| h.node)
+    };
+    // Unscrolled, and scrolled by 1000: the same viewport points.
+    for scroll in [0.0, 1000.0] {
+        assert_eq!(hit(10.0, 10.0, scroll), Some(l.id("in")), "{scroll}");
+        assert_eq!(hit(50.0, 30.0, scroll), Some(l.id("f")), "{scroll}");
+    }
+    assert_eq!(hit(50.0, 60.0, 1000.0), Some(l.id("tall")));
+    // Without the scroll offset the fixed box stays at its page position.
+    assert_eq!(
+        l.tree.hit_test(Point::new(10.0, 1010.0)).map(|h| h.node),
+        Some(l.id("tall"))
+    );
+}
+
+#[test]
 fn hit_test_with_scrolled_container() {
     let l = layout(
         "<body><div id=sc><div id=a></div><div id=b></div></div></body>",
@@ -349,7 +389,7 @@ fn hit_test_with_scrolled_container() {
     offs.insert(id, Point::new(0.0, 20.0));
     assert_eq!(
         l.tree
-            .hit_test_scrolled(Point::new(1.0, 1.0), &offs)
+            .hit_test_scrolled(Point::new(1.0, 1.0), Point::ZERO, &offs)
             .unwrap()
             .node,
         l.id("b")

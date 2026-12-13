@@ -312,7 +312,7 @@ impl Index {
             container,
             fixed,
             parent_node: if b.pseudo.is_none() { b.node } else { None },
-            root_child: is_root,
+            root_child: is_root && ferrite_layout::hit::root_pins_fixed(b),
         };
         for c in b.children.iter().rev() {
             stack.push((c, child));
@@ -947,6 +947,12 @@ fn viewport_point(view: &View, x: f64, y: f64) -> Option<Point> {
     ))
 }
 
+/// The root scroll position of `view`, for hit testing (boxes fixed to the
+/// viewport stay where they are).
+fn root_scroll(view: &View) -> Point {
+    Point::new(view.scroll_x as f32, view.scroll_y as f32)
+}
+
 /// `elementFromPoint(x, y)`: the topmost element at the viewport point,
 /// the root element when the point is inside the viewport but over
 /// nothing, null outside the viewport. The arguments are `double`s:
@@ -961,7 +967,10 @@ fn element_from_point(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Valu
     }
     let found = measure(realm, |page, _, view| {
         let point = viewport_point(view, x, y)?;
-        let hit = page.hit_test(point).and_then(|h| page.hit_element(&h));
+        let root_scroll = root_scroll(view);
+        let hit = page
+            .hit_test(point, root_scroll)
+            .and_then(|h| page.hit_element(&h));
         hit.or_else(|| page.doc.document_element())
     })?;
     node_value(realm, found)
@@ -979,9 +988,9 @@ fn elements_from_point(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Val
             let Some(point) = viewport_point(view, x, y) else {
                 return Vec::new();
             };
-            let stack = page
-                .layout_tree()
-                .hit_test_stack(point, &page.scroll_offsets);
+            let stack =
+                page.layout_tree()
+                    .hit_test_stack(point, root_scroll(view), &page.scroll_offsets);
             let mut seen = std::collections::HashSet::new();
             let mut elements: Vec<NodeId> = stack
                 .iter()

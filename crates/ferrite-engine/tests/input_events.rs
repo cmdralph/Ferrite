@@ -216,6 +216,14 @@ fn site() -> Server {
                  document.getElementById('b').addEventListener('pointerdown', function (e) {\
                    e.preventDefault(); });</script>"
             }
+            "/fixed" => {
+                "<div id=h style='position: fixed; top: 0; left: 0; width: 200px; height: 50px;\
+                   cursor: pointer'>h</div>\
+                 <div id=s style='height: 3000px'>s</div>\
+                 <script>['mousemove', 'mousedown', 'click'].forEach(function (t) {\
+                   window.addEventListener(t, function (e) {\
+                     log1(e.type + ':' + id(e.target) + ':' + e.clientY); }, true); });</script>"
+            }
             "/one" | "/two" => "<title>Target</title>",
             _ => return Resp::not_found(),
         };
@@ -269,6 +277,31 @@ fn client_coordinates_are_relative_to_the_viewport() {
          30/100/100/0/true/true",
     );
     assert!(!events.is_empty());
+}
+
+#[test]
+fn mouse_input_reaches_fixed_boxes_of_a_scrolled_page() {
+    let server = site();
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    load(&t, &sink, &server.url("/fixed"));
+    // The UI scrolled the root by 1000px: the fixed header is at the top of
+    // the viewport, that is at the page point (30, 1010).
+    assert!(t.send(EngineCommand::ScrollTo(Point::new(0.0, 1000.0))));
+    move_to(&t, 30.0, 1010.0);
+    sink.wait_for("the pointer cursor over the fixed box", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::CursorChanged(c) if *c == ferrite_engine::messages::CursorKind::Pointer))
+    });
+    click(&t, 30.0, 1010.0);
+    wait_title(&sink, "mousemove:h:10,mousedown:h:10,click:h:10");
+    // Below the box the page is hit.
+    click(&t, 30.0, 1100.0);
+    wait_title(
+        &sink,
+        "mousemove:h:10,mousedown:h:10,click:h:10,mousedown:s:100,click:s:100",
+    );
 }
 
 #[test]

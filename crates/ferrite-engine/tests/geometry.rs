@@ -841,6 +841,62 @@ fn scroll_into_view_scrolls_every_ancestor() {
     });
 }
 
+/// `n` nested scroll containers around one inline element broken into `m`
+/// lines (one box piece per line).
+fn nested_containers_page(n: usize, m: usize) -> HeadlessPage {
+    let mut html = String::new();
+    for _ in 0..n {
+        html.push_str("<div style='overflow:auto;height:50px'><p style='height:9px;margin:0'></p>");
+    }
+    html.push_str("<span id=s>");
+    for _ in 0..m {
+        html.push_str("x<br>");
+    }
+    html.push_str("</span>");
+    for _ in 0..n {
+        html.push_str("</div>");
+    }
+    page(&html)
+}
+
+#[test]
+fn scroll_into_view_costs_containers_plus_pieces() {
+    js::on_tab_thread(|| {
+        // The work is containers + pieces. A rectangle recomputed per
+        // container, each piece walking every container, would be some 4e8
+        // steps here (minutes in a debug build); the bound only has to
+        // separate that from linear work, so it is generous.
+        let (n, m) = (200, 10_000);
+        let mut p = nested_containers_page(n, m);
+        // Warm: layout and the geometry index.
+        assert_eq!(
+            eval(&mut p, "s.getClientRects().length"),
+            m.to_string(),
+            "one piece per line"
+        );
+        let start = std::time::Instant::now();
+        let r = eval(&mut p, "s.scrollIntoView(); s.getBoundingClientRect().top");
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_secs(5),
+            "scrollIntoView took {took:?} for {n} containers and {m} pieces"
+        );
+        // The element ends up aligned in the innermost container (the
+        // outer ones clip it away: their content is as tall as themselves).
+        assert!(r.parse::<f64>().is_ok(), "{r}");
+        let start = std::time::Instant::now();
+        eval(
+            &mut p,
+            "for (let i = 0; i < 20; i++) s.getBoundingClientRect()",
+        );
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_secs(5),
+            "getBoundingClientRect took {took:?} for {n} containers and {m} pieces"
+        );
+    });
+}
+
 #[test]
 fn scroll_into_view_alignments() {
     js::on_tab_thread(|| {
@@ -1136,6 +1192,122 @@ fn hit_testing_ignores_pointer_events_none() {
                  document.elementsFromPoint(5, 5).map(e => e.id || e.localName).join('/')].join()"
             ),
             "below,below/body/html"
+        );
+    });
+}
+
+#[test]
+fn hit_testing_finds_fixed_boxes_of_a_scrolled_page() {
+    js::on_tab_thread(|| {
+        // Fixed boxes are laid out in viewport coordinates: with the root
+        // scrolled they still sit at the same viewport point as
+        // getBoundingClientRect() says.
+        let mut p = page(
+            "<div id=h style='position:fixed;top:0;left:0;width:100%;height:50px'>\
+             <span id=in style='display:block;width:20px;height:20px'></span></div>\
+             <div id=sp style='height:3000px'></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "scrollTo(0, 1000); \
+                 [document.elementFromPoint(10, 10).id, document.elementsFromPoint(10, 10)[0].id, \
+                  document.elementsFromPoint(10, 10).map(e => e.id || e.localName).join('/'), \
+                  h.getBoundingClientRect().top].join()"
+            ),
+            "in,in,in/h/sp/body/html,0"
+        );
+        // Below the fixed box the page shows through.
+        assert_eq!(
+            eval(
+                &mut p,
+                "[document.elementFromPoint(10, 60).id, document.elementFromPoint(100, 10).id].join()"
+            ),
+            "sp,h"
+        );
+        // The box does not stay where it would be in the page.
+        assert_eq!(
+            eval(
+                &mut p,
+                "scrollTo(0, 0); document.elementFromPoint(10, 40).id"
+            ),
+            "h"
+        );
+        // Anchored to the bottom edge.
+        let mut p = page(
+            "<div id=f style='position:fixed;bottom:0;left:0;width:100%;height:50px'></div>\
+             <div id=sp style='height:3000px'></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "scrollTo(0, 700); [document.elementFromPoint(10, 580).id, document.elementFromPoint(10, 540).id].join()"
+            ),
+            "f,sp"
+        );
+    });
+}
+
+#[test]
+fn hit_testing_finds_fixed_boxes_in_every_nesting() {
+    js::on_tab_thread(|| {
+        // An overlay covering a document that is shorter than the viewport.
+        let mut p = page("<div id=ov style='position:fixed;left:0;top:0;right:0;bottom:0'></div>");
+        assert_eq!(eval(&mut p, "document.elementFromPoint(400, 300).id"), "ov");
+        // A fixed box inside another one, and one hoisted out of a clipping
+        // and a positioned ancestor: all are pinned to the viewport.
+        let mut p = page(
+            "<div id=o style='position:fixed;top:0;left:0;width:200px;height:200px'>\
+             <div id=i style='position:fixed;top:100px;left:100px;width:50px;height:50px'></div></div>\
+             <div style='position:relative;z-index:1;overflow:hidden;width:10px;height:10px'>\
+             <div id=c style='position:fixed;top:300px;left:300px;width:50px;height:50px'></div></div>\
+             <div id=sp style='height:3000px'></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "scrollTo(0, 1000); [document.elementFromPoint(120, 120).id, \
+                 document.elementFromPoint(20, 20).id, document.elementFromPoint(320, 320).id, \
+                 document.elementFromPoint(320, 220).id].join()"
+            ),
+            "i,o,c,sp"
+        );
+        // A fixed box inside a transformed ancestor is positioned against
+        // the ancestor and scrolls with the page.
+        let mut p = page(
+            "<div id=t style='transform:translateX(0);height:3000px'>\
+             <div id=f style='position:fixed;top:0;left:0;width:100px;height:50px'></div></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[document.elementFromPoint(10, 10).id, \
+                 (scrollTo(0, 1000), document.elementFromPoint(10, 10).id), \
+                 f.getBoundingClientRect().top].join()"
+            ),
+            "f,t,-1000"
+        );
+    });
+}
+
+#[test]
+fn hit_testing_follows_what_is_painted_for_a_transformed_root() {
+    js::on_tab_thread(|| {
+        // Paint does not pin fixed boxes inside a root that is faded,
+        // so they scroll with the page there.
+        let mut p = js::page(
+            "<!doctype html><style>html { opacity: .9 } body { margin: 0 }</style>\
+             <div id=f style='position:fixed;top:0;left:0;width:100px;height:50px'></div>\
+             <div id=sp style='height:3000px'></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[document.elementFromPoint(10, 10).id, \
+                 (scrollTo(0, 1000), document.elementFromPoint(10, 10).id), \
+                 f.getBoundingClientRect().top].join()"
+            ),
+            "f,sp,-1000"
         );
     });
 }
