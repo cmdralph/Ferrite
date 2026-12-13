@@ -393,6 +393,11 @@ static NAME_TABLE: LazyLock<HashMap<&'static str, PropId>> = LazyLock::new(|| {
     m
 });
 
+/// Every legacy alias name (for the CSSOM property list).
+pub(crate) fn alias_names() -> impl Iterator<Item = &'static str> {
+    ALIASES.iter().map(|(alias, _)| *alias)
+}
+
 pub(crate) fn lookup(name: &str) -> Option<PropId> {
     if name.bytes().any(|b| b.is_ascii_uppercase()) {
         return NAME_TABLE.get(name.to_ascii_lowercase().as_str()).copied();
@@ -418,7 +423,7 @@ pub fn shorthand_longhands(name: &str) -> Option<Vec<LonghandId>> {
 /// Longhands reset by `all`: every longhand except `direction` and
 /// `unicode-bidi` (Cascade 5 §3.2); logical longhands are covered by their
 /// physical counterparts.
-fn all_longhands() -> impl Iterator<Item = L> {
+pub(crate) fn all_longhands() -> impl Iterator<Item = L> {
     longhands::ALL
         .iter()
         .copied()

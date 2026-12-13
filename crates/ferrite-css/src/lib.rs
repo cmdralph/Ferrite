@@ -19,6 +19,8 @@
 //! - [`values`]: computed-value types
 //! - [`quotes`]: `quotes: auto` marks by content language (CLDR)
 //! - [`computed`]: [`ComputedStyle`], the contract consumed by layout and paint
+//! - [`cssom`]: CSS value serialization and the declaration-block object model
+//!   (`element.style`, `getComputedStyle`)
 //!
 //! # CSS syntax API
 //!
@@ -107,6 +109,7 @@
 pub mod bloom;
 pub mod cascade;
 pub mod computed;
+pub mod cssom;
 pub mod encoding;
 pub mod html_rules;
 pub mod invalidation;

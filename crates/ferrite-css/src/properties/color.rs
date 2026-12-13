@@ -36,12 +36,12 @@ pub(crate) enum SpecColor {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ColorMix {
-    method: Interpolation,
-    a: SpecColor,
-    b: SpecColor,
+    pub(crate) method: Interpolation,
+    pub(crate) a: SpecColor,
+    pub(crate) b: SpecColor,
     /// Normalized weight of `a` (0–1).
-    weight_a: f32,
-    alpha_mult: f32,
+    pub(crate) weight_a: f32,
+    pub(crate) alpha_mult: f32,
 }
 
 impl SpecColor {
@@ -107,6 +107,31 @@ pub(crate) enum Space {
 }
 
 impl Space {
+    /// The `<color-interpolation-method>` keyword of the space.
+    pub(crate) fn css_name(self) -> &'static str {
+        match self {
+            Space::Srgb => "srgb",
+            Space::SrgbLinear => "srgb-linear",
+            Space::DisplayP3 => "display-p3",
+            Space::A98Rgb => "a98-rgb",
+            Space::ProphotoRgb => "prophoto-rgb",
+            Space::Rec2020 => "rec2020",
+            Space::XyzD50 => "xyz-d50",
+            Space::XyzD65 => "xyz-d65",
+            Space::Lab => "lab",
+            Space::Lch => "lch",
+            Space::Oklab => "oklab",
+            Space::Oklch => "oklch",
+            Space::Hsl => "hsl",
+            Space::Hwb => "hwb",
+        }
+    }
+
+    /// Whether the space is polar (takes a hue interpolation method).
+    pub(crate) fn is_polar(self) -> bool {
+        self.hue_index().is_some()
+    }
+
     fn hue_index(self) -> Option<usize> {
         match self {
             Space::Hsl | Space::Hwb => Some(0),
@@ -746,6 +771,18 @@ pub(crate) enum HueMethod {
     Longer,
     Increasing,
     Decreasing,
+}
+
+impl HueMethod {
+    /// The `<hue-interpolation-method>` keyword.
+    pub(crate) fn css_name(self) -> &'static str {
+        match self {
+            HueMethod::Shorter => "shorter",
+            HueMethod::Longer => "longer",
+            HueMethod::Increasing => "increasing",
+            HueMethod::Decreasing => "decreasing",
+        }
+    }
 }
 
 /// `<color-interpolation-method>`.
