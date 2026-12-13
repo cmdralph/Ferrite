@@ -2105,3 +2105,60 @@ fn resolved_names_are_sorted_and_resolve() {
     assert!(!names.contains(&"margin"));
     assert!(!names.contains(&"transition-duration"));
 }
+
+// --- review findings (cssom-core) --------------------------------------------
+
+#[test]
+fn cssom_core_2_grid_template_areas_with_repeat_is_not_composed() {
+    let d = block(
+        "grid-template-columns: repeat(2, 1fr); grid-template-rows: auto auto; grid-template-areas: \"a b\" \"c d\"",
+    );
+    assert_eq!(d.property_value("grid-template"), "");
+    assert_eq!(d.property_value("grid"), "");
+    assert_eq!(block(&d.css_text()).len(), 3, "{}", d.css_text());
+    // Without repeat() the areas form is still composed.
+    let d = block("grid-template: \"a b\" auto \"c d\" auto / 1fr 2fr");
+    assert_eq!(
+        d.property_value("grid-template"),
+        "\"a b\" auto \"c d\" auto / 1fr 2fr"
+    );
+}
+
+#[test]
+fn cssom_core_3_white_space_resolves_from_its_stored_parts() {
+    let mut s = style();
+    assert_eq!(resolved(&s, "white-space").as_deref(), Some("normal"));
+    Arc::make_mut(&mut s.inherited).white_space_collapse = WhiteSpaceCollapse::Preserve;
+    assert_eq!(resolved(&s, "white-space").as_deref(), Some("pre-wrap"));
+    Arc::make_mut(&mut s.inherited).text_wrap_mode = TextWrapMode::NoWrap;
+    assert_eq!(resolved(&s, "white-space").as_deref(), Some("pre"));
+    assert_eq!(resolved(&s, "text-wrap").as_deref(), Some("nowrap"));
+    assert_eq!(style_resolved("font-variant"), Some("normal".to_string()));
+}
+
+fn style_resolved(property: &str) -> Option<String> {
+    resolved(&style(), property)
+}
+
+#[test]
+fn cssom_core_4_transform_leaves_out_the_individual_properties() {
+    let mut s = style();
+    let b = Arc::make_mut(&mut s.box_);
+    let t = TransformFunction::Translate(LengthPercentage::Px(10.0), LengthPercentage::Px(0.0));
+    b.individual_transforms[0] = Arc::from(vec![t.clone()]);
+    b.transform = Arc::from(vec![t]);
+    assert_eq!(resolved(&s, "transform").as_deref(), Some("none"));
+    assert_eq!(resolved(&s, "translate").as_deref(), Some("10px"));
+    // The property's own functions stay.
+    let b = Arc::make_mut(&mut s.box_);
+    b.individual_transforms[2] = Arc::from(vec![TransformFunction::Scale(2.0, 2.0)]);
+    b.transform = Arc::from(vec![
+        b.individual_transforms[0][0].clone(),
+        TransformFunction::Scale(2.0, 2.0),
+        TransformFunction::Rotate(0.0),
+    ]);
+    assert_eq!(
+        resolved(&s, "transform").as_deref(),
+        Some("matrix(1, 0, 0, 1, 0, 0)")
+    );
+}

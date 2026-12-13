@@ -144,9 +144,17 @@ fn resolve_shorthand(style: &ComputedStyle, sh: Sh, used: &UsedValues) -> Option
     for l in sh.longhands() {
         match resolve_longhand(style, *l, used) {
             Some(t) => texts.push(t),
-            // `font` resets longhands this engine does not keep; they are
-            // initial as far as anything can tell.
-            None if sh == Sh::Font => texts.push(initial_text(*l).to_string()),
+            // `font` resets longhands this engine does not keep, and
+            // `white-space`, `font-variant` and `text-wrap` have a part
+            // that is not kept (`white-space-trim`, ...): they are initial
+            // as far as anything can tell.
+            None if matches!(
+                sh,
+                Sh::Font | Sh::WhiteSpace | Sh::FontVariant | Sh::TextWrap
+            ) =>
+            {
+                texts.push(initial_text(*l).to_string());
+            }
             None => return None,
         }
     }
@@ -1165,7 +1173,7 @@ fn resolve_longhand(style: &ComputedStyle, l: L, used: &UsedValues) -> Option<St
             other => other.keyword().unwrap_or("baseline").to_string(),
         },
         L::Opacity => num(b.opacity),
-        L::Transform => transform_text(&b.transform, used),
+        L::Transform => transform_text(b.transform_property(), used),
         L::Translate => individual_text(&b.individual_transforms[0], 0),
         L::Rotate => individual_text(&b.individual_transforms[1], 1),
         L::Scale => individual_text(&b.individual_transforms[2], 2),

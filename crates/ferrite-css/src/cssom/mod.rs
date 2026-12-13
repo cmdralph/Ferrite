@@ -28,6 +28,8 @@
 
 mod initial;
 mod resolved;
+#[cfg(test)]
+mod round_trip;
 mod shorthands;
 mod specified;
 #[cfg(test)]

@@ -706,7 +706,10 @@ fn grid_template(rows: &str, cols: &str, areas: &str) -> Option<String> {
     // area strings, names before them.
     let strings = split_words(areas);
     let items = split_words(rows);
-    if rows == "none" || rows.contains("repeat(") || rows.starts_with("subgrid") {
+    // The areas form takes an <explicit-track-list> after the `/`, and
+    // plain <track-size>s for the rows: no repeat(), no subgrid.
+    let not_explicit = |t: &str| t.contains("repeat(") || t.starts_with("subgrid");
+    if rows == "none" || not_explicit(rows) || not_explicit(cols) {
         return None;
     }
     let mut out = Vec::new();
