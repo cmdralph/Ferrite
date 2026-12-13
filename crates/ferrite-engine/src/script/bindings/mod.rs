@@ -29,6 +29,7 @@ pub(crate) mod form_data;
 pub(crate) mod html_elements;
 pub(crate) mod interaction;
 pub(crate) mod iterable;
+pub(crate) mod mutation_observer;
 pub(crate) mod node;
 #[expect(dead_code, reason = "used once `history` is merged")]
 pub(crate) mod structured_clone;
@@ -89,6 +90,7 @@ pub(crate) struct State {
     pub interaction: interaction::InteractionState,
     pub body: body::BodyState,
     pub fetch: fetch::FetchState,
+    pub mutation_observer: mutation_observer::MutationObserverState,
 }
 
 impl State {
@@ -108,6 +110,7 @@ impl State {
             interaction: interaction::InteractionState::default(),
             body: body::BodyState::default(),
             fetch: fetch::FetchState::default(),
+            mutation_observer: mutation_observer::MutationObserverState::default(),
         }
     }
 }
@@ -129,6 +132,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     interaction::install(realm)?;
     body::install(realm)?;
     fetch::install(realm)?;
+    mutation_observer::install(realm)?;
     // The named properties object (`window.someId`) between
     // `Window.prototype` and `EventTarget.prototype` (WebIDL §3.7.4).
     node::install_window_named_properties(realm)?;
@@ -163,7 +167,15 @@ pub(crate) fn with_page<R>(
     let Some(mut page) = host.page().try_borrow_mut() else {
         return Err(realm.new_error(ErrorKind::TypeError, "The document is busy."));
     };
-    Ok(f(&mut page))
+    let result = f(&mut page);
+    // A mutation observer microtask may be due (it cannot be queued while
+    // the page is borrowed).
+    let observers_due = page.doc.observer_attention();
+    drop(page);
+    if observers_due {
+        mutation_observer::flush(realm, &host);
+    }
+    Ok(result)
 }
 
 /// The attribute change steps of every area for attribute `local` (no
