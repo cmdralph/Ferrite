@@ -1792,3 +1792,160 @@ fn xhr_timeout_set_after_send_applies() {
         assert!(js::eval(&mut page, "log.join('|')").contains("timeout:4"));
     });
 }
+
+/// A server that notes when a request has fully arrived, waits, then
+/// reports whether the client had closed the connection by then.
+fn watching_server(
+    wait: Duration,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicI32>,
+) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let got = Arc::new(AtomicBool::new(false));
+    // 0: not checked yet, 1: the client was still connected, 2: gone.
+    let state = Arc::new(AtomicI32::new(0));
+    let (got2, state2) = (got.clone(), state.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (got, state) = (got2.clone(), state2.clone());
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Page loads ask for a favicon: answer those at once. The
+                // request that counts is complete once its 3-byte body
+                // arrived.
+                while !buf.ends_with(b"bye") {
+                    if buf.starts_with(b"GET") && buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                got.store(true, Ordering::SeqCst);
+                std::thread::sleep(wait);
+                stream.set_nonblocking(true).unwrap();
+                let verdict = match stream.read(&mut chunk) {
+                    Ok(0) => 2,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 1,
+                    _ => 2,
+                };
+                state.store(verdict, Ordering::SeqCst);
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    (addr, got, state)
+}
+
+fn leave_page_with_fetch(options: &'static str) -> i32 {
+    use std::sync::atomic::Ordering;
+    let (addr, got, state) = watching_server(Duration::from_millis(500));
+    let seen = state.clone();
+    js::on_tab_thread(move || {
+        let mut page = HeadlessPage::new(
+            Arc::new(AhemFont),
+            Some(common::net()),
+            Size::new(800.0, 600.0),
+        );
+        page.set_script_engine(Some(Arc::new(BoaEngine)));
+        page.load_html(
+            "<!doctype html><p>x</p>",
+            &format!("http://{addr}/page.html"),
+        );
+        js::run_clean(
+            &mut page,
+            &format!(
+                "fetch('/log', {{ method: 'POST', body: 'bye', {options} }}).catch(() => {{}});"
+            ),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !got.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the request never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        page.load_html(
+            "<!doctype html><p>next</p>",
+            &format!("http://{addr}/next.html"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the server never looked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The new document still works.
+        js::run_clean(&mut page, "window.ok = 1");
+    });
+    seen.load(Ordering::SeqCst)
+}
+
+/// network-4: a fetch that is not `keepalive` is cancelled when the
+/// document goes away (the control for the next test).
+#[test]
+fn a_plain_fetch_is_cancelled_by_navigation() {
+    assert_eq!(leave_page_with_fetch(""), 2);
+}
+
+/// network-4: a `keepalive` fetch is not.
+#[test]
+fn a_keepalive_fetch_outlives_its_document() {
+    assert_eq!(leave_page_with_fetch("keepalive: true"), 1);
+}
+
+/// network-4: `window.stop()` does not cancel a keepalive fetch either, and
+/// its response still arrives while the document lives.
+#[test]
+fn stop_leaves_keepalive_fetches_alone() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| {
+            Resp::new(200, "text/plain", "late").delay(Duration::from_millis(150))
+        });
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "fetch('/k', { keepalive: true }).then(r => r.text()).then(t => { log.push(t); done = true; });
+             setTimeout(() => window.stop(), 30);",
+        );
+        assert_eq!(log, "late");
+    });
+}
+
+/// network-4: the keepalive request bodies of a document in flight are
+/// limited to 64 KiB (Fetch §4.6 step 8.10).
+#[test]
+fn keepalive_request_bodies_are_limited_to_64_kib() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::hang());
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var big = 'a'.repeat(40000);
+             var c = new AbortController();
+             var fail = (n) => (e) => log.push(n + ':' + (e instanceof TypeError));
+             fetch('/1', { method: 'POST', body: big, keepalive: true, signal: c.signal }).catch(() => {});
+             fetch('/2', { method: 'POST', body: big, keepalive: true }).catch(fail('second'));
+             fetch('/3', { method: 'POST', body: 'a'.repeat(70000), keepalive: true }).catch(fail('huge'));
+             fetch('/4', { method: 'POST', body: 'a'.repeat(20000), keepalive: true }).catch(fail('small'));
+             setTimeout(() => {
+               c.abort();
+               fetch('/5', { method: 'POST', body: big, keepalive: true }).catch(fail('after-abort'));
+               fetch('/6', { method: 'POST', body: big }).catch(fail('not-keepalive'));
+               setTimeout(() => { log.push('end'); done = true; }, 100);
+             }, 100);",
+        );
+        assert_eq!(log, "second:true|huge:true|end");
+    });
+}

@@ -788,7 +788,7 @@ fn send(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     if !current() {
         return Ok(Value::Undefined);
     }
-    let Some(token) = start(realm, net, op.clone())? else {
+    let Some(token) = start(realm, net, false, op.clone())? else {
         // The handlers filled the last in-flight slots.
         request_error_steps(realm, &xhr, "error");
         return Ok(Value::Undefined);

@@ -38,8 +38,8 @@ use url::Url;
 
 use crate::images::{DecodeError, Decoded, image_key_for_url};
 use crate::loader::{
-    DecodeOutput, Loader, MAX_FAVICON_BYTES, MAX_IMAGE_BYTES, MAX_SCRIPT_BYTES,
-    MAX_SCRIPT_FETCH_BYTES, MAX_STYLESHEET_BYTES, SinkMode,
+    DecodeOutput, Keepalive, Loader, MAX_FAVICON_BYTES, MAX_IMAGE_BYTES, MAX_KEEPALIVE_BYTES,
+    MAX_SCRIPT_BYTES, MAX_SCRIPT_FETCH_BYTES, MAX_STYLESHEET_BYTES, SinkMode,
 };
 use crate::messages::{CursorKind, EngineEvent, SecurityState};
 use crate::script::Console;
@@ -85,6 +85,13 @@ pub(crate) enum DocKind {
     Error,
     /// `about:blank`.
     Blank,
+}
+
+/// A keepalive script fetch of a page: its request body size and, with a
+/// network service, its handle.
+struct KeepaliveEntry {
+    handle: Option<Keepalive>,
+    bytes: usize,
 }
 
 /// Services every page of a tab shares.
@@ -389,6 +396,11 @@ pub(crate) struct Page {
 
     pending: HashMap<u64, Pending>,
     cancellers: HashMap<u64, Canceller>,
+    /// The keepalive script fetches in flight (not in `cancellers`: Stop
+    /// and navigation do not cancel them).
+    keepalive: HashMap<u64, KeepaliveEntry>,
+    /// The request body bytes of `keepalive`.
+    keepalive_bytes: usize,
     decoding: HashMap<u64, Decoding>,
     loads_total: u32,
     loads_done: u32,
@@ -549,6 +561,18 @@ pub(crate) fn http_status_reason(response: &Response) -> String {
     .to_string()
 }
 
+impl Drop for Page {
+    /// The document goes away: its keepalive fetches run on (Fetch §5.6
+    /// `keepalive`), within the tab's bound.
+    fn drop(&mut self) {
+        for (_, entry) in self.keepalive.drain() {
+            if let Some(handle) = entry.handle {
+                handle.release();
+            }
+        }
+    }
+}
+
 impl Page {
     /// Create a page for a parsed document and start loading its
     /// subresources.
@@ -610,6 +634,8 @@ impl Page {
             prefetched,
             pending: HashMap::new(),
             cancellers: HashMap::new(),
+            keepalive: HashMap::new(),
+            keepalive_bytes: 0,
             decoding: HashMap::new(),
             loads_total: 0,
             loads_done: 0,
@@ -1878,15 +1904,36 @@ impl Page {
     /// Start a script fetch (`fetch()`, XMLHttpRequest) whose events go to
     /// the bindings as [`crate::loader::Msg::Script`], and have
     /// [`Page::cancel_all`] cancel it too. Returns its token.
-    pub(crate) fn start_script_fetch(&mut self, request: Request) -> u64 {
-        let (token, canceller) =
-            self.env
-                .loader
-                .fetch(request, SinkMode::Script, MAX_SCRIPT_FETCH_BYTES);
-        if let Some(c) = canceller {
-            self.cancellers.insert(token, c);
+    ///
+    /// A `keepalive` fetch (Fetch §5.6) is not cancelled by
+    /// [`Page::cancel_all`] and runs on when the page is dropped (its
+    /// events are then dropped). Its request body and those of the page's
+    /// other keepalive fetches in flight may add up to
+    /// [`MAX_KEEPALIVE_BYTES`] (Fetch §4.6 step 8.10); beyond that no fetch
+    /// is started (`None`: a network error).
+    pub(crate) fn start_script_fetch(&mut self, request: Request, keepalive: bool) -> Option<u64> {
+        if !keepalive {
+            let (token, canceller) =
+                self.env
+                    .loader
+                    .fetch(request, SinkMode::Script, MAX_SCRIPT_FETCH_BYTES);
+            if let Some(c) = canceller {
+                self.cancellers.insert(token, c);
+            }
+            return Some(token);
         }
-        token
+        let bytes = request.body.as_ref().map_or(0, Bytes::len);
+        if self.keepalive_bytes.saturating_add(bytes) > MAX_KEEPALIVE_BYTES {
+            return None;
+        }
+        let (token, handle) = self
+            .env
+            .loader
+            .fetch_keepalive(request, MAX_SCRIPT_FETCH_BYTES);
+        self.keepalive_bytes += bytes;
+        self.keepalive
+            .insert(token, KeepaliveEntry { handle, bytes });
+        Some(token)
     }
 
     /// The script fetch `token` is over; `cancel` also stops the network
@@ -1896,6 +1943,12 @@ impl Page {
             && cancel
         {
             c.cancel();
+        }
+        if let Some(entry) = self.keepalive.remove(&token) {
+            self.keepalive_bytes = self.keepalive_bytes.saturating_sub(entry.bytes);
+            if cancel && let Some(handle) = entry.handle {
+                handle.cancel();
+            }
         }
     }
 

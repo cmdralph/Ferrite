@@ -25,6 +25,14 @@
 //! (`Page::cancel_all`: Stop, navigation, `window.stop()`) cancels script
 //! fetches too; their network error then reaches the receiver.
 //!
+//! A `keepalive` fetch (Fetch §5.6) is the exception: Stop and navigation
+//! leave it running. Its request body and those of the document's other
+//! keepalive fetches in flight may add up to 64 KiB (more is a network
+//! error), and when the document goes away at most
+//! [`crate::loader::MAX_OUTLIVING_KEEPALIVE`] of a tab's keepalive fetches
+//! keep running, unobserved (their events are dropped; the rest are
+//! cancelled). `navigator.sendBeacon` is not implemented.
+//!
 //! # What is not here
 //!
 //! - **No streams.** Ferrite has no `ReadableStream`, so
@@ -200,17 +208,21 @@ fn fetch_capacity_exhausted(host: &ScriptHost) -> bool {
 }
 
 /// Start `request` as a script fetch whose events go to `receiver`.
-/// `None` when there are too many fetches in flight.
+/// `None` when there are too many fetches in flight, or a keepalive fetch
+/// would take its document's keepalive request bodies over their limit.
 fn start(
     realm: &mut dyn Realm,
     request: ferrite_net::Request,
+    keepalive: bool,
     receiver: Rc<dyn Receiver>,
 ) -> Result<Option<u64>, Throw> {
     let host = host(realm)?;
     if fetch_capacity_exhausted(&host) {
         return Ok(None);
     }
-    let token = with_page(realm, |page| page.start_script_fetch(request))?;
+    let Some(token) = with_page(realm, |page| page.start_script_fetch(request, keepalive))? else {
+        return Ok(None);
+    };
     host.bindings.fetch.inflight.borrow_mut().insert(
         token,
         Rc::new(Inflight {

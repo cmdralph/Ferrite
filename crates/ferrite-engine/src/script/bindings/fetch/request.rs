@@ -119,7 +119,7 @@ pub(super) struct RequestData {
     pub(super) cache: Cache,
     pub(super) redirect: Redirect,
     pub(super) integrity: String,
-    keepalive: bool,
+    pub(super) keepalive: bool,
     /// The request's own `AbortSignal` (following the one it was given).
     pub(super) signal: Object,
 }
