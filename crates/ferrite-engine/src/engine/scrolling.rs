@@ -284,7 +284,10 @@ impl Engine {
             self.page.borrow_mut().invalidate_paint();
             if let Some(runtime) = &self.script {
                 for id in changed {
-                    if let Some(node) = u32::try_from(id).ok().and_then(ferrite_dom::NodeId::from_u32) {
+                    if let Some(node) = u32::try_from(id)
+                        .ok()
+                        .and_then(ferrite_dom::NodeId::from_u32)
+                    {
                         geometry::note_element_scrolled(&runtime.host, node);
                     }
                 }

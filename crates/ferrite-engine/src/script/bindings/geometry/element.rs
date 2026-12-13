@@ -704,11 +704,7 @@ fn check_visibility(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
         if check_opacity {
             let mut current = Some(node);
             while let Some(n) = current {
-                if page
-                    .styles()
-                    .get(n)
-                    .is_some_and(|s| s.box_.opacity <= 0.0)
-                {
+                if page.styles().get(n).is_some_and(|s| s.box_.opacity <= 0.0) {
                     return false;
                 }
                 current = page.doc.parent_element(n);
@@ -758,7 +754,11 @@ fn client_height(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Th
     client_size(realm, args, false)
 }
 
-fn client_size(realm: &mut dyn Realm, args: &CallArgs<'_>, horizontal: bool) -> Result<Value, Throw> {
+fn client_size(
+    realm: &mut dyn Realm,
+    args: &CallArgs<'_>,
+    horizontal: bool,
+) -> Result<Value, Throw> {
     let node = this_element(realm, args)?;
     let v = measure(realm, |page, index, view| {
         let Some(b) = index.first(node) else {
@@ -770,7 +770,11 @@ fn client_size(realm: &mut dyn Realm, args: &CallArgs<'_>, horizontal: bool) -> 
         if is_viewport_element(page, node) {
             return if horizontal { view.width } else { view.height }.trunc();
         }
-        round_long(f64::from(if horizontal { b.padding.0 } else { b.padding.1 }))
+        round_long(f64::from(if horizontal {
+            b.padding.0
+        } else {
+            b.padding.1
+        }))
     })?;
     Ok(Value::Number(v))
 }
@@ -787,7 +791,11 @@ fn scroll_height(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Th
     scroll_size(realm, args, false)
 }
 
-fn scroll_size(realm: &mut dyn Realm, args: &CallArgs<'_>, horizontal: bool) -> Result<Value, Throw> {
+fn scroll_size(
+    realm: &mut dyn Realm,
+    args: &CallArgs<'_>,
+    horizontal: bool,
+) -> Result<Value, Throw> {
     let node = this_element(realm, args)?;
     let v = measure(realm, |page, index, view| {
         let Some(b) = index.first(node) else {
@@ -896,11 +904,15 @@ fn offset_left(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
 /// `offsetWidth`: the width of the bounding box of the element's boxes,
 /// snapped to whole pixels at its position.
 fn offset_width(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    offset_value(realm, args, |(x, _, w, _)| round_long(x + w) - round_long(x))
+    offset_value(realm, args, |(x, _, w, _)| {
+        round_long(x + w) - round_long(x)
+    })
 }
 
 fn offset_height(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    offset_value(realm, args, |(_, y, _, h)| round_long(y + h) - round_long(y))
+    offset_value(realm, args, |(_, y, _, h)| {
+        round_long(y + h) - round_long(y)
+    })
 }
 
 // ----------------------------------------------------------------------
@@ -908,10 +920,19 @@ fn offset_height(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Th
 // ----------------------------------------------------------------------
 
 /// Whether `this` is the window's document (other documents, made by
-/// `createHTMLDocument()`, have no viewport).
+/// `createHTMLDocument()`, have no viewport); TypeError when `this` is
+/// not a Document at all.
 fn this_is_active_document(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<bool, Throw> {
     let node = this_node(realm, args)?;
-    with_doc(realm, |doc| doc.root() == node)
+    let known = with_doc(realm, |doc| {
+        doc.get(node)
+            .filter(|_| doc.data(node).node_type() == 9)
+            .map(|_| doc.root() == node)
+    })?;
+    match known {
+        Some(active) => Ok(active),
+        None => Err(realm.new_error(ErrorKind::TypeError, "Illegal invocation")),
+    }
 }
 
 /// The viewport point `(x, y)` as a page point, if it is inside the

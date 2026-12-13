@@ -238,7 +238,11 @@ fn plan_for(page: &Page, index: &Index, node: NodeId) -> Plan {
     };
     let quirks = doc.quirks_mode() == QuirksMode::Quirks;
     if doc.document_element() == Some(node) {
-        return if quirks { Plan::Nothing } else { Plan::Viewport };
+        return if quirks {
+            Plan::Nothing
+        } else {
+            Plan::Viewport
+        };
     }
     match first.scroll_max {
         Some(max) => Plan::Container(u64::from(node.to_u32()), max),
@@ -392,7 +396,9 @@ fn scroll_node(
         };
         let (x, y) = (target(cx, request.left), target(cy, request.top));
         match plan {
-            Plan::Viewport => Outcome::Root(page.clamp_scroll(Point::new(clamp_f32(x), clamp_f32(y)))),
+            Plan::Viewport => {
+                Outcome::Root(page.clamp_scroll(Point::new(clamp_f32(x), clamp_f32(y))))
+            }
             Plan::Container(id, max) => Outcome::Element(set_container_offset(page, id, max, x, y)),
             Plan::Nothing => Outcome::Nothing,
         }
@@ -650,7 +656,11 @@ fn scroll_into_view(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
             let rect = index.bounding_rect(node, &page.scroll_offsets, view);
             let port = index.port_rect(c, &page.scroll_offsets, view);
             let (dx, dy) = deltas(rect, port, block, inline);
-            let current = page.scroll_offsets.get(&c.id).copied().unwrap_or(Point::ZERO);
+            let current = page
+                .scroll_offsets
+                .get(&c.id)
+                .copied()
+                .unwrap_or(Point::ZERO);
             if set_container_offset(
                 page,
                 c.id,
@@ -688,7 +698,19 @@ fn scroll_into_view(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
 /// The scroll deltas `(x, y)` that align `rect` in `port` (both
 /// `[x, y, width, height]` in the same coordinates).
 fn deltas(rect: [f64; 4], port: [f64; 4], block: Logical, inline: Logical) -> (f64, f64) {
-    let dx = alignment(inline, rect[0], rect[0] + rect[2], port[0], port[0] + port[2]);
-    let dy = alignment(block, rect[1], rect[1] + rect[3], port[1], port[1] + port[3]);
+    let dx = alignment(
+        inline,
+        rect[0],
+        rect[0] + rect[2],
+        port[0],
+        port[0] + port[2],
+    );
+    let dy = alignment(
+        block,
+        rect[1],
+        rect[1] + rect[3],
+        port[1],
+        port[1] + port[3],
+    );
     (dx, dy)
 }
