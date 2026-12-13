@@ -360,6 +360,12 @@ impl Realm for FakeRealm {
     ) -> Result<(), Throw> {
         fail()
     }
+    fn new_iterator_prototype(&mut self, _tag: &str, _next: NativeFn) -> Result<Object, Throw> {
+        fail()
+    }
+    fn define_iterator_method(&mut self, _obj: &Object, _method: &Object) -> Result<(), Throw> {
+        fail()
+    }
     fn new_error(&mut self, _kind: ErrorKind, message: &str) -> Throw {
         Throw(Value::from(message))
     }

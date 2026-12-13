@@ -2093,6 +2093,14 @@ impl Page {
         }
     }
 
+    /// Bring style and layout up to date now, for a script that reads
+    /// geometry or computed values (CSSOM View, CSSOM §9): what it changed
+    /// so far counts, and only what is dirty is recomputed.
+    pub(crate) fn flush_layout(&mut self) {
+        self.update_style();
+        self.update_layout();
+    }
+
     /// Whether the display list must be rebuilt.
     pub(crate) fn needs_paint(&self) -> bool {
         self.repaint || self.painted_generation != Some(self.doc.generation())

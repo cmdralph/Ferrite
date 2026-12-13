@@ -56,12 +56,38 @@ impl Destination {
 
     /// The request mode browsers use for this destination: `navigate` for
     /// navigations, `cors` for `fetch()`/XHR and fonts, `no-cors` for other
-    /// subresources. (CORS response checks are the engine's job.)
-    pub(crate) fn mode(self) -> &'static str {
+    /// subresources.
+    pub fn mode(self) -> RequestMode {
         match self {
-            Self::Document | Self::Iframe => "navigate",
-            Self::Fetch | Self::Xhr | Self::Font => "cors",
-            Self::Style | Self::Script | Self::Image | Self::Other => "no-cors",
+            Self::Document | Self::Iframe => RequestMode::Navigate,
+            Self::Fetch | Self::Xhr | Self::Font => RequestMode::Cors,
+            Self::Style | Self::Script | Self::Image | Self::Other => RequestMode::NoCors,
+        }
+    }
+}
+
+/// How cross-origin responses may be used (Fetch §2.2.5 "mode").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RequestMode {
+    /// Only same-origin URLs, redirects included.
+    SameOrigin,
+    /// Any URL with CORS-safelisted methods and headers; a cross-origin
+    /// response is opaque ([`crate::ResponseType::Opaque`]).
+    NoCors,
+    /// A cross-origin response must pass the CORS check.
+    Cors,
+    /// A navigation.
+    Navigate,
+}
+
+impl RequestMode {
+    /// The `Sec-Fetch-Mode` token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SameOrigin => "same-origin",
+            Self::NoCors => "no-cors",
+            Self::Cors => "cors",
+            Self::Navigate => "navigate",
         }
     }
 }
@@ -201,6 +227,13 @@ pub struct Request {
     pub body: Option<Bytes>,
     /// What the response is for.
     pub destination: Destination,
+    /// How a cross-origin response may be used; `None` is the
+    /// destination's usual mode ([`Destination::mode`]).
+    pub mode: Option<RequestMode>,
+    /// Fetch §2.2.5 "use-CORS-preflight flag": a cross-origin `cors`
+    /// request is preflighted even if its method and headers are
+    /// safelisted (XHR with upload listeners).
+    pub use_cors_preflight: bool,
     /// Redirect handling.
     pub redirect: RedirectMode,
     /// Cookie handling.
@@ -242,6 +275,8 @@ impl Request {
             headers: HeaderMap::new(),
             body: None,
             destination: Destination::Other,
+            mode: None,
+            use_cors_preflight: false,
             redirect: RedirectMode::Follow,
             credentials: CredentialsMode::Include,
             referrer: Referrer::NoReferrer,
@@ -264,6 +299,17 @@ impl Request {
     pub fn parse(url: &str) -> Result<Self, NetError> {
         let url = Url::parse(url).map_err(|e| NetError::InvalidUrl(format!("{url}: {e}")))?;
         Ok(Self::get(url))
+    }
+
+    /// The request's mode (Fetch §2.2.5 "mode").
+    pub fn effective_mode(&self) -> RequestMode {
+        self.mode.unwrap_or_else(|| self.destination.mode())
+    }
+
+    /// The same request with another mode.
+    pub fn with_mode(mut self, mode: RequestMode) -> Self {
+        self.mode = Some(mode);
+        self
     }
 
     /// Sets the destination.

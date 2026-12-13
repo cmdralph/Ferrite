@@ -633,6 +633,14 @@ pub trait Realm {
     /// `iterable<V>` declaration, §3.7.10) `entries`, `keys`, `values` and
     /// `forEach` are %Array.prototype%'s too.
     fn define_indexed_iteration(&mut self, name: &str, value_iterator: bool) -> Result<(), Throw>;
+    /// An iterator prototype object (WebIDL §3.7.10.2 "iterator prototype
+    /// object", §3.7.11): inherits from %Iterator.prototype%, with an
+    /// enumerable `next` method running `next` and `tag` as its
+    /// `@@toStringTag`.
+    fn new_iterator_prototype(&mut self, tag: &str, next: NativeFn) -> Result<Object, Throw>;
+    /// Define `method` as `obj[@@iterator]` (writable, configurable,
+    /// non-enumerable: WebIDL §3.7.9).
+    fn define_iterator_method(&mut self, obj: &Object, method: &Object) -> Result<(), Throw>;
 
     // ----- errors -----
 

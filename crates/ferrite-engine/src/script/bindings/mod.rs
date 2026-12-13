@@ -16,6 +16,8 @@
 //! - DOM algorithm errors become `DOMException`s
 //!   ([`dom_exception::throw_dom_error`]); never panic on script input.
 
+#[expect(dead_code, reason = "used once `fetch` is merged")]
+pub(crate) mod body;
 pub(crate) mod collections;
 pub(crate) mod console;
 pub(crate) mod dom_exception;
@@ -23,6 +25,14 @@ pub(crate) mod element;
 pub(crate) mod events;
 pub(crate) mod html_elements;
 pub(crate) mod interaction;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used once `URLSearchParams` and `Headers` are merged"
+    )
+)]
+pub(crate) mod iterable;
 pub(crate) mod node;
 pub(crate) mod webidl;
 pub(crate) mod window;
@@ -151,12 +161,6 @@ pub(crate) fn with_page<R>(
     Ok(f(&mut page))
 }
 
-/// Run the post-connection steps for nodes a binding just inserted (DOM
-/// §4.2.3 "insert"; HTML §4.12.1.1: a script element that becomes
-/// connected is prepared then, so an inline script inserted by
-/// `appendChild` runs before `appendChild` returns). Every binding that
-/// inserts nodes calls this once afterwards with the inserted nodes (a
-/// fragment's former children), whether or not they contain scripts.
 /// The attribute change steps of every area for attribute `local` (no
 /// namespace) of `element`, which script just set, changed or removed:
 /// event handler content attributes (HTML §8.1.8.1), form control and
@@ -173,6 +177,12 @@ pub(crate) fn attribute_changed(
     element::sync_attr(realm, element, local)
 }
 
+/// Run the post-connection steps for nodes a binding just inserted (DOM
+/// §4.2.3 "insert"; HTML §4.12.1.1: a script element that becomes
+/// connected is prepared then, so an inline script inserted by
+/// `appendChild` runs before `appendChild` returns). Every binding that
+/// inserts nodes calls this once afterwards with the inserted nodes (a
+/// fragment's former children), whether or not they contain scripts.
 pub(crate) fn post_insert(realm: &mut dyn Realm, nodes: &[NodeId]) -> Result<(), Throw> {
     let host = host(realm)?;
     // The insertion steps of the inserted nodes run before any script

@@ -440,6 +440,44 @@ pub(crate) fn host_data(o: &Object, context: &Context) -> Option<HostData> {
     super::legacy::host_data(&object, context)
 }
 
+/// `Realm::new_iterator_prototype`.
+pub(crate) fn new_iterator_prototype(
+    context: &mut Context,
+    tag: &str,
+    next: NativeFn,
+) -> Result<JsObject, Throw> {
+    let parent = context.intrinsics().constructors().iterator().prototype();
+    let prototype = JsObject::from_proto_and_data(Some(parent), OrdinaryObject);
+    let next = new_function(context, "next", 0, next, None);
+    define(
+        &prototype,
+        js_string("next"),
+        data(next.into(), true, true, true),
+        context,
+    )?;
+    define(
+        &prototype,
+        JsSymbol::to_string_tag(),
+        data(js_string(tag).into(), false, false, true),
+        context,
+    )?;
+    Ok(prototype)
+}
+
+/// `Realm::define_iterator_method`.
+pub(crate) fn define_iterator_method(
+    context: &mut Context,
+    target: &JsObject,
+    method: JsObject,
+) -> Result<(), Throw> {
+    define(
+        target,
+        JsSymbol::iterator(),
+        data(method.into(), true, false, true),
+        context,
+    )
+}
+
 /// `Realm::define_indexed_iteration`: `@@iterator` (non-enumerable, WebIDL
 /// §3.7.9) and, for value iterators, `entries`, `keys`, `values` and
 /// `forEach` (enumerable, like operations, §3.7.10) — all

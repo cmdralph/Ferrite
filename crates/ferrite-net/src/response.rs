@@ -209,6 +209,30 @@ pub struct ResponseHead {
     pub revalidated: bool,
     /// Whether at least one redirect was followed.
     pub redirected: bool,
+    /// What the requesting document may see of the response.
+    pub response_type: ResponseType,
+    /// Fetch §2.2.6 "CORS-exposed header-name list": the header names
+    /// `Access-Control-Expose-Headers` lists (every response header for an
+    /// effective `*`). Used for [`ResponseType::Cors`].
+    pub cors_exposed_headers: Vec<HeaderName>,
+}
+
+/// Fetch §2.2.6 "response type" of a fetched response: which filtered
+/// response the requesting document gets. The network layer enforces the
+/// checks; the engine applies the filter before script sees the response
+/// ([`ResponseHead::visible_headers`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ResponseType {
+    /// Same-origin (and everything the browser itself requested).
+    #[default]
+    Basic,
+    /// Cross-origin, and the CORS check passed.
+    Cors,
+    /// Cross-origin in `no-cors` mode: status, headers, body and URL must
+    /// not reach script.
+    Opaque,
+    /// A redirect in redirect mode "manual".
+    OpaqueRedirect,
 }
 
 impl ResponseHead {
@@ -222,10 +246,45 @@ impl ResponseHead {
         MimeType::extract_from_headers(&self.headers)
     }
 
+    /// The header list of the filtered response (Fetch §2.2.6): what
+    /// `Response.headers` and XHR show. Never includes `Set-Cookie`.
+    pub fn visible_headers(&self) -> HeaderMap {
+        let visible = |name: &HeaderName| match self.response_type {
+            ResponseType::Basic => true,
+            ResponseType::Cors => {
+                is_cors_safelisted_response_header(name) || self.cors_exposed_headers.contains(name)
+            }
+            ResponseType::Opaque | ResponseType::OpaqueRedirect => false,
+        };
+        let mut headers = HeaderMap::new();
+        for (name, value) in &self.headers {
+            // Forbidden response-header names.
+            if !matches!(name.as_str(), "set-cookie" | "set-cookie2") && visible(name) {
+                headers.append(name.clone(), value.clone());
+            }
+        }
+        headers
+    }
+
     /// A single header's value as a string, if present and valid UTF-8.
     pub fn header_str(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
+}
+
+/// Whether `name` is a CORS-safelisted response-header name (Fetch
+/// §2.2.2), leaving out the forbidden ones.
+fn is_cors_safelisted_response_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "cache-control"
+            | "content-language"
+            | "content-length"
+            | "content-type"
+            | "expires"
+            | "last-modified"
+            | "pragma"
+    )
 }
 
 /// A complete response: head plus fully-collected, decoded body.
@@ -256,6 +315,8 @@ impl Response {
                 from_cache: false,
                 revalidated: false,
                 redirected: false,
+                response_type: ResponseType::Basic,
+                cors_exposed_headers: Vec::new(),
             },
             body: body.into(),
         }

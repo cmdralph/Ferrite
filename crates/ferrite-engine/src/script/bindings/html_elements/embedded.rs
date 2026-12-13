@@ -474,8 +474,7 @@ fn current_src(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
 
 /// The rendered content-box size of `image` if it is being rendered.
 fn rendered_size(page: &mut Page, image: NodeId) -> Option<(f32, f32)> {
-    page.update_style();
-    page.update_layout();
+    page.flush_layout();
     let style = page.styles().get(image)?.clone();
     let border_box = *page.layout_tree().border_boxes(image).first()?;
     let basis = page

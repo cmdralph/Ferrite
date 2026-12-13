@@ -689,6 +689,17 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
         interfaces::define_indexed_iteration(self.cx(), name, value_iterator)
     }
 
+    fn new_iterator_prototype(&mut self, tag: &str, next: NativeFn) -> Result<Object, Throw> {
+        interfaces::new_iterator_prototype(self.cx(), tag, next).map(object)
+    }
+
+    fn define_iterator_method(&mut self, obj: &Object, method: &Object) -> Result<(), Throw> {
+        let context = self.cx();
+        let target = expect_object(obj, context)?;
+        let method = expect_object(method, context)?;
+        interfaces::define_iterator_method(context, &target, method)
+    }
+
     // ----- errors -----
 
     fn new_error(&mut self, kind: ErrorKind, message: &str) -> Throw {

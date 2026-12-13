@@ -249,7 +249,20 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     if let Some(proto) = realm.interface_prototype("Window") {
         realm.set_prototype(&global, Some(&proto))?;
     }
-    for &(name, length, f) in OPERATIONS {
+    define_window_members(realm, OPERATIONS, ATTRIBUTES)
+}
+
+/// Define `Window` members on the global object (see the module docs):
+/// `operations` as (name, length, steps), then `attributes`. Areas outside
+/// this module add their partial `Window` interfaces with it; the steps
+/// start with [`this_window`].
+pub(crate) fn define_window_members(
+    realm: &mut dyn Realm,
+    operations: &[(&str, u32, NativeFn)],
+    attributes: &[GlobalAttribute],
+) -> Result<(), Throw> {
+    let global = realm.global();
+    for &(name, length, f) in operations {
         let function = realm.new_function(name, length, f, None);
         realm.define_property(
             &global,
@@ -262,7 +275,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
             },
         )?;
     }
-    for attribute in ATTRIBUTES {
+    for attribute in attributes {
         realm.define_property(
             &global,
             attribute.name,
@@ -278,7 +291,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
 }
 
 /// A `Window` attribute defined on the global object.
-struct GlobalAttribute {
+pub(crate) struct GlobalAttribute {
     name: &'static str,
     get: NativeFn,
     set: Option<NativeFn>,
@@ -286,7 +299,7 @@ struct GlobalAttribute {
     unforgeable: bool,
 }
 
-const fn readonly(name: &'static str, get: NativeFn) -> GlobalAttribute {
+pub(crate) const fn readonly(name: &'static str, get: NativeFn) -> GlobalAttribute {
     GlobalAttribute {
         name,
         get,
@@ -295,7 +308,7 @@ const fn readonly(name: &'static str, get: NativeFn) -> GlobalAttribute {
     }
 }
 
-const fn unforgeable(name: &'static str, get: NativeFn) -> GlobalAttribute {
+pub(crate) const fn unforgeable(name: &'static str, get: NativeFn) -> GlobalAttribute {
     GlobalAttribute {
         name,
         get,
@@ -304,7 +317,7 @@ const fn unforgeable(name: &'static str, get: NativeFn) -> GlobalAttribute {
     }
 }
 
-const fn writable(name: &'static str, get: NativeFn, set: NativeFn) -> GlobalAttribute {
+pub(crate) const fn writable(name: &'static str, get: NativeFn, set: NativeFn) -> GlobalAttribute {
     GlobalAttribute {
         name,
         get,
@@ -350,7 +363,12 @@ replaceable!(
     set_screen_top = "screenTop",
 );
 
-fn replace(realm: &mut dyn Realm, args: &CallArgs<'_>, name: &str) -> Result<Value, Throw> {
+/// The setter steps of `[Replaceable]` attribute `name`.
+pub(crate) fn replace(
+    realm: &mut dyn Realm,
+    args: &CallArgs<'_>,
+    name: &str,
+) -> Result<Value, Throw> {
     this_window(realm, args)?;
     let global = realm.global();
     realm.define_property(
@@ -366,7 +384,11 @@ fn replace(realm: &mut dyn Realm, args: &CallArgs<'_>, name: &str) -> Result<Val
     Ok(Value::Undefined)
 }
 
-const fn replaceable(name: &'static str, get: NativeFn, set: NativeFn) -> GlobalAttribute {
+pub(crate) const fn replaceable(
+    name: &'static str,
+    get: NativeFn,
+    set: NativeFn,
+) -> GlobalAttribute {
     writable(name, get, set)
 }
 

@@ -31,9 +31,10 @@ use crate::pool::{Body, ConnInfo, Lease, PoolKey, map_hyper_error};
 use crate::referrer::{determine_referrer, origin_header_value};
 use crate::request::{
     CacheMode, CredentialsMode, Destination, RedirectMode, Referrer, ReferrerPolicy, Request,
+    RequestMode,
 };
 use crate::response::{
-    FetchSummary, HttpVersion, RequestId, ResponseHead, SecurityInfo, Span, Timing,
+    FetchSummary, HttpVersion, RequestId, ResponseHead, ResponseType, SecurityInfo, Span, Timing,
 };
 use crate::service::{Inner, NetConfig};
 use crate::site::{Site, is_loopback_url, is_potentially_trustworthy};
@@ -83,6 +84,8 @@ struct FetchState {
     headers: HeaderMap,
     body: Option<Bytes>,
     destination: Destination,
+    mode: RequestMode,
+    use_cors_preflight: bool,
     redirect_mode: RedirectMode,
     credentials: CredentialsMode,
     referrer: Referrer,
@@ -105,6 +108,7 @@ struct FetchState {
 
 impl FetchState {
     fn new(id: RequestId, request: Request, config: &NetConfig) -> Self {
+        let mode = request.effective_mode();
         let mut headers = request.headers;
         for name in HOP_BY_HOP_HEADERS {
             headers.remove(name);
@@ -117,6 +121,8 @@ impl FetchState {
             headers,
             body: request.body,
             destination: request.destination,
+            mode,
+            use_cors_preflight: request.use_cors_preflight,
             redirect_mode: request.redirect,
             credentials: request.credentials,
             referrer: request.referrer,
@@ -160,6 +166,8 @@ impl FetchState {
         request.headers = self.headers.clone();
         request.body = self.body.clone();
         request.destination = self.destination;
+        request.mode = Some(self.mode);
+        request.use_cors_preflight = self.use_cors_preflight;
         request.redirect = self.redirect_mode;
         request.credentials = self.credentials;
         request.referrer = self.referrer.clone();
@@ -594,7 +602,7 @@ async fn follow_redirect(inner: &Inner, st: &mut FetchState, hop: Hop) -> Result
     // that carries credentials.
     let has_credentials = !location.username().is_empty() || location.password().is_some();
     if has_credentials
-        && st.destination.mode() == "cors"
+        && st.mode == RequestMode::Cors
         && st.origin.as_ref().is_some_and(|o| *o != location.origin())
     {
         return Err(NetError::InvalidRedirect(
@@ -837,7 +845,7 @@ fn build_headers(inner: &Inner, st: &FetchState, url: &Url, cache_mode: CacheMod
         st.origin.as_ref(),
         has_redirect_tainted_origin(st),
         &st.method,
-        st.destination.mode() == "cors",
+        st.mode == RequestMode::Cors,
         st.referrer_policy,
         url,
     ) {
@@ -850,7 +858,7 @@ fn build_headers(inner: &Inner, st: &FetchState, url: &Url, cache_mode: CacheMod
         );
         headers.insert(
             HeaderName::from_static("sec-fetch-mode"),
-            HeaderValue::from_static(st.destination.mode()),
+            HeaderValue::from_static(st.mode.as_str()),
         );
         headers.insert(
             HeaderName::from_static("sec-fetch-site"),
@@ -1250,6 +1258,8 @@ fn response_head(
         from_cache: false,
         revalidated: false,
         redirected: st.url_list.len() > 1,
+        response_type: ResponseType::Basic,
+        cors_exposed_headers: Vec::new(),
     }
 }
 

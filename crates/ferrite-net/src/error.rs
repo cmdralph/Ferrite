@@ -92,6 +92,14 @@ pub enum NetError {
         /// The interceptor's reason, for devtools.
         reason: String,
     },
+    /// The CORS check, the CORS preflight or the request's mode forbids the
+    /// requesting document this response (Fetch §4.1, §4.8, §4.9). Script
+    /// sees a plain network error; the reason is for the console.
+    #[error("blocked by CORS policy: {reason}")]
+    Cors {
+        /// What was missing or did not match.
+        reason: String,
+    },
     /// HTTPS-Only mode upgraded an `http:` URL and the HTTPS connection
     /// failed. The UI can offer to continue over HTTP.
     #[error("HTTPS-Only mode: {url} is not available over HTTPS ({message})")]

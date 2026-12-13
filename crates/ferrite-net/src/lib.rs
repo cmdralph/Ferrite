@@ -99,10 +99,11 @@ pub use mime::MimeType;
 pub use psl::{PublicSuffixList, Section, SuffixMatch};
 pub use request::{
     CacheMode, CredentialsMode, Destination, RedirectMode, Referrer, ReferrerPolicy, Request,
+    RequestMode,
 };
 pub use response::{
-    CertificateInfo, FetchSummary, HttpVersion, RequestId, Response, ResponseHead, SecurityInfo,
-    Span, Timing,
+    CertificateInfo, FetchSummary, HttpVersion, RequestId, Response, ResponseHead, ResponseType,
+    SecurityInfo, Span, Timing,
 };
 pub use service::{NetConfig, NetService};
 pub use site::{Site, is_potentially_trustworthy};
