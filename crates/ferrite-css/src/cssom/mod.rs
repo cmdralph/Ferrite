@@ -99,6 +99,12 @@ struct Entry {
     text: Arc<str>,
     important: bool,
     source: Option<Arc<Source>>,
+    /// Declaration order: ascending along `StyleDeclaration::entries`, set
+    /// when the entry is appended, kept when it is replaced in place.
+    seq: u64,
+    /// The initial value a shorthand filled in for a part it left out (as
+    /// against a part the author wrote, which may equal the initial value).
+    implicit: bool,
 }
 
 impl Entry {
@@ -133,8 +139,13 @@ impl Entry {
 #[derive(Clone, Debug, Default)]
 pub struct StyleDeclaration {
     entries: Vec<Entry>,
-    /// Position of each name in `entries`, built once the block is large.
-    index: Option<HashMap<Name, usize>>,
+    /// The [`Entry::seq`] of each name, built once the block is large. A
+    /// sequence number stays valid when entries before it are removed, so a
+    /// removal does not invalidate the index; the position is a binary
+    /// search over the (sorted) sequence numbers.
+    index: Option<HashMap<Name, u64>>,
+    /// The sequence number of the next appended entry.
+    next_seq: u64,
 }
 
 /// Blocks above this many declarations use a hash index.
@@ -175,6 +186,8 @@ fn initial_entry(l: L, important: bool, source: Option<Arc<Source>>) -> Entry {
             text,
             important,
             source,
+            seq: 0,
+            implicit: true,
         },
         None => Entry {
             name: Name::Longhand(l),
@@ -182,6 +195,8 @@ fn initial_entry(l: L, important: bool, source: Option<Arc<Source>>) -> Entry {
             text: Arc::from("initial"),
             important,
             source,
+            seq: 0,
+            implicit: true,
         },
     }
 }
@@ -303,8 +318,9 @@ impl StyleDeclaration {
     /// CSSOM 6.6.1 `setProperty` after the empty-value case: parse `value`
     /// for `property` and set it (and its longhands, for a shorthand).
     /// `false` when nothing changed: an unknown property, a value that does
-    /// not parse, or the same value and priority as before. An empty (or
-    /// whitespace-only) value removes the property, as the IDL does.
+    /// not parse, or the same value and priority as before. An empty value
+    /// removes the property; a whitespace-only one is a value like any
+    /// other (an empty custom property, or invalid).
     pub fn set_property(
         &mut self,
         property: &str,
@@ -321,10 +337,10 @@ impl StyleDeclaration {
             PropKind::Shorthand(PropId::Shorthand(sh)) => Arc::from(sh.name()),
             PropKind::Shorthand(_) => Arc::from("all"),
         };
-        let values = parse_component_values(value);
-        if values.iter().all(ComponentValue::is_whitespace) {
+        if value.is_empty() {
             return self.remove_property(property);
         }
+        let values = parse_component_values(value);
         if !is_valid_value(&values, matches!(kind, PropKind::Custom(_))) {
             return false;
         }
@@ -357,85 +373,114 @@ impl StyleDeclaration {
         if self.entries.len() == before {
             return false;
         }
-        self.index = None;
+        // Sequence numbers do not move when entries go: only the names do.
+        if let Some(ix) = &mut self.index {
+            for n in &names {
+                ix.remove(n);
+            }
+        }
         true
     }
 
     /// CSSOM 6.7.2 "serialize a CSS declaration block": declarations whose
     /// longhands make up a shorthand are collapsed into it.
+    ///
+    /// A shorthand that could not be recomposed (`var()`, an unsplit
+    /// shorthand) is written as the author wrote it, at the first
+    /// declaration of a longhand it covers and before anything that
+    /// overrides one of its longhands. When one of its longhands has been
+    /// removed from the block no text expresses what is left, and the
+    /// longhands it still sets are left out.
     pub fn css_text(&self) -> String {
-        let mut out = String::new();
-        let mut done: HashSet<&Name> = HashSet::new();
-        let all_n = all_longhands().count();
-        for e in &self.entries {
-            if done.contains(&e.name) {
-                continue;
-            }
-            let mut written = false;
-            if let Name::Longhand(l) = e.name {
-                // `all` first, then shorthands from the most longhands down.
-                let mut candidates: Vec<PropId> = Vec::new();
-                if self.entries.len() >= all_n && all_longhands().any(|a| a == l) {
-                    candidates.push(PropId::All);
+        let mut w = CssTextWriter {
+            out: String::new(),
+            done: HashSet::new(),
+            live: self.live_sources(),
+        };
+        for l in w.live.iter().filter(|l| !l.complete) {
+            for (name, bare) in &l.members {
+                if *bare {
+                    w.done.insert(name);
                 }
-                candidates.extend(shorthands_of(l).iter().map(|s| PropId::Shorthand(*s)));
-                for id in candidates {
-                    let ls = longhands_of(id);
-                    let Some(parts) = ls
-                        .iter()
-                        .map(|l| self.get(&Name::Longhand(*l)))
-                        .collect::<Option<Vec<&Entry>>>()
-                    else {
-                        continue;
-                    };
-                    let imp = parts.first().is_some_and(|p| p.important);
-                    if parts.iter().any(|p| p.important != imp) {
-                        continue;
-                    }
-                    let Some(value) = self.shorthand_value(id).filter(|v| !v.is_empty()) else {
-                        continue;
-                    };
-                    let sname = match id {
-                        PropId::Shorthand(sh) => sh.name(),
-                        _ => "all",
-                    };
-                    push_declaration(&mut out, sname, &value, imp);
-                    for p in parts {
-                        done.insert(&p.name);
-                    }
-                    written = true;
-                    break;
-                }
-            }
-            if !written {
-                if matches!(e.stored, Stored::Pending | Stored::Opaque) && e.text.is_empty() {
-                    // A longhand of a shorthand that could not be recomposed:
-                    // browsers omit it (the shorthand's own text is not a
-                    // declaration of this longhand).
-                    if let Some(src) = &e.source
-                        && let Some(first) = self.first_of_source(src)
-                        && std::ptr::eq(first, e)
-                    {
-                        let sname = match src.shorthand {
-                            PropId::Shorthand(sh) => sh.name(),
-                            _ => "all",
-                        };
-                        push_declaration(&mut out, sname, &src.text, e.important);
-                    }
-                } else {
-                    push_declaration(&mut out, e.name.as_str(), &e.text, e.important);
-                }
-                done.insert(&e.name);
             }
         }
-        out
+        let all_n = all_longhands().count();
+        let mut all_failed = self.entries.len() < all_n;
+        for e in &self.entries {
+            if w.done.contains(&e.name) {
+                continue;
+            }
+            let l = match &e.name {
+                Name::Custom(n) => {
+                    push_declaration(&mut w.out, &escape_identifier(n), &e.text, e.important);
+                    continue;
+                }
+                Name::Longhand(l) => *l,
+            };
+            w.flush(&[l]);
+            if w.done.contains(&e.name) {
+                continue;
+            }
+            // `all` first, then shorthands from the most longhands down.
+            let mut candidates: Vec<PropId> = Vec::new();
+            if !all_failed && is_in_all(l) {
+                candidates.push(PropId::All);
+            }
+            candidates.extend(shorthands_of(l).iter().map(|s| PropId::Shorthand(*s)));
+            let mut written = false;
+            for id in candidates {
+                let ls = longhands_of(id);
+                let parts = ls
+                    .iter()
+                    .map(|l| self.get(&Name::Longhand(*l)))
+                    .collect::<Option<Vec<&Entry>>>();
+                let value = parts.as_deref().and_then(|parts| {
+                    let imp = parts.first()?.important;
+                    if parts.iter().any(|p| p.important != imp) || self.interleaved(id, parts) {
+                        return None;
+                    }
+                    self.shorthand_value(id)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| (v, imp))
+                });
+                let (Some(parts), Some((value, imp))) = (parts, value) else {
+                    if id == PropId::All {
+                        all_failed = true;
+                    }
+                    continue;
+                };
+                w.flush(&ls);
+                let sname = match id {
+                    PropId::Shorthand(sh) => sh.name(),
+                    _ => "all",
+                };
+                push_declaration(&mut w.out, sname, &value, imp);
+                for p in parts {
+                    w.done.insert(&p.name);
+                }
+                written = true;
+                break;
+            }
+            if !written {
+                // A longhand of a shorthand that cannot be recomposed and
+                // is left without it has no text of its own.
+                if !(matches!(e.stored, Stored::Pending | Stored::Opaque) && e.text.is_empty()) {
+                    push_declaration(&mut w.out, e.name.as_str(), &e.text, e.important);
+                }
+                w.done.insert(&e.name);
+            }
+        }
+        w.out
     }
 
     // --- internals ---------------------------------------------------------
 
     fn find(&self, name: &Name) -> Option<usize> {
         match &self.index {
-            Some(ix) => ix.get(name).copied(),
+            Some(ix) => {
+                let seq = *ix.get(name)?;
+                self.entries.binary_search_by_key(&seq, |e| e.seq).ok()
+            }
             None => self.entries.iter().position(|e| &e.name == name),
         }
     }
@@ -444,48 +489,139 @@ impl StyleDeclaration {
         self.find(name).and_then(|i| self.entries.get(i))
     }
 
-    fn first_of_source(&self, src: &Arc<Source>) -> Option<&Entry> {
-        self.entries
-            .iter()
-            .find(|e| e.source.as_ref().is_some_and(|s| Arc::ptr_eq(s, src)))
+    /// The shorthand declarations that cannot be recomposed from their
+    /// longhands, with the longhands they set.
+    fn live_sources(&self) -> Vec<LiveSource<'_>> {
+        let mut by_ptr: HashMap<*const Source, usize> = HashMap::new();
+        let mut live: Vec<LiveSource<'_>> = Vec::new();
+        for e in &self.entries {
+            let Some(src) = &e.source else { continue };
+            if matches!(e.stored, Stored::Pending | Stored::Opaque) && e.text.is_empty() {
+                by_ptr.entry(Arc::as_ptr(src)).or_insert_with(|| {
+                    live.push(LiveSource {
+                        src: Arc::clone(src),
+                        important: e.important,
+                        members: Vec::new(),
+                        owned: Vec::new(),
+                        complete: false,
+                        written: false,
+                        active: false,
+                    });
+                    live.len() - 1
+                });
+            }
+        }
+        if live.is_empty() {
+            return live;
+        }
+        for e in &self.entries {
+            let Some(src) = &e.source else { continue };
+            if let Some(k) = by_ptr.get(&Arc::as_ptr(src))
+                && let Some(l) = live.get_mut(*k)
+            {
+                l.members.push((
+                    &e.name,
+                    matches!(e.stored, Stored::Pending | Stored::Opaque) && e.text.is_empty(),
+                ));
+                if let Name::Longhand(lh) = e.name {
+                    l.owned.push(lh);
+                }
+            }
+        }
+        for l in &mut live {
+            l.complete = longhands_of(l.src.shorthand)
+                .iter()
+                .all(|lh| self.get(&Name::Longhand(*lh)).is_some());
+        }
+        live
     }
 
-    /// Set or append `entries`; whether anything changed.
+    /// Whether collapsing `parts` into `id` at the position of the first of
+    /// them would change which of a longhand and its logical or physical
+    /// counterpart wins (CSSOM 6.7.2): a counterpart that is not one of the
+    /// parts, declared after the first part and before the part it
+    /// conflicts with.
+    fn interleaved(&self, id: PropId, parts: &[&Entry]) -> bool {
+        if id == PropId::All {
+            return false;
+        }
+        let Some(first) = parts.iter().map(|p| p.seq).min() else {
+            return false;
+        };
+        parts.iter().any(|p| {
+            let Name::Longhand(l) = p.name else {
+                return false;
+            };
+            counterparts(l).iter().any(|c| {
+                !longhands_of_contains(id, *c)
+                    && self
+                        .get(&Name::Longhand(*c))
+                        .is_some_and(|x| x.seq > first && x.seq < p.seq)
+            })
+        })
+    }
+
+    /// Whether a declaration of `name` that comes later than the entry with
+    /// sequence number `seq` is its logical or physical counterpart.
+    fn has_later_counterpart(&self, name: &Name, seq: u64) -> bool {
+        let Name::Longhand(l) = name else {
+            return false;
+        };
+        counterparts(*l)
+            .iter()
+            .any(|c| self.get(&Name::Longhand(*c)).is_some_and(|x| x.seq > seq))
+    }
+
+    fn push_entry(&mut self, mut e: Entry) {
+        e.seq = self.next_seq;
+        self.next_seq += 1;
+        if self.index.is_none() && self.entries.len() >= INDEX_THRESHOLD {
+            self.index = Some(
+                self.entries
+                    .iter()
+                    .map(|e| (e.name.clone(), e.seq))
+                    .collect(),
+            );
+        }
+        if let Some(ix) = &mut self.index {
+            ix.insert(e.name.clone(), e.seq);
+        }
+        self.entries.push(e);
+    }
+
+    /// Set or append `entries`; whether anything changed. CSSOM 6.6.1 "set
+    /// a CSS declaration": an existing declaration is replaced in place,
+    /// unless a later declaration is its logical or physical counterpart
+    /// (CSS Logical 1 §4), which would then win: it is removed and appended.
     fn apply(&mut self, entries: Vec<Entry>, mode: Mode) -> bool {
         let mut changed = false;
-        for e in entries {
-            match self.find(&e.name) {
-                Some(i) => {
-                    let Some(old) = self.entries.get(i) else {
-                        continue;
-                    };
-                    if mode == Mode::Parse && old.important && !e.important {
-                        continue;
-                    }
-                    if old.same_as(&e) {
-                        continue;
-                    }
-                    if let Some(slot) = self.entries.get_mut(i) {
-                        *slot = e;
-                        changed = true;
-                    }
+        for mut e in entries {
+            let Some(i) = self.find(&e.name) else {
+                self.push_entry(e);
+                changed = true;
+                continue;
+            };
+            let Some(old) = self.entries.get(i) else {
+                continue;
+            };
+            if mode == Mode::Parse && old.important && !e.important {
+                continue;
+            }
+            if self.has_later_counterpart(&e.name, old.seq) {
+                self.entries.remove(i);
+                self.push_entry(e);
+                changed = true;
+            } else if old.same_as(&e) {
+                // Nothing observable changes, but the shorthand that
+                // declared it last is the one that reads back.
+                if let Some(slot) = self.entries.get_mut(i) {
+                    slot.source = e.source;
+                    slot.implicit = e.implicit;
                 }
-                None => {
-                    if self.index.is_none() && self.entries.len() >= INDEX_THRESHOLD {
-                        self.index = Some(
-                            self.entries
-                                .iter()
-                                .enumerate()
-                                .map(|(i, e)| (e.name.clone(), i))
-                                .collect(),
-                        );
-                    }
-                    if let Some(ix) = &mut self.index {
-                        ix.insert(e.name.clone(), self.entries.len());
-                    }
-                    self.entries.push(e);
-                    changed = true;
-                }
+            } else if let Some(slot) = self.entries.get_mut(i) {
+                e.seq = slot.seq;
+                *slot = e;
+                changed = true;
             }
         }
         changed
@@ -534,7 +670,19 @@ impl StyleDeclaration {
         let PropId::Shorthand(sh) = id else {
             return None;
         };
-        let texts: Vec<&str> = parts.iter().map(|p| &*p.text).collect();
+        // A border or outline width the shorthand filled in is left out of
+        // it; one the author wrote stays, even when it is the initial 3px.
+        let keeps_width = matches!(
+            sh,
+            Sh::BorderWidth | Sh::BorderBlockWidth | Sh::BorderInlineWidth
+        );
+        let texts: Vec<&str> = parts
+            .iter()
+            .map(|p| match p.name {
+                Name::Longhand(l) if p.implicit && !keeps_width && is_line_width(l) => "medium",
+                _ => &*p.text,
+            })
+            .collect();
         shorthands::compose(sh, &texts, true).or_else(source_text)
     }
 }
@@ -550,6 +698,211 @@ fn push_declaration(out: &mut String, name: &str, value: &str, important: bool) 
         out.push_str(" !important");
     }
     out.push(';');
+}
+
+/// A shorthand declaration whose text has to be written as the author
+/// wrote it, because the longhands it set cannot be recomposed.
+struct LiveSource<'a> {
+    src: Arc<Source>,
+    important: bool,
+    /// Every entry that carries the source, and whether it has no text of
+    /// its own (and so is left out when the source cannot be written).
+    members: Vec<(&'a Name, bool)>,
+    /// The longhands of those entries.
+    owned: Vec<L>,
+    /// Whether every longhand of the shorthand is still in the block.
+    complete: bool,
+    written: bool,
+    /// On the stack of [`CssTextWriter::flush`].
+    active: bool,
+}
+
+impl LiveSource<'_> {
+    fn pending(&self) -> bool {
+        self.complete && !self.written
+    }
+
+    fn covers(&self, l: L) -> bool {
+        longhands_of_contains(self.src.shorthand, l)
+    }
+}
+
+/// Whether the value of a `border`-like shorthand has a `<line-width>`: a
+/// length, a number, a keyword or a math function (the colors that are
+/// functions are not widths).
+fn declares_line_width(values: &[ComponentValue]) -> bool {
+    values.iter().any(|v| match v {
+        ComponentValue::Token(Token::Dimension(..) | Token::Number(..)) => true,
+        ComponentValue::Token(Token::Ident(i)) => ["thin", "medium", "thick"]
+            .iter()
+            .any(|k| i.eq_ignore_ascii_case(k)),
+        ComponentValue::Function { name, .. } => ![
+            "rgb",
+            "rgba",
+            "hsl",
+            "hsla",
+            "hwb",
+            "lab",
+            "lch",
+            "oklab",
+            "oklch",
+            "color",
+            "color-mix",
+            "light-dark",
+        ]
+        .iter()
+        .any(|k| name.eq_ignore_ascii_case(k)),
+        _ => false,
+    })
+}
+
+/// The width longhands of `border-*` and `outline`.
+fn is_line_width(l: L) -> bool {
+    matches!(
+        l,
+        L::BorderTopWidth
+            | L::BorderRightWidth
+            | L::BorderBottomWidth
+            | L::BorderLeftWidth
+            | L::BorderBlockStartWidth
+            | L::BorderBlockEndWidth
+            | L::BorderInlineStartWidth
+            | L::BorderInlineEndWidth
+            | L::OutlineWidth
+    )
+}
+
+/// Whether `l` is a longhand of `id` (or of `all`).
+fn longhands_of_contains(id: PropId, l: L) -> bool {
+    match id {
+        PropId::Shorthand(sh) => sh.longhands().contains(&l),
+        PropId::All => is_in_all(l),
+        PropId::Longhand(x) => x == l,
+    }
+}
+
+/// Whether `all` resets `l`.
+fn is_in_all(l: L) -> bool {
+    static SET: LazyLock<Vec<bool>> = LazyLock::new(|| {
+        let mut v = vec![false; crate::properties::longhands::COUNT];
+        for a in all_longhands() {
+            if let Some(slot) = v.get_mut(a as usize) {
+                *slot = true;
+            }
+        }
+        v
+    });
+    SET.get(l as usize).copied().unwrap_or(false)
+}
+
+/// The longhands whose declaration competes with `l` for the same used
+/// slot in some writing mode and direction: the logical longhands `l` can
+/// map to if it is physical, the physical ones if it is logical (CSS
+/// Logical 1 §4).
+fn counterparts(l: L) -> &'static [L] {
+    static MAP: LazyLock<Vec<Vec<L>>> = LazyLock::new(|| {
+        use crate::properties::longhands::{logical, to_physical};
+        use crate::values::{Direction, WritingMode};
+        let mut m: Vec<Vec<L>> = vec![Vec::new(); crate::properties::longhands::COUNT];
+        for lg in crate::properties::longhands::ALL {
+            if logical(*lg).is_none() {
+                continue;
+            }
+            for wm in [
+                WritingMode::HorizontalTb,
+                WritingMode::VerticalRl,
+                WritingMode::VerticalLr,
+            ] {
+                for dir in [Direction::Ltr, Direction::Rtl] {
+                    let p = to_physical(*lg, wm, dir);
+                    if p == *lg {
+                        continue;
+                    }
+                    if let Some(v) = m.get_mut(*lg as usize)
+                        && !v.contains(&p)
+                    {
+                        v.push(p);
+                    }
+                    if let Some(v) = m.get_mut(p as usize)
+                        && !v.contains(lg)
+                    {
+                        v.push(*lg);
+                    }
+                }
+            }
+        }
+        m
+    });
+    MAP.get(l as usize).map_or(&[], Vec::as_slice)
+}
+
+/// The text of a declaration block while it is written.
+struct CssTextWriter<'a> {
+    out: String,
+    /// Longhands whose declaration is already part of the text.
+    done: HashSet<&'a Name>,
+    live: Vec<LiveSource<'a>>,
+}
+
+impl<'a> CssTextWriter<'a> {
+    /// Write the shorthand declarations that set one of `parts` and are not
+    /// yet written, before whatever is about to be written for `parts`
+    /// (which has to override them). A source goes after every source that
+    /// sets a longhand it ends up owning the value of.
+    fn flush(&mut self, parts: &[L]) {
+        for k in 0..self.live.len() {
+            if self.live.get(k).is_some_and(|s| s.pending())
+                && self
+                    .live
+                    .get(k)
+                    .is_some_and(|s| parts.iter().any(|l| s.covers(*l)))
+            {
+                let mut stack = vec![k];
+                self.write_sources(&mut stack);
+            }
+        }
+    }
+
+    fn write_sources(&mut self, stack: &mut Vec<usize>) {
+        while let Some(&top) = stack.last() {
+            let Some(cur) = self.live.get(top) else {
+                stack.pop();
+                continue;
+            };
+            if !cur.pending() {
+                stack.pop();
+                continue;
+            }
+            let before = self.live.iter().enumerate().position(|(p, other)| {
+                p != top
+                    && other.pending()
+                    && !other.active
+                    && cur.owned.iter().any(|l| other.covers(*l))
+            });
+            if let Some(p) = before {
+                if let Some(c) = self.live.get_mut(top) {
+                    c.active = true;
+                }
+                stack.push(p);
+                continue;
+            }
+            let Some(cur) = self.live.get_mut(top) else {
+                stack.pop();
+                continue;
+            };
+            cur.written = true;
+            cur.active = false;
+            let sname = match cur.src.shorthand {
+                PropId::Shorthand(sh) => sh.name(),
+                _ => "all",
+            };
+            push_declaration(&mut self.out, sname, &cur.src.text, cur.important);
+            for (name, _) in &cur.members {
+                self.done.insert(name);
+            }
+            stack.pop();
+        }
+    }
 }
 
 /// Shorthands containing `l`, most longhands first, excluding the legacy
@@ -647,6 +1000,26 @@ fn declaration_entries(raw: &RawDeclaration, cx: &ParserContext) -> Option<Vec<E
         Some(PropId::Shorthand(sh)) if !whole_wide => shorthands::split_unstored(sh, &raw.value),
         _ => None,
     };
+    // `border: solid` fills in a `3px` width that the author did not write.
+    let width_implicit = !whole_wide
+        && matches!(
+            id,
+            Some(PropId::Shorthand(
+                Sh::Border
+                    | Sh::BorderTop
+                    | Sh::BorderRight
+                    | Sh::BorderBottom
+                    | Sh::BorderLeft
+                    | Sh::BorderBlock
+                    | Sh::BorderInline
+                    | Sh::BorderBlockStart
+                    | Sh::BorderBlockEnd
+                    | Sh::BorderInlineStart
+                    | Sh::BorderInlineEnd
+                    | Sh::Outline
+            ))
+        )
+        && !declares_line_width(&raw.value);
     let mut out = Vec::with_capacity(decls.len());
     for d in decls {
         match d {
@@ -666,6 +1039,8 @@ fn declaration_entries(raw: &RawDeclaration, cx: &ParserContext) -> Option<Vec<E
                     text: Arc::from(text),
                     important: raw.important,
                     source: None,
+                    seq: 0,
+                    implicit: false,
                 });
             }
             PropertyDeclaration::Longhand { id: lid, value } => {
@@ -691,6 +1066,8 @@ fn declaration_entries(raw: &RawDeclaration, cx: &ParserContext) -> Option<Vec<E
                                 text: Arc::from(text),
                                 important: raw.important,
                                 source: source.clone(),
+                                seq: 0,
+                                implicit: false,
                             }
                         }
                         typed => {
@@ -701,6 +1078,8 @@ fn declaration_entries(raw: &RawDeclaration, cx: &ParserContext) -> Option<Vec<E
                                 text: Arc::from(text),
                                 important: raw.important,
                                 source: source.clone(),
+                                seq: 0,
+                                implicit: width_implicit && is_line_width(l),
                             }
                         }
                     },
@@ -712,6 +1091,8 @@ fn declaration_entries(raw: &RawDeclaration, cx: &ParserContext) -> Option<Vec<E
                                 text: Arc::from(wide_keyword(kw)),
                                 important: raw.important,
                                 source: source.clone(),
+                                seq: 0,
+                                implicit: false,
                             }
                         } else {
                             // A part the shorthand left out: its initial value.
@@ -728,6 +1109,8 @@ fn declaration_entries(raw: &RawDeclaration, cx: &ParserContext) -> Option<Vec<E
                         }),
                         important: raw.important,
                         source: source.clone(),
+                        seq: 0,
+                        implicit: false,
                     },
                 };
                 out.push(e);

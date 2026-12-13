@@ -154,9 +154,12 @@ fn join_nonempty(parts: &[&str]) -> String {
 }
 
 /// `<line-width> || <line-style> || <color>` with initial parts omitted
-/// (`none` when all are initial).
+/// (`none` when all are initial). A width is initial when it reads
+/// `medium`: the caller hands that text in for a width the declaration
+/// left out, and the written `3px` stays.
 fn border_side(w: &str, s: &str, c: &str, omit: bool) -> String {
-    let w_default = omit && w == "3px";
+    // The caller passes `medium` for a width the shorthand filled in.
+    let w_default = omit && w == "medium";
     let s_default = omit && s == "none";
     let c_default = omit && c == "currentcolor";
     let out = join_nonempty(&[

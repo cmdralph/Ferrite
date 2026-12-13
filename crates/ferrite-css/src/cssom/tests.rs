@@ -1271,7 +1271,7 @@ fn border_shorthands() {
     assert_eq!(value("border: 1px solid red", "border-left-width"), "1px");
     assert_eq!(
         value("border-top: 3px dotted blue", "border-top"),
-        "dotted rgb(0, 0, 255)"
+        "3px dotted rgb(0, 0, 255)"
     );
     assert_eq!(value("border-width: 1px 2px", "border-width"), "1px 2px");
     assert_eq!(
@@ -1736,7 +1736,7 @@ fn set_property_semantics() {
     assert!(d.set_property("word-wrap", "break-word", false, &c));
     assert_eq!(d.property_value("overflow-wrap"), "break-word");
     // An empty value removes.
-    assert!(d.set_property("margin", "  ", false, &c));
+    assert!(d.set_property("margin", "", false, &c));
     assert_eq!(d.property_value("margin-top"), "");
     assert!(d.set_property("width", "var(--w)", false, &c));
     assert_eq!(d.property_value("width"), "var(--w)");
@@ -2191,4 +2191,242 @@ fn cssom_core_18_large_integers_read_back_exactly() {
     assert_eq!(value("order: 123456789", "order"), "123456789");
     // Beyond i32 the value is clamped by the computed value, not rewritten.
     assert_eq!(value("z-index: 5", "z-index"), "5");
+}
+
+#[test]
+fn cssom_core_1_override_of_a_pending_shorthand_keeps_the_shorthand_first() {
+    let d = block("padding: var(--p); padding-top: 0");
+    assert_eq!(d.css_text(), "padding: var(--p); padding-top: 0px;");
+    assert_eq!(block(&d.css_text()).property_value("padding-top"), "0px");
+    let d = block("border: var(--b); border-top: 1px solid red");
+    assert_eq!(
+        d.css_text(),
+        "border: var(--b); border-top: 1px solid rgb(255, 0, 0);"
+    );
+    let d = block("background: var(--bg); background-image: none");
+    assert_eq!(
+        d.css_text(),
+        "background: var(--bg); background-image: none;"
+    );
+    // An override that replaces a part set before the shorthand.
+    let mut d = block("margin-left: 1px; margin: var(--m)");
+    assert!(d.set_property("margin-left", "5px", false, &cx()));
+    assert_eq!(d.css_text(), "margin: var(--m); margin-left: 5px;");
+    assert_eq!(block(&d.css_text()).property_value("margin-left"), "5px");
+}
+
+#[test]
+fn cssom_core_1_overlapping_shorthands_keep_their_order() {
+    let d = block("text-wrap: balance; white-space: nowrap");
+    assert_eq!(d.css_text(), "text-wrap: balance; white-space: nowrap;");
+    assert_eq!(
+        block(&d.css_text()).property_value("text-wrap-mode"),
+        "nowrap"
+    );
+    // `text-wrap` resets the mode, so `white-space` is written as `normal`
+    // after it, which is what the block holds.
+    let d = block("white-space: nowrap; text-wrap: balance");
+    assert_eq!(d.css_text(), "text-wrap: balance; white-space: normal;");
+    assert_eq!(
+        block(&d.css_text()).property_value("text-wrap-mode"),
+        "wrap"
+    );
+    let d = block("font-variant: small-caps; font-variant-caps: normal");
+    assert_eq!(
+        d.css_text(),
+        "font-variant: small-caps; font-variant-caps: normal;"
+    );
+    assert_eq!(
+        block(&d.css_text()).property_value("font-variant-caps"),
+        "normal"
+    );
+    // A collapsed typed shorthand must not be undone by a later source text.
+    let d = block(
+        "border-right-color: blue; border-top: var(--x); border-top-color: red; border-bottom-color: green; border-left-color: black",
+    );
+    let text = d.css_text();
+    assert!(
+        text.find("border-top: var(--x)") < text.find("rgb(255, 0, 0)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn cssom_core_1_a_removed_part_is_not_resurrected() {
+    let mut d = block("margin: var(--m)");
+    assert!(d.remove_property("margin-top"));
+    assert!(
+        !d.css_text().contains("margin: var(--m)"),
+        "{}",
+        d.css_text()
+    );
+    assert_eq!(block(&d.css_text()).property_value("margin-top"), "");
+}
+
+#[test]
+fn cssom_core_6_custom_property_names_are_escaped() {
+    let mut d = StyleDeclaration::default();
+    assert!(d.set_property("--size-1.5", "6px", false, &cx()));
+    let text = d.css_text();
+    assert_eq!(text, "--size-1\\.5: 6px;");
+    assert_eq!(block(&text).property_value("--size-1.5"), "6px");
+    assert!(d.set_property("--x: 1; color", "red", false, &cx()));
+    let b = block(&d.css_text());
+    assert_eq!(b.property_value("color"), "");
+    assert_eq!(b.property_value("--x: 1; color"), "red");
+    let d = block("--spacing-0\\.5: 2px; color: red");
+    assert_eq!(block(&d.css_text()).property_value("--spacing-0.5"), "2px");
+    assert_eq!(block(&d.css_text()).len(), 2);
+}
+
+#[test]
+fn cssom_core_7_a_later_logical_declaration_moves_the_set_one_after_it() {
+    let mut d = block("margin-left: 1px; margin-inline-start: 2px");
+    assert!(d.set_property("margin-left", "3px", false, &cx()));
+    assert_eq!(d.css_text(), "margin-inline-start: 2px; margin-left: 3px;");
+    assert_eq!(d.item(1), Some("margin-left"));
+    // Parsing a repeated declaration does the same.
+    let d = block("margin-left: 1px; margin-inline-start: 2px; margin-left: 3px");
+    assert_eq!(d.css_text(), "margin-inline-start: 2px; margin-left: 3px;");
+    // Unrelated neighbours keep their place; the same group, same mapping stays.
+    let d = block("margin-left: 1px; margin-top: 2px; margin-left: 3px");
+    assert_eq!(d.css_text(), "margin-left: 3px; margin-top: 2px;");
+    let d = block("width: 1px; inline-size: 2px; width: 3px");
+    assert_eq!(d.css_text(), "inline-size: 2px; width: 3px;");
+    let d = block(
+        "border-top-left-radius: 1px; border-start-start-radius: 2px; border-top-left-radius: 3px",
+    );
+    assert_eq!(
+        d.css_text(),
+        "border-start-start-radius: 2px; border-top-left-radius: 3px;"
+    );
+}
+
+#[test]
+fn cssom_core_8_collapsing_keeps_the_winner_of_a_logical_pair() {
+    let d = block(
+        "margin-top:1px; margin-right:1px; margin-bottom:1px; margin-inline-start:9px; margin-left:1px",
+    );
+    let t = d.css_text();
+    assert!(t.ends_with("margin-left: 1px;"), "{t}");
+    assert!(!t.starts_with("margin: 1px"), "{t}");
+    // Without the interleaved logical declaration the sides collapse.
+    let d = block(
+        "margin-inline-start:9px; margin-top:1px; margin-right:1px; margin-bottom:1px; margin-left:1px",
+    );
+    assert_eq!(d.css_text(), "margin-inline-start: 9px; margin: 1px;");
+}
+
+#[test]
+fn cssom_core_9_only_the_empty_string_removes() {
+    let c = cx();
+    let mut d = block("color: red");
+    assert!(!d.set_property("color", " ", false, &c));
+    assert_eq!(d.property_value("color"), "rgb(255, 0, 0)");
+    assert!(d.set_property("--t", " ", false, &c));
+    assert_eq!(d.css_text(), "color: rgb(255, 0, 0); --t: ;");
+    assert!(d.set_property("color", "", false, &c));
+    assert_eq!(d.property_value("color"), "");
+}
+
+#[test]
+fn cssom_core_10_removing_keeps_the_hash_index() {
+    let mut css = String::new();
+    for i in 0..30000 {
+        css.push_str(&format!("--p{i}: {i};"));
+    }
+    css.push_str("all: initial; color: red");
+    let mut d = block(&css);
+    assert!(d.remove_property("--p0"));
+    assert!(d.index.is_some(), "the index survives a removal");
+    assert_eq!(d.property_value("--p29999"), "29999");
+    assert_eq!(d.property_value("--p0"), "");
+    assert!(d.remove_property("--p5"));
+    let t0 = std::time::Instant::now();
+    let text = d.css_text();
+    assert!(text.contains("--p29999: 29999;"));
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn cssom_core_11_resetting_a_shorthand_updates_every_source() {
+    let mut d = block("text-wrap: balance");
+    assert_eq!(d.property_value("text-wrap"), "balance");
+    assert!(d.set_property("text-wrap", "pretty", false, &cx()));
+    assert_eq!(d.property_value("text-wrap"), "pretty");
+    let mut d = block("font-variant: small-caps");
+    assert!(d.set_property("font-variant", "small-caps tabular-nums", false, &cx()));
+    assert_eq!(d.property_value("font-variant"), "small-caps tabular-nums");
+    let d = block("font-variant: small-caps; font-variant: small-caps tabular-nums");
+    assert_eq!(d.property_value("font-variant"), "small-caps tabular-nums");
+}
+
+#[test]
+fn cssom_core_17_an_explicit_border_width_is_kept() {
+    assert_eq!(
+        value("border: 3px solid red", "border"),
+        "3px solid rgb(255, 0, 0)"
+    );
+    assert_eq!(value("border: 3px", "border"), "3px");
+    assert_eq!(value("outline: 3px dashed", "outline"), "3px dashed");
+    assert_eq!(value("border-top: 3px solid", "border-top"), "3px solid");
+    // An omitted width is still left out.
+    assert_eq!(value("border: solid red", "border"), "solid rgb(255, 0, 0)");
+    assert_eq!(value("outline: dashed", "outline"), "dashed");
+    assert_eq!(value("border: none", "border"), "none");
+    // Setting the width explicitly to the initial value counts as explicit.
+    let mut d = block("border: solid red");
+    d.set_property("border-top-width", "3px", false, &cx());
+    assert_eq!(d.property_value("border-top"), "3px solid rgb(255, 0, 0)");
+}
+
+#[test]
+fn initial_values_agree_with_the_computed_initial_style() {
+    // `text-wrap: balance` leaves `text-wrap-mode` at its initial `wrap`.
+    assert_eq!(value("text-wrap: balance", "text-wrap-mode"), "wrap");
+    let s = style();
+    for l in [
+        "text-wrap-mode",
+        "flex-wrap",
+        "white-space-collapse",
+        "visibility",
+    ] {
+        let longhand = ALL.iter().find(|x| x.name() == l).copied().unwrap();
+        assert_eq!(
+            resolved(&s, l).as_deref(),
+            Some(initial::initial_text(longhand)),
+            "{l}"
+        );
+    }
+}
+
+#[test]
+fn cssom_core_7_many_moves_stay_fast() {
+    // The conflicting pair sits before 30000 other declarations and is
+    // declared over and over: each move shifts the later entries once.
+    let mut css = String::from("margin-left: 1px; margin-inline-start: 2px;");
+    for i in 0..30000 {
+        css.push_str(&format!("--p{i}: {i};"));
+    }
+    for _ in 0..5000 {
+        css.push_str("margin-left: 1px; margin-inline-start: 2px;");
+    }
+    let t0 = std::time::Instant::now();
+    let d = block(&css);
+    assert_eq!(d.len(), 30002);
+    assert_eq!(d.item(30001), Some("margin-inline-start"));
+    assert!(
+        d.css_text()
+            .ends_with("margin-left: 1px; margin-inline-start: 2px;")
+    );
+    eprintln!("{:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        t0.elapsed()
+    );
 }
