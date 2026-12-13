@@ -731,7 +731,10 @@ impl Engine {
         };
         let realm = &mut *runtime.realm;
         match crate::script::bindings::html_elements::settle_image_decodes(realm) {
-            Ok(true) => runtime.host.microtask_checkpoint(realm),
+            Ok(true) => {
+                runtime.host.microtask_checkpoint(realm);
+                self.apply_script_requests();
+            }
             Ok(false) => {}
             Err(thrown) => {
                 let report = realm.error_report(&thrown);
