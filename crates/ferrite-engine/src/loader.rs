@@ -62,6 +62,9 @@ pub(crate) enum Msg {
         token: u64,
         output: DecodeOutput,
     },
+    /// Another tab changed `localStorage` (HTML §12.2.4): fire `storage`
+    /// events at this tab's same-origin document.
+    Storage(std::sync::Arc<crate::web_storage::StorageNotice>),
 }
 
 /// Whether a fetch reports its head and progress (navigations) or only

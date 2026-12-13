@@ -14,6 +14,7 @@
 //!   `page::mutations` turns DOM changes into restyles and loads
 //! - `script`: the per-document script runtime, the streaming HTML parser
 //!   driver (`script::parse`) and script elements (`script::loading`)
+//! - `web_storage`: `localStorage` and the `storage` events between tabs
 //! - `loader`: the single event channel; fetches and off-thread decodes
 //! - [`fixup`]: address-bar input → URL
 //! - `documents`, `internal_pages`: documents built from responses, and
@@ -37,6 +38,7 @@ mod page;
 mod script;
 mod srcset;
 mod tab;
+mod web_storage;
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -50,6 +52,7 @@ pub use page::{FailedLoad, PageTimings};
 pub use script::{
     ConsoleEntry, ConsoleLevel, DocumentReadyState, DocumentWriteError, MAX_CONSOLE_ENTRIES,
 };
+pub use web_storage::WebStorage;
 
 /// Stack size of tab threads, and the minimum for threads that drive a
 /// [`HeadlessPage`]. Layout recurses once per box-tree level, up to the
@@ -84,6 +87,10 @@ pub struct EngineConfig {
     /// The JavaScript engine every tab creates its documents' realms with
     /// (`None`: scripting is disabled, `<noscript>` content renders).
     pub script: Option<Arc<dyn ferrite_script::ScriptEngine>>,
+    /// `localStorage`, shared by every tab, and the channels that carry
+    /// `storage` events between them. Its database path is a parameter
+    /// ([`WebStorage::open`]); [`WebStorage::in_memory`] keeps it in memory.
+    pub storage: Arc<WebStorage>,
 }
 
 /// Handle to a running tab. Dropping it shuts the tab down.

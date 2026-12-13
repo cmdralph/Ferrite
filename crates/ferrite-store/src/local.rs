@@ -53,7 +53,9 @@ const DELETE_KEY: &str = "DELETE FROM local_storage WHERE origin = ?1 AND key = 
 const DELETE_ORIGIN: &str = "DELETE FROM local_storage WHERE origin = ?1";
 
 /// How long a write waits for another process holding the database lock.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Writes happen on tab threads, so the wait is short: a write that cannot
+/// get the lock in time is kept in memory only (and logged).
+const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, thiserror::Error)]
 enum OpenError {

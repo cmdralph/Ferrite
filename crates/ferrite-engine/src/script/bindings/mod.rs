@@ -34,6 +34,7 @@ pub(crate) mod interaction;
 )]
 pub(crate) mod iterable;
 pub(crate) mod node;
+pub(crate) mod storage;
 pub(crate) mod structured_clone;
 pub(crate) mod webidl;
 pub(crate) mod window;
@@ -89,6 +90,7 @@ pub(crate) struct State {
     pub window: window::WindowState,
     pub console: console::ConsoleState,
     pub interaction: interaction::InteractionState,
+    pub storage: storage::StorageState,
 }
 
 impl State {
@@ -106,6 +108,7 @@ impl State {
             window: window::WindowState::default(),
             console: console::ConsoleState::default(),
             interaction: interaction::InteractionState::default(),
+            storage: storage::StorageState::default(),
         }
     }
 }
@@ -126,6 +129,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     events::install_event_handlers(realm)?;
     interaction::install(realm)?;
     structured_clone::install(realm)?;
+    storage::install(realm)?;
     // The named properties object (`window.someId`) between
     // `Window.prototype` and `EventTarget.prototype` (WebIDL §3.7.4).
     node::install_window_named_properties(realm)?;

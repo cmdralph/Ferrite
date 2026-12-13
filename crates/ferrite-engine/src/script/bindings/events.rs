@@ -38,6 +38,7 @@ mod dispatch;
 mod event;
 pub(crate) mod handlers;
 mod misc;
+mod storage_event;
 pub(crate) mod target;
 mod ui;
 
@@ -63,6 +64,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     event::install(realm)?;
     ui::install(realm)?;
     misc::install(realm)?;
+    storage_event::install(realm)?;
     abort::install(realm)?;
     capture_originals(realm)
 }
@@ -339,6 +341,15 @@ pub(crate) enum EventInit {
         origin: String,
         last_event_id: String,
         source_window: bool,
+    },
+    /// `StorageEvent` (HTML §12.2.4 "the storage event"): `localStorage`
+    /// changed in another document.
+    StorageEvent {
+        key: Option<String>,
+        old_value: Option<String>,
+        new_value: Option<String>,
+        url: String,
+        storage_area: Object,
     },
     /// `CustomEvent` with its `detail`.
     CustomEvent {

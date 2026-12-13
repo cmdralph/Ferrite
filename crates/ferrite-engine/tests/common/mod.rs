@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use ferrite_engine::{EngineConfig, EngineEvent, EventSink, TabId};
+use ferrite_engine::{EngineConfig, EngineEvent, EventSink, TabId, WebStorage};
 use ferrite_gfx::test_font::AhemFont;
 use ferrite_gfx::{CompatLog, Size};
 use ferrite_net::{NetConfig, NetService};
@@ -356,6 +356,7 @@ pub fn config(net: Arc<NetService>) -> EngineConfig {
         device_pixel_ratio: 1.0,
         compat: CompatLog::new(),
         script: None,
+        storage: WebStorage::in_memory(),
     }
 }
 

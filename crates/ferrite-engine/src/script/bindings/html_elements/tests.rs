@@ -86,6 +86,7 @@ impl Harness {
             compat: ferrite_gfx::CompatLog::new(),
             headless: true,
             script: None,
+            storage: crate::WebStorage::in_memory(),
         };
         let mut engine = Engine::new(TabId(0), setup, Arc::new(NullSink), tx);
         engine.load_html_document(html, Url::parse(URL).unwrap());
