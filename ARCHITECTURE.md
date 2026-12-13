@@ -311,7 +311,46 @@ page drains it before styling and after each parser chunk and script:
 records become stylist invalidations (the same selective invalidation as
 §6) and incremental resource discovery (inserted `<link>`/`<style>`/`<img>`
 /`<script>` start loading, removed ones unbind, changed `src`/`href`
-rebind). The same records, in DOM §4.3 shape, feed `MutationObserver`.
+rebind).
+
+**Mutation observers** (`ferrite_dom::document::observers`) are queued at
+mutation time, next to the journal but independent of it: the journal
+merges changes and may overflow, while DOM §4.3 wants one record per
+change. Registrations, transient registrations and the per-observer queues
+are plain data in the document. Any new mutation path must record through
+`Document::record`, `record_attribute` or `record_character_data`. The
+bindings ask for one microtask when a closure over the page leaves records
+behind; a document without observers pays one emptiness check per mutation.
+
+**Requests to the engine.** Bindings act on the page at once whenever
+script could see the difference. What only the engine can do (tell the UI,
+start a navigation, take over a scroll position) they record, and
+`Engine::apply_script_requests` carries it out. It runs after every place
+that runs script: scripts, tasks, timers, animation frames, input events
+and image decode reactions. It applies scrolling first, then URL and
+history changes (the UI is told once, however many calls ran), then the
+last navigation asked for.
+
+**Session history** is shared between the engine and the realm
+(`HistoryHandle`), so `pushState`, `location.hash` and `history.state` are
+right on the next line. Fragment navigations scroll through the CSSOM View
+code at once. A script's navigations and traversals carry its document as
+the initiator, so every check on content navigations applies to them.
+
+**Geometry.** Measuring members flush style and layout, then read one
+index of boxes cached per layout, so a loop of reads costs one layout. The
+engine's scroll position is the only authority for the root; a script's
+scroll shows in the window's view at once and the engine takes it over
+once, so a later user scroll is never fought. `scroll`, `scrollend` and
+`resize` fire in "update the rendering" before the animation frame
+callbacks, and ask for a frame only if something could listen.
+
+**Script fetches.** The network layer applies the whole CORS protocol
+(tainting per hop, preflight and its cache, credentials) and says how each
+response is tainted (`ResponseHead::response_type`); the bindings hand
+script only the filtered response, and refuse a cross-origin response that
+claims to be `basic`. Loader events go through one inbox per fetch and one
+networking task at a time, so many chunks cannot flood the event loop.
 
 **Runaway scripts.** Boa's loop-iteration, recursion and stack limits throw
 uncatchable errors; a source pre-scan rejects nesting deep enough to
