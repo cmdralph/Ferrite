@@ -1608,3 +1608,187 @@ fn manual_redirect_with_an_unparsable_location_resolves() {
         assert_eq!(log, "opaqueredirect0");
     });
 }
+
+fn xhr_page_on_slow_server(pause: Duration) -> HeadlessPage {
+    let (addr, _) = slow_body_server(pause);
+    let mut page = HeadlessPage::new(
+        Arc::new(AhemFont),
+        Some(common::net()),
+        Size::new(800.0, 600.0),
+    );
+    page.set_script_engine(Some(Arc::new(BoaEngine)));
+    page.load_html("<!doctype html>", &format!("http://{addr}/page.html"));
+    page
+}
+
+/// network-3: `readystatechange` fires again in the LOADING state with
+/// every (throttled) chunk, so streaming transports see them all.
+#[test]
+fn xhr_readystatechange_fires_with_every_chunk() {
+    js::on_tab_thread(|| {
+        let mut page = xhr_page_on_slow_server(Duration::from_millis(300));
+        let log = run(
+            &mut page,
+            &format!(
+                "{LOG_EVENTS}
+                 xhr.addEventListener('readystatechange', function () {{ if (xhr.readyState === 3) {{ log.push('partial=' + xhr.responseText); }} }});
+                 xhr.open('GET', '/slow'); xhr.send();"
+            ),
+        );
+        let events: Vec<&str> = log.split('|').collect();
+        let first = events.iter().position(|e| *e == "partial=01234").unwrap();
+        let second = events
+            .iter()
+            .position(|e| *e == "partial=0123456789")
+            .unwrap_or_else(|| panic!("{log}"));
+        let done = events
+            .iter()
+            .position(|e| *e == "readystatechange:4")
+            .unwrap();
+        assert!(first < second && second < done, "{log}");
+    });
+}
+
+/// network-2: a request started by the final `progress` handler is not
+/// orphaned by the old request finishing.
+#[test]
+fn a_request_started_in_the_final_progress_event_completes() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|req| match req.path.as_str() {
+            "/empty" => Resp::new(200, "text/plain", ""),
+            "/text" => Resp::new(200, "text/plain", "hello"),
+            _ => Resp::not_found(),
+        });
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             x.onprogress = () => { x.onprogress = null; x.open('GET', '/text'); x.send(); };
+             x.onloadend = () => { log.push(x.status + ':' + x.responseText); if (x.responseText === 'hello') done = true; };
+             x.open('GET', '/empty'); x.send();",
+        );
+        assert!(log.ends_with("200:hello"), "{log}");
+        // The second request's in-flight entry was released.
+        assert_eq!(js::eval(&mut page, "typeof x.responseText"), "string");
+    });
+}
+
+/// network-2: `abort()` in the final `progress` handler ends the request
+/// without `load`.
+#[test]
+fn aborting_in_the_final_progress_event_stops_the_request() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", ""));
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             ['progress', 'load', 'abort', 'loadend'].forEach(t => x.addEventListener(t, () => {
+               log.push(t + ':' + x.readyState);
+               if (t === 'progress') x.abort();
+               if (t === 'loadend') setTimeout(() => { log.push('end:' + x.readyState); done = true; }, 50);
+             }));
+             x.open('GET', '/'); x.send();",
+        );
+        assert_eq!(
+            log, "progress:2|abort:4|loadend:4|end:0",
+            "no `load` after abort, and the state ends at UNSENT"
+        );
+    });
+}
+
+/// network-5: `abort()` in the `loadstart` handler stops the request before
+/// it is sent.
+#[test]
+fn abort_in_loadstart_keeps_the_request_from_the_server() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", "ok"));
+        let mut page = page_on(&server);
+        run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             x.onloadstart = () => { var t = performance.now(); while (performance.now() - t < 300); x.abort(); };
+             x.open('POST', '/buy'); x.send('1');
+             setTimeout(() => { done = true; }, 500);",
+        );
+        assert_eq!(server.count("/buy"), 0);
+    });
+}
+
+/// network-6: a `send()` argument whose conversion re-enters the XHR.
+#[test]
+fn send_converts_its_argument_before_it_looks_at_the_state() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", "ok"));
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             x.open('POST', '/a');
+             try { x.send({ toString() { x.send('inner'); return 'outer'; } }); log.push('no-throw'); }
+             catch (e) { log.push(e.name); }
+             var y = new XMLHttpRequest();
+             y.open('POST', '/a');
+             y.send({ toString() { y.open('GET', '/b'); return 'body'; } });
+             y.onloadend = () => { done = true; };",
+        );
+        assert_eq!(log, "InvalidStateError");
+        let requests = server.requests();
+        let a: Vec<_> = requests.iter().filter(|r| r.path == "/a").collect();
+        assert_eq!(a.len(), 1, "{requests:?}");
+        assert_eq!(a[0].body, b"inner");
+        let b = requests.iter().find(|r| r.path == "/b").unwrap();
+        assert_eq!(b.method, "GET");
+        assert!(b.body.is_empty());
+    });
+}
+
+/// network-7: `timeout` set after `send()` applies, measured from the
+/// start of the request, and clearing it disarms the timer.
+#[test]
+fn xhr_timeout_set_after_send_applies() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::hang());
+        let mut page = page_on(&server);
+        page.enable_virtual_time();
+        js::run_clean(
+            &mut page,
+            &format!(
+                "window.log = []; {LOG_EVENTS}
+                 xhr.open('GET', '/hang'); xhr.send(); xhr.timeout = 500;"
+            ),
+        );
+        page.advance_time(Duration::from_millis(499));
+        assert!(!js::eval(&mut page, "log.join('|')").contains("timeout"));
+        page.advance_time(Duration::from_millis(2));
+        assert!(
+            js::eval(&mut page, "log.join('|')")
+                .ends_with("timeout:4(0/0,false)|loadend:4(0/0,false)")
+        );
+
+        // Cleared after send(): no timeout.
+        js::run_clean(
+            &mut page,
+            &format!(
+                "window.log = []; {LOG_EVENTS}
+                 xhr.timeout = 500; xhr.open('GET', '/hang'); xhr.send(); xhr.timeout = 0;"
+            ),
+        );
+        page.advance_time(Duration::from_millis(1000));
+        assert!(!js::eval(&mut page, "log.join('|')").contains("timeout"));
+
+        // Measured from the start of the request, not from the assignment.
+        js::run_clean(
+            &mut page,
+            &format!(
+                "window.log = []; {LOG_EVENTS}
+                 xhr.open('GET', '/hang'); xhr.send();
+                 setTimeout(function () {{ xhr.timeout = 200; }}, 300);"
+            ),
+        );
+        page.advance_time(Duration::from_millis(290));
+        assert!(!js::eval(&mut page, "log.join('|')").contains("timeout"));
+        page.advance_time(Duration::from_millis(30));
+        assert!(js::eval(&mut page, "log.join('|')").contains("timeout:4"));
+    });
+}

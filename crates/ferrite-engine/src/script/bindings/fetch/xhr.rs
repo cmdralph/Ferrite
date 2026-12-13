@@ -6,8 +6,14 @@
 //!   (as for any unknown enum value), and `responseXML` is always null.
 //! - `send(document)` serializes the document as HTML, also for XML
 //!   documents.
-//! - The `timeout` is an event loop timer started at `send()`, so it
-//!   counts the document's clock (virtual in tests).
+//! - The `timeout` is an event loop timer, so it counts the document's
+//!   clock (virtual in tests); it is measured from the start of the
+//!   fetch, also when `timeout` is set while the request is in flight.
+//!
+//! Script can run inside `send()` (argument conversion, event handlers)
+//! and between the steps of the network events. After each such point the
+//! code checks that the request it is working on is still the object's
+//! current one (token, send flag, state, `epoch`) before it changes state.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -41,7 +47,10 @@ use super::headers::{
 };
 use super::payload::SharedBody;
 use super::request::normalize_method;
-use super::{Context, Queued, Receiver, finish, report_network_error, start, type_error};
+use super::{
+    Context, Queued, Receiver, fetch_capacity_exhausted, finish, report_network_error, start,
+    type_error,
+};
 use crate::script::ScriptHost;
 use crate::script::bindings::window;
 
@@ -131,6 +140,14 @@ pub(super) struct XhrState {
     token: Cell<u64>,
     /// The id of the timeout timer (0: none).
     timer: Cell<u32>,
+    /// Counts the `send()` calls, so that one that finds a newer call
+    /// after running script knows it was replaced.
+    epoch: Cell<u64>,
+    /// When the fetch in flight was started (the `timeout` is measured from
+    /// it).
+    started: Cell<Option<std::time::Instant>>,
+    /// The send in flight, for a `timeout` set after `send()`.
+    op: RefCell<Weak<XhrOp>>,
     /// `None`: a network error (or nothing received).
     response: RefCell<Option<ResponseInfo>>,
     body: RefCell<Rc<SharedBody>>,
@@ -159,6 +176,9 @@ impl XhrState {
             request_body: RefCell::new(None),
             token: Cell::new(0),
             timer: Cell::new(0),
+            epoch: Cell::new(0),
+            started: Cell::new(None),
+            op: RefCell::new(Weak::new()),
             response: RefCell::new(None),
             body: RefCell::new(SharedBody::complete(Bytes::new())),
             override_mime: RefCell::new(None),
@@ -238,6 +258,11 @@ fn request_error_steps(realm: &mut dyn Realm, xhr: &XhrState, event: &str) {
     xhr.clear_response();
     let id = xhr.id.get();
     fire_event(realm, id, "readystatechange");
+    if xhr.ready_state.get() != DONE {
+        // The handler reopened or reset the object: what follows is
+        // about a request that is gone and must not touch the next one.
+        return;
+    }
     if !xhr.upload_complete_flag.get() {
         xhr.upload_complete_flag.set(true);
         if xhr.upload_listener_flag.get() {
@@ -329,23 +354,28 @@ impl XhrOp {
         for chunk in chunks {
             body.push(chunk);
         }
-        if xhr.ready_state.get() == HEADERS_RECEIVED {
-            xhr.ready_state.set(LOADING);
-            fire_event(realm, xhr.id.get(), "readystatechange");
-            if !self.alive(token) {
-                return;
-            }
-        }
+        // XHR §4.5.6 "process response body" (processBodyChunk): at most
+        // every 50 ms, enter LOADING if the head was just received, then
+        // fire `readystatechange` (again with every chunk, for web
+        // compatibility) and `progress`.
         let now = window::now(host);
         let due = xhr
             .last_progress
             .get()
             .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_INTERVAL);
-        if due {
-            xhr.last_progress.set(Some(now));
-            let total = xhr.response.borrow().as_ref().map_or(0, |r| r.length);
-            fire_progress(realm, xhr.id.get(), "progress", body.len() as u64, total);
+        if !due {
+            return;
         }
+        xhr.last_progress.set(Some(now));
+        if xhr.ready_state.get() == HEADERS_RECEIVED {
+            xhr.ready_state.set(LOADING);
+        }
+        fire_event(realm, xhr.id.get(), "readystatechange");
+        if !self.alive(token) {
+            return;
+        }
+        let total = xhr.response.borrow().as_ref().map_or(0, |r| r.length);
+        fire_progress(realm, xhr.id.get(), "progress", body.len() as u64, total);
     }
 
     fn on_done(
@@ -381,6 +411,12 @@ impl XhrOp {
                 let length = xhr.response.borrow().as_ref().map_or(0, |r| r.length);
                 let id = xhr.id.get();
                 fire_progress(realm, id, "progress", transmitted, length);
+                if xhr.token.get() != 0 || !xhr.send_flag.get() {
+                    // The handler aborted this request, reopened the
+                    // object or started another request: the state below
+                    // is not this request's to set.
+                    return;
+                }
                 xhr.ready_state.set(DONE);
                 xhr.send_flag.set(false);
                 fire_event(realm, id, "readystatechange");
@@ -437,6 +473,36 @@ fn timeout_fired(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Th
     terminate(&host, xhr);
     request_error_steps(realm, xhr, "timeout");
     Ok(Value::Undefined)
+}
+
+/// Arm the timeout timer of the fetch `token` in flight to fire `delay_ms`
+/// from now (XHR §4.5.6 "timeout": measured from the start of the
+/// request).
+fn arm_timeout(
+    realm: &mut dyn Realm,
+    host: &ScriptHost,
+    xhr: &XhrState,
+    op: &Rc<XhrOp>,
+    token: u64,
+    delay_ms: u32,
+) {
+    let data: HostData = Rc::new(TimeoutTimer {
+        op: Rc::downgrade(op),
+        token,
+    });
+    let function = realm.new_function("", 0, timeout_fired, Some(data));
+    let now = window::now(host);
+    let timer = host.bindings.event_loop.borrow_mut().add_timer(
+        Callback {
+            handler: Value::Object(function),
+            args: Vec::new(),
+        },
+        i32::try_from(delay_ms).unwrap_or(i32::MAX),
+        false,
+        0,
+        now,
+    );
+    xhr.timer.set(timer);
 }
 
 // ----- operations -----
@@ -592,6 +658,10 @@ fn send_body(
 /// `send(body)` (XHR §4.5.6).
 fn send(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let xhr = this_xhr(realm, args.this)?;
+    // WebIDL converts the argument before the steps run, and the
+    // conversion can run script (a `toString()` that calls back into this
+    // object): everything is read after it.
+    let body = send_body(realm, args.arg(0))?;
     if xhr.ready_state.get() != OPENED || xhr.send_flag.get() {
         return Err(dom_error(
             realm,
@@ -603,7 +673,7 @@ fn send(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let body = if matches!(method.as_str(), "GET" | "HEAD") {
         None
     } else {
-        send_body(realm, args.arg(0))?
+        body
     };
     if let Some((_, content_type)) = &body {
         let mut headers = xhr.request_headers.borrow_mut();
@@ -640,6 +710,13 @@ fn send(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
             realm,
             "NetworkError",
             "Failed to execute 'send' on 'XMLHttpRequest': synchronous requests are not supported.",
+        ));
+    }
+    if fetch_capacity_exhausted(&host) {
+        return Err(dom_error(
+            realm,
+            "NetworkError",
+            "Failed to execute 'send' on 'XMLHttpRequest': too many requests are in flight.",
         ));
     }
     let upload_listener = host
@@ -691,44 +768,37 @@ fn send(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
         origin,
         context,
     });
-    let Some(token) = start(realm, net, op.clone())? else {
-        return Err(dom_error(
-            realm,
-            "NetworkError",
-            "Failed to execute 'send' on 'XMLHttpRequest': too many requests are in flight.",
-        ));
-    };
-    xhr.token.set(token);
+    // XHR §4.5.6 steps 9-11: set the send flag, fire `loadstart` (and the
+    // upload's), and only then fetch; a handler that aborts, reopens or
+    // sends again keeps this request from ever being made.
     xhr.send_flag.set(true);
-    let timeout = xhr.timeout_ms.get();
-    if timeout != 0 {
-        let data: HostData = Rc::new(TimeoutTimer {
-            op: Rc::downgrade(&op),
-            token,
-        });
-        let function = realm.new_function("", 0, timeout_fired, Some(data));
-        let now = window::now(&host);
-        let timer = host.bindings.event_loop.borrow_mut().add_timer(
-            Callback {
-                handler: Value::Object(function),
-                args: Vec::new(),
-            },
-            i32::try_from(timeout).unwrap_or(i32::MAX),
-            false,
-            0,
-            now,
-        );
-        xhr.timer.set(timer);
-    }
-    // XHR §4.5.6 step 11: loadstart, then the upload's.
+    let epoch = xhr.epoch.get().wrapping_add(1);
+    xhr.epoch.set(epoch);
+    let current =
+        || xhr.epoch.get() == epoch && xhr.ready_state.get() == OPENED && xhr.send_flag.get();
     fire_progress(realm, id, "loadstart", 0, 0);
-    if !xhr.upload_complete_flag.get() && xhr.upload_listener_flag.get() {
+    if current() && !xhr.upload_complete_flag.get() && xhr.upload_listener_flag.get() {
         let total = xhr
             .request_body
             .borrow()
             .as_ref()
             .map_or(0, |b| b.len() as u64);
         fire_progress(realm, xhr.upload_id.get(), "loadstart", 0, total);
+    }
+    if !current() {
+        return Ok(Value::Undefined);
+    }
+    let Some(token) = start(realm, net, op.clone())? else {
+        // The handlers filled the last in-flight slots.
+        request_error_steps(realm, &xhr, "error");
+        return Ok(Value::Undefined);
+    };
+    xhr.token.set(token);
+    xhr.started.set(Some(window::now(&host)));
+    *xhr.op.borrow_mut() = Rc::downgrade(&op);
+    let timeout = xhr.timeout_ms.get();
+    if timeout != 0 {
+        arm_timeout(realm, &host, &xhr, &op, token, timeout);
     }
     Ok(Value::Undefined)
 }
@@ -815,6 +885,20 @@ fn set_timeout(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
         ));
     }
     xhr.timeout_ms.set(value);
+    // XHR §4.5.1: the timeout is measured from the start of the request,
+    // also when it is set (or cleared) while the request is in flight.
+    let token = xhr.token.get();
+    let op = xhr.op.borrow().upgrade();
+    if let (true, Some(op), Some(started)) = (token != 0, op, xhr.started.get()) {
+        let host = host(realm)?;
+        clear_timer(&host, &xhr);
+        if value != 0 {
+            let elapsed = window::now(&host).saturating_duration_since(started);
+            let remaining = u128::from(value).saturating_sub(elapsed.as_millis());
+            let remaining = u32::try_from(remaining).unwrap_or(u32::MAX);
+            arm_timeout(realm, &host, &xhr, &op, token, remaining);
+        }
+    }
     Ok(Value::Undefined)
 }
 

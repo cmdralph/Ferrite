@@ -194,6 +194,11 @@ fn capture_helpers(realm: &mut dyn Realm) -> Result<(), Throw> {
 
 // ----- starting and receiving -----
 
+/// Whether [`MAX_IN_FLIGHT`] script fetches are in flight already.
+fn fetch_capacity_exhausted(host: &ScriptHost) -> bool {
+    host.bindings.fetch.inflight.borrow().len() >= MAX_IN_FLIGHT
+}
+
 /// Start `request` as a script fetch whose events go to `receiver`.
 /// `None` when there are too many fetches in flight.
 fn start(
@@ -202,7 +207,7 @@ fn start(
     receiver: Rc<dyn Receiver>,
 ) -> Result<Option<u64>, Throw> {
     let host = host(realm)?;
-    if host.bindings.fetch.inflight.borrow().len() >= MAX_IN_FLIGHT {
+    if fetch_capacity_exhausted(&host) {
         return Ok(None);
     }
     let token = with_page(realm, |page| page.start_script_fetch(request))?;
