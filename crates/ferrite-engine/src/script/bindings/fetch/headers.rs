@@ -769,7 +769,7 @@ mod tests {
             "X-HTTP-Method-Override",
             "trace"
         ));
-        assert!(is_forbidden_request_header("x-method", "GET, CONNECT"));
+        assert!(is_forbidden_request_header("x-http-method", "GET, CONNECT"));
         assert!(!is_forbidden_request_header(
             "x-http-method-override",
             "PUT"
