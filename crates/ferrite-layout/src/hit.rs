@@ -47,6 +47,8 @@ const MAX_DEPTH: usize = 4096;
 /// Stacking nodes nested deeper than this are flattened into their parent
 /// (as paint does).
 const MAX_NODE_DEPTH: u16 = 128;
+/// Most candidates [`hit_test_stack`] reports.
+const MAX_STACK: usize = 100_000;
 
 pub(crate) fn hit_test(
     tree: &FragmentTree,
@@ -76,6 +78,44 @@ pub(crate) fn hit_test(
     };
     w.visit_box(root, ctx, true, 0);
     w.search(0, 0)
+}
+
+/// Every box at `point`, topmost first (CSSOM View `elementsFromPoint`):
+/// the candidates [`hit_test`] chooses its topmost from, in the same
+/// reverse painting order. A node can appear several times (its box and
+/// its text); callers keep the first of each.
+pub(crate) fn hit_test_stack(
+    tree: &FragmentTree,
+    point: Point,
+    scroll: &HashMap<u64, Point>,
+    propagated: Option<NodeId>,
+    text: &TextCache,
+) -> Vec<HitTestResult> {
+    let mut out = Vec::new();
+    let Some(root) = tree.root.as_ref() else {
+        return out;
+    };
+    if !(point.x.is_finite() && point.y.is_finite()) {
+        return out;
+    }
+    let mut w = Walker {
+        scroll,
+        propagated,
+        text,
+        point,
+        nodes: vec![Node::default()],
+    };
+    let ctx = Ctx {
+        origin: Point::ZERO,
+        node: 0,
+        real: 0,
+        owner: None,
+        flex_parent: false,
+        node_depth: 0,
+    };
+    w.visit_box(root, ctx, true, 0);
+    w.collect(0, 0, &mut out);
+    out
 }
 
 /// An entry of a painting layer: a hit candidate or a nested node.
@@ -382,6 +422,44 @@ impl Walker<'_> {
             return Some(h);
         }
         n.own.clone()
+    }
+}
+
+impl Walker<'_> {
+    /// Every candidate of node `i`, topmost first: [`Walker::search`]'s
+    /// order, without stopping at the first. At most [`MAX_STACK`].
+    fn collect(&self, i: u32, depth: u16, out: &mut Vec<HitTestResult>) {
+        let Some(n) = self.nodes.get(i as usize) else {
+            return;
+        };
+        if depth > MAX_NODE_DEPTH {
+            return;
+        }
+        let mut pos: Vec<&(i32, u32)> = n.pos.iter().collect();
+        pos.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        for &&(_, j) in &pos {
+            self.collect(j, depth + 1, out);
+        }
+        for &j in n.zero.iter().rev() {
+            self.collect(j, depth + 1, out);
+        }
+        for e in n.content.iter().rev() {
+            match e {
+                Entry::Hit(h) => out.push(h.clone()),
+                Entry::Node(j) => self.collect(*j, depth + 1, out),
+            }
+        }
+        for &j in n.floats.iter().rev() {
+            self.collect(j, depth + 1, out);
+        }
+        out.extend(n.blocks.iter().rev().cloned());
+        let mut neg: Vec<&(i32, u32)> = n.neg.iter().collect();
+        neg.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        for &&(_, j) in &neg {
+            self.collect(j, depth + 1, out);
+        }
+        out.extend(n.own.clone());
+        out.truncate(MAX_STACK);
     }
 }
 

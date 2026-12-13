@@ -23,6 +23,7 @@ pub(crate) mod console;
 pub(crate) mod dom_exception;
 pub(crate) mod element;
 pub(crate) mod events;
+pub(crate) mod geometry;
 pub(crate) mod html_elements;
 pub(crate) mod interaction;
 #[cfg_attr(
@@ -90,6 +91,7 @@ pub(crate) struct State {
     pub window: window::WindowState,
     pub console: console::ConsoleState,
     pub interaction: interaction::InteractionState,
+    pub geometry: geometry::GeometryState,
 }
 
 impl State {
@@ -107,6 +109,7 @@ impl State {
             window: window::WindowState::default(),
             console: console::ConsoleState::default(),
             interaction: interaction::InteractionState::default(),
+            geometry: geometry::GeometryState::default(),
         }
     }
 }
@@ -126,6 +129,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     element::install_mixins(realm)?;
     events::install_event_handlers(realm)?;
     interaction::install(realm)?;
+    geometry::install(realm)?;
     // The named properties object (`window.someId`) between
     // `Window.prototype` and `EventTarget.prototype` (WebIDL §3.7.4).
     node::install_window_named_properties(realm)?;

@@ -215,7 +215,7 @@ impl HeadlessPage {
     /// layout → paint.
     pub fn render(&mut self) -> Arc<DisplayList> {
         let frame_callbacks = self.engine.pending_script_work().animation_frame_callbacks;
-        if frame_callbacks > 0 {
+        if frame_callbacks > 0 || self.engine.rendering_steps_pending() {
             guarded(&mut self.engine, Engine::run_animation_frame_callbacks);
             self.wait_until_loaded();
         }

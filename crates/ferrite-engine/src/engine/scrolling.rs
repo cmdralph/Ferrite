@@ -2,6 +2,7 @@
 //! (CSSOM View).
 
 use super::*;
+use crate::script::bindings::geometry;
 
 impl Engine {
     /// The root scroll position (headless rendering composites the
@@ -22,9 +23,13 @@ impl Engine {
             ..self.device.clone()
         };
         if device != self.device {
+            let resized = device.viewport != self.device.viewport;
             self.device = device.clone();
             self.page.borrow_mut().set_device(device);
             self.sync_script_view();
+            if resized && let Some(runtime) = &self.script {
+                geometry::note_resized(&runtime.host);
+            }
         }
     }
 
@@ -38,8 +43,12 @@ impl Engine {
     }
 
     pub(super) fn set_scroll(&mut self, p: Point) {
+        let moved = p != self.scroll;
         self.scroll = p;
         self.sync_script_view();
+        if moved && let Some(runtime) = &self.script {
+            geometry::note_root_scrolled(&runtime.host);
+        }
         if let Some(e) = self.history.current_mut() {
             e.scroll = p;
         }
@@ -56,6 +65,53 @@ impl Engine {
         self.set_scroll(p);
         self.last_emitted_scroll = Some(p);
         self.send(EngineEvent::ScrolledTo(p));
+    }
+
+    /// Take over the root scroll position a script asked for
+    /// (`scrollTo()`, `scrollIntoView()`, …: the bindings already show it
+    /// to script, clamped; see [`geometry::take_root_scroll_request`]).
+    /// A script scroll that moves the root replaces a restored position
+    /// still waiting for the layout; it is applied once, so a user scroll
+    /// that arrives later is never fought.
+    pub(super) fn apply_geometry_requests(&mut self) {
+        let Some(runtime) = &self.script else {
+            return;
+        };
+        let Some(p) = geometry::take_root_scroll_request(&runtime.host) else {
+            return;
+        };
+        if p != self.scroll {
+            self.pending_scroll = None;
+            self.scroll_root_to(p);
+        }
+    }
+
+    /// Whether the next rendering update has `resize` or `scroll` events
+    /// to fire (only recorded when someone could listen), so it needs a
+    /// frame even when no animation frame callback waits.
+    pub(crate) fn rendering_steps_pending(&self) -> bool {
+        self.script
+            .as_ref()
+            .is_some_and(|runtime| geometry::steps_pending(&runtime.host))
+    }
+
+    /// HTML §8.1.7.3 "update the rendering": "run the resize steps", then
+    /// "run the scroll steps" (CSSOM View §13.1), before the animation
+    /// frame callbacks.
+    pub(super) fn run_scroll_and_resize_steps(&mut self) {
+        let Some(runtime) = self.script.as_mut() else {
+            return;
+        };
+        if !geometry::steps_pending(&runtime.host) {
+            return;
+        }
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        log.scope(Some(url), || {
+            geometry::run_steps(&mut *runtime.realm, &runtime.host);
+        });
+        self.flush_page_events();
+        self.apply_script_requests();
     }
 
     /// The region to paint: the whole canvas for headless pages, else the
@@ -198,7 +254,7 @@ impl Engine {
             })
             .collect();
         hits.sort_by_key(|c| std::cmp::Reverse(c.ancestors.len()));
-        let mut changed = false;
+        let mut changed = Vec::new();
         for c in hits {
             let current = self
                 .page
@@ -218,14 +274,21 @@ impl Engine {
             }
             if next != current {
                 self.page.borrow_mut().scroll_offsets.insert(c.id, next);
-                changed = true;
+                changed.push(c.id);
             }
             if remaining.x.abs() < 0.01 && remaining.y.abs() < 0.01 {
                 break;
             }
         }
-        if changed {
+        if !changed.is_empty() {
             self.page.borrow_mut().invalidate_paint();
+            if let Some(runtime) = &self.script {
+                for id in changed {
+                    if let Some(node) = u32::try_from(id).ok().and_then(ferrite_dom::NodeId::from_u32) {
+                        geometry::note_element_scrolled(&runtime.host, node);
+                    }
+                }
+            }
         }
     }
 }
