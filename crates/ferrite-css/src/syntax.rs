@@ -308,7 +308,7 @@ fn push_hex_escape(c: char, out: &mut String) {
 
 /// CSSOM §2.1 "serialize an identifier", using the CSS Syntax 3 ident code
 /// point definition so the result tokenizes back to the same value.
-fn serialize_ident(s: &str, out: &mut String) {
+pub(crate) fn serialize_ident(s: &str, out: &mut String) {
     let starts_with_dash = s.starts_with('-');
     let single = s.chars().nth(1).is_none();
     for (i, c) in s.chars().enumerate() {

@@ -739,6 +739,14 @@ fn declaration_entries(raw: &RawDeclaration, cx: &ParserContext) -> Option<Vec<E
 // Property names
 // ---------------------------------------------------------------------------
 
+/// CSSOM §2.1 "serialize an identifier" (`CSS.escape()`): `ident` as an
+/// identifier that tokenizes back to the same string.
+pub fn escape_identifier(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len());
+    crate::syntax::serialize_ident(ident, &mut out);
+    out
+}
+
 /// Every supported property name and alias (lower case, dashed), for the
 /// `CSSStyleDeclaration` IDL attributes: longhands, shorthands, `all` and
 /// legacy aliases (`word-wrap`, `-webkit-transform`, ...). Custom properties

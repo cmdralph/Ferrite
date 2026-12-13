@@ -81,6 +81,11 @@ pub(super) enum Fields {
     },
     Message(Message),
     Storage(Storage),
+    /// CSSOM View `MediaQueryListEvent`.
+    MediaQuery {
+        media: String,
+        matches: bool,
+    },
 }
 
 impl Fields {
@@ -106,6 +111,7 @@ impl Fields {
             Fields::Progress { .. } => "ProgressEvent",
             Fields::Message(_) => "MessageEvent",
             Fields::Storage(_) => "StorageEvent",
+            Fields::MediaQuery { .. } => "MediaQueryListEvent",
         }
     }
 
@@ -804,6 +810,7 @@ pub(super) fn trusted_event(
             storage_area: Some(storage_area),
         }),
         EventInit::CustomEvent { detail } => Fields::Custom { detail },
+        EventInit::MediaQueryListEvent { media, matches } => Fields::MediaQuery { media, matches },
         EventInit::InputEvent {
             data,
             input_type,

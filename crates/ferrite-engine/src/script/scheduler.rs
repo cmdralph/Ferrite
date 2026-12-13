@@ -36,7 +36,7 @@ use ferrite_gfx::Point;
 use ferrite_script::{Realm, ScriptOrigin, Value};
 
 use super::bindings::window::{self, NavigatorInfo, View};
-use super::bindings::{Callback, Task};
+use super::bindings::{self, Callback, Task};
 use super::event_loop::DueTimer;
 use super::{ScriptHost, ScriptRuntime};
 
@@ -419,6 +419,17 @@ impl ScriptRuntime {
                     &[Value::Number(timestamp)],
                 );
             }
+        }
+    }
+
+    /// CSSOM View §4.2 "evaluate media queries and report changes" (a
+    /// step of HTML §8.1.7.3 "update the rendering", before the animation
+    /// frame callbacks): `change` events for the `MediaQueryList`s whose
+    /// result differs now that the device changed. Nothing runs when it
+    /// did not.
+    pub(crate) fn evaluate_media_queries(&mut self) {
+        if let Err(thrown) = bindings::cssom::evaluate_media_queries(&mut *self.realm, &self.host) {
+            self.host.report_exception(&mut *self.realm, &thrown, false);
         }
     }
 

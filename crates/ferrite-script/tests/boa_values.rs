@@ -613,3 +613,63 @@ fn iterate_uses_the_iterator_protocol() {
     assert_eq!(realm.error_report(&thrown).message, "TypeError: broken");
     assert!(eval_err_message(realm.as_mut(), "for (var x of 5) {}").starts_with("TypeError"));
 }
+
+// ----- accessors carrying host data -----
+
+fn data_getter(_realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
+    let name = args
+        .data
+        .and_then(|d| d.downcast_ref::<&'static str>())
+        .copied()
+        .unwrap_or("none");
+    Ok(Value::from(format!("get {name}")))
+}
+
+fn data_setter(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
+    let name = args
+        .data
+        .and_then(|d| d.downcast_ref::<&'static str>())
+        .copied()
+        .unwrap_or("none");
+    let value = realm.to_string(args.arg(0))?;
+    let global = realm.global();
+    realm.set(&global, "last", Value::from(format!("{name}={value}")))?;
+    Ok(Value::Undefined)
+}
+
+#[test]
+fn accessors_with_data_tell_each_property_apart() {
+    let mut realm = realm();
+    let obj = realm.new_object();
+    for name in ["alpha", "beta"] {
+        realm
+            .define_property(
+                &obj,
+                name,
+                PropertyDef::AccessorWithData {
+                    get: Some(data_getter),
+                    set: Some(data_setter),
+                    data: std::rc::Rc::new(name),
+                    enumerable: true,
+                    configurable: true,
+                },
+            )
+            .expect("define");
+    }
+    let global = realm.global();
+    realm.set(&global, "o", Value::Object(obj)).expect("set o");
+    assert_eq!(
+        eval_str(realm.as_mut(), "o.alpha + '|' + o.beta"),
+        "get alpha|get beta"
+    );
+    assert_eq!(eval_str(realm.as_mut(), "o.beta = 7; last"), "beta=7");
+    // WebIDL names: `get alpha`, `set alpha`; enumerable.
+    assert_eq!(
+        eval_str(
+            realm.as_mut(),
+            "const d = Object.getOwnPropertyDescriptor(o, 'alpha'); \
+             [d.get.name, d.set.name, d.get.length, d.set.length, d.enumerable].join()"
+        ),
+        "get alpha,set alpha,0,1,true"
+    );
+}

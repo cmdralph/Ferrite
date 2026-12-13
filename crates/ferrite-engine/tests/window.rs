@@ -1025,7 +1025,7 @@ fn absent_members_stay_absent() {
         assert_eq!(
             eval(
                 &mut page,
-                "['matchMedia', 'getComputedStyle', 'open', 'postMessage'].filter(n => n in window).join()"
+                "['open', 'postMessage'].filter(n => n in window).join()"
             ),
             ""
         );

@@ -20,6 +20,7 @@ pub(crate) mod blob;
 pub(crate) mod body;
 pub(crate) mod collections;
 pub(crate) mod console;
+pub(crate) mod cssom;
 pub(crate) mod dom_exception;
 pub(crate) mod element;
 pub(crate) mod encoding;
@@ -96,6 +97,7 @@ pub(crate) struct State {
     pub geometry: geometry::GeometryState,
     pub navigation: navigation::NavigationState,
     pub storage: storage::StorageState,
+    pub cssom: cssom::CssomState,
 }
 
 impl State {
@@ -119,6 +121,7 @@ impl State {
             geometry: geometry::GeometryState::default(),
             navigation: navigation::NavigationState::default(),
             storage: storage::StorageState::default(),
+            cssom: cssom::CssomState::default(),
         }
     }
 }
@@ -145,6 +148,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     navigation::install(realm)?;
     structured_clone::install(realm)?;
     storage::install(realm)?;
+    cssom::install(realm)?;
     // The named properties object (`window.someId`) between
     // `Window.prototype` and `EventTarget.prototype` (WebIDL §3.7.4).
     node::install_window_named_properties(realm)?;

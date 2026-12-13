@@ -30,6 +30,9 @@ impl Engine {
             if resized && let Some(runtime) = &self.script {
                 geometry::note_resized(&runtime.host);
             }
+            // Media query lists report the change at once: a page without
+            // animation frame callbacks gets no "update the rendering".
+            self.report_media_query_changes();
         }
     }
 
