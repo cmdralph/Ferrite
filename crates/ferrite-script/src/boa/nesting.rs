@@ -66,8 +66,8 @@
 //! §B.1.1 HTML-like comments of classic scripts): it skips comments, string
 //! literals, template text and regular expression literals, and tracks
 //! brackets, template substitutions and the previous token. In a regular
-//! expression literal it counts only groups, their nesting and `|`s, which
-//! are bounded separately (see [`Track::scan_regex`]). What its tokens
+//! expression literal it counts what costs regress stack, memory or time,
+//! which is bounded separately (see [`Track::scan_regex`]). What its tokens
 //! cannot always settle is whether `/` starts a regular expression or
 //! divides (§12 "goal symbols"), which depends on the parser's state. Boa's
 //! parser settles it like this:
@@ -88,26 +88,40 @@
 //!   after a `}` the scanner cannot classify, the scanner cannot tell
 //!   either.
 //!
+//! Even where Boa divides or rejects the source at a `/`, its lexer may
+//! already have read a regular expression literal there, and had regress
+//! validate it: the parser often peeks at the next token before it knows
+//! which goal symbol applies (after a key in an object literal, a class
+//! body or a binding pattern, after a parameter or a declared name, after
+//! `async`, `let`, `using`, …). So every `/` after a value on the same line
+//! is also checked as a literal, except where the value is certainly an
+//! operand of an expression, after which Boa's lexer is always set to
+//! divide (see [`Context::expression`]): in a long minified line, the text
+//! from a division to the next `/` may look like a costly literal. Boa
+//! never peeks past such a literal at more than one other token, which is
+//! checked too (see [`Track::check_peeked_after`]).
+//!
 //! An undecided `/` forks the scan into two *tracks*, one reading a regular
 //! expression and one a division. The scan follows every live track, each
-//! with its own bracket levels and points, always advancing the one
-//! furthest behind, and keeps this invariant: until Boa's parse fails, its
-//! tokens so far are those of some live track, and that track's points
-//! bound the recursion Boa has reached. A fork keeps it. A track ends only
-//! where its own tokens are certainly a SyntaxError (an unterminated
-//! literal or comment, a `\` outside an identifier escape, a stray
-//! character, a closing bracket that does not match), where Boa, had it
-//! read the source that way, has stopped. Two tracks at the same offset in
-//! the same state merge, keeping the larger points. (Each level carries a
-//! keyed hash of the levels outside it, so telling apart tracks that stay
-//! apart does not walk their bracket levels.) Every track checks the
-//! budget, so a source is rejected if any reading of it nests too deeply.
-//! (The last live track scans on past such errors, as a second line of
-//! defence.) The readings of ordinary code reconverge within a token or
-//! two; a source that keeps more than [`MAX_TRACKS`] of them apart is
-//! rejected. So is one whose undecided `/`s, each read ahead to the end of
-//! its regular expression (or line), add up to more than
-//! [`LOOKAHEAD_FACTOR`] times its length: that keeps the scan linear.
+//! with its own bracket levels and points, always advancing the one furthest
+//! behind, and keeps this invariant: until Boa's parse fails, its tokens so
+//! far are those of some live track, and that track's points bound the
+//! recursion Boa has reached. A fork keeps it. A track ends only where its
+//! own tokens are certainly a SyntaxError (an unterminated literal or
+//! comment, a `\` outside an identifier escape, a stray character, a closing
+//! bracket that does not match), where Boa, had it read the source that way,
+//! has stopped (but for one token it may have peeked at: see
+//! [`Track::check_peeked_after`]). Two tracks at the same offset in the same
+//! state merge, keeping the larger points. (Each level carries a keyed hash
+//! of the levels outside it, so telling apart tracks that stay apart does
+//! not walk their bracket levels.) Every track checks the budget, so a
+//! source is rejected if any reading of it nests too deeply. (The last live
+//! track scans on past such errors, as a second line of defence.) The
+//! readings of ordinary code reconverge within a token or two; a source that
+//! keeps more than [`MAX_TRACKS`] of them apart is rejected. So is one whose
+//! undecided or peeked-at `/`s, each read ahead to the end of its regular
+//! expression (or line), add up to more than [`LOOKAHEAD_FACTOR`] times its
+//! length: that keeps the scan linear.
 //!
 //! Beyond `/`, guesses charge more when unsure: a `{` counts as an object
 //! literal (whose commas separate siblings) only after an operator or an
@@ -123,11 +137,16 @@
 //!
 //! The bound is on stack depth, not on time. Within it, some sources take
 //! Boa super-linear time: many names declared in one scope (40,000 take
-//! seconds), multi-megabyte sources, and long regular expression literals
-//! with many groups or escapes: as it validates a literal, regress copies
-//! the rest of it several times at every `(` (see [`MAX_REGEX_GROUPS`]),
-//! and once at every `{` and at some escapes (`\u`, `\x`, back
-//! references). 1,000 groups before a megabyte of text take a second.
+//! seconds) and multi-megabyte sources. The time regular expression literals
+//! take is bounded only one literal at a time, and only where it is out of
+//! proportion to the literal's length (see [`MAX_REGEX_WORK`]): each literal
+//! may take 0.1 to 0.2 s as it is lexed, over and above time linear in its
+//! length (0.02 s per megabyte of plain characters, up to 3 s of
+//! case-insensitive classes), and as much again as it is compiled, every
+//! time it is evaluated. A source may hold many such literals. That is left
+//! to the watchdog for hung scripts, which cannot interrupt Boa within one
+//! literal. The time a regular expression takes to match is not bounded here
+//! at all.
 //!
 //! Regular expressions built from strings at run time (`new RegExp(s)`,
 //! `s.match(p)`, `s.search(p)`, …) are not source text, so they are not
@@ -165,16 +184,19 @@ const MAX_REGEX_NESTING: u32 = 255;
 /// it is lexed, and one of about 105,000 alternatives (58,000 in a dev
 /// build) as it is compiled; nesting the alternation in groups or a
 /// lookbehind, or adding a named back reference to as many groups (which
-/// regress also turns into a chain), overflows no sooner. 10,000
-/// alternatives compile in 0.1 s. The longest alternation in a corpus of
-/// 4,673 real-world scripts has 2,195 (a syntax highlighter's keywords).
+/// regress also turns into a chain), overflows no sooner. The longest
+/// alternation in a corpus of 4,673 real-world scripts has 2,195 (a syntax
+/// highlighter's keywords).
+///
+/// The bound is for the stack, not for time: evaluating a literal of 10,000
+/// alternatives compiles it in about 0.09 s. That time is linear in the
+/// size of the source, so a source of many such literals is a matter for
+/// the watchdog for hung scripts, not for a lower bound here.
 const MAX_REGEX_ALTERNATIONS: u32 = 10_000;
 /// The most groups a regular expression literal may hold. regress takes
-/// time over them, not stack: as Boa's lexer has it validate a literal, it
-/// copies the rest of the literal several times at every `(` (it reads a
-/// vector's iterator, whose clones copy). Measured in a release build,
-/// 5,000 groups take 0.01 s, 40,000 1.2 s. The literals of the corpus hold
-/// up to 79 groups (emoji-regex 10.6: 181).
+/// time over them, not stack (see also [`MAX_REGEX_WORK`]). Measured in a
+/// release build, 5,000 groups take 0.01 s, 40,000 1.2 s. The literals of
+/// the corpus hold up to 79 groups (emoji-regex 10.6: 181).
 const MAX_REGEX_GROUPS: u32 = 5_000;
 /// The most named groups a regular expression literal may hold. regress
 /// compares the positions of every two groups of one name (duplicate names
@@ -182,6 +204,66 @@ const MAX_REGEX_GROUPS: u32 = 5_000;
 /// again: 1,000 such groups nested 250 deep take 0.05 s each time, 5,000
 /// 1.3 s. The literals of the corpus hold up to 7 named groups.
 const MAX_REGEX_NAMED_GROUPS: u32 = 1_000;
+/// The most a regular expression literal's named back references (`\k<…>`)
+/// times its named groups may come to. regress builds each reference to a
+/// name that n groups share as a chain of n nodes: 40,000 references to
+/// 1,000 groups (208 KB) take 3.6 GB as the literal is lexed. The literals
+/// of the corpus hold up to 2 references and 7 named groups.
+const MAX_REGEX_NAMED_REFERENCES: u64 = 100_000;
+/// The most work regress may take beyond reading a regular expression
+/// literal once, as it validates the literal for Boa's lexer, in units of
+/// about 0.1 ns in a release build: the worst literals accepted take 0.1 to
+/// 0.2 s. (Compiling an evaluated literal repeats all but the copies.) The
+/// weights below are measured. regress (0.12) takes time quadratic in the literal's
+/// length over each of these:
+///
+/// - It reads a vector's iterator, whose clones copy the rest of the
+///   literal: at every `(` (it tries each kind of group in turn), at every
+///   `{` (a quantifier or not) and at some escapes. (400,000 `{`s take
+///   16 s.)
+/// - An unclosed `\u{` makes it read the rest of the literal in vain.
+/// - It keeps a class as a sorted vector, into which it inserts.
+/// - It records the alternatives around every named group, also of groups
+///   after an unbalanced `)`, where it fails only later, and compares them
+///   for every two groups of one name.
+/// - It intersects and subtracts the sets of `v` classes (§22.2.1
+///   ClassSetExpression) interval by interval.
+///
+/// In a corpus of 30,000 real-world scripts, literals take up to 0.11
+/// billion units, and the text after a division that is checked as one up
+/// to 0.02 billion.
+const MAX_REGEX_WORK: u128 = 1_000_000_000;
+/// The copies regress makes of the rest of a literal at a `(` in its first
+/// pass over the literal, which reads the names of all its groups …
+const COPIES_GROUP_FIRST_PASS: u128 = 1;
+/// … and in its second, which builds the literal (it tries each kind of
+/// group in turn). Each pass makes one more at a `(?<`, a named group
+/// (whose name it reads) or a lookbehind.
+const COPIES_GROUP: u128 = 7;
+/// … at a `{`: two, which it restores (a restored copy takes about twice as
+/// long, since the copy is the one kept).
+const COPIES_BRACE: u128 = 4;
+/// … at `\x`, `\c`, `\k` and `\1`–`\9`: one, which it may restore.
+const COPIES_ESCAPE: u128 = 2;
+/// … at `\u`: up to three (a surrogate pair), twice in a group's name.
+const COPIES_UNICODE_ESCAPE: u128 = 4;
+/// Work per code unit read from a `\u{` to the next `}`.
+const WORK_ESCAPE_UNIT: u128 = 32;
+/// Work per character already in a class as another one is inserted (only
+/// those outside ASCII can be many).
+const WORK_CLASS_INSERT: u128 = 3;
+/// Work per group around a named group, as its alternatives are recorded …
+const WORK_GROUP_PATH: u128 = 200;
+/// … and as they are compared with those of one earlier named group.
+const WORK_GROUP_COMPARE: u128 = 6;
+/// Work of a property escape (`\p{…}`), which copies a table and may fold
+/// its case or subtract it from another (0.3 ms each).
+const WORK_PROPERTY: u128 = 4_000_000;
+/// Work per two code units of a literal with the `v` flag, where a property
+/// escape counts as [`SET_PROPERTY_UNITS`] units.
+const WORK_SET_PAIR: u128 = 2;
+/// See [`WORK_SET_PAIR`].
+const SET_PROPERTY_UNITS: u128 = 300;
 /// The most readings of a source scanned at once.
 const MAX_TRACKS: usize = 16;
 /// How far undecided `/`s may make the scan read ahead in all: this many
@@ -250,7 +332,9 @@ pub(crate) fn check(src: &[u16]) -> Result<(), TooDeep> {
             }
             // The last reading scans on (see the module documentation).
             Step::Error if tracks.is_empty() => keep(&mut tracks, track)?,
-            Step::Error | Step::End => {}
+            // Boa may have peeked at the next token.
+            Step::Error => track.check_peeked_after(track.pos, &mut lookahead)?,
+            Step::End => {}
         }
     }
     Ok(())
@@ -309,6 +393,47 @@ fn is_identifier_part(c: u16) -> bool {
         0x24 | 0x5F => true, // $ _
         0..=0x7F => false,
         _ => !is_whitespace(c) && !is_line_terminator(c),
+    }
+}
+
+/// The flags (the ASCII letters after a regular expression literal) Boa's
+/// lexer accepts: at most eight, each of `dgimsuvy` once, not both `u` and
+/// `v`. Other flags fail the literal before regress validates it. (More
+/// than eight letters repeat one.)
+fn valid_regex_flags(flags: &[u16]) -> bool {
+    const FLAGS: &[u8; 8] = b"dgimsuvy";
+    const UNICODE: u8 = 1 << 5 | 1 << 6;
+    let mut seen = 0u8;
+    for &c in flags {
+        let Some(flag) = FLAGS.iter().position(|&f| ascii(f) == c) else {
+            return false;
+        };
+        let bit = 1 << flag;
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+    }
+    seen & UNICODE != UNICODE
+}
+
+/// Work that grows with the distance from where it started to where it ends:
+/// a sum of weights times distances, known once the end is.
+#[derive(Clone, Copy, Default)]
+struct OpenWork {
+    weight: u128,
+    weighted_offsets: u128,
+}
+
+impl OpenWork {
+    fn start(&mut self, weight: u128, offset: usize) {
+        self.weight += weight;
+        self.weighted_offsets += weight * offset as u128;
+    }
+
+    /// The work if all of it ends at `offset` (at or after every start).
+    fn end(&self, offset: usize) -> u128 {
+        (self.weight * offset as u128).saturating_sub(self.weighted_offsets)
     }
 }
 
@@ -425,6 +550,12 @@ struct Level {
     /// copies (as it collects VarScopedDeclarations, §8.2.7): until the
     /// statement certainly ends.
     copied: bool,
+    /// Boa certainly parses what is inside as expressions: the arguments,
+    /// index, parentheses, array literal, template substitution or object
+    /// literal of an operand (see [`Context::expression`]).
+    expression: bool,
+    /// It may be a class body (where names are keys).
+    class: bool,
     /// A keyed hash of the shapes of the levels outside this one (which
     /// cannot change while this one is open), so that comparing two tracks
     /// rarely walks their stacks (see [`Track::same_state`]).
@@ -463,6 +594,8 @@ impl Level {
             close,
             declarators: false,
             copied: false,
+            expression: false,
+            class: false,
             outer_shape,
             outer,
             ops: 0,
@@ -505,7 +638,9 @@ impl Level {
         self.inner_classes = 0;
     }
 
-    /// Everything but the points (and the summary of the outer levels).
+    /// Everything but the points (and the summary of the outer levels, and
+    /// [`Level::expression`] and [`Level::class`], on which merging tracks
+    /// need not agree).
     fn shape(&self) -> Shape {
         (
             self.kind,
@@ -535,6 +670,8 @@ impl Level {
         self.ops_max = self.ops_max.max(other.ops_max);
         self.seq = self.seq.max(other.seq);
         self.stmt = self.stmt.max(other.stmt);
+        self.expression &= other.expression;
+        self.class |= other.class;
     }
 }
 
@@ -566,6 +703,15 @@ struct Context {
     /// It was the name `async`: what the body of a `function` right after
     /// it would end.
     after_async: Option<Close>,
+    /// It was a name (not a property name after a `.`) other than
+    /// [`PEEKED_NAMES`].
+    name: bool,
+    /// Boa certainly parses it as part of an expression. After a value (an
+    /// operand), its lexer then reads a `/` as a division, never as a
+    /// regular expression; after an operator, an operand follows. Keys,
+    /// binding patterns, parameters and the names in declarations are no
+    /// operands, nor is whatever the scanner cannot tell from them.
+    expression: bool,
 }
 
 impl Context {
@@ -582,7 +728,20 @@ impl Context {
             after_let: false,
             let_item: false,
             after_async: None,
+            name: false,
+            expression: false,
         }
+    }
+
+    /// The same state, but for [`Context::expression`], on which merging
+    /// tracks need not agree.
+    fn same_state(&self, other: &Self) -> bool {
+        let expression = self.expression;
+        *self
+            == Self {
+                expression,
+                ..*other
+            }
     }
 }
 
@@ -619,6 +778,9 @@ const PREFIX_KEYWORDS: &[&str] = &["typeof", "void", "delete", "new"];
 const EXPRESSION_KEYWORDS: &[&str] = &["return", "throw", "case", "default", "in", "instanceof"];
 /// Keywords that are neither values nor followed by an expression.
 const OTHER_KEYWORDS: &[&str] = &["try", "finally", "break", "continue", "debugger", "export"];
+/// Names that are no plain operands: Boa peeks at the tokens after them, or
+/// a declaration may follow.
+const PEEKED_NAMES: &[&str] = &["async", "import", "let", "super", "using"];
 /// Names that continue an expression or statement after a line break or
 /// `}`, so they never mark a statement boundary. (So does the `while` of a
 /// `do`; see [`Track::do_while`].)
@@ -733,7 +895,7 @@ impl<'a> Track<'a> {
     /// in full (innermost level first) before they merge.
     fn same_state(&self, other: &Self) -> bool {
         self.pos == other.pos
-            && self.context == other.context
+            && self.context.same_state(&other.context)
             && self.levels.len() == other.levels.len()
             && match (self.levels.last(), other.levels.last()) {
                 (Some(a), Some(b)) => a.outer_shape == b.outer_shape && a.same_shape(b),
@@ -752,6 +914,7 @@ impl<'a> Track<'a> {
         for (level, theirs) in self.levels.iter_mut().zip(&other.levels) {
             level.absorb(theirs);
         }
+        self.context.expression &= other.context.expression;
     }
 
     fn top(&mut self) -> &mut Level {
@@ -814,6 +977,32 @@ impl<'a> Track<'a> {
     /// Record the token just scanned.
     fn token(&mut self, prev: Prev) {
         self.context = Context::after(prev);
+    }
+
+    /// Record the token just scanned, which is certainly part of an
+    /// expression if `expression` is set (see [`Context::expression`]).
+    fn expression_token(&mut self, prev: Prev, expression: bool) {
+        self.token(prev);
+        self.context.expression = expression;
+    }
+
+    /// The next token certainly starts an operand.
+    fn operand_follows(&self) -> bool {
+        self.context.expression && self.context.prev != Prev::Value
+    }
+
+    /// The word here, one that an expression follows, is certainly that
+    /// keyword, not a key (`class A { return(a) {} }`): where an operand
+    /// starts, or where no key can stand. (`infix`: after an operand, too.)
+    fn expression_keyword(&self, infix: bool) -> bool {
+        let keys = self.levels.last().is_none_or(|level| match level.kind {
+            Kind::Block => level.class,
+            Kind::Object | Kind::Brace => true,
+            Kind::Top | Kind::Paren { .. } | Kind::Bracket | Kind::Substitution => false,
+        });
+        !keys
+            || self.operand_follows()
+            || infix && self.context.prev == Prev::Value && self.context.expression
     }
 
     /// Before a name, number or string: a statement boundary if the
@@ -949,7 +1138,9 @@ impl<'a> Track<'a> {
         }
         if is_digit(c) || c == ascii(b'.') && self.peek(1).is_some_and(is_digit) {
             self.statement_boundary();
+            let operand = self.operand_follows();
             self.number();
+            self.context.expression = operand;
             return Ok(Step::Token);
         }
         if c > 0x7F || c == ascii(b'\\') || c == ascii(b'#') || is_identifier_part(c) {
@@ -995,11 +1186,10 @@ impl<'a> Track<'a> {
             b'/' => return self.slash(lookahead),
             b'\'' | b'"' => {
                 self.statement_boundary();
-                return Ok(if self.string(c) {
-                    Step::Token
-                } else {
-                    Step::Error
-                });
+                let operand = self.operand_follows();
+                let terminated = self.string(c);
+                self.context.expression = operand;
+                return Ok(if terminated { Step::Token } else { Step::Error });
             }
             b'`' => {
                 if matches!(
@@ -1039,7 +1229,8 @@ impl<'a> Track<'a> {
                     level.ops = 0;
                     level.seq = level.seq.saturating_add(points);
                 }
-                self.token(Prev::Operator);
+                let operand = level.expression && level.kind != Kind::Object;
+                self.expression_token(Prev::Operator, operand);
                 self.within_budget()?;
             }
             b'(' => {
@@ -1049,9 +1240,15 @@ impl<'a> Track<'a> {
                 if call {
                     self.charge(LIGHT)?;
                 }
+                let expression = if call {
+                    self.context.expression
+                } else {
+                    !control && self.operand_follows()
+                };
                 self.pos += 1;
-                self.token(Prev::Operator);
+                self.expression_token(Prev::Operator, expression);
                 self.push(Kind::Paren { control, do_while }, call, Close::Value)?;
+                self.top().expression = expression;
             }
             b'[' => {
                 let index = self.context.dot
@@ -1062,9 +1259,15 @@ impl<'a> Track<'a> {
                 if index {
                     self.charge(LIGHT)?;
                 }
+                let expression = if index {
+                    self.context.expression
+                } else {
+                    self.operand_follows()
+                };
                 self.pos += 1;
-                self.token(Prev::Operator);
+                self.expression_token(Prev::Operator, expression);
                 self.push(Kind::Bracket, !index, Close::Value)?;
+                self.top().expression = expression;
             }
             b'{' => self.open_brace()?,
             _ => return self.operator(),
@@ -1076,16 +1279,20 @@ impl<'a> Track<'a> {
     fn slash(&mut self, lookahead: &mut usize) -> Result<Step<'a>, TooDeep> {
         match self.context.prev {
             Prev::Value if !self.context.newline => {
+                if !self.context.expression {
+                    // Boa divides or fails, but it may have lexed the `/` as
+                    // a regular expression while peeking (see the module
+                    // documentation), which has regress validate it.
+                    let (end, terminated) = self.read_regex_ahead(lookahead)?;
+                    if terminated {
+                        self.check_peeked_after(end, lookahead)?;
+                    }
+                }
                 self.divide()?;
                 Ok(Step::Token)
             }
             Prev::Value | Prev::CloseUnknown | Prev::Ambiguous => {
-                let (end, terminated) = self.scan_regex()?;
-                // Reading ahead for every undecided `/` of a long line would
-                // take quadratic time.
-                *lookahead = lookahead
-                    .checked_sub(end - self.pos)
-                    .ok_or(TooDeep { offset: self.pos })?;
+                let (end, terminated) = self.read_regex_ahead(lookahead)?;
                 let regex = terminated.then(|| {
                     let mut regex = self.clone();
                     regex.pos = end;
@@ -1098,10 +1305,46 @@ impl<'a> Track<'a> {
             _ => {
                 let (end, terminated) = self.scan_regex()?;
                 self.pos = end;
-                self.token(Prev::Value);
+                let operand = self.operand_follows();
+                self.expression_token(Prev::Value, operand);
                 Ok(if terminated { Step::Token } else { Step::Error })
             }
         }
+    }
+
+    /// [`Track::scan_regex`] for a `/` the scan does not (only) read as a
+    /// regular expression, charging what it reads ahead to `lookahead`:
+    /// reading ahead at every `/` of a long line would take quadratic time.
+    fn read_regex_ahead(&self, lookahead: &mut usize) -> Result<(usize, bool), TooDeep> {
+        let (end, terminated) = self.scan_regex()?;
+        *lookahead = lookahead
+            .checked_sub(end - self.pos)
+            .ok_or(TooDeep { offset: self.pos })?;
+        Ok((end, terminated))
+    }
+
+    /// The token after one that Boa certainly rejects (a regular expression
+    /// literal in the wrong place, which Boa may lex while peeking, or a
+    /// closing bracket that does not match), if it is a regular expression
+    /// literal: Boa may peek at it before it rejects the first (in object
+    /// literals and class bodies, in object binding patterns, where it takes
+    /// the commas for optional, and after `export async`), but at no more.
+    fn check_peeked_after(&self, end: usize, lookahead: &mut usize) -> Result<(), TooDeep> {
+        let mut next = Self {
+            src: self.src,
+            keys: self.keys,
+            pos: end,
+            levels: Vec::new(),
+            context: Context::after(Prev::Value),
+        };
+        let found = next.skip_space();
+        *lookahead = lookahead
+            .checked_sub(next.pos.saturating_sub(end))
+            .ok_or(TooDeep { offset: self.pos })?;
+        if found && next.at(0, b'/') {
+            next.read_regex_ahead(lookahead)?;
+        }
+        Ok(())
     }
 
     /// `/` or `/=` as an operator.
@@ -1109,7 +1352,7 @@ impl<'a> Track<'a> {
         // `/=` assigns (right-associative); `/` divides.
         let assign = self.at(1, b'=');
         self.pos += if assign { 2 } else { 1 };
-        self.token(Prev::Operator);
+        self.expression_token(Prev::Operator, true);
         let points = if assign { HEAVY } else { self.binary_points() };
         self.charge(points)
     }
@@ -1118,7 +1361,9 @@ impl<'a> Track<'a> {
     /// unknown.
     fn open_brace(&mut self) -> Result<(), TooDeep> {
         let context = self.context;
+        let operand = self.operand_follows();
         let level = self.top();
+        let class = level.class_body.is_some();
         // The body of a `function` (after its parameters) or a `class`
         // (after its name or heritage) whose keyword is at this level.
         let body = if context.close_paren && level.function_body.is_some() {
@@ -1173,12 +1418,20 @@ impl<'a> Track<'a> {
             Kind::Block => Prev::Statement,
             _ => Prev::Either,
         });
-        self.push(kind, kind == Kind::Object, close)
+        self.push(kind, kind == Kind::Object, close)?;
+        let level = self.top();
+        level.expression = operand && kind == Kind::Object;
+        level.class = class;
+        Ok(())
     }
 
     /// `)`, `]` or `}`.
     fn close(&mut self, ch: u8) -> Result<Step<'a>, TooDeep> {
         self.pos += 1;
+        // Boa's lexer keeps the goal it had after the last operand inside
+        // (but not that after the body of an arrow function). A call's `)`
+        // sets it.
+        let after_operand = self.context.prev == Prev::Value && self.context.expression;
         let popped = if self.levels.len() > 1 {
             self.levels.pop()
         } else {
@@ -1209,10 +1462,13 @@ impl<'a> Track<'a> {
             Kind::Paren { do_while: true, .. } => self.token(Prev::CloseStatement),
             Kind::Paren { control: true, .. } => self.token(Prev::CloseControl),
             Kind::Paren { control: false, .. } => {
-                self.token(Prev::Value);
+                let operand = level.expression && (level.list || after_operand);
+                self.expression_token(Prev::Value, operand);
                 self.context.close_paren = true;
             }
-            Kind::Bracket => self.token(Prev::Value),
+            Kind::Bracket => {
+                self.expression_token(Prev::Value, level.expression && after_operand);
+            }
             _ => match level.close {
                 Close::Statement => {
                     self.token(Prev::CloseStatement);
@@ -1245,6 +1501,13 @@ impl<'a> Track<'a> {
         let after_value = self.context.prev == Prev::Value;
         let ambiguous = self.context.prev == Prev::Ambiguous;
         let newline = self.context.newline;
+        let operand = after_value && self.context.expression;
+        // A spread may hold a binding, and a `*` may precede a method's key.
+        let mut expression = match found {
+            "..." => false,
+            "*" => operand,
+            _ => true,
+        };
         let mut prev = Prev::Operator;
         let mut statement = false;
         let mut label = false;
@@ -1254,13 +1517,15 @@ impl<'a> Track<'a> {
                 HEAVY
             }
             "." | "?." => {
-                self.token(Prev::Operator);
+                let operand = operand || self.context.name;
+                self.expression_token(Prev::Operator, operand);
                 self.context.dot = true;
                 self.charge(LIGHT)?;
                 return Ok(Step::Token);
             }
             "++" | "--" if after_value && !newline => {
                 prev = Prev::Value;
+                expression = operand;
                 0
             }
             // Postfix after `yield`, `await` or `of` as a name, prefix
@@ -1280,6 +1545,7 @@ impl<'a> Track<'a> {
                     level.ternary -= 1;
                     HEAVY
                 } else {
+                    expression = level.kind == Kind::Object && level.expression;
                     match level.kind {
                         Kind::Object => 0,
                         Kind::Top | Kind::Block if level.case_pending => {
@@ -1310,7 +1576,7 @@ impl<'a> Track<'a> {
             // right operand Boa parses by recursing (a right-nested chain).
             _ => HEAVY,
         };
-        self.token(prev);
+        self.expression_token(prev, expression && prev != Prev::Ambiguous);
         self.context.label = label;
         if statement {
             self.charge_statement(points)?;
@@ -1361,7 +1627,8 @@ impl<'a> Track<'a> {
         }
         if self.context.dot {
             // A property name.
-            self.token(Prev::Value);
+            let operand = self.context.expression;
+            self.expression_token(Prev::Value, operand);
             return Ok(Step::Token);
         }
         let is = |keyword: &&str| word.iter().copied().eq(keyword.encode_utf16());
@@ -1389,8 +1656,13 @@ impl<'a> Track<'a> {
         if self.context.after_let && declares {
             self.top().declarators = true;
         }
+        let name = !escaped
+            && word.first() != Some(&ascii(b'#'))
+            && !(maybe_keyword && PEEKED_NAMES.iter().any(is));
+        let operand = name && self.operand_follows();
         if !maybe_keyword {
-            self.token(Prev::Value);
+            self.expression_token(Prev::Value, operand);
+            self.context.name = name;
             return Ok(Step::Token);
         }
         let control = self.context.control;
@@ -1420,7 +1692,8 @@ impl<'a> Track<'a> {
             self.token(Prev::Ambiguous);
             self.charge(points)?;
         } else if PREFIX_KEYWORDS.iter().any(is) {
-            self.token(Prev::ExpressionKeyword);
+            let expression = self.expression_keyword(false);
+            self.expression_token(Prev::ExpressionKeyword, expression);
             self.charge(HEAVY)?;
         } else if is(&"extends") {
             // `class extends class extends …` nests class expressions.
@@ -1433,6 +1706,7 @@ impl<'a> Track<'a> {
                 0
             };
             let control_head = self.in_control_head();
+            let expression = self.expression_keyword(is(&"in") || is(&"instanceof"));
             let level = self.top();
             if (is(&"case") || is(&"default")) && matches!(level.kind, Kind::Top | Kind::Block) {
                 level.case_pending = true;
@@ -1444,7 +1718,7 @@ impl<'a> Track<'a> {
                 // operator.)
                 level.declarators = false;
             }
-            self.token(Prev::ExpressionKeyword);
+            self.expression_token(Prev::ExpressionKeyword, expression);
             self.context.restricted = is(&"return") || is(&"throw");
             self.charge(points)?;
         } else if is(&"function") {
@@ -1489,7 +1763,8 @@ impl<'a> Track<'a> {
             self.token(Prev::Value);
             self.context.after_async = Some(close);
         } else {
-            self.token(Prev::Value);
+            self.expression_token(Prev::Value, operand);
+            self.context.name = name;
         }
         Ok(Step::Token)
     }
@@ -1576,23 +1851,38 @@ impl<'a> Track<'a> {
     /// A regular expression literal (§12.9.5) starting at `pos`; classes
     /// may contain `/`. Where it ends, and whether it is terminated.
     ///
-    /// Boa's lexer has regress validate every terminated literal it reads,
-    /// and evaluating the literal compiles it. regress rejects groups
-    /// nested deeper than its limit, but recurses over alternations however
-    /// long. So a terminated literal is rejected here, at its first
-    /// offending character, if its groups nest deeper than
-    /// [`MAX_REGEX_NESTING`], or if it holds more than
-    /// [`MAX_REGEX_ALTERNATIONS`] `|`s, [`MAX_REGEX_GROUPS`] groups or
-    /// [`MAX_REGEX_NAMED_GROUPS`] named groups, which take regress time.
-    /// (Escaped characters, and those in classes, do not count.)
+    /// Boa's lexer has regress validate every terminated literal it reads
+    /// whose flags are valid, and evaluating the literal compiles it.
+    /// regress rejects groups and classes nested deeper than its limit, but
+    /// recurses over alternations however long. So such a literal is
+    /// rejected here if its groups nest deeper than [`MAX_REGEX_NESTING`],
+    /// or if it holds more than [`MAX_REGEX_ALTERNATIONS`] `|`s,
+    /// [`MAX_REGEX_GROUPS`] groups or [`MAX_REGEX_NAMED_GROUPS`] named
+    /// groups (at the first offending character), or if its named back
+    /// references would take more memory than [`MAX_REGEX_NAMED_REFERENCES`]
+    /// allows or regress more work than [`MAX_REGEX_WORK`]. (Escaped
+    /// characters, and those in classes, are no groups or alternations.)
     fn scan_regex(&self) -> Result<(usize, bool), TooDeep> {
         let at = |i: usize| self.src.get(i).copied();
-        let mut i = self.pos + 1;
+        let start = self.pos + 1;
+        let mut i = start;
         let mut class = false;
         let mut depth: u32 = 0;
         let mut groups: u32 = 0;
         let mut named: u32 = 0;
+        let mut references: u32 = 0;
         let mut alternations: u32 = 0;
+        let mut properties: u32 = 0;
+        // regress's second pass, which builds the literal, reaches here.
+        let mut built = true;
+        // The groups open in its first pass, which reads on past an
+        // unbalanced `)`.
+        let mut open_groups: u32 = 0;
+        // The characters in the class that may be apart from all others.
+        let mut class_size: u32 = 0;
+        let mut work: u128 = 0;
+        let mut copies = OpenWork::default();
+        let mut unclosed_escapes = OpenWork::default();
         let mut too_deep = None;
         let terminated = loop {
             let Some(c) = at(i) else {
@@ -1601,55 +1891,130 @@ impl<'a> Track<'a> {
             if is_line_terminator(c) {
                 break false;
             }
+            let offset = i;
             i += 1;
+            let mut read = c;
             if c == ascii(b'\\') {
-                if at(i).is_none_or(is_line_terminator) {
+                let Some(escaped) = at(i).filter(|&next| !is_line_terminator(next)) else {
                     break false;
-                }
+                };
+                read = escaped;
                 i += 1;
+                match u8::try_from(escaped).unwrap_or(0) {
+                    b'u' => {
+                        // Also in a group's name, which both passes read.
+                        copies.start(COPIES_UNICODE_ESCAPE, offset);
+                        if at(i) == Some(ascii(b'{')) {
+                            unclosed_escapes.start(WORK_ESCAPE_UNIT, offset);
+                        }
+                    }
+                    b'k' if built => {
+                        copies.start(COPIES_ESCAPE, offset);
+                        if !class && at(i) == Some(ascii(b'<')) {
+                            references = references.saturating_add(1);
+                        }
+                    }
+                    b'x' | b'c' | b'1'..=b'9' if built => copies.start(COPIES_ESCAPE, offset),
+                    b'p' | b'P' => properties = properties.saturating_add(1),
+                    _ => {}
+                }
+                if class && (escaped == ascii(b'u') || escaped > 0x7F) {
+                    class_size = class_size.saturating_add(1);
+                    work += WORK_CLASS_INSERT * u128::from(class_size);
+                }
             } else if c == ascii(b'[') {
+                if !class {
+                    class_size = 0;
+                }
                 class = true;
             } else if c == ascii(b']') {
                 class = false;
-            } else if c == ascii(b'/') && !class {
+            } else if class {
+                if c > 0x7F {
+                    class_size = class_size.saturating_add(1);
+                    work += WORK_CLASS_INSERT * u128::from(class_size);
+                }
+            } else if c == ascii(b'/') {
                 break true;
-            } else if c == ascii(b'(') && !class {
-                depth = depth.saturating_add(1);
-                groups = groups.saturating_add(1);
-                // `(?<name>`, not a lookbehind (`(?<=`, `(?<!`).
-                if at(i) == Some(ascii(b'?'))
-                    && at(i + 1) == Some(ascii(b'<'))
-                    && !at(i + 2).is_some_and(|next| next == ascii(b'=') || next == ascii(b'!'))
-                {
+            } else if c == ascii(b'(') {
+                // `(?<name>` or a lookbehind (`(?<=`, `(?<!`).
+                let angle = at(i) == Some(ascii(b'?')) && at(i + 1) == Some(ascii(b'<'));
+                let lookbehind =
+                    at(i + 2).is_some_and(|next| next == ascii(b'=') || next == ascii(b'!'));
+                let mut copied = COPIES_GROUP_FIRST_PASS + u128::from(angle);
+                if angle && !lookbehind {
+                    // The first pass reads them all.
+                    let path = u128::from(open_groups) + 1;
+                    work += path * (WORK_GROUP_PATH + WORK_GROUP_COMPARE * u128::from(named));
                     named = named.saturating_add(1);
                 }
+                open_groups = open_groups.saturating_add(1);
+                if built {
+                    depth = depth.saturating_add(1);
+                    groups = groups.saturating_add(1);
+                    copied += COPIES_GROUP + u128::from(angle);
+                }
+                copies.start(copied, offset);
                 if (depth > MAX_REGEX_NESTING
                     || groups > MAX_REGEX_GROUPS
                     || named > MAX_REGEX_NAMED_GROUPS)
                     && too_deep.is_none()
                 {
-                    too_deep = Some(TooDeep { offset: i - 1 });
+                    too_deep = Some(TooDeep { offset });
                 }
-            } else if c == ascii(b')') && !class {
+            } else if c == ascii(b')') {
+                // An unbalanced one ends the second pass.
+                built &= depth > 0;
                 depth = depth.saturating_sub(1);
-            } else if c == ascii(b'|') && !class {
+                open_groups = open_groups.saturating_sub(1);
+            } else if c == ascii(b'|') && built {
                 alternations = alternations.saturating_add(1);
                 if alternations > MAX_REGEX_ALTERNATIONS && too_deep.is_none() {
-                    too_deep = Some(TooDeep { offset: i - 1 });
+                    too_deep = Some(TooDeep { offset });
                 }
+            } else if c == ascii(b'{') && built {
+                copies.start(COPIES_BRACE, offset);
+            }
+            if read == ascii(b'}') {
+                work += unclosed_escapes.end(i);
+                unclosed_escapes = OpenWork::default();
             }
         };
-        // Boa validates only terminated literals.
-        if terminated && let Some(too_deep) = too_deep {
-            return Err(too_deep);
+        if !terminated {
+            return Ok((i.min(self.src.len()), false));
         }
-        if terminated {
-            // The flags.
-            while at(i).is_some_and(|c| u8::try_from(c).is_ok_and(|b| b.is_ascii_alphabetic())) {
-                i += 1;
-            }
+        let end = i - 1;
+        let flags_len = self
+            .src
+            .get(i..)
+            .unwrap_or(&[])
+            .iter()
+            .take_while(|&&c| u8::try_from(c).is_ok_and(|b| b.is_ascii_alphabetic()))
+            .count();
+        let flags = self.src.get(i..i + flags_len).unwrap_or(&[]);
+        let literal_end = i + flags_len;
+        // Boa validates only literals with valid flags.
+        if !valid_regex_flags(flags) {
+            return Ok((literal_end, true));
         }
-        Ok((i.min(self.src.len()), terminated))
+        work += copies.end(end) + unclosed_escapes.end(end);
+        let sets = flags.contains(&ascii(b'v'));
+        if sets || flags.contains(&ascii(b'u')) {
+            work += WORK_PROPERTY * u128::from(properties);
+        }
+        if sets {
+            let units = (end - start) as u128 + SET_PROPERTY_UNITS * u128::from(properties);
+            work += WORK_SET_PAIR * units * units;
+        }
+        let named_references = u64::from(references) * u64::from(named);
+        if work > MAX_REGEX_WORK || named_references > MAX_REGEX_NAMED_REFERENCES {
+            // These depend on all of the literal.
+            too_deep = too_deep.or(Some(TooDeep { offset: self.pos }));
+        }
+        match too_deep {
+            Some(too_deep) => Err(too_deep),
+            None => Ok((literal_end, true)),
+        }
     }
 
     /// Template text (§12.9.6), from just after a backtick or the `}`
@@ -1667,8 +2032,9 @@ impl<'a> Track<'a> {
             }
             if c == ascii(b'$') && self.at(1, b'{') {
                 self.pos += 2;
-                self.token(Prev::Operator);
+                self.expression_token(Prev::Operator, true);
                 self.push(Kind::Substitution, false, Close::Value)?;
+                self.top().expression = true;
                 return Ok(Step::Token);
             }
             self.pos += 1;
@@ -1682,6 +2048,8 @@ impl<'a> Track<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     fn ok(src: &str) -> bool {
@@ -1859,6 +2227,236 @@ mod tests {
         assert!(ok(&format!("x = /{}/;", "()".repeat(5_000)).repeat(20)));
         assert!(ok(&format!("x = /[{}]/;", "()".repeat(20_000))));
         assert!(ok(&format!("x = /{}/;", "\\(\\)".repeat(20_000))));
+    }
+
+    #[test]
+    fn checks_regular_expressions_boa_peeks_at() {
+        // Boa divides or fails at these `/`s, but may have lexed them as
+        // regular expressions, which has regress recurse over them.
+        let bars = "|".repeat(270_000);
+        let literal = format!("/'{bars}'/");
+        let after_another = format!("/'/ /{bars}/ '");
+        for source in [
+            // Keys and methods of object literals.
+            "x = { x @ }",
+            "x = { 'x' @ }",
+            "x = { 1 @ }",
+            "x = { [x] @ }",
+            "x = { get @ }",
+            "x = { get x @ }",
+            "x = { async @ }",
+            "x = { *x @ }",
+            "x = { a: 1, x @ }",
+            "x = { x(a @) {} }",
+            "x = { return(a @) {} }",
+            // … of classes.
+            "class A { x @ }",
+            "class A { get @ }",
+            "class A { static @ }",
+            "class A { static async @ }",
+            "class A { #x @ }",
+            "class A { x = 1; y @ }",
+            "class A { x = 1\n y @ }",
+            "class A { typeof\n y @ }",
+            "class A { return(a @) {} }",
+            "x = class extends B { y @ }",
+            "x = { function: class extends (B) { return(a @) {} } }",
+            // Binding patterns and parameters.
+            "let { x @ } = y",
+            "let { x, y @ } = y",
+            "let { x: y @ } = y",
+            "let [x @] = y",
+            "var x @",
+            "const x @",
+            "function f(x @) {}",
+            "function f(...x @) {}",
+            "x = function (a, { b @ }) {}",
+            "try {} catch (x @) {}",
+            // `let`, `async` and the like in statements and expressions.
+            "let @ 1",
+            "let x @ 1",
+            "async @ 1",
+            "using @ 1",
+            "using x @ 1",
+            "await using @ 1",
+            "x = async @ 1",
+            "x = \\u0061sync @ 1",
+            "x = async x @ 1",
+            "x = async (x) @ 1",
+            "x = async (x @) => 1",
+            "x = new super @ 1",
+            "x = () @ 1",
+            "class A @ {}",
+            "function f @ () {}",
+            // The body of an arrow function leaves the goal symbol as it is.
+            "x = y[z => {}] @ 1",
+            "x = y[z => {}].z @ 1",
+            "x = (z => {}) @ 1",
+        ] {
+            assert!(!ok(&source.replace('@', &literal)), "{source}");
+            let short = source.replace('@', "/'||'/");
+            assert!(ok(&short), "{short}");
+        }
+        // Boa takes the commas of an object binding pattern for optional
+        // and peeks at two tokens, also after `export async`.
+        for source in [
+            "let { x @ } = y",
+            "var { x @ } = y",
+            "function f({ x @ }) {}",
+            "let\n{ x @ } = y",
+            "export async @",
+            "export default async @",
+        ] {
+            assert!(!ok(&source.replace('@', &after_another)), "{source}");
+            let after_comment = format!("/'/ /* a */\n /{bars}/ '");
+            assert!(!ok(&source.replace('@', &after_comment)), "{source}");
+        }
+        // Boa divides here and peeks past the bracket before it rejects it,
+        // though the other reading is a string.
+        assert!(!ok(&format!("x = y\n/= {{ ] {literal}")));
+        assert!(!ok(&format!("x = {{}}\n/ {{ ) {literal}")));
+        // Flags are ASCII letters: anything else ends the literal, which
+        // regress validates first. Boa rejects other flags before.
+        for end in ["", "g", "dgimsuy", "v", "1", "$", "_", "\u{e9}", "\\u0067"] {
+            assert!(!ok(&format!("let /'{bars}'/{end} 1")), "{end}");
+        }
+        for end in ["x", "gg", "uv", "gx1", "dgimsuyd"] {
+            assert!(ok(&format!("let /'{bars}'/{end} 1")), "{end}");
+        }
+    }
+
+    #[test]
+    fn divisions_in_expressions_are_no_regular_expressions() {
+        // What follows looks like a costly literal up to the next `/`.
+        let calls = "f(a||b,{c:1});".repeat(10_000);
+        for division in [
+            "x = a/2",
+            "x = a.b/2",
+            "x = a.b(c)/2",
+            "x = a[b]/2",
+            "x = (a + b)/2",
+            "x = a * b/2",
+            "x = f(1, a/2)",
+            "x = [1, a/2]",
+            "x = {a: b/2}",
+            "x = a ? b/2 : c/2",
+            "x = a++/2",
+            "x = -a/2",
+            "x = new A(b)/2",
+            "x = `${a/2}`",
+            "x = 1/2",
+            "x = a => a/2",
+            "a.b/2",
+            "a.b(c/2)",
+            "function f() { return a/2 }",
+            "function f() { return(a/2) }",
+        ] {
+            assert!(ok(&format!("{division};{calls}x=1/(2)")), "{division}");
+        }
+    }
+
+    #[test]
+    fn long_lines_of_divisions_are_accepted() {
+        for line in [
+            "var r=n/2,i=t[e]/2+o/(a-1)|0;u(r/i,{a:n/2,b:[r/2,i/2]});",
+            "if(a/b>c){a/=2}else b=c/d/e;for(var i=0;i<n/2;i++)f(a/i);",
+            "function f(a,b){return a/b+(a+b)/2}x=y.z/2;a/b;f(a/b);",
+            "x={a:1,b(c){return c/2},get d(){return this.e/2}};s='[/(';",
+            "class A{a=1/2;b(c){return c/this.d}static e=f/2}x=a/b;",
+        ] {
+            assert!(ok(&line.repeat(20_000)), "{line}");
+        }
+    }
+
+    #[test]
+    fn scans_peeked_at_slashes_in_linear_time() {
+        // Every `/` starts a literal that reaches to the end of the line
+        // (in a class), as far as Boa's lexer goes.
+        for unit in ["a/[", "let/[", "x/[ ", "{x/[", "a/b[/**/"] {
+            let source: Vec<u16> = unit.repeat(2_000_000 / unit.len()).encode_utf16().collect();
+            let start = Instant::now();
+            let _ = check(&source);
+            assert!(start.elapsed() < Duration::from_secs(2), "{unit}");
+        }
+    }
+
+    #[test]
+    fn bounds_regular_expression_references_to_duplicate_names() {
+        // regress builds a reference to a name that n groups share as a
+        // chain of n nodes.
+        let literal = |groups: usize, references: usize| {
+            let named = vec!["(?<a>a)"; groups].join("|");
+            format!("x = /(?:{named}){}/;", "\\k<a>".repeat(references))
+        };
+        assert!(ok(&literal(1_000, 100)));
+        assert!(!ok(&literal(1_000, 101)));
+        assert!(ok(&literal(10, 2_000)));
+        assert!(!ok(&literal(1_000, 40_000)));
+        // In classes, escaped or without a name, `\k` refers to nothing.
+        let named = vec!["(?<a>a)"; 1_000].join("|");
+        assert!(ok(&format!("x = /{named}[{}]/;", "\\k<a>".repeat(1_000))));
+        assert!(ok(&format!("x = /{named}{}/;", "\\\\k<a>".repeat(1_000))));
+    }
+
+    /// The least `n` up to `most` for which `source` is rejected.
+    fn bound(most: usize, source: &dyn Fn(usize) -> String) -> usize {
+        let (mut accepted, mut rejected) = (0, most);
+        assert!(!ok(&source(rejected)));
+        while rejected - accepted > 1 {
+            let middle = usize::midpoint(accepted, rejected);
+            if ok(&source(middle)) {
+                accepted = middle;
+            } else {
+                rejected = middle;
+            }
+        }
+        rejected
+    }
+
+    #[test]
+    fn bounds_regular_expression_work() {
+        // Copies of the rest of the literal: 4 n²/2 units for `{`s …
+        let braces = bound(400_000, &|n| format!("x = /{}/;", "{".repeat(n)));
+        assert!((22_000..23_000).contains(&braces), "{braces}");
+        // … or 4 each for every one of the units after them.
+        let tail = "a".repeat(1_000_000);
+        assert!(ok(&format!("x = /{}{tail}/;", "{".repeat(249))));
+        assert!(!ok(&format!("x = /{}{tail}/;", "{".repeat(251))));
+        assert!(ok(&format!("x = /{tail}{}/;", "{".repeat(20_000))));
+        let escapes = bound(400_000, &|n| format!("x = /{}/;", "\\x".repeat(n)));
+        assert!((22_000..23_000).contains(&escapes), "{escapes}");
+        assert!(ok(&format!("x = /{}{tail}/;", "()".repeat(120))));
+        assert!(!ok(&format!("x = /{}{tail}/;", "()".repeat(130))));
+        // `{`s in classes and escaped ones are no quantifiers.
+        assert!(ok(&format!("x = /[{}]/;", "{".repeat(400_000))));
+        assert!(ok(&format!("x = /{}/;", "\\{".repeat(400_000))));
+        // `\u{` reads on to the next `}` (and `{` may be a quantifier).
+        assert!(ok(&format!("x = /{}{tail}/;", "\\u{".repeat(24))));
+        assert!(!ok(&format!("x = /{}{tail}/;", "\\u{".repeat(26))));
+        assert!(ok(&format!("x = /{}/u;", "\\u{1f600}".repeat(5_000))));
+        // Large classes out of order.
+        let class = |n: usize| -> String {
+            let last = 0x4E00 + 20_000;
+            let class = (0..n).map(|i| char::from_u32(last - (i as u32 * 2) % 20_000).unwrap());
+            format!("x = /[{}]/;", class.collect::<String>())
+        };
+        assert!(ok(&class(25_000)));
+        assert!(!ok(&class(27_000)));
+        assert!(ok(&format!("x = /[{}]/;", "a-z".repeat(200_000))));
+        // Property escapes copy tables, `v` classes combine sets.
+        assert!(ok(&format!("x = /{}/u;", "\\p{L}".repeat(240))));
+        assert!(!ok(&format!("x = /{}/u;", "\\p{L}".repeat(260))));
+        assert!(ok(&format!("x = /{}/;", "\\p{L}".repeat(2_000))));
+        assert!(ok(&format!("x = /[[{}]&&[a]]/v;", "ab".repeat(10_000))));
+        assert!(!ok(&format!("x = /[[{}]&&[a]]/v;", "ab".repeat(12_000))));
+        assert!(!ok(&format!("x = /{}/v;", "\\p{RGI_Emoji}".repeat(1_000))));
+        // Groups after an unbalanced `)`, where regress fails only after a
+        // pass that records the groups around every named one.
+        let named = "(?<a>a)".repeat(1_000);
+        assert!(!ok(&format!("x = /){}{named}/;", "(".repeat(10_000))));
+        assert!(ok(&format!("x = /){}/;", "(".repeat(10_000))));
+        // Literals do not add up.
+        assert!(ok(&format!("x = /{}/;", "{".repeat(20_000)).repeat(20)));
     }
 
     #[test]
