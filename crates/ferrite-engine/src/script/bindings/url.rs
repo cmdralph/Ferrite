@@ -14,11 +14,11 @@ use std::rc::{Rc, Weak};
 
 use ferrite_script::{
     AttributeDef, CallArgs, ConstantDef, ErrorKind, HostData, InterfaceDef, MethodDef, Object,
-    Realm, Throw, Value,
+    OwnProperty, Realm, Throw, Value,
 };
 use url::Url;
 
-use super::body::{iterator_method, prototype_from};
+use super::body::{has_enumerable_symbol, iterator_method, prototype_from};
 use super::html_elements::hyperlink::{Component, apply_component, component_of};
 use super::iterable::{PairIterable, define_pair_iterable};
 use super::webidl::{dom_string, require_args, this_data};
@@ -37,6 +37,9 @@ pub(crate) struct UrlData {
     stale: Cell<bool>,
     /// The URL's "query object" (created with the first `searchParams`).
     query: RefCell<Option<(Object, Rc<ParamsData>)>>,
+    /// The list the `search` setter parsed from its raw input while there
+    /// is no query object yet: the object, when created, starts with it.
+    pending_list: RefCell<Option<Vec<(String, String)>>>,
 }
 
 impl UrlData {
@@ -45,6 +48,7 @@ impl UrlData {
             url: RefCell::new(url),
             stale: Cell::new(false),
             query: RefCell::new(None),
+            pending_list: RefCell::new(None),
         }
     }
 
@@ -72,13 +76,28 @@ impl UrlData {
         f(&mut self.url.borrow_mut())
     }
 
-    /// The query object's list becomes the URL's query, parsed (the steps
-    /// of the `href` and `search` setters).
+    /// The query object's list becomes the URL's query, parsed (the
+    /// `href` setter's steps); without a query object, it will be made
+    /// from the URL's query.
     fn reparse_query(&self) {
         self.stale.set(false);
-        if let Some((_, params)) = &*self.query.borrow() {
-            let list = parse(self.url.borrow().query().unwrap_or(""));
-            *params.list.borrow_mut() = list;
+        match &*self.query.borrow() {
+            Some((_, params)) => {
+                *params.list.borrow_mut() = parse(self.url.borrow().query().unwrap_or(""));
+            }
+            None => *self.pending_list.borrow_mut() = None,
+        }
+    }
+
+    /// The query object's list becomes `list` (the `search` setter's last
+    /// step: its raw input parsed, which the URL parser cut tabs and
+    /// newlines from); without a query object, the object made later
+    /// starts with it.
+    fn set_list(&self, list: Vec<(String, String)>) {
+        self.stale.set(false);
+        match &*self.query.borrow() {
+            Some((_, params)) => *params.list.borrow_mut() = list,
+            None => *self.pending_list.borrow_mut() = Some(list),
         }
     }
 }
@@ -274,7 +293,7 @@ fn set_component(
     data.flush();
     let applied = apply_component(&mut data.url.borrow_mut(), component, &value);
     if applied && component == Component::Search {
-        data.reparse_query();
+        data.set_list(parse(value.strip_prefix('?').unwrap_or(&value)));
     }
     Ok(Value::Undefined)
 }
@@ -285,8 +304,12 @@ fn search_params_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value
     if let Some((object, _)) = &*data.query.borrow() {
         return Ok(object.clone().into());
     }
+    let list = match data.pending_list.borrow_mut().take() {
+        Some(list) => list,
+        None => parse(data.url.borrow().query().unwrap_or("")),
+    };
     let params = Rc::new(ParamsData {
-        list: RefCell::new(parse(data.url.borrow().query().unwrap_or(""))),
+        list: RefCell::new(list),
         url: Rc::downgrade(&data),
     });
     let object = realm.new_platform_object("URLSearchParams", Rc::clone(&params) as HostData)?;
@@ -405,10 +428,33 @@ fn init_from_object(realm: &mut dyn Realm, init: &Value) -> Result<Vec<(String, 
     if keys.len() > MAX_INIT_PAIRS {
         return Err(realm.new_error(ErrorKind::RangeError, "Too many properties."));
     }
+    // WebIDL §3.2.20 record conversion: before each [[Get]], the key must
+    // still be an own enumerable property (a getter may have removed or
+    // hidden it). A proxy's keys cannot be checked without running traps.
+    let proxy = realm.is_proxy(object);
     let mut list = Vec::with_capacity(keys.len());
     for key in keys {
+        if !proxy {
+            let enumerable = match realm.own_property(object, &key)? {
+                Some(OwnProperty::Data { enumerable, .. })
+                | Some(OwnProperty::Accessor { enumerable, .. }) => enumerable,
+                None => false,
+            };
+            if !enumerable {
+                continue;
+            }
+        }
         let value = realm.get(object, &key)?;
         list.push((key, dom_string(realm, &value)?));
+    }
+    // Symbol keys follow the string keys; converting one to a USVString
+    // throws.
+    if has_enumerable_symbol(realm, object)? {
+        return Err(realm.new_error(
+            ErrorKind::TypeError,
+            "Failed to construct 'URLSearchParams': \
+             A Symbol cannot be converted to a string.",
+        ));
     }
     Ok(list)
 }

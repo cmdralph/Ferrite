@@ -240,6 +240,7 @@ fn direction(doc: &Document, node: NodeId) -> &'static str {
 fn gather(doc: &Document, form: NodeId) -> Vec<Field> {
     let root = tree_root(doc, form);
     let mut fields = Vec::new();
+    let mut legends = ferrite_css::matching::FirstLegends::new();
     for node in doc.descendants(root) {
         let Some(element) = doc.element(node) else {
             continue;
@@ -259,7 +260,7 @@ fn gather(doc: &Document, form: NodeId) -> Vec<Field> {
                 .ancestors(node)
                 .skip(1)
                 .any(|a| doc.is_html_element(a, &atoms::DATALIST))
-            || ferrite_css::matching::is_disabled(doc, node, element)
+            || ferrite_css::matching::is_disabled_cached(doc, node, element, &mut legends)
         {
             continue;
         }

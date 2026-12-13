@@ -33,6 +33,32 @@ fn check(cases: &[(&str, &str)]) {
     });
 }
 
+/// Work that is linear in the size `n` of the script's input takes about
+/// four times as long for 8,000 as for 2,000; quadratic work, sixteen times.
+/// The best of two runs on fresh pages, with a floor for fast runs.
+fn assert_linear(script: impl Fn(usize) -> String + Send + 'static) {
+    js::on_tab_thread(move || {
+        let time = |n: usize| {
+            (0..2)
+                .map(|_| {
+                    let mut page = blank();
+                    let source = script(n);
+                    let start = std::time::Instant::now();
+                    eval(&mut page, &source);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let small = time(2_000).max(std::time::Duration::from_millis(20));
+        let large = time(8_000);
+        assert!(
+            large < small * 10,
+            "4x the input took {large:?}, 1x took {small:?}"
+        );
+    });
+}
+
 /// The name of the error `source` throws, or "none".
 const THROWS: &str = "function throws(f) { try { f(); return 'none'; } \
                       catch (e) { return e.name; } }";
@@ -222,11 +248,25 @@ fn search_params_constructor_accepts_every_init() {
               show(new URLSearchParams((function* () { yield ['g', 'h']; })()))].join('|')",
             "a=1&a=2&b=3|x=y&z=1|m=n|q=1&q=2|g=h",
         ),
-        // Record order is the own enumerable string keys', symbols are ignored.
+        // Record order is the own enumerable string keys'; hidden keys are
+        // ignored, symbols too when they are not enumerable.
         (
-            "var r = {b: '1', a: '2'}; r[Symbol('s')] = 'x'; Object.defineProperty(r, 'hid', {value: 'v'}); \
-             show(new URLSearchParams(r))",
+            "var r = {b: '1', a: '2'}; Object.defineProperty(r, Symbol('s'), {value: 'x'}); \
+             Object.defineProperty(r, 'hid', {value: 'v'}); show(new URLSearchParams(r))",
             "b=1&a=2",
+        ),
+        // An enumerable symbol key cannot be converted to a USVString.
+        (
+            "var r = {a: '1'}; r[Symbol('s')] = 'x'; throws(() => new URLSearchParams(r))",
+            "TypeError",
+        ),
+        // A key a getter deleted or hid is skipped (WebIDL record conversion
+        // checks [[GetOwnProperty]] before each [[Get]]); the getters run in order.
+        (
+            "var order = []; var g = {a: 1, get b() { order.push('b'); delete this.c; \
+             Object.defineProperty(this, 'd', {enumerable: false}); return 2; }, c: 3, d: 4, e: 5}; \
+             show(new URLSearchParams(g)) + '|' + order.join()",
+            "a=1&b=2&e=5|b",
         ),
         (
             "[throws(() => new URLSearchParams([['a']])), throws(() => new URLSearchParams([['a', 'b', 'c']])), \
@@ -1023,6 +1063,83 @@ fn form_data_of_a_form_sees_a_changing_document() {
             "false,false,true"
         );
     });
+}
+
+#[test]
+fn the_search_setter_parses_the_raw_input_for_the_query_object() {
+    // URL Standard §6.1 `search` setter: the list is the result of parsing
+    // the given value, which the URL parser strips tabs and newlines from.
+    check(&[
+        (
+            "var u = new URL('https://a.test/'); var sp = u.searchParams; u.search = '?a=x\\ty'; \
+             [sp.get('a') === 'x\\ty', u.href === 'https://a.test/?a=xy'].join()",
+            "true,true",
+        ),
+        // Also when `searchParams` is first read after the assignment.
+        (
+            "var v = new URL('https://a.test/'); v.search = '?a=x\\ty&b=1'; \
+             [v.searchParams.get('a') === 'x\\ty', v.searchParams.get('b'), v.href].join('|')",
+            "true|1|https://a.test/?a=xy&b=1",
+        ),
+        // The `href` setter parses the URL's query instead.
+        (
+            "var w = new URL('https://a.test/'); w.search = '?q=1\\t2'; w.href = 'https://a.test/?z=9'; \
+             [w.searchParams.get('z'), w.searchParams.has('q')].join()",
+            "9,false",
+        ),
+        // An empty value empties the list.
+        (
+            "var x = new URL('https://a.test/?k=v'); x.search = ''; x.searchParams.size",
+            "0",
+        ),
+    ]);
+}
+
+#[test]
+fn blob_read_methods_reject_instead_of_throwing() {
+    check(&[
+        (
+            "window.out = []; ['text', 'arrayBuffer', 'bytes'].forEach(m => { \
+               try { var r = Blob.prototype[m].call({}); out.push(r instanceof Promise); \
+                     r.catch(e => out.push(m + ':' + e.name)); } \
+               catch (e) { out.push('threw ' + e.name); } }); out.join()",
+            "true,true,true",
+        ),
+        (
+            "out.join()",
+            "true,true,true,text:TypeError,arrayBuffer:TypeError,bytes:TypeError",
+        ),
+        // A full task queue rejects the promise too.
+        (
+            "var thrown = 'none', ps = []; \
+             try { for (var i = 0; i < 100001; i++) ps.push(new Blob(['a']).text()); } \
+             catch (e) { thrown = e.name; } \
+             window.names = []; ps[ps.length - 1].catch(e => names.push(e.name)); \
+             thrown + ':' + ps.length",
+            "none:100001",
+        ),
+        ("names.join()", "QuotaExceededError"),
+    ]);
+}
+
+#[test]
+fn form_data_of_a_disabled_fieldset_takes_linear_time() {
+    assert_linear(|n| {
+        format!(
+            "var f = document.createElement('form'); \
+             f.innerHTML = '<fieldset disabled>' + '<input name=a>'.repeat({n}) + '</fieldset>'; \
+             String(Array.from(new FormData(f)).length)"
+        )
+    });
+    // The first legend is exempt from the fieldset, and what is outside it
+    // still counts.
+    check(&[(
+        "var f = document.createElement('form'); \
+         f.innerHTML = '<input name=o><fieldset disabled><legend><input name=l></legend>\
+         <input name=d><legend><input name=l2></legend></fieldset>'; \
+         Array.from(new FormData(f), e => e[0]).join()",
+        "o,l",
+    )]);
 }
 
 // ----------------------------------------------------------------------

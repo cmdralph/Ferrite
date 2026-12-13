@@ -23,6 +23,9 @@ pub(crate) struct BodyState {
     /// page script runs: WebIDL's GetMethod(V, @@iterator), which the
     /// realm contract (string property keys only) cannot express.
     iterator_method: RefCell<Option<Object>>,
+    /// `function (o) { … }` telling whether `o` has an own enumerable
+    /// symbol-keyed property, captured the same way.
+    enumerable_symbol: RefCell<Option<Object>>,
 }
 
 /// Define the body-related interfaces.
@@ -36,7 +39,39 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     if let Value::Object(helper) = realm.eval_script(source, &origin)? {
         *host(realm)?.bindings.body.iterator_method.borrow_mut() = Some(helper);
     }
+    let source = "(function (symbols, enumerable, call) { return function (o) { \
+                  var keys = symbols(o); \
+                  for (var i = 0; i < keys.length; i++) { \
+                  if (call.call(enumerable, o, keys[i])) return true; } \
+                  return false; }; \
+                  })(Object.getOwnPropertySymbols, Object.prototype.propertyIsEnumerable, \
+                  Function.prototype.call)";
+    if let Value::Object(helper) = realm.eval_script(source, &origin)? {
+        *host(realm)?.bindings.body.enumerable_symbol.borrow_mut() = Some(helper);
+    }
     Ok(())
+}
+
+/// Whether `object` has an own enumerable property keyed by a Symbol,
+/// which the realm contract (string property keys only) cannot tell.
+/// WebIDL's record conversion throws a TypeError for one (the key cannot
+/// be converted to a string).
+pub(crate) fn has_enumerable_symbol(realm: &mut dyn Realm, object: &Object) -> Result<bool, Throw> {
+    let helper = host(realm)?
+        .bindings
+        .body
+        .enumerable_symbol
+        .borrow()
+        .clone();
+    let Some(helper) = helper else {
+        return Ok(false);
+    };
+    let answer = realm.call(
+        &Value::Object(helper),
+        &Value::Undefined,
+        &[Value::Object(object.clone())],
+    )?;
+    Ok(matches!(answer, Value::Bool(true)))
 }
 
 /// WebIDL GetMethod(`value`, @@iterator) of an object: `None` when it has
