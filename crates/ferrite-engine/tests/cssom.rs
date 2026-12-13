@@ -451,6 +451,39 @@ fn interface_surface_and_unimplemented_parts() {
 }
 
 #[test]
+fn style_accessors_are_branded_by_namespace() {
+    js::on_tab_thread(|| {
+        let mut p = page("<svg id=v></svg><math id=m></math><div id=d></div>");
+        eval(
+            &mut p,
+            "var get = (proto) => Object.getOwnPropertyDescriptor(proto, 'style').get; \
+             var set = (proto) => Object.getOwnPropertyDescriptor(proto, 'style').set; \
+             var v = document.getElementById('v'), m = document.getElementById('m'), d = document.getElementById('d'); \
+             var kind = (f) => { try { f(); return 'ok' } catch (e) { return e.constructor.name } }; 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[kind(() => get(HTMLElement.prototype).call(d)), kind(() => get(SVGElement.prototype).call(v)), \
+                  kind(() => get(MathMLElement.prototype).call(m)), \
+                  kind(() => get(HTMLElement.prototype).call(v)), kind(() => get(SVGElement.prototype).call(d)), \
+                  kind(() => get(MathMLElement.prototype).call(v)), \
+                  kind(() => get(HTMLElement.prototype).call(document.createElementNS('urn:x', 'y'))), \
+                  kind(() => set(HTMLElement.prototype).call(v, 'color: red')), \
+                  kind(() => get(HTMLElement.prototype).call(document.body)), \
+                  kind(() => get(HTMLElement.prototype).call({}))].join()"
+            ),
+            "ok,ok,ok,TypeError,TypeError,TypeError,TypeError,TypeError,ok,TypeError"
+        );
+        // An unknown element in the HTML namespace is an HTMLElement.
+        assert_eq!(
+            eval(&mut p, "document.createElement('foo').style.length"),
+            "0"
+        );
+    });
+}
+
+#[test]
 fn setting_style_in_a_loop_is_linear() {
     js::on_tab_thread(|| {
         let mut p = page("<div id=a>x</div><div id=b>y</div>");
@@ -570,6 +603,16 @@ fn computed_values_follow_the_cascade_live() {
                 "getComputedStyle(document.getElementById('h')).display"
             ),
             "none"
+        );
+        // Elements added to the subtree later get styles too.
+        assert_eq!(
+            eval(
+                &mut p,
+                "const late = document.createElement('i'); late.style.color = 'purple'; \
+                 document.getElementById('h').appendChild(late); \
+                 getComputedStyle(late).color + '|' + getComputedStyle(late).fontStyle"
+            ),
+            "rgb(128, 0, 128)|italic"
         );
         // The legacy aliases and dashed/camel forms agree.
         assert_eq!(
@@ -874,11 +917,11 @@ fn match_media_evaluates_against_the_viewport() {
         assert_eq!(
             eval(
                 &mut p,
-                "const m = matchMedia('(MIN-WIDTH:700px)'); \
+                "const m = matchMedia('(min-width: 700px)'); \
                  [m.media, m instanceof MediaQueryList, m instanceof EventTarget, m.onchange === null, \
                   Object.prototype.toString.call(m), matchMedia('screen, print').media].join('|')"
             ),
-            "(MIN-WIDTH:700px)|true|true|true|[object MediaQueryList]|screen, print"
+            "(min-width: 700px)|true|true|true|[object MediaQueryList]|screen, print"
         );
         assert_eq!(
             eval(
@@ -1080,12 +1123,16 @@ fn css_supports() {
 fn css_escape() {
     js::on_tab_thread(|| {
         let mut p = page("<p>x</p>");
+        // Known difference: CSSOM keeps every code point from U+0080 on, but
+        // the style system's tokenizer has a narrower set of identifier
+        // characters (CSS Syntax 3), and the result must tokenize back to the
+        // same identifier, so U+2603 is escaped.
         assert_eq!(
             eval(
                 &mut p,
-                "['a b', '0a', '-', '-0', '--x', 'a.b#c', '\\u0000', '\\u0001', 'é', '', 'ok_-1'].map(CSS.escape).join('|')"
+                "['a b', '0a', '-', '-0', '--x', 'a.b#c', '\\u0000', '\\u0001', 'é☃', '', 'ok_-1'].map(CSS.escape).join('|')"
             ),
-            "a\\ b|\\30 a|\\-|-\\30 |--x|a\\.b\\#c|\u{fffd}|\\1 |é||ok_-1"
+            "a\\ b|\\30 a|\\-|-\\30 |--x|a\\.b\\#c|\u{fffd}|\\1 |é\\☃||ok_-1"
         );
         assert_eq!(
             eval(

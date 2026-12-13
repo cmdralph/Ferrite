@@ -28,19 +28,18 @@ mod media;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ferrite_css::cssom::{StyleDeclaration, escape_identifier};
 use ferrite_css::properties::ParserContext;
 use ferrite_css::supports::evaluate_import_condition;
-use ferrite_dom::NodeId;
-use ferrite_script::{
-    AttributeDef, CallArgs, ErrorKind, Object, PropertyDef, Realm, ScriptOrigin, Throw, Value,
-};
+use ferrite_dom::{Namespace, NodeId};
+use ferrite_script::{CallArgs, ErrorKind, Object, PropertyDef, Realm, ScriptOrigin, Throw, Value};
 
 use super::webidl::{dom_string, require_args};
 use super::window::define_window_members;
 use super::wrap::node_of;
-use super::{define_members, host, with_doc};
+use super::{host, with_doc};
 
 pub(crate) use media::evaluate_media_queries;
 
@@ -64,19 +63,25 @@ pub(crate) struct CssomState {
 pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     declaration::install(realm)?;
     media::install(realm)?;
-    for interface in ["HTMLElement", "SVGElement", "MathMLElement"] {
-        if realm.interface_prototype(interface).is_some() {
-            define_members(
-                realm,
-                interface,
-                &[],
-                &[AttributeDef {
-                    name: "style",
-                    get: get_style,
-                    set: Some(set_style),
-                }],
-            )?;
-        }
+    for (interface, namespace) in [
+        ("HTMLElement", Namespace::Html),
+        ("SVGElement", Namespace::Svg),
+        ("MathMLElement", Namespace::MathMl),
+    ] {
+        let Some(proto) = realm.interface_prototype(interface) else {
+            continue;
+        };
+        realm.define_property(
+            &proto,
+            "style",
+            PropertyDef::AccessorWithData {
+                get: Some(get_style),
+                set: Some(set_style),
+                data: Rc::new(namespace),
+                enumerable: true,
+                configurable: true,
+            },
+        )?;
     }
     define_window_members(
         realm,
@@ -89,14 +94,21 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     install_css_namespace(realm)
 }
 
-/// The element `this` wraps, for `ElementCSSInlineStyle` (CSSOM §6.2):
-/// TypeError "Illegal invocation" otherwise.
+/// The element `this` wraps, for `ElementCSSInlineStyle` (CSSOM §6.2): the
+/// accessor's data is the namespace of the interface it is defined on
+/// (`HTMLElement`, `SVGElement` or `MathMLElement`); TypeError "Illegal
+/// invocation" for anything else.
 fn this_element(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<NodeId, Throw> {
+    let namespace = args.data.and_then(|d| d.downcast_ref::<Namespace>());
     let node = node_of(realm, args.this);
-    match node {
-        Some(node) if with_doc(realm, |d| d.element(node).is_some())? => Ok(node),
-        _ => Err(realm.new_error(ErrorKind::TypeError, "Illegal invocation")),
+    if let (Some(node), Some(namespace)) = (node, namespace)
+        && with_doc(realm, |d| {
+            d.element(node).is_some_and(|e| e.name.ns == *namespace)
+        })?
+    {
+        return Ok(node);
     }
+    Err(realm.new_error(ErrorKind::TypeError, "Illegal invocation"))
 }
 
 /// `element.style` (CSSOM §6.2 `[SameObject]`).
