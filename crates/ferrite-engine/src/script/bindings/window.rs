@@ -20,7 +20,7 @@
 //! agents skip simple dialogs; `alert`/`confirm`/`prompt`/`print` record a
 //! compatibility note and return what a dismissed dialog returns).
 
-mod base64;
+pub(crate) mod base64;
 mod navigator;
 mod timers;
 

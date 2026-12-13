@@ -50,6 +50,9 @@ struct Iterator {
     kind: Kind,
     target: HostData,
     index: Cell<usize>,
+    /// The "is finished" flag: once the end was reached, the iterator stays
+    /// done even if pairs are added later.
+    finished: Cell<bool>,
 }
 
 /// Define `entries`, `keys`, `values`, `forEach` and `@@iterator` (which is
@@ -130,6 +133,7 @@ fn iterate(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
         kind: method.kind,
         target,
         index: Cell::new(0),
+        finished: Cell::new(false),
     });
     Ok(realm
         .new_platform_object_with_proto(&method.prototype, iterator)
@@ -153,7 +157,11 @@ fn for_each(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> 
 fn next(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let iterator = this_data::<Iterator>(realm, args)?;
     let index = iterator.index.get();
-    let pair = (iterator.iterable.pair)(realm, &iterator.target, index)?;
+    let pair = if iterator.finished.get() {
+        None
+    } else {
+        (iterator.iterable.pair)(realm, &iterator.target, index)?
+    };
     let (value, done) = match pair {
         Some((key, value)) => {
             iterator.index.set(index + 1);
@@ -164,7 +172,10 @@ fn next(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
             };
             (value, false)
         }
-        None => (Value::Undefined, true),
+        None => {
+            iterator.finished.set(true);
+            (Value::Undefined, true)
+        }
     };
     let result = realm.new_object();
     realm.set(&result, "value", value)?;

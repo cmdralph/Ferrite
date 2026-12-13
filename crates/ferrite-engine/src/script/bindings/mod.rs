@@ -16,26 +16,29 @@
 //! - DOM algorithm errors become `DOMException`s
 //!   ([`dom_exception::throw_dom_error`]); never panic on script input.
 
-#[expect(dead_code, reason = "used once `fetch` is merged")]
+pub(crate) mod blob;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "`extract` and `package` are used once `fetch` is merged"
+    )
+)]
 pub(crate) mod body;
 pub(crate) mod collections;
 pub(crate) mod console;
 pub(crate) mod dom_exception;
 pub(crate) mod element;
+pub(crate) mod encoding;
 pub(crate) mod events;
+pub(crate) mod form_data;
 pub(crate) mod html_elements;
 pub(crate) mod interaction;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used once `URLSearchParams` and `Headers` are merged"
-    )
-)]
 pub(crate) mod iterable;
 pub(crate) mod node;
 #[expect(dead_code, reason = "used once `history` is merged")]
 pub(crate) mod structured_clone;
+pub(crate) mod url;
 pub(crate) mod webidl;
 pub(crate) mod window;
 pub(crate) mod wrap;
@@ -90,6 +93,7 @@ pub(crate) struct State {
     pub window: window::WindowState,
     pub console: console::ConsoleState,
     pub interaction: interaction::InteractionState,
+    pub body: body::BodyState,
 }
 
 impl State {
@@ -107,6 +111,7 @@ impl State {
             window: window::WindowState::default(),
             console: console::ConsoleState::default(),
             interaction: interaction::InteractionState::default(),
+            body: body::BodyState::default(),
         }
     }
 }
@@ -126,6 +131,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     element::install_mixins(realm)?;
     events::install_event_handlers(realm)?;
     interaction::install(realm)?;
+    body::install(realm)?;
     // The named properties object (`window.someId`) between
     // `Window.prototype` and `EventTarget.prototype` (WebIDL §3.7.4).
     node::install_window_named_properties(realm)?;

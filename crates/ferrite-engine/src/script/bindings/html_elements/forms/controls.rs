@@ -185,7 +185,7 @@ pub(crate) const BUTTON: InterfaceDef = interface(
 // ----------------------------------------------------------------------
 
 /// The canonical `type` of an input.
-fn input_type(doc: &Document, input: NodeId) -> &'static str {
+pub(crate) fn input_type(doc: &Document, input: NodeId) -> &'static str {
     INPUT_TYPE.state(attr(doc, input, "type")).unwrap_or("text")
 }
 
@@ -571,8 +571,14 @@ fn set_dirty_value(realm: &mut dyn Realm, element: NodeId, value: String) -> Res
 
 fn input_value_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let input = this_element(realm, args, INPUT_I)?;
+    Ok(input_value(realm, input)?.into())
+}
+
+/// The `value` IDL attribute of `input` (HTML §4.10.5 "value mode"), read
+/// from the element's own state.
+pub(crate) fn input_value(realm: &mut dyn Realm, input: NodeId) -> Result<String, Throw> {
     let dirty = dirty_value(realm, input)?;
-    let value = with_doc(realm, |doc| {
+    with_doc(realm, |doc| {
         let kind = input_type(doc, input);
         match value_mode(kind) {
             ValueMode::Value => {
@@ -586,8 +592,7 @@ fn input_value_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, 
             // No files are ever selected (file selection is Milestone 5).
             ValueMode::Filename => String::new(),
         }
-    })?;
-    Ok(value.into())
+    })
 }
 
 fn input_value_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -688,7 +693,7 @@ pub(crate) fn checkedness(realm: &mut dyn Realm, input: NodeId) -> Result<bool, 
 }
 
 /// [`checkedness`] on the document.
-fn is_checked(doc: &Document, input: NodeId) -> bool {
+pub(crate) fn is_checked(doc: &Document, input: NodeId) -> bool {
     doc.element(input)
         .is_some_and(|e| e.has_attr(&atoms::CHECKED) != e.state.contains(ElementState::CHECKED))
 }
@@ -927,7 +932,7 @@ fn normalize_newlines(value: &str) -> String {
 
 /// HTML §4.10.11 the API value: the raw value (dirty, else the child
 /// text content) with newlines normalized.
-fn textarea_api_value(realm: &mut dyn Realm, element: NodeId) -> Result<String, Throw> {
+pub(crate) fn textarea_api_value(realm: &mut dyn Realm, element: NodeId) -> Result<String, Throw> {
     let raw = match dirty_value(realm, element)? {
         Some(v) => v,
         None => with_doc(realm, |doc| text::child_text_content(doc, element))?,

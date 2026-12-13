@@ -863,7 +863,7 @@ fn is_enableable(d: &ElementData) -> bool {
 }
 
 /// HTML §4.10.18.5 "actually disabled" (plus optgroup/option/fieldset rules).
-fn is_disabled(doc: &Document, e: NodeId, d: &ElementData) -> bool {
+pub fn is_disabled(doc: &Document, e: NodeId, d: &ElementData) -> bool {
     if !is_html(d) {
         return false;
     }
