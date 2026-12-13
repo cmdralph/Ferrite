@@ -254,6 +254,7 @@ impl StyleDeclaration {
     /// declarations override earlier ones except where the earlier one is
     /// `!important`.
     pub fn parse(css: &str, cx: &ParserContext) -> Self {
+        let cx = &as_written(cx);
         let mut out = StyleDeclaration::default();
         for raw in parse_declaration_list(css) {
             if let Some(entries) = declaration_entries(&raw, cx) {
@@ -331,6 +332,7 @@ impl StyleDeclaration {
         let Some(kind) = resolve_name(property) else {
             return false;
         };
+        let cx = &as_written(cx);
         let name: Arc<str> = match &kind {
             PropKind::Custom(n) => Arc::clone(n),
             PropKind::Longhand(l) => Arc::from(l.name()),
@@ -967,6 +969,17 @@ fn is_valid_value(values: &[ComponentValue], custom: bool) -> bool {
     );
     let _ = custom;
     !ends_important
+}
+
+/// The context declarations are parsed in here: as the caller's, but
+/// `url()` is kept as the author wrote it (CSSOM 6.7.2 serializes the
+/// specified value; the page's style attribute is resolved against the
+/// document base when the style system parses it).
+fn as_written(cx: &ParserContext) -> ParserContext {
+    ParserContext {
+        base_url: Some(Arc::clone(&crate::properties::image::URL_AS_WRITTEN)),
+        ..cx.clone()
+    }
 }
 
 /// Turn a parsed declaration into declaration entries (`None`: invalid).

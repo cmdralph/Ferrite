@@ -2526,3 +2526,34 @@ fn cssom_core_27_family_names_that_would_not_read_back() {
         "Helvetica Neue"
     );
 }
+
+#[test]
+fn cssom_core_16_urls_read_back_as_written() {
+    let c = ParserContext {
+        base_url: Some(Arc::from("https://h/p/")),
+        ..ParserContext::default()
+    };
+    let mut d = StyleDeclaration::parse(
+        "background-image: url(a.png); clip-path: url(#c); list-style-image: url(\"\")",
+        &c,
+    );
+    assert_eq!(d.property_value("background-image"), "url(\"a.png\")");
+    assert_eq!(d.property_value("clip-path"), "url(\"#c\")");
+    assert_eq!(d.property_value("list-style-image"), "url(\"\")");
+    assert!(d.set_property(
+        "background-image",
+        "url(../b.png), url(\"HTTP://X.com/a b\")",
+        false,
+        &c
+    ));
+    assert_eq!(
+        d.property_value("background-image"),
+        "url(\"../b.png\"), url(\"HTTP://X.com/a b\")"
+    );
+    assert!(d.set_property("filter", "url(#f)", false, &c));
+    assert_eq!(d.property_value("filter"), "url(\"#f\")");
+    assert_eq!(d.css_text().matches("https://h/p/").count(), 0);
+    // The rewritten text parses back to the same.
+    let b = StyleDeclaration::parse(&d.css_text(), &c);
+    assert_eq!(b.css_text(), d.css_text());
+}
