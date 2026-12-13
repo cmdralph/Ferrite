@@ -251,16 +251,24 @@ fn fire_progress(realm: &mut dyn Realm, id: u64, type_: &str, loaded: u64, total
     }
 }
 
+/// The request that reached DONE under `epoch` is still the object's: no
+/// handler has reopened, reset or resent it since.
+fn still_done(xhr: &XhrState, epoch: u64) -> bool {
+    xhr.epoch.get() == epoch && xhr.ready_state.get() == DONE
+}
+
 /// XHR "request error steps" for `event` (`error`, `abort`, `timeout`).
+/// Handlers run between its events; once one has reopened, reset or resent
+/// the object the rest of the steps are about a request that is gone, and
+/// they stop.
 fn request_error_steps(realm: &mut dyn Realm, xhr: &XhrState, event: &str) {
     xhr.ready_state.set(DONE);
     xhr.send_flag.set(false);
     xhr.clear_response();
+    let epoch = xhr.epoch.get();
     let id = xhr.id.get();
     fire_event(realm, id, "readystatechange");
-    if xhr.ready_state.get() != DONE {
-        // The handler reopened or reset the object: what follows is
-        // about a request that is gone and must not touch the next one.
+    if !still_done(xhr, epoch) {
         return;
     }
     if !xhr.upload_complete_flag.get() {
@@ -268,11 +276,19 @@ fn request_error_steps(realm: &mut dyn Realm, xhr: &XhrState, event: &str) {
         if xhr.upload_listener_flag.get() {
             let upload = xhr.upload_id.get();
             fire_progress(realm, upload, event, 0, 0);
+            if !still_done(xhr, epoch) {
+                return;
+            }
             fire_progress(realm, upload, "loadend", 0, 0);
+            if !still_done(xhr, epoch) {
+                return;
+            }
         }
     }
     fire_progress(realm, id, event, 0, 0);
-    fire_progress(realm, id, "loadend", 0, 0);
+    if still_done(xhr, epoch) {
+        fire_progress(realm, id, "loadend", 0, 0);
+    }
 }
 
 /// Stop the fetch in flight and its timeout timer.
@@ -337,7 +353,13 @@ impl XhrOp {
                     .map_or(0, |b| b.len() as u64);
                 let upload = xhr.upload_id.get();
                 fire_progress(realm, upload, "progress", total, total);
+                if !self.alive(token) {
+                    return;
+                }
                 fire_progress(realm, upload, "load", total, total);
+                if !self.alive(token) {
+                    return;
+                }
                 fire_progress(realm, upload, "loadend", total, total);
             }
         }
@@ -419,8 +441,15 @@ impl XhrOp {
                 }
                 xhr.ready_state.set(DONE);
                 xhr.send_flag.set(false);
+                let epoch = xhr.epoch.get();
                 fire_event(realm, id, "readystatechange");
+                if !still_done(xhr, epoch) {
+                    return;
+                }
                 fire_progress(realm, id, "load", transmitted, length);
+                if !still_done(xhr, epoch) {
+                    return;
+                }
                 fire_progress(realm, id, "loadend", transmitted, length);
             }
         }

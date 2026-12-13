@@ -1949,3 +1949,96 @@ fn keepalive_request_bodies_are_limited_to_64_kib() {
         assert_eq!(log, "second:true|huge:true|end");
     });
 }
+
+/// network-2 (the same pattern elsewhere in xhr.rs): a handler that ends
+/// or replaces the request stops the events that were still to come for
+/// the old one.
+#[test]
+fn handlers_that_replace_the_request_stop_the_old_requests_events() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|req| match req.path.as_str() {
+            "/text" => Resp::new(200, "text/plain", "hello"),
+            _ => Resp::new(200, "text/plain", "post"),
+        });
+        let mut page = page_on(&server);
+
+        // An upload handler that aborts: no more upload events, and the
+        // old request's own `load` never fires.
+        let log = run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             ['abort', 'load', 'loadend'].forEach(t => x.addEventListener(t, () => log.push(t + ':' + x.readyState)));
+             x.upload.onprogress = () => { log.push('upload-progress'); x.abort(); };
+             x.upload.onload = () => log.push('upload-load');
+             x.upload.onloadend = () => log.push('upload-loadend');
+             x.open('POST', '/p'); x.send('body');
+             setTimeout(() => { done = true; }, 200);",
+        );
+        assert_eq!(log, "upload-progress|abort:4|loadend:4");
+
+        // `readystatechange` at DONE reopens and resends: only the new
+        // request's `load` and `loadend` follow.
+        let log = run(
+            &mut page,
+            "var y = new XMLHttpRequest(); var again = true;
+             ['load', 'loadend'].forEach(t => y.addEventListener(t, () => log.push(t + ':' + y.responseText)));
+             y.onreadystatechange = () => {
+               if (y.readyState === 4 && again) { again = false; y.open('GET', '/text'); y.send(); }
+             };
+             y.open('GET', '/p'); y.send();
+             setTimeout(() => { done = true; }, 400);",
+        );
+        assert_eq!(log, "load:hello|loadend:hello");
+
+        // An upload `error` handler that resends: the old request's `error`
+        // and `loadend` do not reach the new one.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let log = run(
+            &mut page,
+            &format!(
+                "var z = new XMLHttpRequest();
+                 ['error', 'load', 'loadend'].forEach(t => z.addEventListener(t, () => log.push(t + ':' + z.readyState)));
+                 z.upload.onerror = () => {{ z.upload.onerror = null; z.open('GET', '/text'); z.send(); }};
+                 z.open('POST', 'http://{closed}/x'); z.send('body');
+                 setTimeout(() => {{ done = true; }}, 400);"
+            ),
+        );
+        assert_eq!(log, "load:4|loadend:4");
+    });
+}
+
+/// network-4: the finding's own scenario, a keepalive fetch started in
+/// `pagehide`.
+#[test]
+fn a_keepalive_fetch_started_in_pagehide_reaches_the_server() {
+    use std::sync::atomic::Ordering;
+    let (addr, got, _) = watching_server(Duration::from_millis(100));
+    js::on_tab_thread(move || {
+        let mut page = HeadlessPage::new(
+            Arc::new(AhemFont),
+            Some(common::net()),
+            Size::new(800.0, 600.0),
+        );
+        page.set_script_engine(Some(Arc::new(BoaEngine)));
+        page.load_html(
+            "<!doctype html><p>x</p>",
+            &format!("http://{addr}/page.html"),
+        );
+        js::run_clean(
+            &mut page,
+            "addEventListener('pagehide', () => { fetch('/log', { method: 'POST', body: 'bye', keepalive: true }).catch(() => {}); });",
+        );
+        page.load_html(
+            "<!doctype html><p>next</p>",
+            &format!("http://{addr}/next.html"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !got.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the beacon never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
