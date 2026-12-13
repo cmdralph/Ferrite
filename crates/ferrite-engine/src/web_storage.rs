@@ -124,3 +124,59 @@ impl Drop for Registration {
         self.storage.unregister(self.tab);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+
+    use super::*;
+
+    fn notice() -> StorageNotice {
+        StorageNotice {
+            origin: "https://a.test".to_string(),
+            key: Some("k".to_string()),
+            old_value: None,
+            new_value: Some("v".to_string()),
+            url: "https://a.test/".to_string(),
+        }
+    }
+
+    #[test]
+    fn broadcast_skips_the_sender_and_prunes_dead_channels() {
+        let storage = WebStorage::in_memory();
+        let (live_tx, live_rx) = channel();
+        let (dead_tx, dead_rx) = channel();
+        let (own_tx, own_rx) = channel();
+        storage.register(TabId(1), dead_tx);
+        storage.register(TabId(2), own_tx);
+        storage.register(TabId(3), live_tx);
+        drop(dead_rx);
+        storage.broadcast(TabId(2), notice());
+        assert!(matches!(live_rx.try_recv(), Ok(Msg::Storage(n)) if *n == notice()));
+        assert!(own_rx.try_recv().is_err(), "the sender is not told");
+        let ids: Vec<TabId> = storage
+            .tabs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(ids, vec![TabId(2), TabId(3)]);
+    }
+
+    #[test]
+    fn registering_twice_replaces_and_unregistering_forgets() {
+        let storage = WebStorage::in_memory();
+        let (first, first_rx) = channel();
+        let (second, second_rx) = channel();
+        storage.register(TabId(1), first);
+        storage.register(TabId(1), second);
+        storage.register(TabId(9), channel().0);
+        storage.broadcast(TabId(9), notice());
+        assert!(first_rx.try_recv().is_err());
+        assert!(second_rx.try_recv().is_ok());
+        storage.unregister(TabId(1));
+        storage.unregister(TabId(1));
+        assert_eq!(storage.tabs.lock().unwrap().len(), 1);
+    }
+}

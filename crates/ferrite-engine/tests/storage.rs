@@ -819,6 +819,11 @@ fn session_storage_survives_navigation_and_crash_recovery_in_a_tab() {
                 "<script>document.title = 'k=' + sessionStorage.getItem('k') + \
                         ' l=' + localStorage.getItem('l') + ' n=' + sessionStorage.length;</script>"
             }
+            "/listen" => {
+                "<title>listen</title><script>addEventListener('storage', function (e) { \
+                          document.title = 'heard ' + e.key + '=' + e.newValue; });</script>"
+            }
+            "/put" => "<script>localStorage.setItem('after', 'crash');</script>",
             "/storage-crash-trigger" => "<title>doomed</title>",
             _ => return Resp::not_found(),
         };
@@ -849,5 +854,48 @@ fn session_storage_survives_navigation_and_crash_recovery_in_a_tab() {
         input: server.url("/read?again")
     }));
     wait_title(&sink, "k=kept l=also kept n=1");
+    // The recovered tab still takes part in storage events.
+    assert!(tab.send(EngineCommand::Navigate {
+        input: server.url("/listen")
+    }));
+    wait_title(&sink, "listen");
+    let other = FakeSink::new();
+    let _other = open_tab(2, &storage, &other, &server.url("/put"));
+    wait_title(&sink, "heard after=crash");
     ferrite_engine::testing::set_panic_trigger(None);
+}
+
+// ----------------------------------------------------------------------
+// Re-entrancy
+// ----------------------------------------------------------------------
+
+#[test]
+fn conversions_may_re_enter_storage() {
+    js::on_tab_thread(|| {
+        let mut p = page();
+        assert_eq!(
+            run(
+                &mut p,
+                "localStorage.clear(); \
+                 const evil = (extra) => ({ toString() { localStorage.clear(); localStorage.setItem('b', 'x'); \
+                   sessionStorage.setItem('s', 'y'); if (extra) extra(); return 'y'; } }); \
+                 const r = []; \
+                 localStorage.setItem('a', evil()); r.push(Object.keys(localStorage).join('+')); \
+                 localStorage.z = evil(); r.push(Object.keys(localStorage).join('+')); \
+                 localStorage.setItem(evil(), 'v'); r.push(Object.keys(localStorage).join('+')); \
+                 localStorage.removeItem(evil(() => localStorage.removeItem('b'))); \
+                 r.push(Object.keys(localStorage).join('+')); \
+                 localStorage.getItem(evil()); localStorage.key(evil()); \
+                 localStorage.setItem('k', evil(() => localStorage.setItem('k', 'inner'))); \
+                 r.push(localStorage.getItem('k'), localStorage.length, sessionStorage.length); \
+                 const e = new StorageEvent('storage', { key: evil(), storageArea: localStorage }); \
+                 r.push(e.key); \
+                 localStorage.clear(); sessionStorage.clear(); \
+                 return r.join('|')"
+            ),
+            // Each argument is converted before the area is touched, so what
+            // the conversion did is what the operation then acts on.
+            "b+a|b+z|b+y||y|2|1|y"
+        );
+    });
 }
