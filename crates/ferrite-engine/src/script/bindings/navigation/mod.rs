@@ -55,7 +55,7 @@ use super::structured_clone;
 use super::wrap::{node_object, this_node};
 use super::{Task, define_members, host, window, with_doc, with_page};
 use crate::history::{HistoryEntry, HistoryHandle, display_title, equal_except_fragment};
-use crate::page::DocKind;
+use crate::page::{DocKind, Indicated};
 use crate::script::event_loop::TaskSource;
 use crate::script::{ConsoleLevel, DocumentReadyState, ScriptHost};
 
@@ -109,6 +109,9 @@ pub(crate) struct NavigationState {
     state_calls: RefCell<VecDeque<std::time::Instant>>,
     /// The throttling warning was logged for the current flood.
     throttled: Cell<bool>,
+    /// The `load` event is being fired: the document is not yet "completely
+    /// loaded" (HTML §7.4.1).
+    in_load_event: Cell<bool>,
 }
 
 /// Give the document its session history. The engine calls this when it
@@ -121,6 +124,33 @@ pub(crate) fn attach(host: &ScriptHost, history: HistoryHandle) {
 /// later replaces it).
 pub(crate) fn cancel_request(host: &ScriptHost) {
     host.bindings.navigation.pending.borrow_mut().request = None;
+}
+
+/// Whether script left something for the engine: a navigation request, a
+/// change to tell the UI about, or a hyperlink activation. The engine takes
+/// another event loop turn for it (so a listener that keeps asking for
+/// traversals cannot recurse the engine's stack: each round is one turn).
+pub(crate) fn has_pending(host: &ScriptHost) -> bool {
+    let pending = host.bindings.navigation.pending.borrow();
+    pending.request.is_some()
+        || pending.committed
+        || pending.scroll_to_fragment.is_some()
+        || events::has_link_activation(host)
+}
+
+/// Marks the `load` event as being fired until dropped (HTML §7.4.1
+/// "completely loaded" is after the event).
+pub(crate) struct LoadEvent<'a>(&'a ScriptHost);
+
+impl Drop for LoadEvent<'_> {
+    fn drop(&mut self) {
+        self.0.bindings.navigation.in_load_event.set(false);
+    }
+}
+
+pub(crate) fn during_load_event(host: &ScriptHost) -> LoadEvent<'_> {
+    host.bindings.navigation.in_load_event.set(true);
+    LoadEvent(host)
 }
 
 /// Take what script left for the engine.
@@ -197,8 +227,9 @@ fn forget_state(host: &ScriptHost) {
     host.bindings.navigation.state_cache.borrow_mut().take();
 }
 
-/// Whether `pushState`/`replaceState` may run now (HTML §7.2.5 "shared
-/// history push/replace state steps" step 3 allows throttling): at most
+/// Whether `pushState`, `replaceState`, a fragment navigation or a
+/// traversal a script asks for may happen now (HTML §7.2.5 "shared history
+/// push/replace state steps" step 3 allows throttling): at most
 /// [`MAX_STATE_CALLS`] per [`STATE_CALL_WINDOW`] of the document's clock.
 /// The first call refused in a flood logs a warning.
 fn state_call_allowed(host: &ScriptHost) -> bool {
@@ -245,7 +276,13 @@ pub(super) fn navigate(realm: &mut dyn Realm, url: Url, replace: bool) -> Result
             page.kind == DocKind::Error,
         )
     })?;
-    let replace = replace || ready != DocumentReadyState::Complete || url == current;
+    // HTML §7.2.4 "Location-object navigate": a document that is not
+    // completely loaded replaces its entry unless the navigation comes
+    // from user activation (here: the listener of a trusted input event).
+    let loaded =
+        ready == DocumentReadyState::Complete && !host.bindings.navigation.in_load_event.get();
+    let activated = events::handling_user_input_event(realm, &host);
+    let replace = replace || (!loaded && !activated) || url == current;
     if url.fragment().is_some() && !error_page && equal_except_fragment(&url, &current) {
         return navigate_to_fragment(realm, &host, url, replace);
     }
@@ -263,11 +300,20 @@ fn navigate_to_fragment(
     url: Url,
     replace: bool,
 ) -> Result<(), Throw> {
+    if !state_call_allowed(host) {
+        return Ok(());
+    }
     let history = history_handle(realm)?;
     let scroll = scroll_position(host);
     let (old, title, doc_id) = with_page(realm, |page| {
         let old = page.url.clone();
         page.set_url(url.clone());
+        // `:target` follows at once; the engine scrolls afterwards.
+        let target = match page.indicated_part(url.fragment().unwrap_or("")) {
+            Indicated::Element(node) => Some(node),
+            _ => None,
+        };
+        page.set_target(target);
         (old, display_title(page), page.id)
     })?;
     let mut entry = HistoryEntry::new(url.clone(), title, scroll, doc_id);

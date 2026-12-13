@@ -157,6 +157,9 @@ fn traverse(realm: &mut dyn Realm, delta: i32) -> Result<Value, Throw> {
     if events::unloading(&host) {
         return Ok(Value::Undefined);
     }
+    if !state_call_allowed(&host) {
+        return Ok(Value::Undefined);
+    }
     if delta == 0 {
         request_reload(&host);
     } else {

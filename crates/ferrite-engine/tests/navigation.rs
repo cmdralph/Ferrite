@@ -57,6 +57,10 @@ fn site() -> Server {
                 "<!doctype html><title>{path}</title><a id=l href=/b>link</a>{RECORD}"
             )),
             "/redirecting" => Resp::html("<!doctype html><script>location.href = '/b'</script>"),
+            "/hash-on-load" => Resp::html(
+                "<!doctype html><script>addEventListener('load', function () {\
+                 location.hash = 'h'; });</script>",
+            ),
             p if p.starts_with("/spa/") => {
                 Resp::html(&format!("<!doctype html><title>spa</title>{RECORD}"))
             }
@@ -874,6 +878,24 @@ fn script_navigation_before_the_load_event_replaces_the_entry() {
 }
 
 #[test]
+fn navigation_from_a_load_listener_replaces_unless_the_user_acted() {
+    js::on_tab_thread(|| {
+        let server = site();
+        let mut page = net_page();
+        // Inside the `load` listener the document is not completely loaded.
+        load(&mut page, &server, "/hash-on-load");
+        assert_eq!(eval(&mut page, "history.length"), "1");
+        assert_eq!(
+            eval(&mut page, "location.pathname + location.hash"),
+            "/hash-on-load#h"
+        );
+        // Afterwards navigations push, and so does a click's listener.
+        run(&mut page, "location.hash = 'later'");
+        assert_eq!(eval(&mut page, "history.length"), "2");
+    });
+}
+
+#[test]
 fn reload_loads_the_document_again_and_keeps_the_state() {
     js::on_tab_thread(|| {
         let server = site();
@@ -1078,6 +1100,107 @@ fn navigations_started_while_unloading_are_ignored() {
     });
 }
 
+#[test]
+fn script_traversals_cannot_reach_internal_or_data_entries() {
+    js::on_tab_thread(|| {
+        let server = site();
+        let mut page = net_page();
+        for first in ["ferrite://about", "data:text/html,<p>earlier"] {
+            page.load_url(first).unwrap();
+            load(&mut page, &server, "/a");
+            run(&mut page, "history.back()");
+            assert_eq!(page.url(), server.url("/a"), "{first}");
+        }
+        // Entries of web documents are fine.
+        load(&mut page, &server, "/b");
+        run(&mut page, "history.back()");
+        assert_eq!(page.url(), server.url("/a"));
+    });
+}
+
+#[test]
+fn script_reloads_are_not_user_activated() {
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = loads.clone();
+    let server = Server::start(move |req| match req.path.as_str() {
+        "/r" => {
+            let first = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let script = if first {
+                "<script>addEventListener('load', function () { location.reload(); });</script>"
+            } else {
+                ""
+            };
+            Resp::html(&format!("<!doctype html><title>r</title>{script}"))
+        }
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = script_tab(&sink);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/r")
+    }));
+    sink.wait_for("the script's reload", |_| server.count("/r") >= 2);
+    sink.wait_finished();
+    // Then the user reloads.
+    sink.clear();
+    assert!(t.send(EngineCommand::Reload {
+        bypass_cache: false
+    }));
+    sink.wait_for("the user's reload", |_| server.count("/r") >= 3);
+    let requests: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/r")
+        .collect();
+    assert_eq!(requests[1].header("sec-fetch-user"), None);
+    assert_eq!(requests[2].header("sec-fetch-user"), Some("?1"));
+}
+
+// ----------------------------------------------------------------------
+// Hostile pages
+// ----------------------------------------------------------------------
+
+#[test]
+fn listeners_that_keep_traversing_do_not_exhaust_the_stack() {
+    js::on_tab_thread(|| {
+        let mut page = offline("<!doctype html>");
+        page.set_load_timeout(Duration::from_secs(5));
+        run(
+            &mut page,
+            "history.pushState('a', ''); history.pushState('b', '');\
+             addEventListener('popstate', () => history.go(history.state === 'a' ? 1 : -1));\
+             history.back();",
+        );
+        // Throttled (200 per ten seconds) and one turn per traversal: the
+        // page is still alive and answers.
+        assert_eq!(eval(&mut page, "1 + 1"), "2");
+        assert!(
+            page.console()
+                .iter()
+                .any(|e| e.level == ConsoleLevel::Warn && e.message.contains("Throttling")),
+            "the flood is reported"
+        );
+    });
+}
+
+#[test]
+fn listeners_that_keep_activating_links_do_not_exhaust_the_stack() {
+    js::on_tab_thread(|| {
+        let mut page = offline("<!doctype html><a id=x href=#x></a><a id=y href=#y></a>");
+        page.set_load_timeout(Duration::from_secs(10));
+        run(
+            &mut page,
+            "var hops = 0;\
+             addEventListener('popstate', () => {\
+               if (hops++ < 20000) document.getElementById(location.hash == '#x' ? 'y' : 'x').click();\
+             });\
+             document.getElementById('x').click();",
+        );
+        assert_eq!(eval(&mut page, "hops > 100"), "true");
+        assert_eq!(eval(&mut page, "1 + 1"), "2");
+    });
+}
+
 // ----------------------------------------------------------------------
 // What the UI is told
 // ----------------------------------------------------------------------
@@ -1137,9 +1260,9 @@ fn script_navigations_and_the_back_button_reach_listeners_and_the_ui() {
         "/app" => Resp::html(
             "<!doctype html><title>app</title><script>\
              addEventListener('popstate', function (e) { document.title = 'pop:' + e.state; });\
-             addEventListener('load', function () {\
+             addEventListener('load', function () { setTimeout(function () {\
                history.pushState('a', '', '/app/a'); location.hash = 'h';\
-             });\
+             }, 0); });\
              </script>",
         ),
         _ => Resp::not_found(),
@@ -1150,6 +1273,12 @@ fn script_navigations_and_the_back_button_reach_listeners_and_the_ui() {
         input: server.url("/app")
     }));
     sink.wait_finished();
+    let hashed = server.url("/app/a#h");
+    sink.wait_for("the timer's navigations", |events| {
+        events.iter().any(
+            |e| matches!(e, EngineEvent::Committed { url, .. } if url.as_str() == hashed.as_str()),
+        )
+    });
     assert_eq!(
         ui_events(&sink),
         vec![

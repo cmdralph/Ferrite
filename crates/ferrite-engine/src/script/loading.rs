@@ -1081,6 +1081,7 @@ fn announce_readiness(realm: &mut dyn Realm, host: &ScriptHost) -> bool {
 /// transition event": a `PageTransitionEvent` with `persisted` false that
 /// bubbles and is cancelable, also with the document as target).
 fn fire_load(realm: &mut dyn Realm, host: &ScriptHost, document: NodeId) {
+    let _loading = super::bindings::navigation::during_load_event(host);
     fire_event(
         realm,
         host,

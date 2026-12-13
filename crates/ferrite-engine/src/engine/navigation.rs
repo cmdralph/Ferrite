@@ -5,6 +5,20 @@ use super::*;
 use crate::history::{ScrollRestoration, display_title};
 use crate::script::bindings::{self, navigation::NavigationRequest};
 
+/// Whether a document may navigate to `url` (a hyperlink or a script, as
+/// opposed to the user): only `http(s):` and `about:blank` in general,
+/// `file:` URLs from documents with local access, and `ferrite:` and
+/// `data:` URLs only from privileged ones.
+fn content_may_open(url: &Url, local_access: bool, privileged: bool) -> bool {
+    match url.scheme() {
+        "http" | "https" => true,
+        "about" => url.path() == "blank",
+        "file" => local_access,
+        "ferrite" | "data" => privileged,
+        _ => true,
+    }
+}
+
 impl Engine {
     /// Address-bar input (see [`crate::fixup`]).
     pub(crate) fn navigate_input(&mut self, input: &str) {
@@ -144,18 +158,10 @@ impl Engine {
             privileged,
             ..
         } = &req.initiator
+            && !content_may_open(&url, *local_access, *privileged)
         {
-            let allowed = match url.scheme() {
-                "http" | "https" => true,
-                "about" => url.path() == "blank",
-                "file" => *local_access,
-                "ferrite" | "data" => *privileged,
-                _ => true,
-            };
-            if !allowed {
-                tracing::debug!("blocked a content-initiated navigation to {url}");
-                return;
-            }
+            tracing::debug!("blocked a content-initiated navigation to {url}");
+            return;
         }
         self.fire_before_unload();
         self.cancel_navigation();
@@ -689,7 +695,9 @@ impl Engine {
 
     /// HTML §7.4.6.3 "update document for history step application" for a
     /// step within the document: `popstate`, and `hashchange` if the
-    /// fragment changed, then what the listeners asked for.
+    /// fragment changed. What the listeners ask for is left to the next
+    /// event loop turn ([`bindings::navigation::has_pending`]), so
+    /// listeners that navigate again cannot recurse the engine.
     pub(super) fn fire_history_events(&mut self, old: &Url, new: &Url) {
         let Some(runtime) = self.script.as_mut() else {
             return;
@@ -699,7 +707,6 @@ impl Engine {
         log.scope(Some(url), || {
             bindings::navigation::update_document(&mut *runtime.realm, &runtime.host, old, new);
         });
-        self.apply_script_requests();
     }
 
     /// What the document's script left for the engine (the hook of
@@ -733,8 +740,8 @@ impl Engine {
         let url = self.page.borrow().url_arc();
         log.scope(Some(url), || match request {
             NavigationRequest::Navigate { url, replace } => self.navigate_from_script(url, replace),
-            NavigationRequest::Reload => self.reload(false),
-            NavigationRequest::Traverse(delta) => self.traverse(delta),
+            NavigationRequest::Reload => self.reload_with(false, false),
+            NavigationRequest::Traverse(delta) => self.traverse_from_script(delta),
         });
         true
     }
@@ -799,6 +806,12 @@ impl Engine {
     }
 
     pub(super) fn reload(&mut self, bypass_cache: bool) {
+        self.reload_with(bypass_cache, true);
+    }
+
+    /// Reload the current entry; `user_activated`: the user asked for it
+    /// (not a script).
+    fn reload_with(&mut self, bypass_cache: bool, user_activated: bool) {
         let url = self
             .history
             .current()
@@ -815,7 +828,7 @@ impl Engine {
             } else {
                 CacheMode::NoCache
             },
-            user_activated: true,
+            user_activated,
             restore_scroll: None,
         });
     }
@@ -827,6 +840,23 @@ impl Engine {
             self.load_finished_sent = true;
             self.send(EngineEvent::LoadFinished);
         }
+    }
+
+    /// A traversal a script asked for (`history.go()`): within the document
+    /// it is always fine; to another document it must pass the checks a
+    /// content navigation to that entry's URL would, so a web page cannot
+    /// reach `ferrite:`, `data:` or (from the web) `file:` entries.
+    fn traverse_from_script(&mut self, delta: isize) {
+        let Some(entry) = self.history.offset(delta).and_then(|i| self.history.get(i)) else {
+            return;
+        };
+        let same_document = entry.doc_id == self.page.borrow().id && entry.doc_id != 0;
+        let local_access = self.page.borrow().local_access();
+        if !same_document && !content_may_open(&entry.url, local_access, false) {
+            tracing::debug!("blocked a script traversal to {}", entry.url);
+            return;
+        }
+        self.traverse(delta);
     }
 
     /// HTML §7.4.6 "traverse the history by a delta".

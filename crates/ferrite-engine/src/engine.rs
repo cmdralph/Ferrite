@@ -520,9 +520,10 @@ impl Engine {
     /// Script work is left over from the last turn (the engine wakes up
     /// again at once).
     pub(crate) fn has_script_work(&self) -> bool {
-        self.script
-            .as_ref()
-            .is_some_and(ScriptRuntime::has_more_work)
+        self.script.as_ref().is_some_and(|runtime| {
+            runtime.has_more_work()
+                || crate::script::bindings::navigation::has_pending(&runtime.host)
+        })
     }
 
     /// HTML §13.2.3.4 "change the encoding" step 6 after scripts ran:
@@ -794,11 +795,12 @@ impl Engine {
         };
         let more = log.scope(Some(url), || runtime.run_turn());
         self.apply_script_requests();
-        // Requests may have queued tasks (`hashchange`).
-        more || self
-            .script
-            .as_ref()
-            .is_some_and(ScriptRuntime::has_runnable_work)
+        // Requests may have queued tasks (`hashchange`) or left more
+        // requests (a `popstate` listener navigating again).
+        more || self.script.as_ref().is_some_and(|runtime| {
+            runtime.has_runnable_work()
+                || crate::script::bindings::navigation::has_pending(&runtime.host)
+        })
     }
 
     /// Animation frame callbacks wait for a rendering opportunity.
