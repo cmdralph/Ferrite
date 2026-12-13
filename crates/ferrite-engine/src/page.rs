@@ -39,7 +39,7 @@ use url::Url;
 use crate::images::{DecodeError, Decoded, image_key_for_url};
 use crate::loader::{
     DecodeOutput, Loader, MAX_FAVICON_BYTES, MAX_IMAGE_BYTES, MAX_SCRIPT_BYTES,
-    MAX_STYLESHEET_BYTES, SinkMode,
+    MAX_SCRIPT_FETCH_BYTES, MAX_STYLESHEET_BYTES, SinkMode,
 };
 use crate::messages::{CursorKind, EngineEvent, SecurityState};
 use crate::script::Console;
@@ -1866,6 +1866,37 @@ impl Page {
 
     pub(crate) fn render_block_deadline(&self) -> Option<Instant> {
         (self.blocking_pending > 0).then_some(self.render_block_deadline)
+    }
+
+    /// A request made by a script (`fetch()`, XMLHttpRequest): this
+    /// document's origin, referrer, referrer policy, top-level site and
+    /// local-access grant, for `destination`.
+    pub(crate) fn script_request(&self, url: Url, destination: Destination) -> Request {
+        self.subresource_request(url, destination, None)
+    }
+
+    /// Start a script fetch (`fetch()`, XMLHttpRequest) whose events go to
+    /// the bindings as [`crate::loader::Msg::Script`], and have
+    /// [`Page::cancel_all`] cancel it too. Returns its token.
+    pub(crate) fn start_script_fetch(&mut self, request: Request) -> u64 {
+        let (token, canceller) =
+            self.env
+                .loader
+                .fetch(request, SinkMode::Script, MAX_SCRIPT_FETCH_BYTES);
+        if let Some(c) = canceller {
+            self.cancellers.insert(token, c);
+        }
+        token
+    }
+
+    /// The script fetch `token` is over; `cancel` also stops the network
+    /// request (an abort), whose late events are then dropped.
+    pub(crate) fn end_script_fetch(&mut self, token: u64, cancel: bool) {
+        if let Some(c) = self.cancellers.remove(&token)
+            && cancel
+        {
+            c.cancel();
+        }
     }
 
     /// Cancel every outstanding fetch (Stop, navigation away).

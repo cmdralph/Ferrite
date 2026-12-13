@@ -44,13 +44,6 @@ pub(crate) enum AbortAlgorithm {
         listener: Rc<Listener<Object>>,
     },
     /// Another API's steps, run with the abort reason.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "fetch and XMLHttpRequest abort through this from Milestone 4 pass 3 on"
-        )
-    )]
     Steps(AbortSteps),
 }
 

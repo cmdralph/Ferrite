@@ -27,6 +27,9 @@ pub(crate) const MAX_STYLESHEET_BYTES: usize = 16 << 20;
 pub(crate) const MAX_IMAGE_BYTES: usize = 64 << 20;
 pub(crate) const MAX_FAVICON_BYTES: usize = 4 << 20;
 pub(crate) const MAX_SCRIPT_BYTES: usize = 16 << 20;
+/// The most body bytes one `fetch()` or `XMLHttpRequest` receives; a longer
+/// body is a network error.
+pub(crate) const MAX_SCRIPT_FETCH_BYTES: usize = 256 << 20;
 
 /// Navigation progress messages are sent at most every this many bytes.
 const PROGRESS_STEP: usize = 64 << 10;
@@ -62,14 +65,32 @@ pub(crate) enum Msg {
         token: u64,
         output: DecodeOutput,
     },
+    /// Progress of a script-initiated fetch (`fetch()`, XHR): routed to
+    /// the document's bindings, never to the page's own resources.
+    Script {
+        token: u64,
+        event: ScriptEvent,
+    },
 }
 
-/// Whether a fetch reports its head and progress (navigations) or only
-/// its completion (subresources).
+/// One step of a script-initiated fetch, in order: the head, then any
+/// number of body chunks (the network's own buffers, never copied), then
+/// the end.
+#[derive(Debug)]
+pub(crate) enum ScriptEvent {
+    Head(Box<ResponseHead>),
+    Data(Bytes),
+    Done(Result<(), NetError>),
+}
+
+/// Whether a fetch reports its head and progress (navigations), only its
+/// completion (subresources), or its head, every body chunk and its end
+/// (script fetches, as [`Msg::Script`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SinkMode {
     Navigation,
     Subresource,
+    Script,
 }
 
 /// Collects a fetch's body on the network thread and forwards it to the
@@ -83,6 +104,8 @@ struct CollectSink {
     head: Option<Box<ResponseHead>>,
     body: Vec<u8>,
     next_progress: usize,
+    /// Body bytes forwarded so far ([`SinkMode::Script`]).
+    script_received: usize,
     finished: bool,
 }
 
@@ -95,12 +118,47 @@ impl CollectSink {
         });
         false
     }
+
+    fn send_script(&mut self, event: ScriptEvent) -> bool {
+        self.tx
+            .send(Msg::Script {
+                token: self.token,
+                event,
+            })
+            .is_ok()
+    }
+
+    /// A script fetch: forward the head, the chunks and the end as they
+    /// come, keeping count against the body limit.
+    fn deliver_script(&mut self, event: FetchEvent) -> bool {
+        match event {
+            FetchEvent::Head(head) => self.send_script(ScriptEvent::Head(head)),
+            FetchEvent::Data(bytes) => {
+                self.script_received = self.script_received.saturating_add(bytes.len());
+                if self.script_received > self.max_bytes {
+                    self.finished = true;
+                    let limit = self.max_bytes as u64;
+                    self.send_script(ScriptEvent::Done(Err(NetError::BodyTooLarge { limit })));
+                    return false;
+                }
+                self.send_script(ScriptEvent::Data(bytes))
+            }
+            FetchEvent::Done(result) => {
+                self.finished = true;
+                self.send_script(ScriptEvent::Done(result.map(|_| ())));
+                false
+            }
+        }
+    }
 }
 
 impl FetchEventSink for CollectSink {
     fn deliver(&mut self, event: FetchEvent) -> bool {
         if self.finished {
             return false;
+        }
+        if self.mode == SinkMode::Script {
+            return self.deliver_script(event);
         }
         match event {
             FetchEvent::Head(head) => {
@@ -205,6 +263,7 @@ impl Loader {
             head: None,
             body: Vec::new(),
             next_progress: PROGRESS_STEP,
+            script_received: 0,
             finished: false,
         };
         let (_, canceller) = net.fetch_with_sink(request, sink);
@@ -212,6 +271,10 @@ impl Loader {
     }
 
     fn fetch_offline(&self, token: u64, request: &Request, mode: SinkMode) {
+        if mode == SinkMode::Script {
+            self.fetch_offline_script(token, request);
+            return;
+        }
         let result = if request.url.scheme() == "data" {
             match process_data_url(&request.url) {
                 Some(data) => Ok(Box::new(Response::with_content_type(
@@ -239,6 +302,39 @@ impl Loader {
             });
         }
         let _ = self.tx.send(Msg::Done { token, result });
+    }
+
+    /// [`Loader::fetch_offline`] for a script fetch: the same three steps a
+    /// network fetch reports.
+    fn fetch_offline_script(&self, token: u64, request: &Request) {
+        let send = |event| {
+            let _ = self.tx.send(Msg::Script { token, event });
+        };
+        let Some(data) = (request.url.scheme() == "data")
+            .then(|| process_data_url(&request.url))
+            .flatten()
+        else {
+            let error = if request.url.scheme() == "data" {
+                NetError::InvalidUrl(format!("malformed data: URL {}", request.url))
+            } else {
+                NetError::Blocked {
+                    reason: "offline: no network service".into(),
+                }
+            };
+            send(ScriptEvent::Done(Err(error)));
+            return;
+        };
+        let response = Response::with_content_type(
+            request.url.clone(),
+            StatusCode::OK,
+            &data.mime_type.to_string(),
+            data.body,
+        );
+        send(ScriptEvent::Head(Box::new(response.head)));
+        if !response.body.is_empty() {
+            send(ScriptEvent::Data(response.body));
+        }
+        send(ScriptEvent::Done(Ok(())));
     }
 
     /// Decode an image on rayon's pool. Decoder panics (bugs in a codec
