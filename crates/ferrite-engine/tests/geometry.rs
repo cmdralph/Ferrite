@@ -841,6 +841,28 @@ fn scroll_into_view_scrolls_every_ancestor() {
     });
 }
 
+#[test]
+fn scroll_into_view_follows_the_element_through_scaled_containers() {
+    js::on_tab_thread(|| {
+        // Scrolling the inner container by 150 moves the element by 75
+        // on screen (it is scaled by one half); the outer container then
+        // takes up what is left, so the element ends at its top.
+        let mut p = page(
+            "<div id=o style='width:100px;height:100px;overflow:auto'><div style='height:50px'></div>\
+             <div id=i style='width:100px;height:100px;overflow:auto;transform:scale(0.5);transform-origin:0 0'>\
+             <div style='height:300px'></div><div id=t style='height:20px;width:10px'></div>\
+             <div style='height:300px'></div></div><div style='height:400px'></div></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "t.scrollIntoView(); [i.scrollTop, o.scrollTop, t.getBoundingClientRect().top].join()"
+            ),
+            "150,125,0"
+        );
+    });
+}
+
 /// `n` nested scroll containers around one inline element broken into `m`
 /// lines (one box piece per line).
 fn nested_containers_page(n: usize, m: usize) -> HeadlessPage {
