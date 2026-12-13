@@ -1,7 +1,8 @@
 //! `CustomEvent` (DOM §2.4) and the event interfaces HTML and
 //! XMLHttpRequest define: `ErrorEvent`, `PromiseRejectionEvent`,
 //! `PageTransitionEvent`, `BeforeUnloadEvent`, `HashChangeEvent`,
-//! `PopStateEvent`, `MessageEvent` and `ProgressEvent`.
+//! `PopStateEvent`, `MessageEvent` and `ProgressEvent`, and CSSOM View's
+//! `MediaQueryListEvent`.
 
 use ferrite_script::{
     AttributeDef, CallArgs, ErrorKind, InterfaceDef, MethodDef, Object, Realm, Throw, Value,
@@ -561,6 +562,67 @@ const POP_STATE_EVENT: InterfaceDef = InterfaceDef {
     global: true,
 };
 
+// ----- MediaQueryListEvent -----
+
+/// `new MediaQueryListEvent(type, eventInitDict)` (CSSOM View "the
+/// MediaQueryListEvent interface"): `media` (default ""), then `matches`
+/// (default false).
+fn construct_media_query_list_event(
+    realm: &mut dyn Realm,
+    args: &CallArgs<'_>,
+) -> Result<Value, Throw> {
+    let type_ = type_arg(realm, args, "MediaQueryListEvent")?;
+    let dict = args.arg(1);
+    let init = event_init(realm, dict)?;
+    let media = string_member(realm, dict, "media")?;
+    let matches = boolean(&dictionary_member(realm, dict, "matches")?);
+    construct_event(
+        realm,
+        args,
+        "MediaQueryListEvent",
+        type_,
+        init,
+        Fields::MediaQuery { media, matches },
+    )
+}
+
+fn get_media(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
+    with_fields(realm, args, |f| match f {
+        Fields::MediaQuery { media, .. } => Some(Value::from(media.as_str())),
+        _ => None,
+    })
+}
+
+fn get_matches(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
+    with_fields(realm, args, |f| match f {
+        Fields::MediaQuery { matches, .. } => Some(Value::Bool(*matches)),
+        _ => None,
+    })
+}
+
+const MEDIA_QUERY_LIST_EVENT: InterfaceDef = InterfaceDef {
+    name: "MediaQueryListEvent",
+    parent: Some("Event"),
+    constructor: Some(construct_media_query_list_event),
+    constructor_length: 1,
+    methods: &[],
+    attributes: &[
+        AttributeDef {
+            name: "media",
+            get: get_media,
+            set: None,
+        },
+        AttributeDef {
+            name: "matches",
+            get: get_matches,
+            set: None,
+        },
+    ],
+    constants: &[],
+    static_methods: &[],
+    global: true,
+};
+
 // ----- ProgressEvent -----
 
 /// `new ProgressEvent(type, eventInitDict)` (XMLHttpRequest "interface
@@ -837,6 +899,7 @@ pub(super) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
         &HASH_CHANGE_EVENT,
         &POP_STATE_EVENT,
         &PROGRESS_EVENT,
+        &MEDIA_QUERY_LIST_EVENT,
         &MESSAGE_EVENT,
     ] {
         realm.define_interface(def)?;

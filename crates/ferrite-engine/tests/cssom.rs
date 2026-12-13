@@ -1,0 +1,1110 @@
+//! The CSSOM bindings: `element.style`, `getComputedStyle()`,
+//! `matchMedia()` and the `CSS` namespace.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod js;
+
+use ferrite_engine::HeadlessPage;
+use ferrite_gfx::Size;
+
+fn eval(page: &mut HeadlessPage, source: &str) -> String {
+    js::eval(page, source)
+}
+
+/// A scripted page with `body` as its body, in standards mode.
+fn page(body: &str) -> HeadlessPage {
+    js::page(&format!("<!doctype html><body>{body}</body>"))
+}
+
+// ----------------------------------------------------------------------
+// element.style
+// ----------------------------------------------------------------------
+
+#[test]
+fn style_attribute_is_read_through_the_declaration() {
+    js::on_tab_thread(|| {
+        let mut p =
+            page("<div id=a style='color: red; margin: 1px 2px; --Gap: 4px; width:10PX'>x</div>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "const s = document.getElementById('a').style; \
+                 [s.color, s.margin, s.marginLeft, s.width, s.getPropertyValue('--Gap'), \
+                  s.getPropertyValue('--gap'), s.length, s.item(0), s[0], s[99], s.item(99) === ''].join('|')"
+            ),
+            "rgb(255, 0, 0)|1px 2px|2px|10px|4px||7|color|color||true"
+        );
+        assert_eq!(
+            eval(&mut p, "s.cssText"),
+            "color: rgb(255, 0, 0); margin: 1px 2px; --Gap: 4px; width: 10px;"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[s.parentRule, typeof s.length, s === document.getElementById('a').style].join()"
+            ),
+            ",number,true"
+        );
+        assert_eq!(
+            eval(&mut p, "Array.from(s).join()"),
+            "color,margin-top,margin-right,margin-bottom,margin-left,--Gap,width"
+        );
+    });
+}
+
+#[test]
+fn writes_update_the_attribute_and_attribute_writes_are_seen() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a>x</div>");
+        eval(
+            &mut p,
+            "var a = document.getElementById('a'); a.style.color = 'blue'; 1",
+        );
+        assert_eq!(
+            eval(&mut p, "a.getAttribute('style')"),
+            "color: rgb(0, 0, 255);"
+        );
+        eval(
+            &mut p,
+            "a.style.backgroundColor = '#ff0000'; a.style['font-size'] = '12px'; 1",
+        );
+        assert_eq!(
+            eval(&mut p, "a.getAttribute('style')"),
+            "color: rgb(0, 0, 255); background-color: rgb(255, 0, 0); font-size: 12px;"
+        );
+        // The attribute changes underneath the object.
+        eval(&mut p, "a.setAttribute('style', 'color: green'); 1");
+        assert_eq!(
+            eval(
+                &mut p,
+                "[a.style.color, a.style.fontSize, a.style.length].join()"
+            ),
+            "rgb(0, 128, 0),,1"
+        );
+        eval(&mut p, "a.removeAttribute('style'); 1");
+        assert_eq!(
+            eval(
+                &mut p,
+                "[a.style.color, a.style.cssText, a.style.length].join('|')"
+            ),
+            "||0"
+        );
+        // cssText replaces everything; an invalid declaration is dropped.
+        eval(
+            &mut p,
+            "a.style.cssText = 'width: 5px; bogus: 1; height: nope; top: 1px'; 1",
+        );
+        assert_eq!(
+            eval(&mut p, "a.getAttribute('style')"),
+            "width: 5px; top: 1px;"
+        );
+        // PutForwards=cssText.
+        eval(&mut p, "a.style = 'margin: 0'; 1");
+        assert_eq!(eval(&mut p, "a.getAttribute('style')"), "margin: 0px;");
+        assert_eq!(eval(&mut p, "a.style.marginTop"), "0px");
+        // null is the empty string for property attributes and cssText.
+        eval(&mut p, "a.style.margin = null; 1");
+        assert_eq!(eval(&mut p, "a.getAttribute('style')"), "");
+        eval(&mut p, "a.style.cssText = null; 1");
+        assert_eq!(eval(&mut p, "a.style.length"), "0");
+    });
+}
+
+#[test]
+fn nothing_is_written_when_nothing_changed() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a style='color: red'>x</div>");
+        eval(
+            &mut p,
+            "var a = document.getElementById('a'); a.style.color; 1",
+        );
+        let generation = p.document().generation();
+        // Reads, equal values, rejected values and removing what is absent
+        // leave the document alone.
+        eval(
+            &mut p,
+            "a.style.color = 'red'; a.style.setProperty('color', 'red'); \
+             a.style.setProperty('nonsense', '1'); a.style.color = 'not a color'; \
+             a.style.removeProperty('width');
+             a.style.getPropertyValue('color'); a.style.length; a.style.cssText; 1",
+        );
+        assert_eq!(p.document().generation(), generation);
+        assert_eq!(eval(&mut p, "a.getAttribute('style')"), "color: red");
+        // A real change writes the attribute (and normalizes it).
+        eval(&mut p, "a.style.color = 'blue'; 1");
+        assert!(p.document().generation() > generation);
+        assert_eq!(
+            eval(&mut p, "a.getAttribute('style')"),
+            "color: rgb(0, 0, 255);"
+        );
+        // So does the attribute's own setter, which the declaration sees.
+        let generation = p.document().generation();
+        eval(
+            &mut p,
+            "a.setAttribute('style', 'color: red'); a.style.color; 1",
+        );
+        assert!(p.document().generation() > generation);
+    });
+}
+
+#[test]
+fn important_priority() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a>x</div>");
+        eval(
+            &mut p,
+            "var s = document.getElementById('a').style; s.setProperty('color', 'red', 'IMPORTANT'); 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[s.getPropertyPriority('color'), s.getPropertyPriority('width'), s.cssText].join('|')"
+            ),
+            "important||color: rgb(255, 0, 0) !important;"
+        );
+        // Another priority ignores the call; the property attribute clears it.
+        eval(&mut p, "s.setProperty('color', 'blue', 'bogus'); 1");
+        assert_eq!(
+            eval(&mut p, "s.color + s.getPropertyPriority('color')"),
+            "rgb(255, 0, 0)important"
+        );
+        eval(&mut p, "s.setProperty('margin', '1px', 'important'); 1");
+        assert_eq!(
+            eval(
+                &mut p,
+                "s.getPropertyPriority('margin-top') + s.getPropertyPriority('margin')"
+            ),
+            "importantimportant"
+        );
+        eval(&mut p, "s.color = 'blue'; 1");
+        assert_eq!(eval(&mut p, "s.getPropertyPriority('color')"), "");
+        // `!important` in an attribute, and an earlier important wins when parsed.
+        eval(
+            &mut p,
+            "s.cssText = 'width: 1px !important; width: 2px; height: 3px'; 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "s.width + ' ' + s.getPropertyPriority('width') + ' ' + s.height"
+            ),
+            "1px important 3px"
+        );
+        // Important declarations win in the cascade.
+        eval(
+            &mut p,
+            "s.cssText = 'color: red !important'; document.getElementById('a').setAttribute('style', 'color: red !important'); 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "getComputedStyle(document.getElementById('a')).color"
+            ),
+            "rgb(255, 0, 0)"
+        );
+    });
+}
+
+#[test]
+fn shorthands_expand_and_collapse() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a>x</div>");
+        eval(
+            &mut p,
+            "var s = document.getElementById('a').style; s.margin = '1px 2px 3px'; 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[s.marginTop, s.marginRight, s.marginBottom, s.marginLeft, s.margin, s.length].join('|')"
+            ),
+            "1px|2px|3px|2px|1px 2px 3px|4"
+        );
+        eval(&mut p, "s.marginLeft = '9px'; 1");
+        assert_eq!(eval(&mut p, "s.margin"), "1px 2px 3px 9px");
+        assert_eq!(eval(&mut p, "s.cssText"), "margin: 1px 2px 3px 9px;");
+        eval(&mut p, "s.border = '2px solid red'; 1");
+        assert_eq!(
+            eval(
+                &mut p,
+                "[s.borderTopWidth, s.borderLeftStyle, s.borderBottomColor, s.border].join('|')"
+            ),
+            "2px|solid|rgb(255, 0, 0)|2px solid rgb(255, 0, 0)"
+        );
+        // A shorthand resets the longhands it leaves out.
+        eval(&mut p, "s.background = 'url(x.png) no-repeat'; 1");
+        assert_eq!(
+            eval(&mut p, "s.backgroundColor + '|' + s.backgroundRepeat"),
+            "rgba(0, 0, 0, 0)|no-repeat"
+        );
+        assert_eq!(
+            eval(&mut p, "s.removeProperty('margin')"),
+            "1px 2px 3px 9px"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[s.marginTop, s.getPropertyValue('margin-left'), s.cssText.includes('margin')].join('|')"
+            ),
+            "||false"
+        );
+        // A partly removed shorthand has no value.
+        eval(
+            &mut p,
+            "s.padding = '1px'; s.removeProperty('padding-top'); 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "s.padding + '|' + s.paddingLeft + '|' + s.cssText.includes('padding:')"
+            ),
+            "|1px|false"
+        );
+        eval(&mut p, "s.cssText = ''; s.font = '12px/20px Ahem'; 1");
+        assert_eq!(
+            eval(&mut p, "[s.fontSize, s.lineHeight, s.fontFamily].join('|')"),
+            "12px|20px|Ahem"
+        );
+    });
+}
+
+#[test]
+fn custom_properties() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a>x</div>");
+        eval(
+            &mut p,
+            "var s = document.getElementById('a').style; s.setProperty('--Main-Color', '  tomato '); s.setProperty('--other', '1px'); 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[s.getPropertyValue('--Main-Color'), s.getPropertyValue('--main-color'), s.length, s.item(0)].join('|')"
+            ),
+            "tomato||2|--Main-Color"
+        );
+        assert_eq!(
+            eval(&mut p, "s.cssText"),
+            "--Main-Color: tomato; --other: 1px;"
+        );
+        assert_eq!(eval(&mut p, "s.removeProperty('--other')"), "1px");
+        assert_eq!(eval(&mut p, "s.removeProperty('--missing')"), "");
+        assert_eq!(eval(&mut p, "s.length"), "1");
+        // They cascade and are read back computed.
+        eval(&mut p, "s.setProperty('color', 'var(--Main-Color)'); 1");
+        assert_eq!(
+            eval(
+                &mut p,
+                "getComputedStyle(document.getElementById('a')).color"
+            ),
+            "rgb(255, 99, 71)"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "getComputedStyle(document.getElementById('a')).getPropertyValue('--Main-Color')"
+            ),
+            "tomato"
+        );
+        // var() values are kept as written and read back.
+        assert_eq!(eval(&mut p, "s.color"), "var(--Main-Color)");
+    });
+}
+
+#[test]
+fn invalid_values_are_ignored() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a style='color: red; width: 10px'>x</div>");
+        eval(
+            &mut p,
+            "var s = document.getElementById('a').style; \
+             s.color = 'definitely not a color'; s.width = '10 px'; s.height = '1px 2px'; \
+             s.setProperty('no-such-property', 'x'); s.setProperty('color', 'red; width: 1px'); \
+             s.display = 'inline-flexx'; s.zzz = 'q'; 1",
+        );
+        assert_eq!(
+            eval(&mut p, "s.cssText"),
+            "color: rgb(255, 0, 0); width: 10px;"
+        );
+        // An expando is not a property.
+        assert_eq!(
+            eval(&mut p, "s.zzz + '|' + s.getPropertyValue('zzz')"),
+            "q|"
+        );
+        // Empty value removes.
+        eval(&mut p, "s.setProperty('color', ''); s.width = ''; 1");
+        assert_eq!(eval(&mut p, "s.length"), "0");
+        // Wrong receivers and missing arguments.
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { s.setProperty('color'); 'no' } catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { CSSStyleDeclaration.prototype.getPropertyValue.call({}, 'color'); 'no' } catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'color').get.call(document); 'no' } catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+    });
+}
+
+#[test]
+fn property_attributes_are_on_the_prototype() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a>x</div>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "const proto = CSSStyleDeclaration.prototype; \
+                 ['color', 'backgroundColor', 'background-color', 'webkitTransform', 'WebkitTransform', \
+                  '-webkit-transform', 'cssFloat', 'float', 'cssText', 'length', 'parentRule', 'borderTopLeftRadius', 'zIndex'] \
+                  .map(n => { const d = Object.getOwnPropertyDescriptor(proto, n); \
+                  return d && typeof d.get + typeof d.set }).join()"
+            ),
+            "functionfunction,functionfunction,functionfunction,functionfunction,functionfunction,\
+             functionfunction,functionfunction,functionfunction,functionfunction,functionundefined,\
+             functionundefined,functionfunction,functionfunction"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const s = document.getElementById('a').style; s.cssFloat = 'left'; \
+                 [s.float, s.cssFloat, s.getPropertyValue('float'), 'color' in s, 'colour' in s, \
+                  Object.getOwnPropertyDescriptor(proto, 'color').get.name, \
+                  Object.keys(s).join(), Object.prototype.toString.call(s)].join('|')"
+            ),
+            "left|left|left|true|false|get color|0|[object CSSStyleDeclaration]"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "s['-webkit-transform'] = 'none'; s.webkitUserSelect = 'none'; \
+                 [s.WebkitTransform, s.webkitTransform, s.getPropertyValue('transform')].join('|')"
+            ),
+            "none|none|none"
+        );
+        // The alias and the standard property are the same declaration.
+        eval(&mut p, "s.cssText = ''; s.wordWrap = 'break-word'; 1");
+        assert_eq!(
+            eval(&mut p, "s.overflowWrap + '|' + s.cssText"),
+            "break-word|overflow-wrap: break-word;"
+        );
+    });
+}
+
+#[test]
+fn interface_surface_and_unimplemented_parts() {
+    js::on_tab_thread(|| {
+        let mut p = page("<style id=st>p{}</style><svg id=v></svg><math id=m></math>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "[typeof CSSStyleDeclaration, typeof MediaQueryList, typeof MediaQueryListEvent, typeof CSS, \
+                  typeof CSSStyleSheet, typeof document.styleSheets, typeof document.adoptedStyleSheets, \
+                  typeof document.getElementById('st').sheet, typeof insertRule].join()"
+            ),
+            "function,function,function,object,undefined,undefined,undefined,undefined,undefined"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "['v', 'm'].map(id => { const e = document.getElementById(id); \
+                   e.style.color = 'red'; return e.getAttribute('style') + e.style.color }).join()"
+            ),
+            "color: rgb(255, 0, 0);rgb(255, 0, 0),color: rgb(255, 0, 0);rgb(255, 0, 0)"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { new CSSStyleDeclaration() } catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "document.createTextNode('x').style === undefined && document.style === undefined"
+            ),
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'style').get.call(document); 'no' } \
+                 catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+    });
+}
+
+#[test]
+fn setting_style_in_a_loop_is_linear() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a>x</div><div id=b>y</div>");
+        let start = std::time::Instant::now();
+        eval(
+            &mut p,
+            "var s = document.getElementById('a').style; \
+             for (let i = 0; i < 4000; i++) { s.setProperty('--p' + (i % 400), String(i)); s.width = (i % 50) + 'px'; s.color = i % 2 ? 'red' : 'blue'; } 1",
+        );
+        assert_eq!(eval(&mut p, "s.length"), "402");
+        assert_eq!(eval(&mut p, "s.width + s.color"), "49pxrgb(255, 0, 0)");
+        // One element with many declarations, set repeatedly: each write is
+        // linear in the element's declarations at worst.
+        eval(
+            &mut p,
+            "var t = document.getElementById('b').style; \
+             for (let i = 0; i < 1500; i++) t.setProperty('--v' + i, 'x'); \
+             for (let i = 0; i < 1500; i++) t.setProperty('--v' + i, 'y'); 1",
+        );
+        assert_eq!(
+            eval(&mut p, "t.length + t.getPropertyValue('--v1499')"),
+            "1500y"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            start.elapsed()
+        );
+    });
+}
+
+#[test]
+fn style_writes_restyle_incrementally() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>.c { color: green } #b { color: purple }</style>\
+             <div id=a>x</div><div id=b>y</div><div id=c>z</div>",
+        );
+        p.render();
+        let before = p.timings().elements_styled_total;
+        eval(
+            &mut p,
+            "document.getElementById('a').style.color = 'red'; 1",
+        );
+        p.render();
+        let styled = p.timings().elements_styled_total - before;
+        assert!(styled > 0 && styled <= 3, "restyled {styled} elements");
+        assert_eq!(
+            eval(
+                &mut p,
+                "getComputedStyle(document.getElementById('a')).color"
+            ),
+            "rgb(255, 0, 0)"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "getComputedStyle(document.getElementById('b')).color"
+            ),
+            "rgb(128, 0, 128)"
+        );
+    });
+}
+
+// ----------------------------------------------------------------------
+// getComputedStyle
+// ----------------------------------------------------------------------
+
+#[test]
+fn computed_values_follow_the_cascade_live() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>.big { font-size: 20px; color: blue; display: flex } p { color: red } \
+             #h { display: none } #h span { color: green }</style>\
+             <p id=a>x</p><div id=h><span id=s>y</span></div>",
+        );
+        eval(
+            &mut p,
+            "var a = document.getElementById('a'); var cs = getComputedStyle(a); 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[cs.color, cs.fontSize, cs.display, cs.getPropertyValue('font-size'), cs.length > 100].join('|')"
+            ),
+            "rgb(255, 0, 0)|16px|block|16px|true"
+        );
+        // Live: the same object sees later changes.
+        eval(&mut p, "a.className = 'big'; 1");
+        assert_eq!(
+            eval(&mut p, "[cs.color, cs.fontSize, cs.display].join('|')"),
+            "rgb(0, 0, 255)|20px|flex"
+        );
+        eval(&mut p, "a.style.color = 'orange'; 1");
+        assert_eq!(eval(&mut p, "cs.color"), "rgb(255, 165, 0)");
+        eval(
+            &mut p,
+            "a.removeAttribute('style'); a.removeAttribute('class'); 1",
+        );
+        assert_eq!(eval(&mut p, "cs.color + cs.display"), "rgb(255, 0, 0)block");
+        // A new object each time, and not the element's style.
+        assert_eq!(
+            eval(&mut p, "getComputedStyle(a) === getComputedStyle(a)"),
+            "false"
+        );
+        // Inside a display: none subtree styles are still computed.
+        assert_eq!(
+            eval(
+                &mut p,
+                "const hs = getComputedStyle(document.getElementById('s')); hs.color + '|' + hs.display"
+            ),
+            "rgb(0, 128, 0)|inline"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "getComputedStyle(document.getElementById('h')).display"
+            ),
+            "none"
+        );
+        // The legacy aliases and dashed/camel forms agree.
+        assert_eq!(
+            eval(
+                &mut p,
+                "[cs.getPropertyValue('font-size'), cs.fontSize, cs['font-size'], cs.getPropertyValue('FONT-SIZE')].join()"
+            ),
+            "16px,16px,16px,16px"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "cs.getPropertyValue('no-such-property') + cs.getPropertyPriority('color') + cs.cssText + cs.parentRule"
+            ),
+            "null"
+        );
+    });
+}
+
+#[test]
+fn computed_declarations_are_read_only() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a>x</div>");
+        eval(
+            &mut p,
+            "var cs = getComputedStyle(document.getElementById('a')); 1",
+        );
+        for stmt in [
+            "cs.color = 'red'",
+            "cs.setProperty('color', 'red')",
+            "cs.setProperty('--x', '')",
+            "cs.removeProperty('color')",
+            "cs.cssText = 'color: red'",
+            "cs.cssFloat = 'left'",
+            "cs['background-color'] = 'red'",
+        ] {
+            assert_eq!(
+                eval(
+                    &mut p,
+                    &format!(
+                        "try {{ {stmt}; 'no error' }} catch (e) {{ e.name + ':' + (e instanceof DOMException) }}"
+                    )
+                ),
+                "NoModificationAllowedError:true",
+                "{stmt}"
+            );
+        }
+        assert_eq!(eval(&mut p, "cs.color"), "rgb(0, 0, 0)");
+    });
+}
+
+#[test]
+fn computed_style_of_things_without_style() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a>x</div>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "const d = document.createElement('div'); const cs = getComputedStyle(d); \
+                 [cs.color === '', cs.width === '', cs.length, cs.item(0) === '', String(cs[0])].join('|')"
+            ),
+            "true|true|0|true|undefined"
+        );
+        // It starts computing once connected.
+        assert_eq!(
+            eval(
+                &mut p,
+                "document.body.appendChild(d); cs.display + '|' + (cs.length > 0)"
+            ),
+            "block|true"
+        );
+        eval(&mut p, "d.remove(); 1");
+        assert_eq!(eval(&mut p, "cs.display + '|' + cs.length"), "|0");
+        for call in [
+            "getComputedStyle()",
+            "getComputedStyle(null)",
+            "getComputedStyle(document)",
+            "getComputedStyle({})",
+            "getComputedStyle(document.createTextNode('x'))",
+        ] {
+            assert_eq!(
+                eval(
+                    &mut p,
+                    &format!("try {{ {call}; 'no error' }} catch (e) {{ e.constructor.name }}")
+                ),
+                "TypeError",
+                "{call}"
+            );
+        }
+        // Custom properties inherit.
+        eval(
+            &mut p,
+            "document.body.style.setProperty('--theme', 'dark'); 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "getComputedStyle(document.getElementById('a')).getPropertyValue('--theme')"
+            ),
+            "dark"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "getComputedStyle(document.getElementById('a')).getPropertyValue('--nope')"
+            ),
+            ""
+        );
+    });
+}
+
+#[test]
+fn computed_pseudo_elements() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>#a::before { content: 'ab'; color: red; display: block } \
+             #a:after { content: 'cd'; color: blue } li::marker { color: green } \
+             #n::before { color: red }</style>\
+             <div id=a style='color: black'>x</div><ul><li id=l>i</li></ul><div id=n></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "var a = document.getElementById('a'); \
+                 [getComputedStyle(a, '::before').color, getComputedStyle(a, ':before').color, \
+                  getComputedStyle(a, '::AFTER').color, getComputedStyle(a, ':after').content, \
+                  getComputedStyle(a, '::before').display, getComputedStyle(a).color].join('|')"
+            ),
+            "rgb(255, 0, 0)|rgb(255, 0, 0)|rgb(0, 0, 255)|\"cd\"|block|rgb(0, 0, 0)"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "getComputedStyle(document.getElementById('l'), '::marker').color"
+            ),
+            "rgb(0, 128, 0)"
+        );
+        // Not a pseudo-element the element generates, not a pseudo-element
+        // selector, or not even starting with a colon.
+        assert_eq!(
+            eval(
+                &mut p,
+                "[getComputedStyle(a, '::first-line').color === '', getComputedStyle(a, '::foo').color, \
+                  getComputedStyle(a, ':hover').color, getComputedStyle(a, '::before:hover').color, \
+                  getComputedStyle(a, '::slotted(x)').color, getComputedStyle(a, '::part(x)').length, \
+                  getComputedStyle(a, 'before').color, getComputedStyle(a, '').color, \
+                  getComputedStyle(a, null).color, getComputedStyle(a, undefined).color, \
+                  getComputedStyle(document.getElementById('n'), '::after').color].join('|')"
+            ),
+            "true|||||0|rgb(0, 0, 0)|rgb(0, 0, 0)|rgb(0, 0, 0)|rgb(0, 0, 0)|"
+        );
+    });
+}
+
+#[test]
+fn computed_sizes_are_used_values() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>body { margin: 0; font: 20px/20px Ahem } \
+             #a { width: 100px; padding: 5px 7px; border: 3px solid; margin: 4px auto } \
+             #b { box-sizing: border-box; width: 50%; padding: 10px; height: auto } \
+             #c { width: auto } #t { font-size: 10px } span { padding: 0 6px } \
+             #d { display: none; width: 5px }\
+             #e { width: calc(10px + 5%) ; margin-left: 10% }</style>\
+             <div id=a>xx</div><div id=b>xxx</div><div id=c>xxxx</div>\
+             <p id=p><span id=s>ab</span></p><div id=d>q</div>\
+             <div id=e>r</div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const g = id => getComputedStyle(document.getElementById(id)); \
+                 [g('a').width, g('a').height, g('a').paddingTop, g('a').paddingLeft, g('a').marginLeft, \
+                  g('a').marginRight, g('a').marginTop, g('a').borderTopWidth].join('|')"
+            ),
+            // 800px viewport: (800 - 100 - 14 - 6) / 2 = 340 on each side.
+            "100px|20px|5px|7px|340px|340px|4px|3px"
+        );
+        // border-box: width includes padding; auto height is the content's.
+        assert_eq!(
+            eval(
+                &mut p,
+                "[g('b').width, g('b').height, g('b').paddingBottom].join('|')"
+            ),
+            "400px|40px|10px"
+        );
+        assert_eq!(
+            eval(&mut p, "[g('c').width, g('c').height].join('|')"),
+            "800px|20px"
+        );
+        // An inline box has no used width; its padding is used.
+        assert_eq!(
+            eval(
+                &mut p,
+                "[g('s').width, g('s').height, g('s').paddingLeft, g('s').display].join('|')"
+            ),
+            "auto|auto|6px|inline"
+        );
+        // No box: the computed value.
+        assert_eq!(
+            eval(&mut p, "[g('d').width, g('d').display].join('|')"),
+            "5px|none"
+        );
+        // Percentages and calc() resolve against the containing block.
+        assert_eq!(
+            eval(&mut p, "[g('e').width, g('e').marginLeft].join('|')"),
+            "50px|80px"
+        );
+        // Layout is flushed by each read: changes are seen at once.
+        eval(
+            &mut p,
+            "document.getElementById('a').style.width = '30px'; 1",
+        );
+        assert_eq!(
+            eval(&mut p, "g('a').width + '|' + g('a').marginLeft"),
+            "30px|375px"
+        );
+        eval(
+            &mut p,
+            "document.getElementById('c').style.fontSize = '40px'; 1",
+        );
+        assert_eq!(eval(&mut p, "g('c').height"), "20px");
+        eval(
+            &mut p,
+            "document.getElementById('c').style.lineHeight = '60px'; 1",
+        );
+        assert_eq!(eval(&mut p, "g('c').height"), "60px");
+        // Shorthands are built from the used longhands.
+        assert_eq!(eval(&mut p, "g('a').padding"), "5px 7px");
+        assert_eq!(
+            eval(&mut p, "g('a').getPropertyValue('margin')"),
+            "4px 375px"
+        );
+    });
+}
+
+#[test]
+fn computed_insets_of_positioned_boxes() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>body { margin: 0 } #o { position: relative; width: 300px; height: 200px; margin: 10px } \
+             #r { position: relative; top: 5px; left: auto; right: 7px; width: 10px; height: 10px } \
+             #r2 { position: relative; top: auto; bottom: 3px; width: 10px; height: 10px } \
+             #r3 { position: relative; width: 10px; height: 10px } \
+             #x { position: absolute; left: 20px; top: 30px; width: 40px; height: 50px } \
+             #y { position: absolute; right: 10px; bottom: 15px; width: 40px; height: 50px } \
+             #f { position: fixed; top: 4px; left: 6px; width: 40px; height: 50px } \
+             #n { top: 9px; width: 10px; height: 10px }</style>\
+             <div id=o><div id=r></div><div id=r2></div><div id=r3></div><div id=n></div>\
+             <div id=x></div><div id=y></div></div><div id=f></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const g = id => getComputedStyle(document.getElementById(id)); \
+                 const ins = id => ['top', 'right', 'bottom', 'left'].map(k => g(id)[k]).join(' '); \
+                 [ins('r'), ins('r2'), ins('r3'), ins('x'), ins('y'), ins('f'), ins('n')].join('|')"
+            ),
+            "5px 7px -5px -7px|-3px 0px 3px 0px|0px 0px 0px 0px|30px 240px 120px 20px|\
+             135px 10px 15px 250px|4px 754px 546px 6px|9px auto auto auto"
+        );
+    });
+}
+
+#[test]
+fn computed_transform_uses_the_border_box() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>#a { width: 100px; height: 40px; transform: translate(10px, 5px) rotate(90deg); \
+             transform-origin: 25% 50% }</style><div id=a>x</div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const c = getComputedStyle(document.getElementById('a')); \
+                 [c.transform, c.transformOrigin].join('|')"
+            ),
+            "matrix(0, 1, -1, 0, 10, 5)|25px 20px"
+        );
+    });
+}
+
+// ----------------------------------------------------------------------
+// matchMedia
+// ----------------------------------------------------------------------
+
+#[test]
+fn match_media_evaluates_against_the_viewport() {
+    js::on_tab_thread(|| {
+        let mut p = page("<p>x</p>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "const q = s => matchMedia(s); \
+                 [q('(min-width: 700px)').matches, q('(max-width: 500px)').matches, \
+                  q('(min-width: 700px) and (max-height: 700px)').matches, q('screen').matches, \
+                  q('print').matches, q('not print').matches, q('garbage ((').matches, q('').matches, \
+                  q('(min-resolution: 2dppx)').matches, q('(prefers-color-scheme: dark)').matches].join()"
+            ),
+            "true,false,true,true,false,true,false,true,false,false"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const m = matchMedia('(MIN-WIDTH:700px)'); \
+                 [m.media, m instanceof MediaQueryList, m instanceof EventTarget, m.onchange === null, \
+                  Object.prototype.toString.call(m), matchMedia('screen, print').media].join('|')"
+            ),
+            "(MIN-WIDTH:700px)|true|true|true|[object MediaQueryList]|screen, print"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { matchMedia() } catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { new MediaQueryList() } catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+        // `matches` is live.
+        p.set_viewport(Size::new(400.0, 600.0));
+        assert_eq!(
+            eval(
+                &mut p,
+                "[m.matches, matchMedia('(max-width: 500px)').matches].join()"
+            ),
+            "false,true"
+        );
+    });
+}
+
+#[test]
+fn media_query_lists_report_changes() {
+    js::on_tab_thread(|| {
+        let mut p = page("<p>x</p>");
+        eval(
+            &mut p,
+            "var log = []; \
+             var wide = matchMedia('(min-width: 600px)'); var narrow = matchMedia('(max-width: 500px)'); \
+             var always = matchMedia('screen'); var legacy = matchMedia('(min-width: 600px)'); \
+             var removed = matchMedia('(min-width: 600px)'); \
+             wide.addEventListener('change', e => log.push('wide:' + e.matches + ':' + e.media + ':' + (e instanceof MediaQueryListEvent) + ':' + (e.target === wide) + ':' + e.isTrusted)); \
+             narrow.onchange = e => log.push('narrow:' + e.matches + ':' + (e.currentTarget === narrow)); \
+             always.addEventListener('change', e => log.push('always')); \
+             legacy.addListener(e => log.push('legacy:' + e.matches)); \
+             function r() { log.push('removed'); } removed.addListener(r); removed.removeListener(r); 1",
+        );
+        assert_eq!(eval(&mut p, "log.length"), "0");
+        p.set_viewport(Size::new(400.0, 600.0));
+        assert_eq!(
+            eval(&mut p, "log.join('\\n')"),
+            "wide:false:(min-width: 600px):true:true:true\nnarrow:true:true\nlegacy:false"
+        );
+        eval(&mut p, "log.length = 0; 1");
+        // Unchanged results report nothing; a resize back reports again.
+        p.set_viewport(Size::new(450.0, 600.0));
+        assert_eq!(eval(&mut p, "log.length"), "0");
+        p.set_viewport(Size::new(900.0, 600.0));
+        assert_eq!(
+            eval(&mut p, "log.join('\\n')"),
+            "wide:true:(min-width: 600px):true:true:true\nnarrow:false:true\nlegacy:true"
+        );
+        // A listener added after an earlier change compares against the last
+        // evaluation, not the list's creation.
+        eval(
+            &mut p,
+            "log.length = 0; var late = matchMedia('(min-width: 800px)'); 1",
+        );
+        p.set_viewport(Size::new(700.0, 600.0));
+        eval(
+            &mut p,
+            "late.addEventListener('change', e => log.push('late:' + e.matches)); 1",
+        );
+        p.set_viewport(Size::new(850.0, 600.0));
+        assert_eq!(
+            eval(&mut p, "log.filter(x => x.startsWith('late')).join()"),
+            "late:true"
+        );
+        // The pixel ratio is part of the device.
+        eval(
+            &mut p,
+            "log.length = 0; var dpr = matchMedia('(min-resolution: 2dppx)'); dpr.onchange = e => log.push('dpr:' + e.matches); 1",
+        );
+        p.set_device_pixel_ratio(2.0);
+        assert_eq!(
+            eval(&mut p, "log.filter(x => x.startsWith('dpr')).join()"),
+            "dpr:true"
+        );
+        // Handlers can be replaced and cleared.
+        eval(&mut p, "dpr.onchange = null; log.length = 0; 1");
+        p.set_device_pixel_ratio(1.0);
+        assert_eq!(
+            eval(&mut p, "log.filter(x => x.startsWith('dpr')).length"),
+            "0"
+        );
+        assert_eq!(eval(&mut p, "dpr.matches"), "false");
+    });
+}
+
+#[test]
+fn media_query_lists_without_listeners_are_not_kept_busy() {
+    js::on_tab_thread(|| {
+        let mut p = page("<p>x</p>");
+        eval(
+            &mut p,
+            "for (let i = 0; i < 2000; i++) matchMedia('(min-width: ' + i + 'px)'); 1",
+        );
+        // Nothing to run and nothing waiting.
+        p.set_viewport(Size::new(500.0, 600.0));
+        assert_eq!(
+            (
+                p.pending_timers(),
+                p.pending_tasks(),
+                p.pending_animation_frame_callbacks()
+            ),
+            (0, 0, 0)
+        );
+    });
+}
+
+#[test]
+fn media_query_list_events_construct() {
+    js::on_tab_thread(|| {
+        let mut p = page("<p>x</p>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "const e = new MediaQueryListEvent('change', { media: 'screen', matches: true, bubbles: true }); \
+                 const d = new MediaQueryListEvent('x'); \
+                 [e.type, e.media, e.matches, e.bubbles, e instanceof Event, d.media === '', d.matches].join()"
+            ),
+            "change,screen,true,true,true,true,false"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { new MediaQueryListEvent() } catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+        // A handler throwing is reported, the others still run.
+        eval(
+            &mut p,
+            "var ran = 0; var m = matchMedia('(min-width: 600px)'); \
+             m.addEventListener('change', () => { throw new Error('boom') }); \
+             m.addEventListener('change', () => { ran++ }); 1",
+        );
+        p.set_viewport(Size::new(300.0, 600.0));
+        assert_eq!(eval(&mut p, "ran"), "1");
+        assert_eq!(js::errors(&p).len(), 1);
+    });
+}
+
+// ----------------------------------------------------------------------
+// CSS.supports and CSS.escape
+// ----------------------------------------------------------------------
+
+#[test]
+fn css_supports() {
+    js::on_tab_thread(|| {
+        let mut p = page("<p>x</p>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "[CSS.supports('display', 'grid'), CSS.supports('display', 'nonsense'), \
+                  CSS.supports('no-such-property', 'x'), CSS.supports('COLOR', 'red'), \
+                  CSS.supports('color', 'notacolor'), CSS.supports('--x', ''), CSS.supports('--x', '1'), \
+                  CSS.supports('margin', '1px 2px'), CSS.supports('width', '10'), CSS.supports('width', ''), \
+                  CSS.supports('color', 'red !important')].join()"
+            ),
+            "true,false,false,true,false,true,true,true,false,false,false"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[CSS.supports('(display: flex)'), CSS.supports('display: flex'), \
+                  CSS.supports('(display: flex) and (color: red)'), CSS.supports('(display: flex) and (foo: bar)'), \
+                  CSS.supports('(display: flex) or (foo: bar)'), CSS.supports('not (foo: bar)'), \
+                  CSS.supports('selector(a > b)'), CSS.supports('selector(:foo)'), \
+                  CSS.supports(''), CSS.supports('garbage'), CSS.supports('(((')].join()"
+            ),
+            "true,true,true,false,true,true,true,false,false,false,false"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "[CSS.supports.length, CSS.escape.length, typeof CSS.supports, \
+                  Object.prototype.toString.call(CSS), Object.keys(CSS).join()].join('|')"
+            ),
+            "1|1|function|[object CSS]|supports,escape"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { CSS.supports() } catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+    });
+}
+
+#[test]
+fn css_escape() {
+    js::on_tab_thread(|| {
+        let mut p = page("<p>x</p>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "['a b', '0a', '-', '-0', '--x', 'a.b#c', '\\u0000', '\\u0001', 'é', '', 'ok_-1'].map(CSS.escape).join('|')"
+            ),
+            "a\\ b|\\30 a|\\-|-\\30 |--x|a\\.b\\#c|\u{fffd}|\\1 |é||ok_-1"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "try { CSS.escape() } catch (e) { e.constructor.name }"
+            ),
+            "TypeError"
+        );
+        // The escaped string selects the element it came from.
+        eval(
+            &mut p,
+            "document.body.innerHTML = '<div id=\"1 a.b\">z</div>'; 1",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "document.querySelector('#' + CSS.escape('1 a.b')).textContent"
+            ),
+            "z"
+        );
+    });
+}

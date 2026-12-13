@@ -195,6 +195,7 @@ pub(crate) fn accessor_function(
     prefix: &str,
     key: &str,
     f: NativeFn,
+    data: Option<HostSlot>,
 ) -> JsObject {
     let length = u32::from(prefix == "set");
     build_function(
@@ -202,7 +203,7 @@ pub(crate) fn accessor_function(
         js_string(&format!("{prefix} {key}")),
         length,
         Some(f),
-        None,
+        data,
         NativeKind::Function,
     )
 }
@@ -380,10 +381,10 @@ pub(crate) fn define_interface(context: &mut Context, def: &InterfaceDef) -> Res
 
     // Attributes (§3.7.6): enumerable, configurable accessors.
     for attribute in def.attributes {
-        let get = accessor_function(context, "get", attribute.name, attribute.get);
+        let get = accessor_function(context, "get", attribute.name, attribute.get, None);
         let set = attribute
             .set
-            .map(|set| accessor_function(context, "set", attribute.name, set));
+            .map(|set| accessor_function(context, "set", attribute.name, set, None));
         let descriptor = PropertyDescriptor::builder()
             .get(get)
             .set(set.map_or_else(JsValue::undefined, JsValue::from))

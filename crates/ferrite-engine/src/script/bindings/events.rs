@@ -340,6 +340,12 @@ pub(crate) enum EventInit {
         last_event_id: String,
         source_window: bool,
     },
+    /// `MediaQueryListEvent` (CSSOM View "evaluate media queries and
+    /// report changes").
+    MediaQueryListEvent {
+        media: String,
+        matches: bool,
+    },
     /// `CustomEvent` with its `detail`.
     CustomEvent {
         detail: Value,
@@ -432,6 +438,19 @@ fn target_value(
             Ok(object.map_or(Value::Null, Value::Object))
         }
     }
+}
+
+/// The JavaScript objects of the object targets that have listeners or
+/// event handlers (for areas that must notify their own event targets,
+/// such as `MediaQueryList`).
+pub(crate) fn listening_objects(host: &ScriptHost) -> Vec<Object> {
+    host.bindings
+        .events
+        .objects
+        .borrow()
+        .values()
+        .cloned()
+        .collect()
 }
 
 /// Forget an object target's JavaScript object once it has no listeners

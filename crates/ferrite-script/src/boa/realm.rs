@@ -421,8 +421,29 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
                 enumerable,
                 configurable,
             } => {
-                let get = get.map(|f| interfaces::accessor_function(context, "get", key, f));
-                let set = set.map(|f| interfaces::accessor_function(context, "set", key, f));
+                let get = get.map(|f| interfaces::accessor_function(context, "get", key, f, None));
+                let set = set.map(|f| interfaces::accessor_function(context, "set", key, f, None));
+                PropertyDescriptor::builder()
+                    .get(get.map_or_else(JsValue::undefined, JsValue::from))
+                    .set(set.map_or_else(JsValue::undefined, JsValue::from))
+                    .enumerable(enumerable)
+                    .configurable(configurable)
+                    .build()
+            }
+            PropertyDef::AccessorWithData {
+                get,
+                set,
+                data,
+                enumerable,
+                configurable,
+            } => {
+                let slot = shared(context).new_slot(data);
+                let get = get.map(|f| {
+                    interfaces::accessor_function(context, "get", key, f, Some(slot.clone()))
+                });
+                let set = set.map(|f| {
+                    interfaces::accessor_function(context, "set", key, f, Some(slot.clone()))
+                });
                 PropertyDescriptor::builder()
                     .get(get.map_or_else(JsValue::undefined, JsValue::from))
                     .set(set.map_or_else(JsValue::undefined, JsValue::from))

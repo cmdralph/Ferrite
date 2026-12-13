@@ -25,6 +25,9 @@ impl Engine {
             self.device = device.clone();
             self.page.borrow_mut().set_device(device);
             self.sync_script_view();
+            // Media query lists report the change at once: a page without
+            // animation frame callbacks gets no "update the rendering".
+            self.report_media_query_changes();
         }
     }
 

@@ -410,6 +410,16 @@ pub enum PropertyDef {
         enumerable: bool,
         configurable: bool,
     },
+    /// An accessor whose functions carry `data` ([`CallArgs::data`]): one
+    /// native pair serves many properties, each told which it is by its
+    /// data (`CSSStyleDeclaration`'s hundreds of property attributes).
+    AccessorWithData {
+        get: Option<NativeFn>,
+        set: Option<NativeFn>,
+        data: HostData,
+        enumerable: bool,
+        configurable: bool,
+    },
 }
 
 /// A promise and its resolving functions (ECMA-262 §27.2.1.5

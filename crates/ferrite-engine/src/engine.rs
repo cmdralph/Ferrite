@@ -853,10 +853,28 @@ impl Engine {
     /// the frame at once (not at the next [`FRAME_INTERVAL`]) so animation
     /// keeps pace with the display.
     fn update_the_rendering(&mut self, now: Instant) {
+        self.report_media_query_changes();
         self.run_animation_frame_callbacks();
         let log = self.setup.compat.clone();
         let url = self.page.borrow().url_arc();
         log.scope(Some(url), || self.produce_frame(now));
+    }
+
+    /// CSSOM View §4.2 "evaluate media queries and report changes" for
+    /// the document: a no-op unless the device changed since the last
+    /// evaluation (see [`ScriptRuntime::evaluate_media_queries`]).
+    pub(crate) fn report_media_query_changes(&mut self) {
+        if self.script.is_none() {
+            return;
+        }
+        self.sync_script_view();
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        if let Some(runtime) = self.script.as_mut() {
+            log.scope(Some(url), || runtime.evaluate_media_queries());
+        }
+        self.flush_page_events();
+        self.apply_script_requests();
     }
 
     /// HTML §8.10 "run the animation frame callbacks" for the document.
