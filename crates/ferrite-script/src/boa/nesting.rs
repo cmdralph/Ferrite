@@ -143,10 +143,11 @@
 //! may take 0.1 to 0.2 s as it is lexed, over and above time linear in its
 //! length (0.02 s per megabyte of plain characters, up to 3 s of
 //! case-insensitive classes), and as much again as it is compiled, every
-//! time it is evaluated. A source may hold many such literals. That is left
-//! to the watchdog for hung scripts, which cannot interrupt Boa within one
-//! literal. The time a regular expression takes to match is not bounded here
-//! at all.
+//! time it is evaluated. It may take up to about 100 bytes of memory per
+//! character as it is lexed and 200 as it is compiled. A source may hold
+//! many such literals. That is left to the watchdog for hung scripts, which
+//! cannot interrupt Boa within one literal. The time a regular expression
+//! takes to match is not bounded here at all.
 //!
 //! Regular expressions built from strings at run time (`new RegExp(s)`,
 //! `s.match(p)`, `s.search(p)`, …) are not source text, so they are not
@@ -2370,13 +2371,33 @@ mod tests {
 
     #[test]
     fn scans_peeked_at_slashes_in_linear_time() {
-        // Every `/` starts a literal that reaches to the end of the line
-        // (in a class), as far as Boa's lexer goes.
-        for unit in ["a/[", "let/[", "x/[ ", "{x/[", "a/b[/**/"] {
+        let scan = |unit: &str| {
             let source: Vec<u16> = unit.repeat(2_000_000 / unit.len()).encode_utf16().collect();
             let start = Instant::now();
-            let _ = check(&source);
+            let result = check(&source);
             assert!(start.elapsed() < Duration::from_secs(2), "{unit}");
+            result.is_ok()
+        };
+        // Every `/` starts a literal that reaches to the end of the line
+        // (in a class), as far as Boa's lexer goes: reading each would take
+        // quadratic time.
+        for unit in ["1/[", "a/[", "let/[", "{x/[", "a/b[/**/"] {
+            assert!(!scan(unit), "{unit}");
+        }
+        // So here, where the brackets of the division reading balance.
+        for unit in ["({x/'['});", "let/'[';", "function f(a/'['){}"] {
+            assert!(!scan(unit), "{unit}");
+        }
+        // After operands there is nothing to read ahead, up to the end.
+        for unit in ["x=1/'[';", "x=a.b/'[';", "x=f(a/'[',b/2);"] {
+            assert!(scan(unit), "{unit}");
+        }
+        // The value that starts a statement is not known to be one, nor
+        // are the arguments of a call there: a line of them is accepted
+        // unless the classes they seem to open reach its end.
+        for unit in ["1/'[';", "f(a/'[',b/2);"] {
+            assert!(!scan(unit), "{unit}");
+            assert!(scan(&unit.replace('[', "[]")), "{unit}");
         }
     }
 
