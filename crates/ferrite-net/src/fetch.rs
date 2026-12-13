@@ -1,7 +1,8 @@
 //! The fetch algorithm: a browser-engine subset of WHATWG Fetch §4 —
 //! main fetch and scheme dispatch (§4.1, §4.3), HTTP fetch with redirects
-//! (§4.4, §4.5), HTTP-network-or-cache fetch (§4.6) and HTTP-network fetch
-//! (§4.7) — wired to the connection pool, cookie jar, HTTP cache,
+//! (§4.4, §4.5), HTTP-network-or-cache fetch (§4.6), HTTP-network fetch
+//! (§4.7) and the CORS-preflight fetch (§4.8; the rules live in
+//! [`crate::cors`]) — wired to the connection pool, cookie jar, HTTP cache,
 //! interceptor and observers.
 
 use std::net::SocketAddr;
@@ -18,6 +19,7 @@ use url::{Origin, Url};
 
 use crate::cache::{CacheKey, Lookup, StoredResponse, is_storable, url_key};
 use crate::cookies::CookieContext;
+use crate::cors::{self, CorsRequest, PreflightScope, Tainting};
 use crate::data_url::process_data_url;
 use crate::decode::ContentDecoder;
 use crate::error::{NetError, TimeoutPhase};
@@ -86,6 +88,8 @@ struct FetchState {
     destination: Destination,
     mode: RequestMode,
     use_cors_preflight: bool,
+    /// Fetch §2.2.5 "response tainting" of the current hop.
+    tainting: Tainting,
     redirect_mode: RedirectMode,
     credentials: CredentialsMode,
     referrer: Referrer,
@@ -123,6 +127,7 @@ impl FetchState {
             destination: request.destination,
             mode,
             use_cors_preflight: request.use_cors_preflight,
+            tainting: Tainting::Basic,
             redirect_mode: request.redirect,
             credentials: request.credentials,
             referrer: request.referrer,
@@ -373,7 +378,17 @@ async fn main_fetch(
         let hop_start = st.elapsed();
         st.timing.reset_hop(hop_start);
         match url.scheme() {
-            "http" | "https" => {}
+            "http" | "https" => {
+                // Fetch §4.1 "main fetch": mode and tainting of this hop,
+                // before anything is sent (a redirect re-runs this).
+                st.tainting = cors::response_tainting(
+                    st.mode,
+                    st.origin.as_ref(),
+                    &url,
+                    st.tainting,
+                    st.redirect_mode,
+                )?;
+            }
             "about" => {
                 // Fetch §4.3: only about:blank has a response.
                 if url.path() != "blank" {
@@ -466,7 +481,21 @@ async fn main_fetch(
             }
         }
 
+        // Fetch §4.4 step 4: a CORS request that needs a preflight does not
+        // reach the network before the preflight succeeded.
+        if st.tainting == Tainting::Cors {
+            cors_preflight(inner, st, &url).await?;
+        }
         let hop = http_network_or_cache_fetch(inner, st, rec).await?;
+        // Fetch §4.4 step 5: the CORS check, on every response of a CORS
+        // request (redirects and cached responses included).
+        if st.tainting == Tainting::Cors {
+            cors::cors_check(
+                &hop.headers,
+                &serialized_request_origin(st),
+                st.credentials == CredentialsMode::Include,
+            )?;
+        }
         // Fetch §4.4 step 8: redirect statuses, by redirect mode.
         if matches!(hop.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             match st.redirect_mode {
@@ -482,6 +511,14 @@ async fn main_fetch(
                 RedirectMode::Follow if hop.headers.contains_key(header::LOCATION) => {
                     follow_redirect(inner, st, hop).await?;
                     continue;
+                }
+                // A non-navigation request gets an opaque-redirect response
+                // (below); its Location must still be a valid URL.
+                RedirectMode::Manual
+                    if st.mode != RequestMode::Navigate
+                        && hop.headers.contains_key(header::LOCATION) =>
+                {
+                    location_url(&url, &hop.headers)?;
                 }
                 RedirectMode::Follow | RedirectMode::Manual => {}
             }
@@ -577,12 +614,10 @@ fn location_value(headers: &HeaderMap) -> Result<String, NetError> {
     Ok(first)
 }
 
-/// Fetch §4.5 "HTTP-redirect fetch" for a redirect response.
-async fn follow_redirect(inner: &Inner, st: &mut FetchState, hop: Hop) -> Result<(), NetError> {
-    let current = st.current_url();
-    let location_raw = location_value(&hop.headers)?;
-    // The location URL (Fetch §2.2.6), with the request's fragment
-    // inherited when the location has none.
+/// The location URL of a redirect response (Fetch §2.2.6), with the
+/// request's fragment inherited when the location has none.
+fn location_url(current: &Url, headers: &HeaderMap) -> Result<Url, NetError> {
+    let location_raw = location_value(headers)?;
     let mut location = current
         .join(location_raw.trim())
         .map_err(|e| NetError::InvalidRedirect(format!("bad Location {location_raw:?}: {e}")))?;
@@ -591,6 +626,13 @@ async fn follow_redirect(inner: &Inner, st: &mut FetchState, hop: Hop) -> Result
     {
         location.set_fragment(Some(fragment));
     }
+    Ok(location)
+}
+
+/// Fetch §4.5 "HTTP-redirect fetch" for a redirect response.
+async fn follow_redirect(inner: &Inner, st: &mut FetchState, hop: Hop) -> Result<(), NetError> {
+    let current = st.current_url();
+    let location = location_url(&current, &hop.headers)?;
     // Steps 6-8. This is also what keeps web content from redirecting
     // into `file:`, app schemes (`ferrite:`), `data:` or `javascript:`.
     if !matches!(location.scheme(), "http" | "https") {
@@ -599,11 +641,12 @@ async fn follow_redirect(inner: &Inner, st: &mut FetchState, hop: Hop) -> Result
         )));
     }
     // Step 9: a CORS request may not be redirected to another origin's URL
-    // that carries credentials.
+    // that carries credentials, nor may a CORS-tainted one to any.
     let has_credentials = !location.username().is_empty() || location.password().is_some();
     if has_credentials
-        && st.mode == RequestMode::Cors
-        && st.origin.as_ref().is_some_and(|o| *o != location.origin())
+        && ((st.mode == RequestMode::Cors
+            && st.origin.as_ref().is_some_and(|o| *o != location.origin()))
+            || st.tainting == Tainting::Cors)
     {
         return Err(NetError::InvalidRedirect(
             "cross-origin CORS redirect to a URL with credentials".into(),
@@ -1002,6 +1045,129 @@ fn span_since(start: Instant, (a, b): (Instant, Instant)) -> Span {
     }
 }
 
+/// The request origin as the `Origin` header and the CORS check see it
+/// (Fetch §3.2.5). A request without an origin is never CORS-tainted.
+fn serialized_request_origin(st: &FetchState) -> String {
+    st.origin.as_ref().map_or_else(
+        || "null".to_string(),
+        |origin| cors::serialize_request_origin(origin, has_redirect_tainted_origin(st)),
+    )
+}
+
+/// Fetch §4.8 "CORS-preflight fetch", with the preflight cache of §4.9:
+/// when the request needs a preflight that the cache does not cover, sends
+/// `OPTIONS` to the request URL and checks the response. The preflight has
+/// no credentials, no body, bypasses the HTTP cache, is not intercepted a
+/// second time and never follows a redirect (a redirect status fails the
+/// check).
+async fn cors_preflight(inner: &Inner, st: &FetchState, url: &Url) -> Result<(), NetError> {
+    let unsafe_names = cors::cors_unsafe_request_header_names(&st.headers);
+    let origin = serialized_request_origin(st);
+    let include_credentials = st.credentials == CredentialsMode::Include;
+    let request = CorsRequest {
+        origin: &origin,
+        include_credentials,
+        method: &st.method,
+        use_preflight_flag: st.use_cors_preflight,
+        unsafe_names: &unsafe_names,
+    };
+    if !request.needs_preflight() {
+        return Ok(());
+    }
+    let partition = st
+        .effective_top_level_site(url)
+        .map(|site| site.to_string())
+        .unwrap_or_default();
+    let url_text = url_key(url);
+    let scope = PreflightScope {
+        partition: &partition,
+        origin: &origin,
+        url: &url_text,
+    };
+    if inner
+        .preflight
+        .is_covered(&scope, &request, inner.cache.now())
+    {
+        return Ok(());
+    }
+
+    // Steps 1-6: the preflight request. Only headers this layer owns; none
+    // of the author's, and no `Cookie`.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+    insert_str(
+        &mut headers,
+        header::ACCESS_CONTROL_REQUEST_METHOD,
+        st.method.as_str(),
+    );
+    if let Some(value) = cors::request_headers_value(&unsafe_names) {
+        headers.insert(header::ACCESS_CONTROL_REQUEST_HEADERS, value);
+    }
+    insert_str(&mut headers, header::ORIGIN, &origin);
+    if let Some(referrer) = determine_referrer(&st.referrer, st.referrer_policy, url) {
+        insert_str(&mut headers, header::REFERER, referrer.as_str());
+    }
+    if !inner.config.accept_language.is_empty() {
+        insert_str(
+            &mut headers,
+            header::ACCEPT_LANGUAGE,
+            &inner.config.accept_language,
+        );
+    }
+    insert_str(&mut headers, header::USER_AGENT, &inner.config.user_agent);
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("gzip, deflate, br"),
+    );
+    if is_potentially_trustworthy(url) {
+        headers.insert(
+            HeaderName::from_static("sec-fetch-dest"),
+            HeaderValue::from_static(st.destination.as_str()),
+        );
+        headers.insert(
+            HeaderName::from_static("sec-fetch-mode"),
+            HeaderValue::from_static(RequestMode::Cors.as_str()),
+        );
+        headers.insert(
+            HeaderName::from_static("sec-fetch-site"),
+            HeaderValue::from_static(sec_fetch_site(st)),
+        );
+    }
+
+    let key = PoolKey::from_url(url)?.with_partition(partition.clone());
+    let body = Bytes::new();
+    let build = |h2: bool| build_request(url, &Method::OPTIONS, &headers, &body, h2);
+    let mut on_connected = |_: &ConnInfo, _: bool| {};
+    let sent = inner
+        .pool
+        .send(
+            &key,
+            &build,
+            &mut on_connected,
+            inner.config.request_timeout,
+        )
+        .await
+        .map_err(|error| https_only_error(st, error))?;
+    let (parts, mut incoming) = sent.response.into_parts();
+    if parts.status == StatusCode::SWITCHING_PROTOCOLS {
+        return Err(NetError::Protocol(
+            "unexpected 101 Switching Protocols response".into(),
+        ));
+    }
+    // Unlike the main exchange, the preflight's body is never read: it is
+    // drained (bounded) so the connection can be reused, or dropped.
+    if drain(&mut incoming).await && connection_reusable(&parts.headers) {
+        sent.lease.release();
+    }
+
+    // Steps 7-24.
+    let grant = cors::check_preflight_response(parts.status, &parts.headers, &request)?;
+    inner
+        .preflight
+        .store(&scope, include_credentials, &grant, inner.cache.now());
+    Ok(())
+}
+
 /// Fetch §4.6 "HTTP-network-or-cache fetch" and §4.7 "HTTP-network fetch"
 /// for the current URL.
 async fn http_network_or_cache_fetch(
@@ -1022,7 +1188,12 @@ async fn http_network_or_cache_fetch(
     // Cookies (Fetch §3.1.1) unless omitted or third-party-blocked.
     let include_credentials = match st.credentials {
         CredentialsMode::Include => true,
-        CredentialsMode::SameOrigin => st.origin.as_ref().is_none_or(|o| *o == url.origin()),
+        // A hop is credentialed only while the request is untainted
+        // (Fetch §4.6 step 8.9: a redirect back to the origin does not
+        // undo cross-origin tainting).
+        CredentialsMode::SameOrigin => {
+            st.tainting == Tainting::Basic && st.origin.as_ref().is_none_or(|o| *o == url.origin())
+        }
         CredentialsMode::Omit => false,
     };
     let cookie_ctx = cookie_context(st, &url, top_level_site.as_ref());
@@ -1325,6 +1496,26 @@ async fn deliver_http(
     head.remote_addr = remote_addr;
     head.from_cache = from_cache;
     head.revalidated = revalidated;
+    // Fetch §2.2.6 filtered responses. The opaque-redirect response (§4.4
+    // step 8, "manual") replaces the tainted one; navigations get the
+    // redirect itself.
+    let redirect = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+        && headers.contains_key(header::LOCATION);
+    head.response_type =
+        if redirect && st.redirect_mode == RedirectMode::Manual && st.mode != RequestMode::Navigate
+        {
+            ResponseType::OpaqueRedirect
+        } else {
+            match st.tainting {
+                Tainting::Basic => ResponseType::Basic,
+                Tainting::Cors => ResponseType::Cors,
+                Tainting::Opaque => ResponseType::Opaque,
+            }
+        };
+    if head.response_type == ResponseType::Cors {
+        head.cors_exposed_headers =
+            cors::exposed_header_names(&headers, st.credentials == CredentialsMode::Include);
+    }
     rec.status = Some(status);
     rec.version = Some(version);
     rec.response_headers = Some(headers.clone());

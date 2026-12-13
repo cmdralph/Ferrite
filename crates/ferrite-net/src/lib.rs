@@ -32,6 +32,13 @@
 //!   default headers (§4.1 "fetch", §4.6), redirects (§4.5 "HTTP-redirect
 //!   fetch"), referrer computation (W3C Referrer Policy §8.3), `Origin`
 //!   (§3.2) and Fetch Metadata (`Sec-Fetch-*`) headers, cache modes (§4.6).
+//! - The cross-origin protocol: request modes and response tainting (§4.1,
+//!   §4.2), the CORS check (§4.10), CORS-preflight fetches with their
+//!   cache (§4.8, §4.9), the CORS-safelisted method and header rules
+//!   (§2.2.1, §2.2.2), `Access-Control-Expose-Headers`, and opaque and
+//!   opaque-redirect responses. [`ResponseHead::response_type`] and
+//!   [`ResponseHead::cors_exposed_headers`] can be trusted: a response the
+//!   request's origin may not read is a [`NetError::Cors`], not a head.
 //! - Content codings: gzip (multi-member), deflate (zlib-wrapped with a raw
 //!   deflate fallback), brotli, and stacked codings, decoded in a streaming
 //!   fashion with an output cap.
@@ -56,14 +63,17 @@
 //! responses never replay `Set-Cookie`; TLS is 1.2+ with webpki
 //! verification and no insecure fallback.
 //!
-//! Not implemented (documented degradations): CORS response checks (the
-//! engine performs them on the returned headers), HTTP authentication
-//! prompts, proxies, HSTS, HTTP/3, `stale-while-revalidate`, and partial
-//! content caching.
+//! Not implemented (documented degradations): Cross-Origin-Resource-Policy,
+//! Cross-Origin-Embedder-Policy, Cross-Origin-Opener-Policy, opaque
+//! response blocking, Private Network Access, HTTP authentication prompts,
+//! proxies, HSTS, HTTP/3, `stale-while-revalidate`, and partial content
+//! caching. Requests for `file:`, `about:` and app-scheme URLs (only
+//! reachable with [`Request::local_access`]) are not subject to CORS.
 
 mod cache;
 mod clock;
 mod cookies;
+mod cors;
 mod data_url;
 mod date;
 mod decode;

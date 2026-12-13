@@ -236,7 +236,12 @@ pub struct Request {
     pub use_cors_preflight: bool,
     /// Redirect handling.
     pub redirect: RedirectMode,
-    /// Cookie handling.
+    /// Cookie handling. For a cross-origin `cors` request this also decides
+    /// how strict the CORS check is: with [`CredentialsMode::Include`] a
+    /// response must name the origin (not `*`) and send
+    /// `Access-Control-Allow-Credentials: true`. The default is `Include`;
+    /// `fetch()` and font loads use [`CredentialsMode::SameOrigin`], which
+    /// callers must set explicitly.
     pub credentials: CredentialsMode,
     /// The referrer.
     pub referrer: Referrer,
