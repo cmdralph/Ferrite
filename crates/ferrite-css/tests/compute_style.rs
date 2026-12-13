@@ -854,3 +854,17 @@ fn hostile_values_do_not_panic() {
     };
     assert!(w.is_finite() && w < 1e8);
 }
+
+#[test]
+fn large_integers_compute_exactly() {
+    // 2^24 + 1 and above do not fit an f32; z-index is an i32.
+    for (css, want) in [
+        ("z-index: 999999999", 999_999_999),
+        ("z-index: 16777217", 16_777_217),
+        ("z-index: 2147483647", i32::MAX),
+        ("z-index: -2147483648", i32::MIN),
+        ("z-index: 99999999999999999999", i32::MAX),
+    ] {
+        assert_eq!(child(css).box_.z_index, ZIndex::Integer(want), "{css}");
+    }
+}

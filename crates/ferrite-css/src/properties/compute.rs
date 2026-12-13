@@ -794,6 +794,7 @@ impl<'a> Computer<'a> {
             (L::ZIndex, S::IntegerOrAuto(v)) => {
                 let z = match v {
                     None => ZIndex::Auto,
+                    Some(super::numeric::SpecNumber::Int(v)) => ZIndex::Integer(*v),
                     Some(n) => ZIndex::Integer(to_i32(self.number(n))),
                 };
                 set!(self.style, box_, [z_index], z);

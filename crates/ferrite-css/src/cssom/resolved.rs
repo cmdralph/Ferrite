@@ -173,6 +173,12 @@ fn px(v: f32) -> String {
     s
 }
 
+/// Radians to degrees, converted in `f64` so that `30deg` comes back as 30
+/// and not `30.000002`.
+fn degrees(radians: f32) -> f32 {
+    f64::from(radians).to_degrees() as f32
+}
+
 fn num(v: f32) -> String {
     let mut s = String::new();
     push_f32(&mut s, v);
@@ -462,7 +468,7 @@ fn gradient(style: &ComputedStyle, g: &Gradient) -> String {
         } => {
             let dir = match direction {
                 LinearDirection::Angle(a) => {
-                    let mut s = num(a.to_degrees());
+                    let mut s = num(degrees(*a));
                     s.push_str("deg");
                     s
                 }
@@ -519,7 +525,7 @@ fn gradient(style: &ComputedStyle, g: &Gradient) -> String {
         } => format!(
             "{}(from {}deg at {}, {})",
             rep(*repeating, "conic"),
-            num(from_angle.to_degrees()),
+            num(degrees(*from_angle)),
             position_text(position),
             items(it)
         ),
@@ -545,7 +551,7 @@ fn filter(style: &ComputedStyle, f: &FilterFunction) -> String {
         FilterFunction::Contrast(v) => format!("contrast({})", num(*v)),
         FilterFunction::DropShadow(s) => format!("drop-shadow({})", shadow(style, s, false)),
         FilterFunction::Grayscale(v) => format!("grayscale({})", num(*v)),
-        FilterFunction::HueRotate(a) => format!("hue-rotate({}deg)", num(a.to_degrees())),
+        FilterFunction::HueRotate(a) => format!("hue-rotate({}deg)", num(degrees(*a))),
         FilterFunction::Invert(v) => format!("invert({})", num(*v)),
         FilterFunction::Opacity(v) => format!("opacity({})", num(*v)),
         FilterFunction::Saturate(v) => format!("saturate({})", num(*v)),
@@ -797,7 +803,7 @@ fn individual_text(list: &[TransformFunction], which: usize) -> String {
                 format!("{} {}", lp(x), lp(y))
             }
         }
-        (1, Some(TransformFunction::Rotate(a))) => format!("{}deg", num(a.to_degrees())),
+        (1, Some(TransformFunction::Rotate(a))) => format!("{}deg", num(degrees(*a))),
         (2, Some(TransformFunction::Scale(x, y))) => {
             if x == y {
                 num(*x)

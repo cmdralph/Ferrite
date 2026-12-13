@@ -2162,3 +2162,33 @@ fn cssom_core_4_transform_leaves_out_the_individual_properties() {
         Some("matrix(1, 0, 0, 1, 0, 0)")
     );
 }
+
+#[test]
+fn cssom_core_5_numbers_come_from_the_f32() {
+    assert_eq!(value("width: 33.3%", "width"), "33.3%");
+    assert_eq!(value("left: 100.1px", "left"), "100.1px");
+    assert_eq!(value("top: 300.7px", "top"), "300.7px");
+    assert_eq!(value("height: 16.8px", "height"), "16.8px");
+    assert_eq!(value("opacity: 0.1", "opacity"), "0.1");
+    // More than six decimals are cut to six.
+    assert_eq!(value("opacity: 0.1234567", "opacity"), "0.123457");
+    assert_eq!(value("width: 16777216px", "width"), "16777216px");
+    // Computed values: a number line-height and an angle.
+    let mut s = style();
+    Arc::make_mut(&mut s.font).line_height = LineHeight::Number(1.2);
+    assert_eq!(resolved(&s, "line-height").as_deref(), Some("19.2px"));
+    let b = Arc::make_mut(&mut s.box_);
+    b.individual_transforms[1] = Arc::from(vec![TransformFunction::Rotate(30f32.to_radians())]);
+    assert_eq!(resolved(&s, "rotate").as_deref(), Some("30deg"));
+}
+
+#[test]
+fn cssom_core_18_large_integers_read_back_exactly() {
+    assert_eq!(value("z-index: 2147483647", "z-index"), "2147483647");
+    assert_eq!(value("z-index: 999999999", "z-index"), "999999999");
+    assert_eq!(value("z-index: -2147483648", "z-index"), "-2147483648");
+    assert_eq!(value("z-index: 16777217", "z-index"), "16777217");
+    assert_eq!(value("order: 123456789", "order"), "123456789");
+    // Beyond i32 the value is clamped by the computed value, not rewritten.
+    assert_eq!(value("z-index: 5", "z-index"), "5");
+}

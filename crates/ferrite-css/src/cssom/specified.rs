@@ -55,8 +55,26 @@ pub(crate) fn push_number(out: &mut String, v: f64) {
     }
 }
 
+/// Append an `f32` `<number>`: the shortest decimal text that reads back as
+/// the same `f32` (so `33.3` and not the widened `33.299999`), cut to six
+/// decimals as CSSOM asks. Integers are written exactly.
 pub(crate) fn push_f32(out: &mut String, v: f32) {
-    push_number(out, f64::from(v));
+    if !v.is_finite() {
+        out.push('0');
+        return;
+    }
+    let start = out.len();
+    let _ = write!(out, "{v}");
+    let decimals = out[start..]
+        .find('.')
+        .map_or(0, |dot| out.len() - start - dot - 1);
+    if decimals > 6 {
+        out.truncate(start);
+        push_number(out, f64::from(v));
+    } else if &out[start..] == "-0" {
+        out.truncate(start);
+        out.push('0');
+    }
 }
 
 fn dimension(out: &mut String, v: f32, unit: &str) {
@@ -292,6 +310,9 @@ pub(crate) fn push_length(out: &mut String, l: &SpecLength) {
 pub(crate) fn push_number_value(out: &mut String, n: &SpecNumber) {
     match n {
         SpecNumber::Value(v) => push_f32(out, *v),
+        SpecNumber::Int(v) => {
+            let _ = write!(out, "{v}");
+        }
         SpecNumber::Calc(node, _) => push_calc(out, node, ""),
     }
 }
@@ -300,6 +321,7 @@ pub(crate) fn push_number_value(out: &mut String, n: &SpecNumber) {
 fn push_angle(out: &mut String, n: &SpecNumber) {
     match n {
         SpecNumber::Value(v) => dimension(out, *v, "deg"),
+        SpecNumber::Int(v) => dimension(out, *v as f32, "deg"),
         SpecNumber::Calc(node, _) => push_calc(out, node, "deg"),
     }
 }
@@ -309,6 +331,7 @@ fn push_number_or_percent(out: &mut String, n: &NumberOrPercent) {
         NumberOrPercent::Number(n) => push_number_value(out, n),
         NumberOrPercent::Percent(p) => match p {
             SpecNumber::Value(v) => dimension(out, *v, "%"),
+            SpecNumber::Int(v) => dimension(out, *v as f32, "%"),
             SpecNumber::Calc(node, _) => push_calc(out, node, "%"),
         },
     }
