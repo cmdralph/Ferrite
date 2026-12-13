@@ -816,6 +816,7 @@ impl Engine {
         self.script
             .as_ref()
             .is_some_and(ScriptRuntime::has_animation_frame_callbacks)
+            || self.rendering_steps_pending()
     }
 
     /// Ask the UI for an animation frame when callbacks wait for one, the
@@ -867,6 +868,7 @@ impl Engine {
             return;
         }
         self.sync_script_view();
+        self.run_scroll_and_resize_steps();
         let log = self.setup.compat.clone();
         let url = self.page.borrow().url_arc();
         if let Some(runtime) = self.script.as_mut() {
@@ -1026,6 +1028,7 @@ impl Engine {
     /// followed. Engine code that runs script outside input (scripts,
     /// tasks, timers, animation frames) calls this afterwards too.
     pub(crate) fn apply_script_requests(&mut self) -> bool {
+        self.apply_geometry_requests();
         let Some(runtime) = self.script.as_ref() else {
             return false;
         };

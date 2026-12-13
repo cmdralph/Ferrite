@@ -26,6 +26,7 @@ pub(crate) mod encoding;
 pub(crate) mod events;
 pub(crate) mod fetch;
 pub(crate) mod form_data;
+pub(crate) mod geometry;
 pub(crate) mod html_elements;
 pub(crate) mod interaction;
 pub(crate) mod iterable;
@@ -91,6 +92,7 @@ pub(crate) struct State {
     pub body: body::BodyState,
     pub fetch: fetch::FetchState,
     pub mutation_observer: mutation_observer::MutationObserverState,
+    pub geometry: geometry::GeometryState,
 }
 
 impl State {
@@ -111,6 +113,7 @@ impl State {
             body: body::BodyState::default(),
             fetch: fetch::FetchState::default(),
             mutation_observer: mutation_observer::MutationObserverState::default(),
+            geometry: geometry::GeometryState::default(),
         }
     }
 }
@@ -133,6 +136,7 @@ pub(crate) fn install(realm: &mut dyn Realm) -> Result<(), Throw> {
     body::install(realm)?;
     fetch::install(realm)?;
     mutation_observer::install(realm)?;
+    geometry::install(realm)?;
     // The named properties object (`window.someId`) between
     // `Window.prototype` and `EventTarget.prototype` (WebIDL §3.7.4).
     node::install_window_named_properties(realm)?;

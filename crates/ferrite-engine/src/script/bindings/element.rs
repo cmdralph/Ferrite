@@ -22,10 +22,10 @@
 //! insertion adopts the inserted node first ([`node::adopt_into`]) and
 //! runs [`post_insert`] afterwards.
 //!
-//! Not in this pass (absent rather than faked): geometry
-//! (`getBoundingClientRect`, `client*`, `scroll*`), shadow DOM
+//! Not in this pass (absent rather than faked): shadow DOM
 //! (`attachShadow`, `shadowRoot`), `animate`, `requestFullscreen`,
-//! `getHTML`/`setHTMLUnsafe`.
+//! `getHTML`/`setHTMLUnsafe`. Geometry (`getBoundingClientRect`,
+//! `client*`, `scroll*`) is [`super::geometry`].
 
 mod attr;
 mod markup;
