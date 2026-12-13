@@ -2,6 +2,7 @@
 //! input, driven by [`Msg`]s. The tab thread ([`crate::tab`]) and the
 //! synchronous [`crate::HeadlessPage`] both drive an [`Engine`].
 
+mod fetching;
 mod navigation;
 mod scrolling;
 
@@ -380,6 +381,7 @@ impl Engine {
             Msg::Decoded { token, output } => {
                 self.page.borrow_mut().decoded(token, output);
             }
+            Msg::Script { token, event } => self.script_fetch_event(token, event),
         }
     }
 

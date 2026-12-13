@@ -21,6 +21,7 @@ pub struct Req {
     pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 impl Req {
@@ -182,6 +183,7 @@ fn serve(stream: TcpStream, handler: &Handler, requests: &Mutex<Vec<Req>>, stop:
         method,
         path,
         headers,
+        body,
     };
     requests.lock().unwrap().push(req.clone());
     let resp = handler(&req);
