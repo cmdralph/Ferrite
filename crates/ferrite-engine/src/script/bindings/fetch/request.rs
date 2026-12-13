@@ -128,6 +128,10 @@ impl HasBody for RequestData {
     fn body(&self) -> &RefCell<Option<Body>> {
         &self.body
     }
+
+    fn headers(&self) -> &HeadersData {
+        &self.headers
+    }
 }
 
 impl RequestData {
@@ -752,9 +756,8 @@ fn clone(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     Ok(Value::Object(new_request_object(realm, None, copy)?))
 }
 
-/// Fetch §5.4 `Request`. `body`, `blob()` and `formData()` are undefined:
-/// there are no streams, `Blob` or `FormData` bodies yet (see the module
-/// docs of [`super`]).
+/// Fetch §5.4 `Request`. `body` is undefined: there are no streams (see the
+/// module docs of [`super`]).
 const REQUEST: InterfaceDef = InterfaceDef {
     name: "Request",
     parent: None,
@@ -772,9 +775,19 @@ const REQUEST: InterfaceDef = InterfaceDef {
             f: array_buffer,
         },
         MethodDef {
+            name: "blob",
+            length: 0,
+            f: blob,
+        },
+        MethodDef {
             name: "bytes",
             length: 0,
             f: bytes,
+        },
+        MethodDef {
+            name: "formData",
+            length: 0,
+            f: form_data,
         },
         MethodDef {
             name: "json",

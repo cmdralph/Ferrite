@@ -516,7 +516,7 @@ fn request_attributes_and_validation() {
                   r.isReloadNavigation, r.isHistoryNavigation, r.bodyUsed, r.signal instanceof AbortSignal, r.signal === r.signal,
                   typeof r.body, typeof r.blob, typeof r.formData, r.headers.get('content-type')].join('|')"
             ),
-            "https://example.test/dir/rel?q#frag|POST|cors|omit|no-store|manual||origin|sha256-x|true||half|false|false|false|true|true|undefined|undefined|undefined|text/plain;charset=UTF-8"
+            "https://example.test/dir/rel?q#frag|POST|cors|omit|no-store|manual||origin|sha256-x|true||half|false|false|false|true|true|undefined|function|function|text/plain;charset=UTF-8"
         );
         assert_eq!(
             js::eval(
@@ -815,8 +815,8 @@ fn xhr_state_errors() {
                  t(() => x.setRequestHeader('a', 'b\\nc'));
                  t(() => x.responseText);
                  out.push(x.readyState, x.status, x.statusText === '', x.responseText === '', x.response === '', String(x.getResponseHeader('a')), x.getAllResponseHeaders() === '');
-                 t(() => { x.responseType = 'blob'; }); out.push(x.responseType === '');
-                 t(() => { x.responseType = 'document'; }); out.push(x.responseType === '');
+                 t(() => { x.responseType = 'blob'; }); out.push(x.responseType);
+                 t(() => { x.responseType = 'document'; }); out.push(x.responseType);
                  t(() => { x.responseType = 'json'; }); out.push(x.responseType);
                  t(() => { x.timeout = 50; }); out.push(x.timeout);
                  t(() => { x.withCredentials = true; }); out.push(x.withCredentials);
@@ -825,7 +825,7 @@ fn xhr_state_errors() {
                  out.push(x.upload instanceof XMLHttpRequestUpload, x.upload === x.upload, x instanceof XMLHttpRequestEventTarget, x instanceof EventTarget);
                  out.join(',')"
             ),
-            "InvalidStateError,InvalidStateError,SyntaxError,SecurityError,SyntaxError,TypeError,ok,SyntaxError,SyntaxError,ok,1,0,true,true,true,null,true,ok,true,ok,true,ok,json,ok,50,ok,true,ok,012344,true,true,true,true"
+            "InvalidStateError,InvalidStateError,SyntaxError,SecurityError,SyntaxError,TypeError,ok,SyntaxError,SyntaxError,ok,1,0,true,true,true,null,true,ok,blob,ok,blob,ok,json,ok,50,ok,true,ok,012344,true,true,true,true"
         );
         // After send(): InvalidStateError for repeated send() and header changes.
         let log = run(
@@ -1242,6 +1242,272 @@ fn cross_origin_xhr_without_cors_headers_errors() {
                 "[xhr.status, xhr.responseText === '', xhr.getAllResponseHeaders() === ''].join()"
             ),
             "0,true,true"
+        );
+    });
+}
+
+/// A server of another origin that allows the origin asking (Fetch §3.3
+/// "CORS protocol").
+fn cors_server() -> Server {
+    Server::start(|req| {
+        let origin = req.header("origin").unwrap_or("none").to_owned();
+        let preflight = req.method == "OPTIONS";
+        let allowed = |resp: Resp| resp.header("Access-Control-Allow-Origin", &origin);
+        match req.path.as_str() {
+            "/exposed" => allowed(Resp::new(200, "text/plain", "shared"))
+                .header("Access-Control-Expose-Headers", "X-Shown")
+                .header("X-Shown", "yes")
+                .header("X-Hidden", "no"),
+            "/star" => Resp::new(200, "text/plain", "star")
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Access-Control-Allow-Credentials", "true"),
+            "/login" => allowed(Resp::new(200, "text/plain", "in"))
+                .header("Access-Control-Allow-Credentials", "true")
+                .header("Set-Cookie", "session=1; Path=/"),
+            "/cookie" => allowed(Resp::new(
+                200,
+                "text/plain",
+                req.header("cookie").unwrap_or("none"),
+            ))
+            .header("Access-Control-Allow-Credentials", "true"),
+            "/api" if preflight => allowed(Resp::new(204, "text/plain", ""))
+                .header("Access-Control-Allow-Methods", "PUT")
+                .header("Access-Control-Allow-Headers", "content-type, x-token"),
+            "/api" => allowed(Resp::new(200, "text/plain", req.body.clone())),
+            "/strict" if preflight => allowed(Resp::new(204, "text/plain", "")),
+            "/strict" => allowed(Resp::new(200, "text/plain", "unreachable")),
+            _ => Resp::not_found(),
+        }
+    })
+}
+
+/// The methods of the requests `server` got for `path`.
+fn methods(server: &Server, path: &str) -> Vec<String> {
+    let requests = server.requests().into_iter();
+    requests
+        .filter(|r| r.path == path)
+        .map(|r| r.method)
+        .collect()
+}
+
+#[test]
+fn cross_origin_responses_that_allow_the_origin_are_shared() {
+    js::on_tab_thread(|| {
+        let server = echo_server();
+        let other = cors_server();
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            &format!(
+                "fetch('{0}').then(async r => {{
+                   log.push(r.type, r.status, r.url === '{0}', r.headers.get('x-shown'), String(r.headers.get('x-hidden')), r.headers.get('content-type'), await r.text());
+                   var x = new XMLHttpRequest(); x.open('GET', '{0}');
+                   x.onload = function () {{
+                     log.push(x.responseText, x.getResponseHeader('x-shown'), String(x.getResponseHeader('x-hidden')), x.getAllResponseHeaders().includes('x-hidden'));
+                     done = true;
+                   }};
+                   x.send();
+                 }});",
+                other.url("/exposed")
+            ),
+        );
+        assert_eq!(
+            log,
+            "cors|200|true|yes|null|text/plain|shared|shared|yes|null|false"
+        );
+        // Simple requests need no preflight.
+        assert_eq!(methods(&other, "/exposed"), ["GET", "GET"]);
+        // A request whose mode is "same-origin" is not sent at all.
+        let log = run(
+            &mut page,
+            &format!(
+                "fetch('{}', {{ mode: 'same-origin' }}).catch(e => {{ log.push(e.name); done = true; }});",
+                other.url("/star")
+            ),
+        );
+        assert_eq!(log, "TypeError");
+        assert_eq!(other.count("/star"), 0);
+    });
+}
+
+#[test]
+fn cross_origin_credentials_need_an_explicit_origin() {
+    js::on_tab_thread(|| {
+        let server = echo_server();
+        let other = cors_server();
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            &format!(
+                "(async function () {{
+                   var get = (path, credentials) => fetch('{0}' + path, {{ credentials }}).then(r => r.text(), e => e.name);
+                   log.push(await get('/star', 'same-origin'), await get('/star', 'include'));
+                   log.push(await get('/login', 'omit'), await get('/cookie', 'include'));
+                   log.push(await get('/login', 'include'), await get('/cookie', 'include'), await get('/cookie', 'same-origin'));
+                   for (let credentials of [true, false]) {{
+                     await new Promise(resolve => {{
+                       var x = new XMLHttpRequest(); x.open('GET', '{0}/cookie'); x.withCredentials = credentials;
+                       x.onloadend = () => {{ log.push(x.responseText); resolve(); }};
+                       x.send();
+                     }});
+                   }}
+                   done = true;
+                 }})();",
+                other.url("")
+            ),
+        );
+        assert_eq!(
+            log,
+            "star|TypeError|in|none|in|session=1|none|session=1|none"
+        );
+    });
+}
+
+#[test]
+fn cross_origin_requests_that_are_not_simple_are_preflighted() {
+    js::on_tab_thread(|| {
+        let server = echo_server();
+        let other = cors_server();
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            &format!(
+                "fetch('{}', {{ method: 'PUT', headers: {{ 'X-Token': 't', 'Content-Type': 'application/json' }}, body: '{{}}' }})
+                   .then(r => r.text()).then(t => {{ log.push(t); done = true; }});",
+                other.url("/api")
+            ),
+        );
+        assert_eq!(log, "{}");
+        assert_eq!(methods(&other, "/api"), ["OPTIONS", "PUT"]);
+        let preflight = &other.requests()[0];
+        assert_eq!(
+            preflight.header("access-control-request-method"),
+            Some("PUT")
+        );
+        assert_eq!(
+            preflight.header("access-control-request-headers"),
+            Some("content-type,x-token")
+        );
+        assert_eq!(preflight.header("x-token"), None);
+
+        // A preflight that does not allow the method or a header: the
+        // request is not sent, and the console says why.
+        for init in [
+            "{ method: 'PUT' }",
+            "{ headers: { 'X-Token': 't' } }",
+            "{ method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } }",
+        ] {
+            let log = run(
+                &mut page,
+                &format!(
+                    "fetch('{}', {init}).catch(e => {{ log.push(e.name, e.message); done = true; }});",
+                    other.url("/strict")
+                ),
+            );
+            assert_eq!(log, "TypeError|Failed to fetch", "{init}");
+        }
+        assert_eq!(
+            methods(&other, "/strict"),
+            ["OPTIONS", "OPTIONS", "OPTIONS"]
+        );
+        assert!(
+            page.console()
+                .iter()
+                .any(|e| e.message.contains(&other.url("/strict")))
+        );
+
+        // A listener on an XHR's upload object forces a preflight.
+        let log = run(
+            &mut page,
+            &format!(
+                "var x = new XMLHttpRequest(); x.open('POST', '{}');
+                 x.upload.onprogress = () => {{}};
+                 x.onloadend = () => {{ log.push(x.status, x.responseText); done = true; }};
+                 x.send('body');",
+                other.url("/api")
+            ),
+        );
+        assert_eq!(log, "200|body");
+        assert_eq!(
+            methods(&other, "/api"),
+            ["OPTIONS", "PUT", "OPTIONS", "POST"]
+        );
+    });
+}
+
+#[test]
+fn redirects_to_another_origin_go_through_the_cors_check() {
+    js::on_tab_thread(|| {
+        let other = cors_server();
+        let (shared, secret) = (other.url("/star"), other.url("/nothing"));
+        let server = Server::start(move |req| match req.path.as_str() {
+            "/to-shared" => Resp::redirect(302, &shared),
+            "/to-secret" => Resp::redirect(302, &secret),
+            _ => Resp::not_found(),
+        });
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "(async function () {
+               var r = await fetch('/to-shared');
+               log.push(r.type, r.redirected, await r.text());
+               await fetch('/to-secret').then(() => log.push('leak'), e => log.push(e.name));
+               r = await fetch('/to-secret', { redirect: 'manual' });
+               log.push(r.type, r.status);
+               done = true;
+             })();",
+        );
+        assert_eq!(log, "cors|true|star|TypeError|opaqueredirect|0");
+    });
+}
+
+// ----------------------------------------------------------------------
+// Blobs and form data
+// ----------------------------------------------------------------------
+
+#[test]
+fn bodies_become_blobs_and_form_data() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|req| match req.path.as_str() {
+            // Sends the body back with the content type it came with.
+            "/echo" => Resp::new(
+                200,
+                req.header("content-type").unwrap_or("text/plain"),
+                req.body.clone(),
+            ),
+            _ => Resp::not_found(),
+        });
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "(async function () {
+               var post = body => fetch('/echo', { method: 'POST', body });
+               var b = await (await post(new Blob(['ab', 'c'], { type: 'text/x-y' }))).blob();
+               log.push(b instanceof Blob, b.type, b.size, await b.text());
+               var fd = new FormData(); fd.append('a', '1'); fd.append('f', new Blob(['data'], { type: 'image/png' }), 'n.png');
+               var got = await (await post(fd)).formData();
+               log.push(got.get('a'), got.get('f').name, got.get('f').type, await got.get('f').text());
+               got = await (await post(new URLSearchParams('x=1&x=2'))).formData();
+               log.push(got.getAll('x').join());
+               await (await post('plain')).formData().catch(e => log.push(e.name));
+               got = await new Request('/', { method: 'POST', body: fd }).formData();
+               log.push([...got.keys()].join());
+               b = await new Response(null).blob();
+               log.push(b.size, b.type === '');
+               await new Promise(resolve => {
+                 var x = new XMLHttpRequest(); x.open('POST', '/echo'); x.responseType = 'blob';
+                 x.onload = async () => {
+                   log.push(x.response.type, x.response.size, x.response === x.response);
+                   resolve();
+                 };
+                 x.send(new Blob(['xyz'], { type: 'a/b' }));
+               });
+               done = true;
+             })();",
+        );
+        assert_eq!(
+            log,
+            "true|text/x-y|3|abc|1|n.png|image/png|data|1,2|TypeError|a,f|0|true|a/b|3|true"
         );
     });
 }

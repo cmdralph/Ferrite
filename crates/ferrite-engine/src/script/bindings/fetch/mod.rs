@@ -30,9 +30,7 @@
 //! - **No streams.** Ferrite has no `ReadableStream`, so
 //!   `Request.prototype.body` and `Response.prototype.body` are left
 //!   undefined (feature detection), and `duplex` only validates. Bodies are
-//!   read with `text()`, `json()`, `arrayBuffer()` and `bytes()`.
-//! - **No `Blob`/`FormData` bodies yet**: `blob()` and `formData()` are
-//!   undefined until those interfaces exist.
+//!   read whole, with `text()`, `json()`, `blob()`, ….
 //! - **No subresource integrity.** There is no hash function in the
 //!   workspace, and a request whose `integrity` is not empty must be
 //!   verified or refused, so `fetch()` rejects it with a `TypeError` (and
@@ -124,9 +122,9 @@ impl Context {
     }
 
     /// Fetch §4.1 "main fetch" and §4.4 "HTTP fetch": the response type
-    /// script gets. The loader applies the CORS checks and sets the type
-    /// ([`ResponseHead::response_type`]); this keeps the engine from
-    /// trusting a `basic` response that is not same-origin:
+    /// script gets. The network layer applies the CORS checks and sets the
+    /// type ([`ResponseHead::response_type`]); as a second line of defence,
+    /// this never trusts a `basic` response that is not same-origin:
     /// - `redirect: "manual"` turns a redirect status into an
     ///   opaque-redirect response;
     /// - a `no-cors` cross-origin response is opaque;
@@ -153,8 +151,7 @@ impl Context {
             return Ok(head);
         }
         Err(NetError::Cors {
-            reason: "the response is cross-origin and the loader did not apply the CORS check"
-                .into(),
+            reason: "the response is cross-origin and did not go through the CORS check".into(),
         })
     }
 }

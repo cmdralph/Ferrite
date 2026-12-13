@@ -11,10 +11,11 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ferrite_net::Bytes;
+use ferrite_net::{Bytes, MimeType};
 use ferrite_script::{Deferred, Realm, Throw, Value};
 
 use super::super::body::{BodyKind, package};
+use super::headers::HeadersData;
 use super::{settle, type_error};
 
 /// Why a body failed.
@@ -44,6 +45,7 @@ enum Phase {
 struct Waiter {
     deferred: Deferred,
     kind: BodyKind,
+    mime: Option<MimeType>,
 }
 
 struct Inner {
@@ -146,7 +148,7 @@ impl SharedBody {
             (std::mem::take(&mut inner.waiters), bytes)
         };
         for waiter in waiters {
-            let outcome = package(realm, waiter.kind, &bytes);
+            let outcome = package(realm, waiter.kind, &bytes, waiter.mime.as_ref());
             // Settling a promise cannot throw.
             let _ = settle(realm, &waiter.deferred, outcome);
         }
@@ -169,8 +171,9 @@ impl SharedBody {
         }
     }
 
-    /// Read the body as `kind` (Fetch §5.1 "consume body"): a promise.
-    fn read(&self, realm: &mut dyn Realm, kind: BodyKind) -> Value {
+    /// Read the body, of MIME type `mime`, as `kind` (Fetch §5.1 "consume
+    /// body"): a promise.
+    fn read(&self, realm: &mut dyn Realm, kind: BodyKind, mime: Option<MimeType>) -> Value {
         let deferred = realm.new_promise();
         let outcome = {
             let mut inner = self.inner.borrow_mut();
@@ -179,6 +182,7 @@ impl SharedBody {
                     inner.waiters.push(Waiter {
                         deferred: deferred.clone(),
                         kind,
+                        mime,
                     });
                     return Value::Object(deferred.promise);
                 }
@@ -187,7 +191,7 @@ impl SharedBody {
             }
         };
         let outcome = match outcome {
-            Ok(bytes) => package(realm, kind, &bytes),
+            Ok(bytes) => package(realm, kind, &bytes, mime.as_ref()),
             Err(failure) => Err(failure_error(realm, &failure)),
         };
         let _ = settle(realm, &deferred, outcome);
@@ -237,6 +241,12 @@ impl Body {
 /// Objects with a body (the `Body` mixin's `this`).
 pub(super) trait HasBody: 'static {
     fn body(&self) -> &RefCell<Option<Body>>;
+    fn headers(&self) -> &HeadersData;
+
+    /// Fetch §5.1 "get the MIME type": what its `Content-Type` headers say.
+    fn mime_type(&self) -> Option<MimeType> {
+        MimeType::extract_from_headers(&self.headers().snapshot().to_net())
+    }
 }
 
 /// `bodyUsed` (Fetch §5.1): true once the body was read.
@@ -249,9 +259,10 @@ pub(super) fn body_used(this: &impl HasBody) -> bool {
 /// reads as empty.
 pub(super) fn consume(realm: &mut dyn Realm, this: &impl HasBody, kind: BodyKind) -> Value {
     let body = this.body().borrow().clone();
+    let mime = this.mime_type();
     let Some(body) = body else {
         let deferred = realm.new_promise();
-        let outcome = package(realm, kind, &Bytes::new());
+        let outcome = package(realm, kind, &Bytes::new(), mime.as_ref());
         let _ = settle(realm, &deferred, outcome);
         return Value::Object(deferred.promise);
     };
@@ -262,7 +273,7 @@ pub(super) fn consume(realm: &mut dyn Realm, this: &impl HasBody, kind: BodyKind
         return Value::Object(deferred.promise);
     }
     body.mark_used();
-    body.shared.read(realm, kind)
+    body.shared.read(realm, kind, mime)
 }
 
 /// A `Body` mixin operation on a `T` (`text()`, `json()`, …): a promise
@@ -282,8 +293,8 @@ pub(super) fn body_op<T: HasBody>(
 }
 
 /// Define the `Body` mixin's operations (Fetch §5.1) for the interface
-/// whose host data is `$ty`, as functions `array_buffer`, `bytes`, `json`
-/// and `text`.
+/// whose host data is `$ty`, as functions `array_buffer`, `blob`, `bytes`,
+/// `form_data`, `json` and `text`.
 macro_rules! body_mixin {
     ($ty:ty) => {
         fn array_buffer(
@@ -292,11 +303,23 @@ macro_rules! body_mixin {
         ) -> Result<ferrite_script::Value, ferrite_script::Throw> {
             super::payload::body_op::<$ty>(realm, args, super::super::body::BodyKind::ArrayBuffer)
         }
+        fn blob(
+            realm: &mut dyn ferrite_script::Realm,
+            args: &ferrite_script::CallArgs<'_>,
+        ) -> Result<ferrite_script::Value, ferrite_script::Throw> {
+            super::payload::body_op::<$ty>(realm, args, super::super::body::BodyKind::Blob)
+        }
         fn bytes(
             realm: &mut dyn ferrite_script::Realm,
             args: &ferrite_script::CallArgs<'_>,
         ) -> Result<ferrite_script::Value, ferrite_script::Throw> {
             super::payload::body_op::<$ty>(realm, args, super::super::body::BodyKind::Bytes)
+        }
+        fn form_data(
+            realm: &mut dyn ferrite_script::Realm,
+            args: &ferrite_script::CallArgs<'_>,
+        ) -> Result<ferrite_script::Value, ferrite_script::Throw> {
+            super::payload::body_op::<$ty>(realm, args, super::super::body::BodyKind::FormData)
         }
         fn json(
             realm: &mut dyn ferrite_script::Realm,

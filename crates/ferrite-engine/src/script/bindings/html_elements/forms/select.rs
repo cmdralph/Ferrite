@@ -177,7 +177,7 @@ fn option_select(doc: &Document, option: NodeId) -> Option<NodeId> {
 
 /// HTML §4.10.10 an option is disabled if it or its parent optgroup has
 /// the `disabled` attribute.
-fn option_disabled(doc: &Document, option: NodeId) -> bool {
+pub(crate) fn option_disabled(doc: &Document, option: NodeId) -> bool {
     has_attr(doc, option, "disabled")
         || doc.parent(option).is_some_and(|p| {
             doc.is_html_element(p, &atoms::OPTGROUP) && has_attr(doc, p, "disabled")
@@ -200,6 +200,22 @@ fn options_signature(options: &[NodeId]) -> u64 {
     let mut hasher = DefaultHasher::new();
     options.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The options of `select` that are selected, in tree order (HTML
+/// §4.10.7 `selectedOptions`).
+pub(crate) fn selected_options(
+    realm: &mut dyn Realm,
+    select: NodeId,
+) -> Result<Vec<NodeId>, Throw> {
+    let selection = selection(realm, select)?;
+    Ok(selection
+        .options
+        .iter()
+        .zip(&selection.selected)
+        .filter(|(_, selected)| **selected)
+        .map(|(option, _)| *option)
+        .collect())
 }
 
 /// A memoized [`Selection`] with the document generation and the
@@ -981,7 +997,7 @@ fn option_text(doc: &Document, option: NodeId) -> String {
 }
 
 /// `option.value`: the `value` attribute, else the text.
-fn option_value(doc: &Document, option: NodeId) -> String {
+pub(crate) fn option_value(doc: &Document, option: NodeId) -> String {
     match attr(doc, option, "value") {
         Some(v) => v.to_string(),
         None => option_text(doc, option),

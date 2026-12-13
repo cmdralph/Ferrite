@@ -60,6 +60,10 @@ impl HasBody for ResponseData {
     fn body(&self) -> &RefCell<Option<Body>> {
         &self.body
     }
+
+    fn headers(&self) -> &HeadersData {
+        &self.headers
+    }
 }
 
 /// Fetch §2.2.6 "null body status".
@@ -424,9 +428,8 @@ fn clone(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     Ok(Value::Object(response_object(realm, None, data)?))
 }
 
-/// Fetch §5.5 `Response`. `body`, `blob()` and `formData()` are undefined:
-/// there are no streams, `Blob` or `FormData` bodies yet (see the module
-/// docs of [`super`]).
+/// Fetch §5.5 `Response`. `body` is undefined: there are no streams (see the
+/// module docs of [`super`]).
 const RESPONSE: InterfaceDef = InterfaceDef {
     name: "Response",
     parent: None,
@@ -444,9 +447,19 @@ const RESPONSE: InterfaceDef = InterfaceDef {
             f: array_buffer,
         },
         MethodDef {
+            name: "blob",
+            length: 0,
+            f: blob,
+        },
+        MethodDef {
             name: "bytes",
             length: 0,
             f: bytes,
+        },
+        MethodDef {
+            name: "formData",
+            length: 0,
+            f: form_data,
         },
         MethodDef {
             name: "json",

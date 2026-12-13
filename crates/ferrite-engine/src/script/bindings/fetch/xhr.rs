@@ -2,9 +2,8 @@
 //! `XMLHttpRequestUpload` (XHR Standard).
 //!
 //! Approximations, besides the ones in the module docs of [`super`]:
-//! - `responseType` "document" and "blob" are not supported: assigning
-//!   them is ignored (as for any unknown enum value), and `responseXML` is
-//!   always null.
+//! - `responseType` "document" is not supported: assigning it is ignored
+//!   (as for any unknown enum value), and `responseXML` is always null.
 //! - `send(document)` serializes the document as HTML, also for XML
 //!   documents.
 //! - The `timeout` is an event loop timer started at `send()`, so it
@@ -61,6 +60,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 enum ResponseKind {
     Empty,
     ArrayBuffer,
+    Blob,
     Json,
     Text,
 }
@@ -70,6 +70,7 @@ impl ResponseKind {
         match text {
             "" => Some(Self::Empty),
             "arraybuffer" => Some(Self::ArrayBuffer),
+            "blob" => Some(Self::Blob),
             "json" => Some(Self::Json),
             "text" => Some(Self::Text),
             _ => None,
@@ -80,6 +81,7 @@ impl ResponseKind {
         match self {
             Self::Empty => "",
             Self::ArrayBuffer => "arraybuffer",
+            Self::Blob => "blob",
             Self::Json => "json",
             Self::Text => "text",
         }
@@ -103,7 +105,7 @@ struct ResponseInfo {
 struct Cached {
     /// The text decoded from this many bytes.
     text: Option<(usize, String)>,
-    /// `response` for "arraybuffer" and "json".
+    /// `response` for "arraybuffer", "blob" and "json".
     object: Option<Value>,
 }
 
@@ -879,8 +881,8 @@ fn get_response_type(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value
         .into())
 }
 
-/// The `responseType` setter (XHR §4.5.1): unsupported values (including
-/// "document" and "blob") are ignored, like any value outside the enum.
+/// The `responseType` setter (XHR §4.5.1): "document" (unsupported) is
+/// ignored, like any value outside the enum.
 fn set_response_type(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let xhr = this_xhr(realm, args.this)?;
     require_args(realm, args, 1, "responseType")?;
@@ -904,6 +906,15 @@ fn set_response_type(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value
     }
     xhr.response_type.set(kind);
     Ok(Value::Undefined)
+}
+
+/// XHR "get a final MIME type": the overriding one, else the response's
+/// (`text/xml` when it has none).
+fn final_mime_type(xhr: &XhrState) -> Option<MimeType> {
+    let overriding = xhr.override_mime.borrow().clone();
+    overriding
+        .or_else(|| xhr.response.borrow().as_ref().and_then(|r| r.mime.clone()))
+        .or_else(|| MimeType::new("text", "xml"))
 }
 
 /// XHR "get a final encoding" and "text response": the received bytes
@@ -968,6 +979,7 @@ fn response(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> 
             return Ok(text_response(&xhr).into());
         }
         ResponseKind::ArrayBuffer => BodyKind::ArrayBuffer,
+        ResponseKind::Blob => BodyKind::Blob,
         ResponseKind::Json => BodyKind::Json,
     };
     if xhr.ready_state.get() != DONE || xhr.response.borrow().is_none() {
@@ -977,8 +989,9 @@ fn response(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> 
         return Ok(value);
     }
     let body = Rc::clone(&xhr.body.borrow());
+    let mime = final_mime_type(&xhr);
     let value = match body.bytes() {
-        Some(bytes) => package(realm, kind, &bytes).unwrap_or(Value::Null),
+        Some(bytes) => package(realm, kind, &bytes, mime.as_ref()).unwrap_or(Value::Null),
         None => Value::Null,
     };
     xhr.cached.borrow_mut().object = Some(value.clone());
