@@ -11,6 +11,7 @@ use tokio::runtime::{Handle, Runtime};
 use crate::cache::HttpCache;
 use crate::clock::{Clock, SystemClock};
 use crate::cookies::CookieJar;
+use crate::cors::PreflightCache;
 use crate::error::NetError;
 use crate::fetch;
 use crate::handle::{CancelOnDrop, Canceller, Collector, FetchEvent, FetchEventSink, FetchHandle};
@@ -146,6 +147,7 @@ pub(crate) struct Inner {
     pub pool: Arc<Pool>,
     pub cookies: Arc<CookieJar>,
     pub cache: Arc<HttpCache>,
+    pub preflight: PreflightCache,
     pub hooks: Hooks,
     next_id: AtomicU64,
 }
@@ -236,6 +238,7 @@ impl NetService {
             pool,
             cookies,
             cache,
+            preflight: PreflightCache::default(),
             hooks: Hooks::default(),
             next_id: AtomicU64::new(1),
         });

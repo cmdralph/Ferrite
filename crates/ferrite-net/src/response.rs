@@ -1,5 +1,6 @@
 //! Responses, timing and security information.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
@@ -249,10 +250,16 @@ impl ResponseHead {
     /// The header list of the filtered response (Fetch §2.2.6): what
     /// `Response.headers` and XHR show. Never includes `Set-Cookie`.
     pub fn visible_headers(&self) -> HeaderMap {
+        // A set, so that the filter stays linear in the header count however
+        // many names the server exposes.
+        let exposed: HashSet<&HeaderName> = match self.response_type {
+            ResponseType::Cors => self.cors_exposed_headers.iter().collect(),
+            _ => HashSet::new(),
+        };
         let visible = |name: &HeaderName| match self.response_type {
             ResponseType::Basic => true,
             ResponseType::Cors => {
-                is_cors_safelisted_response_header(name) || self.cors_exposed_headers.contains(name)
+                is_cors_safelisted_response_header(name) || exposed.contains(name)
             }
             ResponseType::Opaque | ResponseType::OpaqueRedirect => false,
         };
