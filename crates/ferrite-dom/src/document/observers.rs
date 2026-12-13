@@ -315,6 +315,9 @@ impl Observers {
             }
             cur = nodes.get(n.index()).and_then(|node| node.parent);
         }
+        if added.is_empty() {
+            return;
+        }
         for new in added {
             let list = self.registrations.entry(removed).or_default();
             // A node removed and reinserted again and again before the

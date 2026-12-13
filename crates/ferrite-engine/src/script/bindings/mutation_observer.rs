@@ -23,7 +23,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use ferrite_dom::NodeId;
-use ferrite_dom::document::observers::{ObserveOptions, ObserverId, ObserverRecord};
+use ferrite_dom::document::observers::{
+    ObserveOptions, ObserverEvents, ObserverId, ObserverRecord,
+};
 use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_script::{
     AttributeDef, CallArgs, ErrorKind, HostData, InterfaceDef, MethodDef, Microtask, Object, Realm,
@@ -381,9 +383,11 @@ const MUTATION_RECORD: InterfaceDef = InterfaceDef {
 /// field read when there is nothing to do.
 pub(crate) fn flush(realm: &mut dyn Realm, host: &ScriptHost) {
     let Some(events) = host.with_document(|d| {
-        d.observer_attention()
-            .then(|| d.take_observer_events())
-            .unwrap_or_default()
+        if d.observer_attention() {
+            d.take_observer_events()
+        } else {
+            ObserverEvents::default()
+        }
     }) else {
         return;
     };
