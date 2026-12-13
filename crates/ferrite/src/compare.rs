@@ -340,7 +340,7 @@ fn capture_tile(window: &mut Window, job: Rc<RefCell<Job>>, index: usize) {
     if (got_w - want_w).abs() > SIZE_TOLERANCE || (got_h - want_h).abs() > SIZE_TOLERANCE {
         unavailable(format!(
             "the window system sized the window {got_w}x{got_h}, not {want_w}x{want_h} \
-             (does it fit on the screen? try a smaller --size)"
+             (try --size {got_w}x{got_h}, or a smaller one if it does not fit on the screen)"
         ));
     }
     let scale = window.scale_factor();

@@ -25,8 +25,9 @@ use ferrite::{EXIT_THRESHOLD, EXIT_UNAVAILABLE};
 
 /// Backstop for a hung child (it has its own 60 s frame watchdog).
 const TIMEOUT: Duration = Duration::from_secs(300);
-/// Small enough to fit on any screen, so the window is never resized.
-const WINDOW_SIZE: &str = "800x600";
+/// Small enough to fit on any screen, so the window is never resized. macOS
+/// 27.0.1 rounds window heights up to odd numbers: an odd one is kept.
+const WINDOW_SIZE: &str = "800x601";
 const NAME: &str = "gpui and software backends render the demo alike";
 
 /// `Err(reason)` when this machine cannot open windows.

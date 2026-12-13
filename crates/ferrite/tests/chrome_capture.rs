@@ -28,8 +28,9 @@ use ferrite::EXIT_UNAVAILABLE;
 use image::{Rgba, RgbaImage};
 
 const TIMEOUT: Duration = Duration::from_secs(300);
-/// Window size of the chrome check (logical px); small enough for any screen.
-const SIZE: (u32, u32) = (900, 640);
+/// Window size of the chrome check (logical px); small enough for any screen,
+/// with an odd height, since macOS 27.0.1 rounds window heights up to one.
+const SIZE: (u32, u32) = (900, 641);
 const TABS: usize = 20;
 /// Frames re-rendered and measured in the many-tabs run.
 const MEASURED_FRAMES: &str = "120";
