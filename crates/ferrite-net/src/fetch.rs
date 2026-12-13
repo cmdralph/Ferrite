@@ -372,6 +372,9 @@ async fn main_fetch(
     rec: &mut Record,
     sink: &mut dyn FetchEventSink,
 ) -> Result<(), NetError> {
+    if st.headers.keys_len() > Request::MAX_HEADER_NAMES {
+        return Err(NetError::HeadersTooLarge);
+    }
     apply_https_only(&inner.config, st);
     loop {
         let url = st.current_url();
@@ -512,14 +515,10 @@ async fn main_fetch(
                     follow_redirect(inner, st, hop).await?;
                     continue;
                 }
-                // A non-navigation request gets an opaque-redirect response
-                // (below); its Location must still be a valid URL.
-                RedirectMode::Manual
-                    if st.mode != RequestMode::Navigate
-                        && hop.headers.contains_key(header::LOCATION) =>
-                {
-                    location_url(&url, &hop.headers)?;
-                }
+                // Manual mode follows nothing (Fetch §4.3 "HTTP fetch" step
+                // 6): a non-navigation request gets an opaque-redirect
+                // response whatever its Location holds; the URL is parsed
+                // only when a redirect is followed (§4.4).
                 RedirectMode::Follow | RedirectMode::Manual => {}
             }
         }
@@ -884,11 +883,17 @@ fn build_headers(inner: &Inner, st: &FetchState, url: &Url, cache_mode: CacheMod
     if let Some(referrer) = determine_referrer(&st.referrer, st.referrer_policy, url) {
         insert_str(&mut headers, header::REFERER, referrer.as_str());
     }
+    // Fetch §3.2 "append a request Origin header": always for a request
+    // whose response tainting is "cors"; otherwise only for methods other
+    // than GET and HEAD, which in `cors` mode (a same-origin fetch())
+    // skip the referrer-policy rules.
+    let origin_always = st.tainting == Tainting::Cors
+        || (st.mode == RequestMode::Cors && st.method != Method::GET && st.method != Method::HEAD);
     if let Some(origin) = origin_header_value(
         st.origin.as_ref(),
         has_redirect_tainted_origin(st),
         &st.method,
-        st.mode == RequestMode::Cors,
+        origin_always,
         st.referrer_policy,
         url,
     ) {

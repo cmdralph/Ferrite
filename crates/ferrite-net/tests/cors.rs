@@ -1591,3 +1591,99 @@ fn cors_errors_name_the_reason() {
         "{error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review fixes
+// ---------------------------------------------------------------------------
+
+/// network-1: an author header map the HTTP types cannot hold with the
+/// headers added on top is an error, not a panic that leaves the fetch
+/// unanswered.
+#[test]
+fn an_over_large_author_header_map_is_an_error_not_a_panic() {
+    let server = TestServer::start(|_| Reply::ok("ok"));
+    let net = service();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let url = server.url("/");
+    let origin = origin_of(&server);
+    std::thread::spawn(move || {
+        for count in [8_193_usize, 24_000, 24_576] {
+            let mut request = cors_get(&url);
+            request.origin = Some(origin.clone());
+            for i in 0..count {
+                let name = HeaderName::from_bytes(format!("x{i}").as_bytes()).unwrap();
+                request
+                    .headers
+                    .try_append(name, HeaderValue::from_static("1"))
+                    .unwrap();
+            }
+            let _ = tx.send(net.fetch_blocking(request));
+        }
+    });
+    for _ in 0..3 {
+        let result = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the fetch must settle");
+        assert!(
+            matches!(result, Err(NetError::HeadersTooLarge)),
+            "got {result:?}"
+        );
+    }
+    assert_eq!(server.request_count(), 0);
+}
+
+/// network-8: `Origin` on a same-origin `cors`-mode request is sent only for
+/// methods other than GET and HEAD (Fetch "append a request Origin header").
+#[test]
+fn same_origin_gets_carry_no_origin_header() {
+    let server = TestServer::start(|_| Reply::ok("ok"));
+    let net = service();
+    let same = |request: Request| {
+        let mut request = request;
+        request.origin = Some(origin_of(&server));
+        request
+    };
+    net.fetch_blocking(same(cors_get(&server.url("/get"))))
+        .unwrap();
+    net.fetch_blocking(same(cors_request(Method::HEAD, &server.url("/head"))))
+        .unwrap();
+    let post = same(cors_request(Method::POST, &server.url("/post")))
+        .with_referrer_policy(ferrite_net::ReferrerPolicy::NoReferrer)
+        .with_body(&b"x"[..]);
+    net.fetch_blocking(post).unwrap();
+    let requests = server.requests();
+    let by_path = |path: &str| requests.iter().find(|r| r.path() == path).unwrap();
+    assert_eq!(by_path("/get").header("origin"), None);
+    assert_eq!(by_path("/head").header("origin"), None);
+    assert_eq!(
+        by_path("/post").header("origin"),
+        Some(server.origin().as_str()),
+        "a cors-mode POST keeps its real origin whatever the referrer policy says"
+    );
+
+    // Cross-origin (response tainting "cors") always carries it.
+    let other = TestServer::start(|_| allow_app(Reply::ok("ok")));
+    net.fetch_blocking(cors_get(&other.url("/"))).unwrap();
+    assert_eq!(other.last().header("origin"), Some(APP));
+}
+
+/// network-9: in `manual` redirect mode nothing follows the redirect, so an
+/// unusable `Location` does not matter: the result is an opaque-redirect.
+#[test]
+fn manual_redirects_with_a_bad_location_are_still_opaque_redirects() {
+    let server = TestServer::start(|_| Reply::redirect(302, "http://[::bad/"));
+    let net = service();
+    let mut request = cors_get(&server.url("/bad")).with_redirect_mode(RedirectMode::Manual);
+    request.origin = Some(origin_of(&server));
+    let response = net.fetch_blocking(request).unwrap();
+    assert_eq!(response.head.response_type, ResponseType::OpaqueRedirect);
+    assert_eq!(response.status().as_u16(), 302);
+
+    // Followed, the same Location is still an error.
+    let mut request = cors_get(&server.url("/bad")).with_redirect_mode(RedirectMode::Follow);
+    request.origin = Some(origin_of(&server));
+    assert!(matches!(
+        net.fetch_blocking(request),
+        Err(NetError::InvalidRedirect(_))
+    ));
+}

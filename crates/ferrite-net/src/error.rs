@@ -86,6 +86,11 @@ pub enum NetError {
     /// URL (Fetch §4.5 steps 5–6).
     #[error("invalid redirect: {0}")]
     InvalidRedirect(String),
+    /// The request carries more distinct header names than
+    /// [`crate::Request::MAX_HEADER_NAMES`] allows. The HTTP header map
+    /// holds at most 24,576 names and the network layer adds its own.
+    #[error("the request has too many headers")]
+    HeadersTooLarge,
     /// The request interceptor (content blocker) blocked the request.
     #[error("request blocked: {reason}")]
     Blocked {

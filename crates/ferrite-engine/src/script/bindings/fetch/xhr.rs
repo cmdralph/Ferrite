@@ -556,9 +556,11 @@ fn set_request_header(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Valu
         return Ok(Value::Undefined);
     }
     let mut headers = xhr.request_headers.borrow_mut();
-    if headers.len() < super::headers::MAX_HEADERS {
-        headers.combine(&name, &value);
+    if headers.len() >= super::headers::MAX_HEADERS && !headers.contains(&name) {
+        drop(headers);
+        return Err(type_error(realm, "Too many headers."));
     }
+    headers.combine(&name, &value);
     Ok(Value::Undefined)
 }
 

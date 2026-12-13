@@ -7,9 +7,13 @@
 //! reads received ones. Names are stored lowercase.
 //!
 //! A list holds at most [`MAX_HEADERS`] entries (a page-controlled size;
-//! beyond it `append` throws a `TypeError`).
+//! beyond it `append` throws a `TypeError`). The cap is far below what
+//! [`HeaderMap`] can hold (24,576 names) so that the headers the network
+//! layer adds, and the combining of equal names, always fit.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 use ferrite_net::{HeaderMap, HeaderName, HeaderValue};
@@ -19,8 +23,10 @@ use super::super::iterable::{PairIterable, define_pair_iterable};
 use super::super::webidl::{dom_string, require_args, sequence, this_data};
 use super::{is_iterable, latin1, latin1_bytes, new_object, type_error};
 
-/// Most entries in one header list.
-pub(crate) const MAX_HEADERS: usize = 1 << 16;
+/// Most entries in one header list. [`HeaderMap`] panics beyond 24,576
+/// distinct names and `ferrite-net` adds about twenty of its own, so this
+/// stays well below that.
+pub(crate) const MAX_HEADERS: usize = 4096;
 
 /// Fetch §2.2.2 "guard".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,13 +163,18 @@ impl HeaderList {
     /// not valid HTTP header fields are dropped.
     pub(crate) fn to_net(&self) -> HeaderMap {
         let mut combined: Vec<(&str, String)> = Vec::new();
+        let mut index: HashMap<&str, usize> = HashMap::new();
         for (name, value) in &self.entries {
-            match combined.iter_mut().find(|(n, _)| n == name) {
-                Some((_, existing)) => {
+            match index.entry(name.as_str()) {
+                Entry::Occupied(slot) => {
+                    let existing = &mut combined[*slot.get()].1;
                     existing.push_str(", ");
                     existing.push_str(value);
                 }
-                None => combined.push((name, value.clone())),
+                Entry::Vacant(slot) => {
+                    slot.insert(combined.len());
+                    combined.push((name, value.clone()));
+                }
             }
         }
         let mut map = HeaderMap::new();
@@ -171,8 +182,9 @@ impl HeaderList {
             if let (Ok(name), Ok(value)) = (
                 HeaderName::from_bytes(name.as_bytes()),
                 HeaderValue::from_bytes(&latin1_bytes(&value)),
-            ) {
-                map.append(name, value);
+            ) && map.try_append(name, value).is_err()
+            {
+                break;
             }
         }
         map
@@ -524,7 +536,11 @@ pub(crate) fn fill(
             pairs.push((name, value));
         }
     } else {
-        for key in realm.own_keys(object)?.into_iter().take(MAX_HEADERS) {
+        let keys = realm.own_keys(object)?;
+        if keys.len() > MAX_HEADERS {
+            return Err(type_error(realm, "Too many headers."));
+        }
+        for key in keys {
             let name = byte_string(realm, &Value::String(key.clone()))?;
             let value = realm.get(object, &key)?;
             let value = byte_string(realm, &value)?;

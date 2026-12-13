@@ -1511,3 +1511,100 @@ fn bodies_become_blobs_and_form_data() {
         );
     });
 }
+
+// ----- review fixes -----
+
+/// network-1: a huge header list is a `TypeError`, never a panic, and it
+/// does not hang a fetch.
+#[test]
+fn huge_header_lists_are_a_type_error_not_a_panic() {
+    js::on_tab_thread(|| {
+        let server = echo_server();
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var o = {}; for (var i = 0; i < 25000; i++) o['x' + i] = '1';
+             var p = [];
+             try { new Response('x', { headers: o }); log.push('response-ok'); }
+             catch (e) { log.push('response', e instanceof TypeError); }
+             try { new Headers(o); log.push('headers-ok'); }
+             catch (e) { log.push('headers', e instanceof TypeError); }
+             var x = new XMLHttpRequest(); x.open('GET', '/text');
+             try { for (var i = 0; i < 25000; i++) x.setRequestHeader('x' + i, '1'); log.push('xhr-ok'); }
+             catch (e) { log.push('xhr', e instanceof TypeError); }
+             fetch('/text', { method: 'POST', body: 'b', headers: o })
+               .then(() => log.push('fetch-ok'), e => log.push('fetch', e instanceof TypeError))
+               .then(() => { done = true; });",
+        );
+        assert_eq!(log, "response|true|headers|true|xhr|true|fetch|true");
+    });
+}
+
+/// network-1: a list just under the cap still goes out, and the network
+/// layer adds its own headers to it without trouble.
+#[test]
+fn a_large_but_allowed_header_list_is_sent() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", "ok"));
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var o = {}; for (var i = 0; i < 2000; i++) o['x' + i] = '1';
+             fetch('/many', { headers: o })
+               .then(r => r.text()).then(t => { log.push(t); done = true; },
+                                         e => { log.push('error', String(e)); done = true; });",
+        );
+        assert_eq!(log, "ok");
+        let requests = server.requests();
+        let req = requests.iter().find(|r| r.path == "/many").unwrap();
+        assert_eq!(req.header("x1999"), Some("1"));
+    });
+}
+
+/// network-8: same-origin GETs from fetch() and XHR carry no `Origin`; a
+/// same-origin POST does, even under `no-referrer`.
+#[test]
+fn same_origin_gets_have_no_origin_header() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", "ok"));
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "fetch('/api').then(r => r.text()).then(() => {
+               var x = new XMLHttpRequest();
+               x.onloadend = () => {
+                 fetch('/p', { method: 'POST', body: 'x', referrerPolicy: 'no-referrer' })
+                   .then(r => r.text()).then(() => { done = true; });
+               };
+               x.open('GET', '/api2'); x.send(); });",
+        );
+        assert_eq!(log, "");
+        let requests = server.requests();
+        let find = |p: &str| requests.iter().find(|r| r.path == p).unwrap();
+        assert_eq!(find("/api").header("origin"), None);
+        assert_eq!(find("/api2").header("origin"), None);
+        assert_eq!(
+            find("/p").header("origin"),
+            Some(server.url("").trim_end_matches('/'))
+        );
+    });
+}
+
+/// network-9: a redirect response whose Location cannot be parsed is an
+/// opaque redirect in manual mode.
+#[test]
+fn manual_redirect_with_an_unparsable_location_resolves() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|req| match req.path.as_str() {
+            "/bad" => Resp::redirect(302, "http://[::bad/"),
+            _ => Resp::not_found(),
+        });
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "fetch('/bad', { redirect: 'manual' }).then(r => { log.push(r.type + r.status); done = true; },
+               e => { log.push('error'); done = true; });",
+        );
+        assert_eq!(log, "opaqueredirect0");
+    });
+}
