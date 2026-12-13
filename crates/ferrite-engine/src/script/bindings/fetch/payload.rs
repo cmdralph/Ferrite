@@ -315,7 +315,9 @@ macro_rules! body_mixin {
             args: &ferrite_script::CallArgs<'_>,
         ) -> Result<ferrite_script::Value, ferrite_script::Throw> {
             let this = super::super::webidl::this_data::<$ty>(realm, args)?;
-            Ok(ferrite_script::Value::Bool(super::payload::body_used(&*this)))
+            Ok(ferrite_script::Value::Bool(super::payload::body_used(
+                &*this,
+            )))
         }
     };
 }

@@ -69,8 +69,12 @@ fn is_null_body_status(status: u16) -> bool {
 
 /// Fetch §3.? "reason-phrase token": HTAB, SP, VCHAR, obs-text.
 fn is_reason_phrase(text: &str) -> bool {
-    text.chars()
-        .all(|c| c == '\t' || c == ' ' || ('\u{21}'..='\u{7e}').contains(&c) || ('\u{80}'..='\u{ff}').contains(&c))
+    text.chars().all(|c| {
+        c == '\t'
+            || c == ' '
+            || ('\u{21}'..='\u{7e}').contains(&c)
+            || ('\u{80}'..='\u{ff}').contains(&c)
+    })
 }
 
 /// A response with the given parts and a new `Headers` object.
@@ -344,7 +348,9 @@ fn url(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
 }
 
 fn redirected(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    Ok(Value::Bool(this_data::<ResponseData>(realm, args)?.redirected))
+    Ok(Value::Bool(
+        this_data::<ResponseData>(realm, args)?.redirected,
+    ))
 }
 
 fn status(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {

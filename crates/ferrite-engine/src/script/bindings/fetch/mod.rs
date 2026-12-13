@@ -49,9 +49,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use ferrite_net::{Bytes, NetError, ResponseHead};
-use ferrite_script::{
-    CallArgs, Deferred, ErrorKind, Object, Realm, ScriptOrigin, Throw, Value,
-};
+use ferrite_script::{CallArgs, Deferred, ErrorKind, Object, Realm, ScriptOrigin, Throw, Value};
 
 use super::events::abort::SignalRef;
 use super::{Task, host, with_page};
@@ -137,7 +135,10 @@ fn capture_helpers(realm: &mut dyn Realm) -> Result<(), Throw> {
         _ => Value::Undefined,
     };
     let (Value::Object(is_iterable), Value::Object(signal_any)) = (is_iterable, any) else {
-        return Err(realm.new_error(ErrorKind::TypeError, "The realm lacks Symbol or AbortSignal."));
+        return Err(realm.new_error(
+            ErrorKind::TypeError,
+            "The realm lacks Symbol or AbortSignal.",
+        ));
     };
     let host = host(realm)?;
     *host.bindings.fetch.helpers.borrow_mut() = Some(Helpers {
@@ -245,7 +246,11 @@ fn settle(
         Ok(value) => (&deferred.resolve, value),
         Err(Throw(value)) => (&deferred.reject, value),
     };
-    realm.call(&Value::Object(function.clone()), &Value::Undefined, &[value])?;
+    realm.call(
+        &Value::Object(function.clone()),
+        &Value::Undefined,
+        &[value],
+    )?;
     Ok(())
 }
 
@@ -290,7 +295,13 @@ fn new_object(
 /// Whether the script value `v` has a `Symbol.iterator` method.
 fn is_iterable(realm: &mut dyn Realm, v: &Object) -> Result<bool, Throw> {
     let function = {
-        let helpers = host(realm)?.bindings.fetch.helpers.borrow().as_ref().map(|h| h.is_iterable.clone());
+        let helpers = host(realm)?
+            .bindings
+            .fetch
+            .helpers
+            .borrow()
+            .as_ref()
+            .map(|h| h.is_iterable.clone());
         helpers
     };
     let Some(function) = function else {

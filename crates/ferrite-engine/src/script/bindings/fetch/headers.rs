@@ -13,9 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ferrite_net::{HeaderMap, HeaderName, HeaderValue};
-use ferrite_script::{
-    CallArgs, HostData, InterfaceDef, MethodDef, Object, Realm, Throw, Value,
-};
+use ferrite_script::{CallArgs, HostData, InterfaceDef, MethodDef, Object, Realm, Throw, Value};
 
 use super::super::iterable::{PairIterable, define_pair_iterable};
 use super::super::webidl::{dom_string, require_args, sequence, this_data};
@@ -190,9 +188,9 @@ impl HeaderList {
 /// Fetch §2.2.2 "header name": an HTTP token.
 pub(crate) fn is_name(name: &str) -> bool {
     !name.is_empty()
-        && name.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-        })
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// Fetch "normalize" a header value: leading and trailing HTTP whitespace
@@ -289,16 +287,21 @@ pub(crate) fn is_no_cors_safelisted_request_header(name: &str, value: &str) -> b
     }
     match name.to_ascii_lowercase().as_str() {
         "accept" => !value.chars().any(is_cors_unsafe_byte),
-        "accept-language" | "content-language" => value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '*' | ',' | '-' | '.' | ';' | '=')),
+        "accept-language" | "content-language" => value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, ' ' | '*' | ',' | '-' | '.' | ';' | '=')
+        }),
         _ => {
             // content-type: no unsafe byte, and an essence of a form or
             // plain text type.
             if value.chars().any(is_cors_unsafe_byte) {
                 return false;
             }
-            let essence = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            let essence = value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             matches!(
                 essence.as_str(),
                 "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
@@ -537,7 +540,9 @@ fn construct(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw>
     let data = Rc::new(HeadersData::new(HeaderList::new(), Guard::None));
     fill(realm, &data, args.arg(0))?;
     let host_data: HostData = data;
-    Ok(Value::Object(new_object(realm, args, "Headers", host_data)?))
+    Ok(Value::Object(new_object(
+        realm, args, "Headers", host_data,
+    )?))
 }
 
 fn append(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -757,9 +762,15 @@ mod tests {
         }
         assert!(!is_forbidden_request_header("X-Custom", "x"));
         assert!(!is_forbidden_request_header("Authorization", "x"));
-        assert!(is_forbidden_request_header("X-HTTP-Method-Override", "trace"));
+        assert!(is_forbidden_request_header(
+            "X-HTTP-Method-Override",
+            "trace"
+        ));
         assert!(is_forbidden_request_header("x-method", "GET, CONNECT"));
-        assert!(!is_forbidden_request_header("x-http-method-override", "PUT"));
+        assert!(!is_forbidden_request_header(
+            "x-http-method-override",
+            "PUT"
+        ));
         assert!(is_forbidden_response_header("Set-Cookie"));
         assert!(!is_forbidden_response_header("Content-Type"));
     }
@@ -767,7 +778,10 @@ mod tests {
     #[test]
     fn the_request_guard_ignores_forbidden_names_silently() {
         let mut l = HeaderList::new();
-        assert_eq!(append_guarded(&mut l, Guard::Request, "Cookie", "a=b"), Ok(()));
+        assert_eq!(
+            append_guarded(&mut l, Guard::Request, "Cookie", "a=b"),
+            Ok(())
+        );
         assert_eq!(l.len(), 0);
         assert_eq!(append_guarded(&mut l, Guard::Request, "X-A", "1"), Ok(()));
         assert_eq!(l.len(), 1);
@@ -782,9 +796,18 @@ mod tests {
         let mut l = HeaderList::new();
         assert_eq!(append_guarded(&mut l, g, "X-A", "1"), Ok(()));
         assert_eq!(append_guarded(&mut l, g, "Accept", "text/html"), Ok(()));
-        assert_eq!(append_guarded(&mut l, g, "Content-Type", "application/json"), Ok(()));
-        assert_eq!(append_guarded(&mut l, g, "Content-Type", "text/plain"), Ok(()));
-        assert_eq!(append_guarded(&mut l, g, "Accept-Language", "en-US,en;q=0.5"), Ok(()));
+        assert_eq!(
+            append_guarded(&mut l, g, "Content-Type", "application/json"),
+            Ok(())
+        );
+        assert_eq!(
+            append_guarded(&mut l, g, "Content-Type", "text/plain"),
+            Ok(())
+        );
+        assert_eq!(
+            append_guarded(&mut l, g, "Accept-Language", "en-US,en;q=0.5"),
+            Ok(())
+        );
         assert_eq!(append_guarded(&mut l, g, "Accept", "a(b"), Ok(()));
         assert_eq!(
             l.iter().collect::<Vec<_>>(),
@@ -805,7 +828,10 @@ mod tests {
         assert!(append_guarded(&mut l, Guard::Immutable, "b", "1").is_err());
         assert!(set_guarded(&mut l, Guard::Immutable, "a", "2").is_err());
         assert!(delete_guarded(&mut l, Guard::Immutable, "a").is_err());
-        assert_eq!(append_guarded(&mut l, Guard::Response, "Set-Cookie", "x"), Ok(()));
+        assert_eq!(
+            append_guarded(&mut l, Guard::Response, "Set-Cookie", "x"),
+            Ok(())
+        );
         assert!(!l.contains("set-cookie"));
         assert!(append_guarded(&mut l, Guard::None, "bad name", "x").is_err());
         assert!(append_guarded(&mut l, Guard::None, "ok", "a\nb").is_err());
@@ -844,10 +870,22 @@ mod tests {
 
     #[test]
     fn safelisted_content_types() {
-        assert!(is_no_cors_safelisted_request_header("content-type", "text/plain;charset=UTF-8"));
-        assert!(is_no_cors_safelisted_request_header("Content-Type", "multipart/form-data; boundary=x"));
-        assert!(!is_no_cors_safelisted_request_header("content-type", "application/json"));
-        assert!(!is_no_cors_safelisted_request_header("accept", &"a".repeat(129)));
+        assert!(is_no_cors_safelisted_request_header(
+            "content-type",
+            "text/plain;charset=UTF-8"
+        ));
+        assert!(is_no_cors_safelisted_request_header(
+            "Content-Type",
+            "multipart/form-data; boundary=x"
+        ));
+        assert!(!is_no_cors_safelisted_request_header(
+            "content-type",
+            "application/json"
+        ));
+        assert!(!is_no_cors_safelisted_request_header(
+            "accept",
+            &"a".repeat(129)
+        ));
         assert!(!is_no_cors_safelisted_request_header("authorization", "x"));
     }
 

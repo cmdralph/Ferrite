@@ -32,14 +32,13 @@ use super::super::dom_exception::dom_exception;
 use super::super::events::target::{ObjectTarget, new_object_target, object_target_state};
 use super::super::events::{EventInit, Flags, fire, handlers};
 use super::super::webidl::{
-    boolean, data_of, dom_string, nullable_dom_string, require_args,
-    unsigned_long,
+    boolean, data_of, dom_string, nullable_dom_string, require_args, unsigned_long,
 };
 use super::super::wrap::node_of;
 use super::super::{Callback, host, with_doc, with_page};
 use super::headers::{
-    HeaderList, byte_string, is_forbidden_method, is_forbidden_request_header, is_name,
-    is_value, normalize_value,
+    HeaderList, byte_string, is_forbidden_method, is_forbidden_request_header, is_name, is_value,
+    normalize_value,
 };
 use super::payload::SharedBody;
 use super::request::normalize_method;
@@ -472,7 +471,9 @@ fn open(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
         return Err(dom_error(
             realm,
             "SecurityError",
-            &format!("Failed to execute 'open' on 'XMLHttpRequest': '{method}' HTTP method is unsupported."),
+            &format!(
+                "Failed to execute 'open' on 'XMLHttpRequest': '{method}' HTTP method is unsupported."
+            ),
         ));
     }
     let method = normalize_method(&method);
@@ -600,7 +601,9 @@ fn send(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
                 // A text body is UTF-8: an author's other charset is
                 // replaced.
                 if let Some(mut mime) = MimeType::parse(&existing)
-                    && mime.charset().is_some_and(|c| !c.eq_ignore_ascii_case("utf-8"))
+                    && mime
+                        .charset()
+                        .is_some_and(|c| !c.eq_ignore_ascii_case("utf-8"))
                 {
                     mime.set_parameter("charset", "UTF-8");
                     headers.set("content-type", &mime.to_string());
@@ -638,7 +641,11 @@ fn send(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     xhr.clear_response();
     xhr.last_progress.set(None);
     let Some(url) = xhr.url.borrow().clone() else {
-        return Err(dom_error(realm, "InvalidStateError", "The request has no URL."));
+        return Err(dom_error(
+            realm,
+            "InvalidStateError",
+            "The request has no URL.",
+        ));
     };
     let origin = with_page(realm, |page| page.url.origin().ascii_serialization())?;
     let credentials = if xhr.with_credentials.get() {
@@ -733,10 +740,7 @@ fn get_response_header(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Val
     require_args(realm, args, 1, "getResponseHeader")?;
     let name = byte_string(realm, args.arg(0))?;
     let response = xhr.response.borrow();
-    Ok(response
-        .as_ref()
-        .and_then(|r| r.headers.get(&name))
-        .into())
+    Ok(response.as_ref().and_then(|r| r.headers.get(&name)).into())
 }
 
 fn get_all_response_headers(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -774,11 +778,15 @@ fn override_mime_type(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Valu
 // ----- attributes -----
 
 fn ready_state(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    Ok(Value::Number(f64::from(this_xhr(realm, args.this)?.ready_state.get())))
+    Ok(Value::Number(f64::from(
+        this_xhr(realm, args.this)?.ready_state.get(),
+    )))
 }
 
 fn get_timeout(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    Ok(Value::Number(f64::from(this_xhr(realm, args.this)?.timeout_ms.get())))
+    Ok(Value::Number(f64::from(
+        this_xhr(realm, args.this)?.timeout_ms.get(),
+    )))
 }
 
 fn set_timeout(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -797,7 +805,9 @@ fn set_timeout(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
 }
 
 fn get_with_credentials(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    Ok(Value::Bool(this_xhr(realm, args.this)?.with_credentials.get()))
+    Ok(Value::Bool(
+        this_xhr(realm, args.this)?.with_credentials.get(),
+    ))
 }
 
 fn set_with_credentials(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -852,7 +862,11 @@ fn status_text(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
 }
 
 fn get_response_type(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    Ok(this_xhr(realm, args.this)?.response_type.get().as_str().into())
+    Ok(this_xhr(realm, args.this)?
+        .response_type
+        .get()
+        .as_str()
+        .into())
 }
 
 /// The `responseType` setter (XHR §4.5.1): unsupported values (including
@@ -917,7 +931,10 @@ fn text_response(xhr: &XhrState) -> String {
 /// `responseText` (XHR §4.5.9).
 fn response_text(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let xhr = this_xhr(realm, args.this)?;
-    if !matches!(xhr.response_type.get(), ResponseKind::Empty | ResponseKind::Text) {
+    if !matches!(
+        xhr.response_type.get(),
+        ResponseKind::Empty | ResponseKind::Text
+    ) {
         return Err(dom_error(
             realm,
             "InvalidStateError",
@@ -935,8 +952,7 @@ fn response(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> 
     let xhr = this_xhr(realm, args.this)?;
     let kind = match xhr.response_type.get() {
         ResponseKind::Empty | ResponseKind::Text => {
-            if !matches!(xhr.ready_state.get(), LOADING | DONE) || xhr.response.borrow().is_none()
-            {
+            if !matches!(xhr.ready_state.get(), LOADING | DONE) || xhr.response.borrow().is_none() {
                 return Ok("".into());
             }
             return Ok(text_response(&xhr).into());
@@ -1027,7 +1043,11 @@ handler_attributes!(
     (get_onload, set_onload, "onload"),
     (get_ontimeout, set_ontimeout, "ontimeout"),
     (get_onloadend, set_onloadend, "onloadend"),
-    (get_onreadystatechange, set_onreadystatechange, "onreadystatechange"),
+    (
+        get_onreadystatechange,
+        set_onreadystatechange,
+        "onreadystatechange"
+    ),
 );
 
 /// XHR `XMLHttpRequestEventTarget`.

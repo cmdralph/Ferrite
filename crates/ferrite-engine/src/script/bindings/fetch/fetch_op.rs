@@ -92,7 +92,14 @@ impl FetchOp {
             }
             (phase, Err(error)) => {
                 if !error.is_cancelled() {
-                    report_network_error(host, "fetch", &self.method, &self.url, &self.origin, &error);
+                    report_network_error(
+                        host,
+                        "fetch",
+                        &self.method,
+                        &self.url,
+                        &self.origin,
+                        &error,
+                    );
                 }
                 match phase {
                     Phase::Streaming(Some(shared)) => shared.fail(realm, Failure::Network),

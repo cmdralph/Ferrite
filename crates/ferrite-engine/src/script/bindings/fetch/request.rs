@@ -494,11 +494,8 @@ pub(super) fn build(
         Some(Value::Null) | None => None,
         Some(value) => Some(value),
     };
-    let input_body = input_request
-        .as_ref()
-        .and_then(|r| r.body.borrow().clone());
-    if (init_body.is_some() || input_body.is_some()) && matches!(method.as_str(), "GET" | "HEAD")
-    {
+    let input_body = input_request.as_ref().and_then(|r| r.body.borrow().clone());
+    if (init_body.is_some() || input_body.is_some()) && matches!(method.as_str(), "GET" | "HEAD") {
         return Err(type_error(
             realm,
             "Failed to construct 'Request': Request with GET/HEAD method cannot have body.",
@@ -557,7 +554,10 @@ impl RequestData {
     /// of the headers, the same body bytes and a signal following this
     /// one's.
     fn duplicate(&self, realm: &mut dyn Realm) -> Result<Rc<Self>, Throw> {
-        let headers = Rc::new(HeadersData::new(self.headers.snapshot(), self.headers.guard()));
+        let headers = Rc::new(HeadersData::new(
+            self.headers.snapshot(),
+            self.headers.guard(),
+        ));
         let headers_object = headers_object(realm, &headers)?;
         let signal = following_signal(realm, Some(&Value::Object(self.signal.clone())))?;
         Ok(Rc::new(Self {
@@ -662,7 +662,9 @@ fn url(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
 
 fn headers(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     Ok(Value::Object(
-        this_data::<RequestData>(realm, args)?.headers_object.clone(),
+        this_data::<RequestData>(realm, args)?
+            .headers_object
+            .clone(),
     ))
 }
 
@@ -709,11 +711,16 @@ fn redirect(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> 
 }
 
 fn integrity(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    Ok(this_data::<RequestData>(realm, args)?.integrity.clone().into())
+    Ok(this_data::<RequestData>(realm, args)?
+        .integrity
+        .clone()
+        .into())
 }
 
 fn keepalive(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    Ok(Value::Bool(this_data::<RequestData>(realm, args)?.keepalive))
+    Ok(Value::Bool(
+        this_data::<RequestData>(realm, args)?.keepalive,
+    ))
 }
 
 fn is_navigation(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
