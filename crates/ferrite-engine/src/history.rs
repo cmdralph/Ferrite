@@ -322,4 +322,47 @@ mod tests {
         assert_eq!(h.len(), MAX_ENTRIES);
         assert_eq!(h.index(), Some(MAX_ENTRIES - 1));
     }
+
+    #[test]
+    fn entries_get_fresh_serials_and_keep_what_traversal_keeps() {
+        let mut h = History::default();
+        h.push(entry("a"));
+        h.push(entry("b"));
+        let b = h.current().unwrap().serial;
+        assert_ne!(h.get(0).unwrap().serial, b);
+        // Replacing makes a new version of the entry.
+        let mut next = entry("b2");
+        next.state_bytes = 10;
+        h.replace(next);
+        assert_ne!(h.current().unwrap().serial, b);
+        assert_eq!(h.total_state_bytes(), 10);
+        // A traversal that loads a document for entry 0 keeps its state.
+        let mut old = h.get(0).unwrap().clone();
+        old.scroll = Point::new(0.0, 50.0);
+        old.scroll_restoration = ScrollRestoration::Manual;
+        h.replace_at(0, old.clone());
+        let mut fresh = entry("a");
+        fresh.inherit(&old);
+        h.replace_at(0, fresh);
+        assert_eq!(h.index(), Some(0));
+        assert_eq!(h.current().unwrap().scroll, Point::new(0.0, 50.0));
+        assert_eq!(
+            h.current().unwrap().scroll_restoration,
+            ScrollRestoration::Manual
+        );
+        // Out of range: nothing changes.
+        h.replace_at(9, entry("z"));
+        assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn handle_shares_one_history() {
+        let a = HistoryHandle::default();
+        let b = a.clone();
+        a.push(entry("x"));
+        assert_eq!(b.current().unwrap().title, "x");
+        b.current_mut().unwrap().title = "y".into();
+        assert_eq!(a.get(0).unwrap().title, "y");
+        assert!(!a.can_go_back());
+    }
 }

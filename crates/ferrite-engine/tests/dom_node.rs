@@ -698,7 +698,9 @@ fn named_access_on_document_and_window() {
               Object.getOwnPropertyNames(document).join('/'), \
               Object.keys(document).includes('f'), \
               Object.getOwnPropertyDescriptor(document, 'f').enumerable].join()",
-            "true,false,true,f/im/pic/fr/ob/dup,true,true",
+            // `location` is `[LegacyUnforgeable]`: an own property of the
+            // document with a browsing context.
+            "true,false,true,f/im/pic/fr/ob/dup/location,true,true",
         );
         check(
             &mut page,

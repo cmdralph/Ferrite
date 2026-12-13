@@ -809,6 +809,19 @@ fn location_assign_and_href_navigate_and_push() {
 }
 
 #[test]
+fn script_navigations_carry_the_documents_referrer() {
+    js::on_tab_thread(|| {
+        let server = site();
+        let mut page = net_page();
+        load(&mut page, &server, "/a");
+        run(&mut page, "location.href = '/b'");
+        let requests = server.requests();
+        let b = requests.iter().find(|r| r.path == "/b").unwrap();
+        assert_eq!(b.header("referer"), Some(server.url("/a").as_str()));
+    });
+}
+
+#[test]
 fn location_replace_does_not_add_an_entry() {
     js::on_tab_thread(|| {
         let server = site();
