@@ -869,6 +869,21 @@ fn large_integers_compute_exactly() {
     }
 }
 
+/// r2-dom-css-7: `order` is an exact integer too.
+#[test]
+fn large_order_values_compute_exactly() {
+    for (css, want) in [
+        ("order: 16777217", 16_777_217),
+        ("order: 123456789", 123_456_789),
+        ("order: 2147483647", i32::MAX),
+        ("order: -2147483648", i32::MIN),
+        ("order: 99999999999999999999", i32::MAX),
+        ("order: 5", 5),
+    ] {
+        assert_eq!(child(css).flex_grid.order, want, "{css}");
+    }
+}
+
 /// CSSOM 9 / Box Alignment 3 6.1: the computed value of `align-self: auto`
 /// is `auto`, although layout behaves as the parent's `align-items`.
 #[test]
