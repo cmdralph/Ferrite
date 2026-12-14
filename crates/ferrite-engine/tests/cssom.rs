@@ -894,6 +894,40 @@ fn computed_insets_of_positioned_boxes() {
     });
 }
 
+/// Used margins of absolutely positioned, flex and grid boxes: `auto`
+/// margins are solved by the parent, and the insets follow from them.
+#[test]
+fn computed_auto_margins_of_abspos_flex_and_grid_boxes() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>body { margin: 0 } \
+             #d { position: fixed; left: 0; right: 0; top: 0; bottom: 0; width: 100px; height: 20px; margin: auto } \
+             #fl { display: flex; width: 500px } \
+             #x { margin-left: auto; width: 100px; height: 10px } \
+             #y { margin: auto; width: 100px; height: 10px } \
+             #fl2 { display: flex; width: 500px; height: 100px } \
+             #gr { display: grid; grid-template-columns: 500px; grid-template-rows: 100px; width: 500px } \
+             #g { margin: auto; width: 100px; height: 10px } \
+             #gs { display: grid; grid-template-columns: 500px; width: 500px } \
+             #h { margin-left: auto; width: 100px; height: 10px }</style>\
+             <div id=d></div><div id=fl><i id=x></i></div>\
+             <div id=fl2><i id=y></i></div>\
+             <div id=gr><i id=g></i></div><div id=gs><i id=h></i></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const g = id => getComputedStyle(document.getElementById(id)); \
+                 const m = id => ['Top', 'Right', 'Bottom', 'Left'].map(k => g(id)['margin' + k]).join(' '); \
+                 const ins = id => ['top', 'right', 'bottom', 'left'].map(k => g(id)[k]).join(' '); \
+                 [m('d'), ins('d'), m('x'), m('y'), m('g'), m('h')].join('|')"
+            ),
+            "290px 350px 290px 350px|0px 0px 0px 0px|0px 0px 0px 400px|\
+             45px 200px 45px 200px|45px 200px 45px 200px|0px 0px 0px 400px"
+        );
+    });
+}
+
 #[test]
 fn computed_transform_uses_the_border_box() {
     js::on_tab_thread(|| {

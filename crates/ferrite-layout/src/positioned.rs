@@ -24,10 +24,10 @@ use ferrite_css::ComputedStyle;
 use ferrite_css::values::{
     Direction, Display, DisplayInside, DisplayOutside, MaxSize, Position, Size,
 };
-use ferrite_gfx::{Point, Rect};
+use ferrite_gfx::{Point, Rect, SideOffsets};
 
 use crate::box_tree::{BoxId, BoxKind};
-use crate::flow::{Cb, Hoisted, Layouter, WidthMode, inner_display, positioned};
+use crate::flow::{Cb, Hoisted, Layouter, WidthMode, inner_display, positioned_with_margin};
 use crate::fragment::{BoxFragment, Fragment};
 use crate::style::{
     border, clamp_len, clamp_min_max, inset, lp_opt, margins, non_neg, padding, pb_h, pb_v,
@@ -80,6 +80,9 @@ struct HSolved {
     x: f32,
     /// Content width.
     w: f32,
+    /// The used `margin-left` and `margin-right`, `auto` solved.
+    ml: f32,
+    mr: f32,
 }
 
 /// Solve §10.3.7 (or §10.3.8 for replaced boxes, whose `width` is always
@@ -90,26 +93,29 @@ fn solve_h(i: &HInput, width: Option<f32>, shrink: &mut dyn FnMut(f32) -> f32) -
     if let (Some(l), Some(w), Some(r)) = (i.left, width, i.right) {
         // None of the three is `auto`.
         let rest = cbw - l - r - w - pb;
-        let (ml, l) = match (i.ml, i.mr) {
+        let (ml, mr, l) = match (i.ml, i.mr) {
             (None, None) => {
                 if rest >= 0.0 {
-                    (rest / 2.0, l)
+                    (rest / 2.0, rest / 2.0, l)
                 } else if i.cb_rtl {
                     // margin-right is 0; solve for margin-left.
-                    (rest, l)
+                    (rest, 0.0, l)
                 } else {
-                    (0.0, l)
+                    // margin-left is 0; solve for margin-right.
+                    (0.0, rest, l)
                 }
             }
-            (None, Some(mr)) => (rest - mr, l),
-            (Some(ml), None) => (ml, l),
+            (None, Some(mr)) => (rest - mr, mr, l),
+            (Some(ml), None) => (ml, rest - ml, l),
             // Over-constrained: ignore `left` (rtl) or `right` (ltr).
-            (Some(ml), Some(mr)) if i.cb_rtl => (ml, cbw - r - mr - pb - w - ml),
-            (Some(ml), Some(_)) => (ml, l),
+            (Some(ml), Some(mr)) if i.cb_rtl => (ml, mr, cbw - r - mr - pb - w - ml),
+            (Some(ml), Some(mr)) => (ml, mr, l),
         };
         return HSolved {
             x: clamp_len(l + ml),
             w: non_neg(w),
+            ml: clamp_len(ml),
+            mr: clamp_len(mr),
         };
     }
     // Otherwise `auto` margins are 0.
@@ -145,6 +151,8 @@ fn solve_h(i: &HInput, width: Option<f32>, shrink: &mut dyn FnMut(f32) -> f32) -
     HSolved {
         x: clamp_len(l + ml),
         w: non_neg(w),
+        ml: clamp_len(ml),
+        mr: clamp_len(mr),
     }
 }
 
@@ -161,29 +169,31 @@ struct VInput {
     static_y: f32,
 }
 
-/// Border-box top relative to the containing block, for a used content
-/// height `h`. `height_given`: `height` is not `auto` (or became a
-/// length by the min/max re-application of §10.7).
-fn place_v(i: &VInput, h: f32, height_given: bool) -> f32 {
+/// Border-box top relative to the containing block, and the used top and
+/// bottom margins (`auto` solved), for a used content height `h`.
+/// `height_given`: `height` is not `auto` (or became a length by the
+/// min/max re-application of §10.7).
+fn place_v(i: &VInput, h: f32, height_given: bool) -> (f32, f32, f32) {
     if let (Some(t), Some(b), true) = (i.top, i.bottom, height_given) {
         // None of the three is `auto`.
         let rest = i.cbh - t - b - h - i.pb;
-        let mt = match (i.mt, i.mb) {
-            (None, None) => rest / 2.0,
-            (None, Some(mb)) => rest - mb,
-            // One auto bottom margin, or over-constrained (`bottom` is
-            // ignored): the top margin stands.
-            (Some(mt), _) => mt,
+        let (mt, mb) = match (i.mt, i.mb) {
+            (None, None) => (rest / 2.0, rest / 2.0),
+            (None, Some(mb)) => (rest - mb, mb),
+            (Some(mt), None) => (mt, rest - mt),
+            // Over-constrained: `bottom` is ignored and the margins stand.
+            (Some(mt), Some(mb)) => (mt, mb),
         };
-        return clamp_len(t + mt);
+        return (clamp_len(t + mt), clamp_len(mt), clamp_len(mb));
     }
     let mt = i.mt.unwrap_or(0.0);
     let mb = i.mb.unwrap_or(0.0);
-    clamp_len(match (i.top, i.bottom) {
+    let y = clamp_len(match (i.top, i.bottom) {
         (Some(t), _) => t + mt,
         (None, Some(b)) => i.cbh - b - mb - i.pb - h,
         (None, None) => i.static_y + mt,
-    })
+    });
+    (y, clamp_len(mt), clamp_len(mb))
 }
 
 /// Flex and grid containers place their absolutely positioned children's
@@ -387,14 +397,22 @@ impl Layouter<'_> {
         };
         let out = self.layout_independent(id, cbx, WidthMode::Exact(bw), forced.map(|h| h + pbv));
         let content_h = non_neg(out.frag.border_box.height() - pbv);
-        let y = place_v(&vin, content_h, height_given);
+        let (y, mt, mb) = place_v(&vin, content_h, height_given);
         let origin = Point::new(clamp_len(cb.x() + s.x), clamp_len(cb.y() + y));
         let rest: Vec<Hoisted> = out
             .hoisted
             .iter()
             .map(|h| h.shifted(origin.x, origin.y))
             .collect();
-        (positioned(&out.frag, origin), rest)
+        // The fragment holds the margins as laid out with an exact width,
+        // where `auto` is 0; store the solved used values.
+        let margin = SideOffsets {
+            top: mt,
+            right: s.mr,
+            bottom: mb,
+            left: s.ml,
+        };
+        (positioned_with_margin(&out.frag, origin, margin), rest)
     }
 
     /// Used `min-width` and `max-width` (content box) of an abspos box.
@@ -487,15 +505,19 @@ mod tests {
             pb: 0.0,
             static_y: 5.0,
         };
-        assert_eq!(place_v(&v, 40.0, true), 30.0, "auto margins center");
-        assert_eq!(place_v(&v, 40.0, false), 10.0);
+        assert_eq!(
+            place_v(&v, 40.0, true),
+            (30.0, 20.0, 20.0),
+            "auto margins center"
+        );
+        assert_eq!(place_v(&v, 40.0, false), (10.0, 0.0, 0.0));
         let v = VInput {
             top: None,
             bottom: Some(10.0),
             ..v
         };
-        assert_eq!(place_v(&v, 40.0, false), 50.0);
+        assert_eq!(place_v(&v, 40.0, false), (50.0, 0.0, 0.0));
         let v = VInput { bottom: None, ..v };
-        assert_eq!(place_v(&v, 40.0, false), 5.0);
+        assert_eq!(place_v(&v, 40.0, false), (5.0, 0.0, 0.0));
     }
 }
