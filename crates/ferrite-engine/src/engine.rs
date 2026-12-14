@@ -95,6 +95,10 @@ pub(crate) struct DocExtras {
     /// the first commit's request inherited), not from what the aborted
     /// first run left in the session history.
     pub inherit: Option<HistoryEntry>,
+    /// The document is committed again for an encoding change: it replaces
+    /// the document, not the navigation that may be in flight, which goes
+    /// on.
+    pub restart: bool,
 }
 
 /// What the engine needs besides the event sink.
@@ -594,6 +598,7 @@ impl Engine {
             scripting: true,
             parser: Some(parser),
             inherit: self.inherited_entry.take(),
+            restart: true,
             ..DocExtras::default()
         };
         self.commit_page(req, doc, url, DocKind::Html, security, extras);

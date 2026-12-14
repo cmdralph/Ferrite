@@ -560,7 +560,12 @@ impl Engine {
         security: SecurityState,
         mut extras: DocExtras,
     ) {
-        self.nav = None;
+        // A navigation still in flight is dropped with its fetch (the one
+        // this commits was taken by now), except for an encoding restart,
+        // which replaces only the document.
+        if !extras.restart {
+            self.cancel_navigation();
+        }
         let init = PageInit {
             doc,
             url: url.clone(),
@@ -665,10 +670,34 @@ impl Engine {
         self.send(EngineEvent::TitleChanged(title));
         self.send(EngineEvent::Favicon(None));
         self.send_history();
-        self.set_progress(0.5);
+        if extras.restart && self.nav.is_some() {
+            self.announce_pending_navigation();
+        } else {
+            self.set_progress(0.5);
+        }
         self.page.borrow_mut().take_title_changed();
         // Parse the rest and run the scripts that are ready.
         self.run_scripts();
+    }
+
+    /// Tell the UI about the navigation in flight again, after a commit
+    /// (which the UI takes for the end of what it showed): its URL, if the
+    /// user started it, and its progress.
+    fn announce_pending_navigation(&mut self) {
+        let Some(nav) = &self.nav else {
+            return;
+        };
+        let (url, browser_initiated, progress) = (
+            nav.request.url.to_string(),
+            nav.request.browser_initiated,
+            nav.progress,
+        );
+        self.send(EngineEvent::NavigationStarted {
+            url,
+            browser_initiated,
+        });
+        self.progress = progress;
+        self.send(EngineEvent::LoadProgress(progress));
     }
 
     pub(super) fn reset_document_state(&mut self) {
