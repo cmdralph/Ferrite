@@ -95,8 +95,9 @@ pub(crate) struct Pending {
     /// A fragment navigation scrolled (HTML §7.4.2.3.3): a scroll position
     /// still waiting to be restored is void.
     pub scrolled_to_fragment: bool,
-    /// ... but the fragment named nothing (yet): the document is still
-    /// being parsed, and the engine tries again after the next layouts.
+    /// ... but the fragment named nothing (yet) and the document is still
+    /// being parsed (its ready state was "loading" at the call): the engine
+    /// tries again after the next layouts.
     pub fragment_unresolved: bool,
     /// The request came from a listener of a trusted input event (a user
     /// gesture).
@@ -361,24 +362,30 @@ fn navigate_to_fragment(
 /// indicated element, which scrolls into view (the top of the document if
 /// the fragment means that).
 fn scroll_to_fragment(realm: &mut dyn Realm) -> Result<(), Throw> {
-    let indicated = with_page(realm, |page| {
+    let (indicated, parsing) = with_page(realm, |page| {
         let indicated = page.indicated_part(page.url.fragment().unwrap_or(""));
         page.set_target(match indicated {
             Indicated::Element(node) => Some(node),
             Indicated::Top | Indicated::Nothing => None,
         });
-        indicated
+        (indicated, page.ready_state() == DocumentReadyState::Loading)
     })?;
     match indicated {
         Indicated::Element(node) => geometry::scroll_element_into_view(realm, node),
         Indicated::Top => geometry::scroll_to_top(realm),
         Indicated::Nothing => {
+            // HTML §7.4.6.4 "try to scroll to the fragment" keeps trying
+            // only while the document is still being parsed: a loaded
+            // document is looked at once, so an element that appears later
+            // does not move the page. (Decided here, where the parser
+            // state at the time of the call is known; the engine's hook
+            // runs after the script, perhaps after the parser finished.)
             host(realm)?
                 .bindings
                 .navigation
                 .pending
                 .borrow_mut()
-                .fragment_unresolved = true;
+                .fragment_unresolved = parsing;
             Ok(())
         }
     }
