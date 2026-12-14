@@ -2656,3 +2656,35 @@ fn cssom_core_14_infinity_inside_a_calc_is_kept() {
         Some("calc(infinity * 1%)")
     );
 }
+
+#[test]
+fn cssom_core_15_automatic_minimum_size_resolves_to_zero() {
+    // CSS Sizing 3 §5.1: `auto` resolves to 0px except on flex and grid items.
+    let mut s = style();
+    Arc::make_mut(&mut s.box_).display = Display::BLOCK;
+    for p in [
+        "min-width",
+        "min-height",
+        "min-inline-size",
+        "min-block-size",
+    ] {
+        assert_eq!(resolved(&s, p).as_deref(), Some("0px"), "{p}");
+    }
+    let item = UsedValues {
+        flex_or_grid_item: true,
+        ..UsedValues::default()
+    };
+    for p in ["min-width", "min-height", "min-inline-size"] {
+        assert_eq!(
+            resolved_value(&s, p, &item).as_deref(),
+            Some("auto"),
+            "{p} of an item"
+        );
+    }
+    Arc::make_mut(&mut s.box_).min_width = Size::Length(LengthPercentage::Px(5.0));
+    assert_eq!(
+        resolved_value(&s, "min-width", &item).as_deref(),
+        Some("5px")
+    );
+    assert_eq!(resolved(&s, "min-width").as_deref(), Some("5px"));
+}

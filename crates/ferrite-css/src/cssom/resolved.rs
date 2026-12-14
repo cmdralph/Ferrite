@@ -47,6 +47,9 @@ pub struct UsedValues {
     /// Used track sizes of a grid container, px.
     pub grid_template_rows: Option<Vec<f32>>,
     pub grid_template_columns: Option<Vec<f32>>,
+    /// The element is a flex or grid item: its automatic minimum size
+    /// resolves to `auto` instead of `0px` (CSS Sizing 3 §5.1).
+    pub flex_or_grid_item: bool,
 }
 
 /// Longhands whose resolved value depends on layout.
@@ -238,6 +241,16 @@ fn size(s: &Size) -> String {
         Size::FitContent(None) => "fit-content".to_string(),
         Size::FitContent(Some(l)) => format!("fit-content({})", lp(l)),
         Size::Stretch => "stretch".to_string(),
+    }
+}
+
+/// `min-width` and friends: for compatibility an `auto` that is not a
+/// flex or grid item's automatic minimum size resolves to `0px` (CSS Sizing
+/// 3 §5.1, CSSOM §9).
+fn min_size(s: &Size, used: &UsedValues) -> String {
+    match s {
+        Size::Auto if !used.flex_or_grid_item => "0px".to_string(),
+        s => size(s),
     }
 }
 
@@ -1193,8 +1206,8 @@ fn resolve_longhand(style: &ComputedStyle, l: L, used: &UsedValues) -> Option<St
         },
         L::Width => used.width.map_or_else(|| size(&b.width), px),
         L::Height => used.height.map_or_else(|| size(&b.height), px),
-        L::MinWidth => size(&b.min_width),
-        L::MinHeight => size(&b.min_height),
+        L::MinWidth => min_size(&b.min_width, used),
+        L::MinHeight => min_size(&b.min_height, used),
         L::MaxWidth => max_size(&b.max_width),
         L::MaxHeight => max_size(&b.max_height),
         L::BoxSizing => b.box_sizing.as_css().to_string(),
