@@ -30,9 +30,14 @@ impl Engine {
             if resized && let Some(runtime) = &self.script {
                 geometry::note_resized(&runtime.host);
             }
-            // Media query lists report the change at once: a page without
-            // animation frame callbacks gets no "update the rendering".
-            self.report_media_query_changes();
+            // "Update the rendering" runs the resize and scroll steps before
+            // it evaluates media queries (HTML §8.1.7.3), so while those
+            // are pending the next one reports the change. Otherwise, with
+            // no event before it, report at once: a page without animation
+            // frame callbacks gets no "update the rendering".
+            if !self.rendering_steps_pending() {
+                self.report_media_query_changes();
+            }
         }
     }
 

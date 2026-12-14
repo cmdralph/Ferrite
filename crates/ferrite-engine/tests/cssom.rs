@@ -1099,6 +1099,51 @@ fn match_media_evaluates_against_the_viewport() {
     });
 }
 
+/// HTML §8.1.7.3 "update the rendering": the resize steps, the scroll
+/// steps, then "evaluate media queries and report changes", then the
+/// animation frame callbacks.
+#[test]
+fn media_changes_follow_the_resize_event() {
+    js::on_tab_thread(|| {
+        let setup = "var log = []; \
+             addEventListener('resize', () => log.push('resize')); \
+             var m = matchMedia('(min-width: 600px)'); m.onchange = () => log.push('change'); 1";
+        // With an animation frame callback.
+        let mut p = page("<p>x</p>");
+        eval(&mut p, setup);
+        eval(&mut p, "requestAnimationFrame(() => log.push('raf')); 1");
+        p.set_viewport(Size::new(400.0, 600.0));
+        p.render();
+        assert_eq!(eval(&mut p, "log.join()"), "resize,change,raf");
+        // Without one.
+        let mut p = page("<p>x</p>");
+        eval(&mut p, setup);
+        p.set_viewport(Size::new(400.0, 600.0));
+        p.render();
+        assert_eq!(eval(&mut p, "log.join()"), "resize,change");
+        // A scroll listener: the scroll steps come before the report too.
+        let mut p = page("<div style='height:3000px'></div>");
+        eval(&mut p, setup);
+        eval(
+            &mut p,
+            "addEventListener('scroll', () => log.push('scroll')); 1",
+        );
+        p.set_viewport(Size::new(400.0, 600.0));
+        eval(&mut p, "scrollTo(0, 10); 1");
+        p.render();
+        assert_eq!(eval(&mut p, "log.join()"), "resize,scroll,change");
+        // No resize listener and no animation frame callback: the change is
+        // reported when the device changes.
+        let mut p = page("<p>x</p>");
+        eval(
+            &mut p,
+            "var log = []; matchMedia('(min-width: 600px)').onchange = () => log.push('change'); 1",
+        );
+        p.set_viewport(Size::new(400.0, 600.0));
+        assert_eq!(eval(&mut p, "log.join()"), "change");
+    });
+}
+
 #[test]
 fn media_query_lists_report_changes() {
     js::on_tab_thread(|| {
