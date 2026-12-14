@@ -28,17 +28,19 @@ fn page_on(server: &Server) -> HeadlessPage {
 }
 
 /// Run `source`, then keep the page's loop going until it sets
-/// `window.done`; returns `window.log` joined by "|".
+/// `window.done`; returns `window.log` joined by "|". The script must not
+/// throw, and the only errors on the console may be reports of requests
+/// that failed or that the CORS check blocked: those come whenever the
+/// network answers, also while the script's own turn is still being waited
+/// for.
 fn run(page: &mut HeadlessPage, source: &str) -> String {
-    js::run_clean(
+    let before = js::errors(page).len();
+    js::eval(
         page,
         &format!("window.log = []; window.done = false; {source}"),
     );
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if js::eval(page, "String(window.done === true)") == "true" {
-            return js::eval(page, "window.log.join('|')");
-        }
+    while js::eval(page, "String(window.done === true)") != "true" {
         assert!(
             Instant::now() < deadline,
             "timed out; log so far: {}; console: {:?}",
@@ -47,6 +49,15 @@ fn run(page: &mut HeadlessPage, source: &str) -> String {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    let unexpected: Vec<String> = js::errors(page)
+        .into_iter()
+        .skip(before)
+        .filter(|m| {
+            !m.contains(" failed loading: ") && !m.contains(" has been blocked by CORS policy: ")
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "{unexpected:?}\n{source}");
+    js::eval(page, "window.log.join('|')")
 }
 
 fn echo_server() -> Server {
