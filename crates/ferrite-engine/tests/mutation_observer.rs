@@ -1098,6 +1098,18 @@ fn document_write_insertions_are_delivered_before_later_microtasks() {
     assert_eq!(got, "mo1|promise");
 }
 
+/// r2-dom-css-4: a script inside written markup runs after the observer
+/// microtask that the insertions before it queued.
+#[test]
+fn document_write_insertions_are_delivered_before_a_nested_script_queues_microtasks() {
+    let got = parsed_log(&format!(
+        "<!doctype html><body><script>{WATCH_BODY} \
+         document.write('<p></p><script>Promise.resolve().then(() => log.push(\"promise\"))<\\/script>');\
+         </script>"
+    ));
+    assert_eq!(got, "mo2|promise");
+}
+
 #[test]
 fn observers_in_other_documents() {
     let got = run(

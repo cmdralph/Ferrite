@@ -485,6 +485,11 @@ fn script_end_tag(realm: &mut dyn Realm, host: &ScriptHost, node: NodeId) -> boo
     // has a non-empty stack and leaves the microtasks alone.
     if host.depth.get() == 0 {
         host.microtask_checkpoint(realm);
+    } else {
+        // The insertions so far (DOM §4.3.2) queue the mutation observer
+        // microtask now, ahead of what the nested script queues. This only
+        // queues it; no script runs.
+        super::bindings::mutation_observer::flush(realm, host);
     }
     with_parser(host, |p| {
         p.push_insertion_point();

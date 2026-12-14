@@ -549,6 +549,16 @@ impl<'a> Computer<'a> {
         self.with_units(|u| n.compute(u))
     }
 
+    /// An `<integer>` property's computed value: an integer literal keeps
+    /// its exact value (an `f32` holds none above 2^24), a `calc()` is
+    /// rounded and clamped to the `i32` range.
+    fn integer(&self, n: &super::numeric::SpecNumber) -> i32 {
+        match n {
+            super::numeric::SpecNumber::Int(v) => *v,
+            _ => to_i32(self.number(n)),
+        }
+    }
+
     fn size(&self, s: &SizeValue) -> Size {
         match s {
             SizeValue::Auto | SizeValue::None => Size::Auto,
@@ -794,8 +804,7 @@ impl<'a> Computer<'a> {
             (L::ZIndex, S::IntegerOrAuto(v)) => {
                 let z = match v {
                     None => ZIndex::Auto,
-                    Some(super::numeric::SpecNumber::Int(v)) => ZIndex::Integer(*v),
-                    Some(n) => ZIndex::Integer(to_i32(self.number(n))),
+                    Some(n) => ZIndex::Integer(self.integer(n)),
                 };
                 set!(self.style, box_, [z_index], z);
             }
@@ -1055,7 +1064,7 @@ impl<'a> Computer<'a> {
                 set!(self.style, flex_grid, [flex_basis_content], content);
             }
             (L::Order, S::Integer(n)) => {
-                let v = to_i32(self.number(n));
+                let v = self.integer(n);
                 set!(self.style, flex_grid, [order], v);
             }
             (L::JustifyContent, S::Align(a) | S::SafeAlign(a)) => {

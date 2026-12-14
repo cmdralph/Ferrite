@@ -1411,3 +1411,55 @@ fn css_escape() {
         );
     });
 }
+
+/// r2-dom-css-1: removing one longhand of a `var()` shorthand leaves the
+/// others in effect, and the removed one is rolled back.
+#[test]
+fn removing_a_longhand_of_a_var_shorthand_keeps_the_others_rendering() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<div id=d style='--p: 10px; --bg: red; padding: var(--p); background: var(--bg)'>x</div>",
+        );
+        eval(
+            &mut p,
+            "const d = document.getElementById('d'); d.style.paddingTop = ''; \
+             d.style.backgroundImage = '';",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const c = getComputedStyle(d); \
+                 [c.paddingTop, c.paddingRight, c.paddingBottom, c.paddingLeft, c.backgroundColor].join()"
+            ),
+            "0px,10px,10px,10px,rgb(255, 0, 0)"
+        );
+        // Set, then cleared again.
+        eval(&mut p, "d.style.paddingLeft = '5px';");
+        assert_eq!(
+            eval(&mut p, "c.paddingLeft + ',' + c.paddingRight"),
+            "5px,10px"
+        );
+        eval(&mut p, "d.style.paddingLeft = '';");
+        assert_eq!(
+            eval(
+                &mut p,
+                "[c.paddingTop, c.paddingLeft, c.paddingBottom].join()"
+            ),
+            "0px,0px,10px"
+        );
+    });
+}
+
+/// r2-dom-css-6: a `var()` `border` set after a logical border wins.
+#[test]
+fn a_var_border_written_after_a_logical_border_still_wins() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=d>x</div>");
+        eval(
+            &mut p,
+            "const d = document.getElementById('d'); \
+             d.style.cssText = '--b: 5px solid blue; border-image: none; border-inline-start: 1px solid red; border: var(--b)';",
+        );
+        assert_eq!(eval(&mut p, "getComputedStyle(d).borderLeftWidth"), "5px");
+    });
+}

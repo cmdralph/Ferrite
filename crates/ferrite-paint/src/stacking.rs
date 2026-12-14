@@ -316,6 +316,11 @@ struct Ctx {
     /// The nearest ancestor scroll container: its scroll frame id and
     /// padding box (the scrollport at scroll offset zero).
     scroller: Option<(ScrollId, Rect)>,
+    /// A direct child of the root fragment, when the root pins its fixed
+    /// children ([`ferrite_layout::hit::root_pins_fixed`]): the only boxes
+    /// that are emitted as fixed, as hit testing and the geometry index
+    /// treat them.
+    pins_fixed: bool,
 }
 
 enum Work<'f> {
@@ -754,6 +759,7 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             depth: 0,
             cb_content: icb,
             scroller: None,
+            pins_fixed: false,
         };
         let mut stack: Vec<Work<'f>> = Vec::new();
         self.visit_box(root, ctx, Some(idx), &mut stack);
@@ -1068,6 +1074,7 @@ impl<'f> TreeBuilder<'f, '_, '_> {
         // ---- context for the children ----
         let mut child = ctx;
         child.origin = abs;
+        child.pins_fixed = root_node.is_some() && ferrite_layout::hit::root_pins_fixed(b);
         child.in_line = matches!(
             b.kind,
             BoxFragmentKind::Inline { .. } | BoxFragmentKind::Marker
@@ -1281,7 +1288,7 @@ impl<'f> TreeBuilder<'f, '_, '_> {
             clip: ctx.clip,
             real,
             root: false,
-            fixed: real && position == Position::Fixed,
+            fixed: real && position == Position::Fixed && ctx.pins_fixed,
             id,
             effects: None,
             css_clip: None,

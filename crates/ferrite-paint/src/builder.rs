@@ -60,9 +60,12 @@
 //! so content inside keeps page coordinates; scroll frames translate their
 //! content by `-offset`. Fixed-position content (laid out at scroll offset
 //! 0, i.e. in viewport coordinates) is emitted as a top-level
-//! `StackingContext` with `fixed: true` when it sits directly in the root
-//! stacking context; nested in a non-pass-through root context (root
-//! opacity, transform, filter) it scrolls with the page.
+//! `StackingContext` with `fixed: true` when it is a direct child of the
+//! root fragment and the root opens no group of its own (the rule of
+//! `ferrite_layout::hit::root_pins_fixed`, shared with hit testing and the
+//! geometry index); under a transformed ancestor, or nested in a root with
+//! opacity, a transform (even the identity) or a filter, it scrolls with
+//! the page.
 //!
 //! A scroll container's content can be split across several
 //! `PushScrollFrame` ranges with the same `ScrollId` when descendants paint

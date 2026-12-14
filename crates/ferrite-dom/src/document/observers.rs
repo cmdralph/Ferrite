@@ -38,10 +38,17 @@ pub type ObserverId = u64;
 /// Records one observer may hold before further records are dropped.
 pub const MAX_OBSERVER_RECORDS: usize = 1 << 20;
 
-/// Bytes of old values and node lists all the observers' queues of a
-/// document may hold before further records are dropped. The records of
-/// one mutation share one copy of these, counted once.
+/// Bytes of old values all the observers' queues of a document may hold
+/// before the records of the observers that asked for old values are
+/// dropped (the others still get theirs, without one). The records of one
+/// mutation share one copy of an old value, counted once.
 pub const MAX_OBSERVER_BYTES: usize = 64 << 20;
+
+/// Bytes of node lists all the observers' queues of a document may hold
+/// before further `childList` records are dropped. Counted apart from the
+/// old values, so that those cannot starve the node lists. The records of
+/// one mutation share one copy, counted once.
+pub const MAX_OBSERVER_LIST_BYTES: usize = 16 << 20;
 
 /// The options of `observe()` after WebIDL defaulting (DOM §4.3.1
 /// "observe" steps 1–4 applied by the caller).
@@ -108,10 +115,12 @@ struct Queued {
     payload: Option<u64>,
 }
 
-/// How many bytes a payload holds, and how many queues still hold it.
+/// How many bytes a payload holds, which allowance they count against
+/// (node lists, or old values), and how many queues still hold it.
 #[derive(Clone, Copy, Debug)]
 struct Payload {
     bytes: usize,
+    list: bool,
     holders: usize,
 }
 
@@ -142,11 +151,14 @@ pub(crate) struct Observers {
     registrations: HashMap<NodeId, HashMap<Key, Arc<ObserveOptions>>>,
     /// In creation order.
     observers: BTreeMap<ObserverId, ObserverState>,
-    /// Payloads of the queued records, by id; their bytes make `bytes`.
+    /// Payloads of the queued records, by id; their bytes make `bytes`
+    /// (old values) and `list_bytes` (node lists).
     payloads: HashMap<u64, Payload>,
     next_payload: u64,
-    /// Bytes held by `payloads`.
+    /// Bytes of old values held by `payloads`.
     bytes: usize,
+    /// Bytes of node lists held by `payloads`.
+    list_bytes: usize,
     /// DOM's "suppress observers flag".
     pub(crate) suppressed: bool,
     /// DOM's surrounding agent's "mutation observer microtask queued".
@@ -263,7 +275,11 @@ impl Observers {
         };
         entry.holders -= 1;
         if entry.holders == 0 {
-            self.bytes -= entry.bytes;
+            if entry.list {
+                self.list_bytes -= entry.bytes;
+            } else {
+                self.bytes -= entry.bytes;
+            }
             self.payloads.remove(&id);
         }
     }
@@ -421,7 +437,8 @@ impl Observers {
     /// them, so the caller copies one only when [`Observers::interest`]
     /// or the journal wants it. The records share one copy of the old
     /// value and the node lists, counted once against
-    /// [`MAX_OBSERVER_BYTES`] before it is made.
+    /// [`MAX_OBSERVER_BYTES`] (old values) or [`MAX_OBSERVER_LIST_BYTES`]
+    /// (node lists) before it is made.
     pub(crate) fn queue(&mut self, nodes: &[Node], m: &Mutation) {
         let (kind, target, name) = match m {
             Mutation::ChildList { parent, .. } => (RecordKind::ChildList, *parent, None),
@@ -464,36 +481,66 @@ impl Observers {
         if interested.is_empty() {
             return;
         }
-        let wants_old = interested.iter().any(|(_, old)| *old);
-        let weight = match m {
-            Mutation::ChildList { added, removed, .. } => {
-                (added.len() + removed.len()) * size_of::<NodeId>()
+        let flag_full = |observers: &mut BTreeMap<ObserverId, ObserverState>,
+                         overflow_note: &mut bool,
+                         observer: &ObserverId| {
+            if let Some(state) = observers.get_mut(observer)
+                && !state.full
+            {
+                state.full = true;
+                *overflow_note = true;
             }
-            Mutation::Attribute { old, .. } if wants_old => old.as_ref().map_or(0, String::len),
-            Mutation::CharacterData { old, .. } if wants_old => old.len(),
-            _ => 0,
         };
-        if self.bytes.saturating_add(weight) > MAX_OBSERVER_BYTES {
-            for (observer, _) in &interested {
-                if let Some(state) = self.observers.get_mut(observer)
-                    && !state.full
-                {
-                    state.full = true;
-                    self.overflow_note = true;
+        let (list, weight) = match m {
+            Mutation::ChildList { added, removed, .. } => {
+                let weight = (added.len() + removed.len()) * size_of::<NodeId>();
+                if self.list_bytes.saturating_add(weight) > MAX_OBSERVER_LIST_BYTES {
+                    for (observer, _) in &interested {
+                        flag_full(&mut self.observers, &mut self.overflow_note, observer);
+                    }
+                    return;
                 }
+                (true, weight)
             }
-            return;
+            Mutation::Attribute { old, .. } => (false, old.as_ref().map_or(0, String::len)),
+            Mutation::CharacterData { old, .. } => (false, old.len()),
+        };
+        if !list && self.bytes.saturating_add(weight) > MAX_OBSERVER_BYTES {
+            // Only the observers that asked for the old value lose the
+            // record; the others get it without one.
+            interested.retain(|(observer, old)| {
+                if !*old {
+                    return true;
+                }
+                flag_full(&mut self.observers, &mut self.overflow_note, observer);
+                false
+            });
+            if interested.is_empty() {
+                return;
+            }
         }
-        let payload = (weight > 0).then(|| {
+        let wants_old = interested.iter().any(|(_, old)| *old);
+        // The payload is held by the records that keep the shared copy.
+        let holders = if list {
+            interested.len()
+        } else {
+            interested.iter().filter(|(_, old)| *old).count()
+        };
+        let payload = (weight > 0 && holders > 0).then(|| {
             self.next_payload += 1;
             self.payloads.insert(
                 self.next_payload,
                 Payload {
                     bytes: weight,
-                    holders: interested.len(),
+                    list,
+                    holders,
                 },
             );
-            self.bytes += weight;
+            if list {
+                self.list_bytes += weight;
+            } else {
+                self.bytes += weight;
+            }
             self.next_payload
         });
         let (added, removed): (Arc<[NodeId]>, Arc<[NodeId]>) = match m {
@@ -546,6 +593,7 @@ impl Observers {
                 },
             };
             if let Some(state) = self.observers.get_mut(&observer) {
+                let payload = if list || old { payload } else { None };
                 state.queue.push(Queued { record, payload });
             }
         }
@@ -933,6 +981,87 @@ mod tests {
         d.observer_take_records(2);
         d.set_attribute(a, name("k"), chunk.clone());
         assert_eq!(d.observer_take_records(1).len(), 1);
+    }
+
+    /// r2-dom-css-5: at the old value limit only the observers that asked
+    /// for old values lose records.
+    #[test]
+    fn at_the_old_value_limit_other_observers_keep_their_records() {
+        let _serial = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut d, a, _, t) = tree();
+        d.append_data(t, &"x".repeat(1 << 20)).unwrap();
+        d.observer_observe(
+            1,
+            t,
+            ObserveOptions {
+                character_data: true,
+                character_data_old_value: true,
+                ..ObserveOptions::default()
+            },
+        );
+        d.observer_observe(
+            2,
+            t,
+            ObserveOptions {
+                character_data: true,
+                ..ObserveOptions::default()
+            },
+        );
+        d.observer_observe(
+            3,
+            a,
+            ObserveOptions {
+                child_list: true,
+                ..ObserveOptions::default()
+            },
+        );
+        let rounds = MAX_OBSERVER_BYTES / (1 << 20) + 1;
+        for _ in 0..rounds {
+            d.append_data(t, "y").unwrap();
+        }
+        let old = d.observer_take_records(1);
+        assert!(old.len() < rounds, "observer 1 hit the limit");
+        assert!(old.iter().all(|r| r.old_value.is_some()));
+        let plain = d.observer_take_records(2);
+        assert_eq!(plain.len(), rounds);
+        assert!(plain.iter().all(|r| r.old_value.is_none()));
+        let c = d.create_html_element("i", &[]);
+        d.append_child(a, c).unwrap();
+        assert_eq!(d.observer_take_records(3).len(), 1);
+    }
+
+    /// r2-dom-css-5: old values that use up their allowance to the byte
+    /// do not starve the node lists of other observers.
+    #[test]
+    fn old_values_do_not_starve_node_lists() {
+        let _serial = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut d, a, _, _) = tree();
+        d.observer_observe(
+            1,
+            a,
+            ObserveOptions {
+                attributes: true,
+                attribute_old_value: true,
+                ..ObserveOptions::default()
+            },
+        );
+        d.observer_observe(
+            3,
+            a,
+            ObserveOptions {
+                child_list: true,
+                ..ObserveOptions::default()
+            },
+        );
+        let chunk = "x".repeat(1 << 20);
+        // The first write has no old value; each later one holds 1 MiB.
+        for _ in 0..=MAX_OBSERVER_BYTES / (1 << 20) {
+            d.set_attribute(a, name("k"), chunk.clone());
+        }
+        let c = d.create_html_element("i", &[]);
+        d.append_child(a, c).unwrap();
+        assert_eq!(d.observer_take_records(3).len(), 1);
+        assert!(!d.observer_take_records(1).is_empty());
     }
 
     #[test]

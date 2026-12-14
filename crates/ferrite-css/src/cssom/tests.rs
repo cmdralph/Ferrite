@@ -2289,12 +2289,28 @@ fn cssom_core_1_overlapping_shorthands_keep_their_order() {
 fn cssom_core_1_a_removed_part_is_not_resurrected() {
     let mut d = block("margin: var(--m)");
     assert!(d.remove_property("margin-top"));
-    assert!(
-        !d.css_text().contains("margin: var(--m)"),
-        "{}",
-        d.css_text()
+    // The shorthand stays for the parts that remain; the removed one is
+    // rolled back to what the style attribute layer sits on.
+    assert_eq!(d.css_text(), "margin: var(--m); margin-top: revert-layer;");
+    assert_eq!(d.property_value("margin-top"), "");
+    assert_eq!(
+        block(&d.css_text()).property_value("margin-top"),
+        "revert-layer"
     );
-    assert_eq!(block(&d.css_text()).property_value("margin-top"), "");
+}
+
+/// r2-dom-css-6: a `var()` shorthand that covers longhands without logical
+/// counterparts (the `border-image-*` of `border`) is still written after
+/// the logical longhand it has to override.
+#[test]
+fn r2_6_a_source_shorthand_goes_after_the_logical_longhand_it_overrides() {
+    let text = block("border-image: none; border-inline-start: 1px solid red; border: var(--b)")
+        .css_text();
+    let shorthand = text.find("border: var(--b)").expect(&text);
+    let logical = text.find("border-inline-start").expect(&text);
+    assert!(logical < shorthand, "{text}");
+    // Written in that order, the shorthand still wins when parsed back.
+    assert_eq!(block(&text).css_text(), text);
 }
 
 #[test]
