@@ -28,6 +28,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ferrite_dom::events::EventTarget;
+use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_script::{
     AttributeDef, CallArgs, HostData, InterfaceDef, LegacyHooks, MethodDef, Object, Realm, Throw,
     Value,
@@ -42,7 +43,7 @@ use super::{Task, host, with_page};
 use crate::messages::TabId;
 use crate::script::ScriptHost;
 use crate::script::event_loop::TaskSource;
-use crate::web_storage::{StorageNotice, WebStorage};
+use crate::web_storage::{Delivery, StorageNotice, WebStorage};
 
 /// What a document needs to reach its storage areas, handed over by the
 /// engine when the document commits.
@@ -417,35 +418,49 @@ pub(crate) fn is_storage(realm: &dyn Realm, value: &Value) -> bool {
 
 /// Another tab changed `localStorage`: if this document has the same
 /// origin, queue a task on the DOM manipulation task source that fires a
-/// `storage` event at its Window.
-pub(crate) fn receive(host: &ScriptHost, notice: &StorageNotice) {
+/// `storage` event at its Window. The task shares the notice; its strings
+/// are copied only when the event is made. The delivery also holds the
+/// tab's room for pending notices until the task has run or is dropped.
+pub(crate) fn receive(host: &ScriptHost, delivery: Delivery) {
+    // The service sends by the origin of the document at the time; this
+    // one may have replaced it since.
     let same_origin = host.page().try_borrow_mut().is_some_and(|page| {
         let origin = page.url.origin();
-        origin.is_tuple() && origin.ascii_serialization() == notice.origin
+        origin.is_tuple() && origin.ascii_serialization() == delivery.notice().origin
     });
     if !same_origin {
         return;
     }
-    let notice = notice.clone();
-    let task: Task = Box::new(move |realm, host| fire_storage_event(realm, host, notice));
+    let task: Task = Box::new(move |realm, host| fire_storage_event(realm, host, delivery));
     host.bindings
         .event_loop
         .borrow_mut()
         .queue_task(TaskSource::DomManipulation, task);
 }
 
+/// Record that `storage` events were dropped for the current document
+/// (see `WebStorage::broadcast`).
+pub(crate) fn report_overflow() {
+    report(
+        CompatArea::Script,
+        "storage event backlog",
+        "storage events were dropped: this document did not process them fast enough",
+    );
+}
+
 /// The task of [`receive`]: HTML §12.2.4 steps "fire an event named
 /// storage at the Window", with the document's own `localStorage` as
 /// `storageArea`.
-fn fire_storage_event(realm: &mut dyn Realm, host: &Rc<ScriptHost>, notice: StorageNotice) {
+fn fire_storage_event(realm: &mut dyn Realm, host: &Rc<ScriptHost>, delivery: Delivery) {
     let Ok(storage_area) = storage_object(realm, Kind::Local) else {
         return;
     };
+    let notice = delivery.notice();
     let init = EventInit::StorageEvent {
-        key: notice.key,
-        old_value: notice.old_value,
-        new_value: notice.new_value,
-        url: notice.url,
+        key: notice.key.clone(),
+        old_value: notice.old_value.clone(),
+        new_value: notice.new_value.clone(),
+        url: notice.url.clone(),
         storage_area,
     };
     if let Err(thrown) = fire(

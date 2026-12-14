@@ -350,3 +350,82 @@ fn session_storage_is_per_tab() {
     assert_eq!(tab.set(A, "k", &big), Err(StorageError::QuotaExceeded));
     assert_eq!(tab.len(A), 0);
 }
+
+/// Time to remove every key of an `n`-key area in insertion order.
+fn time_remove_all(n: usize) -> std::time::Duration {
+    let mut area = StorageArea::new();
+    for i in 0..n {
+        area.set(&format!("k{i}"), "").unwrap();
+    }
+    let start = std::time::Instant::now();
+    for i in 0..n {
+        assert!(area.remove(&format!("k{i}")).is_some());
+    }
+    let elapsed = start.elapsed();
+    assert!(area.is_empty());
+    assert_eq!(area.usage(), 0);
+    elapsed
+}
+
+#[test]
+fn removing_every_key_one_by_one_is_not_quadratic() {
+    // 4x the keys: linear work takes about 4x as long, quadratic about 16x.
+    let small = (0..3).map(|_| time_remove_all(20_000)).min().unwrap();
+    let large = time_remove_all(80_000);
+    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-4);
+    assert!(
+        ratio < 10.0,
+        "removal scales quadratically: {small:?} for 20k keys, {large:?} for 80k"
+    );
+}
+
+#[test]
+fn order_and_usage_survive_many_removals() {
+    // A deterministic mix of inserts, replacements and removals against a
+    // plain insertion-ordered model.
+    let mut area = StorageArea::new();
+    let mut model: Vec<(String, String)> = Vec::new();
+    let mut state = 0x2545_f491_u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as usize
+    };
+    for step in 0..6000 {
+        let key = format!("k{}", next() % 300);
+        match next() % 3 {
+            0 | 1 if step % 7 != 0 => {
+                let value = format!("v{step}");
+                area.set(&key, &value).unwrap();
+                match model.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, v)) => *v = value,
+                    None => model.push((key, value)),
+                }
+            }
+            _ => {
+                let removed = area.remove(&key).is_some();
+                let at = model.iter().position(|(k, _)| *k == key);
+                assert_eq!(removed, at.is_some());
+                if let Some(at) = at {
+                    model.remove(at);
+                }
+            }
+        }
+        if step % 97 == 0 {
+            assert_eq!(area.len(), model.len());
+            for (i, (k, v)) in model.iter().enumerate() {
+                assert_eq!(area.key(i), Some(k.as_str()));
+                assert_eq!(area.get(k), Some(v.as_str()));
+            }
+            assert_eq!(area.key(model.len()), None);
+            let used: usize = model.iter().map(|(k, v)| k.len() + v.len()).sum();
+            assert_eq!(area.usage(), used);
+        }
+    }
+    assert!(
+        area.iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .eq(model.iter().cloned())
+    );
+}

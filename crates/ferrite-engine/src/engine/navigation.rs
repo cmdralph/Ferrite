@@ -584,6 +584,7 @@ impl Engine {
         }
         self.reset_document_state();
         self.attach_script_runtime();
+        self.publish_storage_origin();
         let title = self.display_title();
         let mut entry = HistoryEntry::new(
             url.clone(),
