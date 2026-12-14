@@ -981,8 +981,15 @@ fn track_size(t: &TrackSize) -> String {
     }
 }
 
+/// An identifier as CSS text (CSSOM §2.1: escaped as needed).
+fn ident(s: &str) -> String {
+    let mut out = String::new();
+    super::specified::push_ident(&mut out, s);
+    out
+}
+
 fn names(n: &[std::sync::Arc<str>]) -> String {
-    format!("[{}]", join(n, " ", |s| s.to_string()))
+    format!("[{}]", join(n, " ", |s| ident(s)))
 }
 
 fn track_items(items: &[TrackListItem], depth: usize) -> String {
@@ -1003,6 +1010,114 @@ fn track_items(items: &[TrackListItem], depth: usize) -> String {
     })
 }
 
+/// The used track list (Grid 2 §7.2.6): the used `sizes` with the line
+/// names of the template placed before the tracks they precede, `repeat()`
+/// expanded to as many tracks as were made. Tracks beyond the template
+/// (implicit ones) follow with no names.
+fn used_track_list(items: &[TrackListItem], sizes: &[f32]) -> String {
+    /// One level of the walk: the items, how far we are, and the number
+    /// of times the whole list still is to be run.
+    struct Frame<'a> {
+        items: &'a [TrackListItem],
+        next: usize,
+        runs_left: u64,
+    }
+    // Tracks the fixed part of the template makes, to know how many the
+    // auto repeat is to make.
+    fn track_count(items: &[TrackListItem], auto: bool) -> u64 {
+        let mut n = 0u64;
+        let mut stack = vec![(items, 1u64)];
+        while let Some((list, times)) = stack.pop() {
+            for it in list {
+                match it {
+                    TrackListItem::Track(_) => n = n.saturating_add(times),
+                    TrackListItem::LineNames(_) => {}
+                    TrackListItem::Repeat(RepeatCount::Count(c), inner) => {
+                        stack.push((inner, times.saturating_mul(u64::from(*c))));
+                    }
+                    TrackListItem::Repeat(_, inner) if auto => stack.push((inner, times)),
+                    TrackListItem::Repeat(..) => {}
+                }
+            }
+        }
+        n
+    }
+    let mut out = String::new();
+    let mut pending: Vec<std::sync::Arc<str>> = Vec::new();
+    let mut made = 0usize;
+    let fixed = track_count(items, false);
+    let mut push_track =
+        |out: &mut String, pending: &mut Vec<std::sync::Arc<str>>, made: &mut usize| {
+            if let Some(size) = sizes.get(*made) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                if !pending.is_empty() {
+                    out.push_str(&names(pending));
+                    out.push(' ');
+                    pending.clear();
+                }
+                out.push_str(&px(*size));
+                *made += 1;
+            }
+        };
+    let mut stack = vec![Frame {
+        items,
+        next: 0,
+        runs_left: 1,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(item) = frame.items.get(frame.next) else {
+            frame.runs_left -= 1;
+            frame.next = 0;
+            // Done with this list, or no more tracks to make by running
+            // it again (the template then has more repeats than tracks).
+            if frame.runs_left == 0 || made >= sizes.len() {
+                stack.pop();
+            }
+            continue;
+        };
+        frame.next += 1;
+        match item {
+            TrackListItem::LineNames(n) => pending.extend(n.iter().cloned()),
+            TrackListItem::Track(_) => push_track(&mut out, &mut pending, &mut made),
+            TrackListItem::Repeat(count, inner) => {
+                let per_run = track_count(inner, true);
+                let runs = match count {
+                    RepeatCount::Count(c) => u64::from(*c),
+                    // As many runs as are needed for the tracks the
+                    // fixed part leaves over.
+                    RepeatCount::AutoFill | RepeatCount::AutoFit if per_run > 0 => {
+                        let left = (sizes.len() as u64).saturating_sub(fixed);
+                        left.div_ceil(per_run)
+                    }
+                    _ => 0,
+                };
+                if per_run > 0 && runs > 0 && stack.len() <= MAX_EXPR_DEPTH {
+                    stack.push(Frame {
+                        items: inner,
+                        next: 0,
+                        runs_left: runs,
+                    });
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&names(&pending));
+    }
+    for size in sizes.iter().skip(made) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&px(*size));
+    }
+    out
+}
+
 fn grid_template(t: &GridTemplate, used: &Option<Vec<f32>>) -> String {
     match t {
         GridTemplate::None => "none".to_string(),
@@ -1020,7 +1135,7 @@ fn grid_template(t: &GridTemplate, used: &Option<Vec<f32>>) -> String {
             s
         }
         GridTemplate::Tracks(items) => match used {
-            Some(sizes) if !sizes.is_empty() => join(sizes, " ", |v| px(*v)),
+            Some(sizes) if !sizes.is_empty() => used_track_list(items, sizes),
             _ => track_items(items, 0),
         },
     }
@@ -1058,7 +1173,7 @@ fn list_style_type(t: &ListStyleType) -> String {
             push_string(&mut o, s);
             o
         }
-        ListStyleType::Other(n) => n.to_string(),
+        ListStyleType::Other(n) => ident(n),
         other => other.keyword().unwrap_or("disc").to_string(),
     }
 }
@@ -1070,8 +1185,9 @@ fn content_item(style: &ComputedStyle, it: &ContentItem) -> String {
             push_string(&mut o, s);
             o
         }
-        ContentItem::Attr(a) => format!("attr({a})"),
+        ContentItem::Attr(a) => format!("attr({})", ident(a)),
         ContentItem::Counter(n, st) => {
+            let n = ident(n);
             if *st == ListStyleType::Decimal {
                 format!("counter({n})")
             } else {
@@ -1079,6 +1195,7 @@ fn content_item(style: &ComputedStyle, it: &ContentItem) -> String {
             }
         }
         ContentItem::Counters(n, sep, st) => {
+            let n = ident(n);
             let mut q = String::new();
             push_string(&mut q, sep);
             if *st == ListStyleType::Decimal {
@@ -1101,10 +1218,11 @@ fn counters(list: &[CounterChange], reversed: &[ReversedCounterReset]) -> String
     }
     join(list, " ", |c| {
         let rev = reversed.iter().any(|r| r.name == c.name);
+        let name = ident(&c.name);
         if rev {
-            format!("reversed({}) {}", c.name, c.value)
+            format!("reversed({name}) {}", c.value)
         } else {
-            format!("{} {}", c.name, c.value)
+            format!("{name} {}", c.value)
         }
     })
 }

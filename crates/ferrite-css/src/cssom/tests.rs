@@ -2698,3 +2698,101 @@ fn cssom_core_23_flex_basis_content_reads_back_as_content() {
     );
     assert_eq!(value("flex: 1 1 content", "flex-basis"), "content");
 }
+
+fn line_names(n: &[&str]) -> TrackListItem {
+    TrackListItem::LineNames(n.iter().map(|s| Arc::from(*s)).collect())
+}
+
+fn fr(v: f32) -> TrackListItem {
+    TrackListItem::Track(TrackSize::Breadth(TrackBreadth::Fr(v)))
+}
+
+fn px_track(v: f32) -> TrackListItem {
+    TrackListItem::Track(TrackSize::Breadth(TrackBreadth::Length(
+        LengthPercentage::Px(v),
+    )))
+}
+
+#[test]
+fn cssom_core_24_used_track_sizes_keep_the_line_names() {
+    let mut s = style();
+    Arc::make_mut(&mut s.flex_grid).grid_template_columns = GridTemplate::Tracks(vec![
+        line_names(&["full"]),
+        px_track(100.0),
+        line_names(&["main", "x"]),
+        fr(1.0),
+        line_names(&["end"]),
+    ]);
+    let used = UsedValues {
+        grid_template_columns: Some(vec![100.0, 300.0]),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-columns", &used).as_deref(),
+        Some("[full] 100px [main x] 300px [end]")
+    );
+    // repeat() is expanded to the tracks that were made.
+    Arc::make_mut(&mut s.flex_grid).grid_template_columns = GridTemplate::Tracks(vec![
+        line_names(&["a"]),
+        TrackListItem::Repeat(
+            RepeatCount::AutoFill,
+            vec![px_track(50.0), line_names(&["b"])],
+        ),
+        line_names(&["z"]),
+    ]);
+    let used = UsedValues {
+        grid_template_columns: Some(vec![50.0, 50.0, 50.0]),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-columns", &used).as_deref(),
+        Some("[a] 50px [b] 50px [b] 50px [b z]")
+    );
+    // Names with no tracks (an implicit end) and no names at all.
+    Arc::make_mut(&mut s.flex_grid).grid_template_rows =
+        GridTemplate::Tracks(vec![px_track(10.0), px_track(20.0)]);
+    let used = UsedValues {
+        grid_template_rows: Some(vec![10.0, 20.0]),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-rows", &used).as_deref(),
+        Some("10px 20px")
+    );
+    // Sizes with a different count than the template: sizes only.
+    let used = UsedValues {
+        grid_template_rows: Some(vec![10.0, 20.0, 30.0]),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-rows", &used).as_deref(),
+        Some("10px 20px 30px")
+    );
+}
+
+#[test]
+fn cssom_core_25_identifiers_in_resolved_values_are_escaped() {
+    let mut s = style();
+    Arc::make_mut(&mut s.flex_grid).grid_template_columns =
+        GridTemplate::Tracks(vec![line_names(&["a.b", "1x"]), fr(1.0)]);
+    assert_eq!(
+        resolved(&s, "grid-template-columns").as_deref(),
+        Some("[a\\.b \\31 x] 1fr")
+    );
+    Arc::make_mut(&mut s.content).counter_reset = Arc::from(vec![CounterChange {
+        name: Arc::from("a.b"),
+        value: 0,
+    }]);
+    assert_eq!(resolved(&s, "counter-reset").as_deref(), Some("a\\.b 0"));
+    Arc::make_mut(&mut s.content).content = Content::Items(vec![
+        ContentItem::Attr(Arc::from("a.b")),
+        ContentItem::Counter(Arc::from("c.d"), ListStyleType::Other(Arc::from("e.f"))),
+        ContentItem::Counters(Arc::from("g.h"), Arc::from("."), ListStyleType::Decimal),
+    ]);
+    assert_eq!(
+        resolved(&s, "content").as_deref(),
+        Some("attr(a\\.b) counter(c\\.d, e\\.f) counters(g\\.h, \".\")")
+    );
+    Arc::make_mut(&mut s.inherited).list_style_type = ListStyleType::Other(Arc::from("a.b"));
+    assert_eq!(resolved(&s, "list-style-type").as_deref(), Some("a\\.b"));
+}
