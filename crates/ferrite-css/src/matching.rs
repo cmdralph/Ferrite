@@ -862,8 +862,25 @@ fn is_enableable(d: &ElementData) -> bool {
     )
 }
 
+/// The first `legend` child of the disabled fieldsets a walk over many
+/// controls has met, so each fieldset's children are scanned once (see
+/// [`is_disabled_cached`]).
+pub type FirstLegends = HashMap<NodeId, Option<NodeId>>;
+
 /// HTML §4.10.18.5 "actually disabled" (plus optgroup/option/fieldset rules).
 pub fn is_disabled(doc: &Document, e: NodeId, d: &ElementData) -> bool {
+    is_disabled_cached(doc, e, d, &mut FirstLegends::new())
+}
+
+/// [`is_disabled`] for a walk over many elements: `legends` remembers the
+/// first legend of each disabled fieldset, so a fieldset with thousands of
+/// controls is scanned once, not once per control.
+pub fn is_disabled_cached(
+    doc: &Document,
+    e: NodeId,
+    d: &ElementData,
+    legends: &mut FirstLegends,
+) -> bool {
     if !is_html(d) {
         return false;
     }
@@ -886,14 +903,14 @@ pub fn is_disabled(doc: &Document, e: NodeId, d: &ElementData) -> bool {
             atoms::FIELDSET,
         ],
     ) {
-        own || in_disabled_fieldset(doc, e)
+        own || in_disabled_fieldset(doc, e, legends)
     } else {
         false
     }
 }
 
 /// A descendant of a disabled fieldset, not inside its first legend.
-fn in_disabled_fieldset(doc: &Document, e: NodeId) -> bool {
+fn in_disabled_fieldset(doc: &Document, e: NodeId, legends: &mut FirstLegends) -> bool {
     let mut below = e;
     let mut cur = doc.parent_element(e);
     while let Some(a) = cur {
@@ -901,9 +918,19 @@ fn in_disabled_fieldset(doc: &Document, e: NodeId) -> bool {
             && is_html_named(ad, &atoms::FIELDSET)
             && ad.has_attr(&atoms::DISABLED)
         {
-            let first_legend = doc.element_children(a).find(|&c| {
-                doc.element(c)
-                    .is_some_and(|cd| is_html_named(cd, &atoms::LEGEND))
+            // Only a legend child can be the first legend: most controls
+            // need no scan of the fieldset's children.
+            let is_legend = doc
+                .element(below)
+                .is_some_and(|bd| is_html_named(bd, &atoms::LEGEND));
+            if !is_legend {
+                return true;
+            }
+            let first_legend = *legends.entry(a).or_insert_with(|| {
+                doc.element_children(a).find(|&c| {
+                    doc.element(c)
+                        .is_some_and(|cd| is_html_named(cd, &atoms::LEGEND))
+                })
             });
             if first_legend != Some(below) {
                 return true;

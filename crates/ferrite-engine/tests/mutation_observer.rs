@@ -6,6 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
 mod js;
 
 use ferrite_engine::HeadlessPage;
@@ -1020,6 +1021,81 @@ fn parser_insertions_are_observed_by_an_earlier_script() {
         assert!(seen.contains("childList:#text@B"), "{seen}");
         assert!(seen.contains("childList:#comment@BODY"), "{seen}");
     });
+}
+
+/// The log of a page that loaded `html`.
+fn parsed_log(html: &str) -> String {
+    let html = html.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    js::on_tab_thread(move || {
+        let mut p = js::scripted_page();
+        p.load_html(&html, js::URL);
+        tx.send(js::eval(&mut p, "log.join('|')")).unwrap();
+    });
+    rx.recv().unwrap()
+}
+
+const WATCH_BODY: &str = "window.log = []; \
+     new MutationObserver(r => log.push('mo' + r.length)).observe(document.body, {childList: true});";
+
+#[test]
+fn parser_insertions_are_delivered_before_the_next_script_runs() {
+    // HTML §13.2.6.4.8, `</script>`: a microtask checkpoint comes first
+    // (the stack is empty), delivering the div and the script element.
+    let got = parsed_log(&format!(
+        "<!doctype html><body><script>{WATCH_BODY}</script><div></div>\
+         <script>log.push('s2');</script>"
+    ));
+    assert_eq!(got, "mo2|s2");
+}
+
+#[test]
+fn parser_insertions_are_delivered_before_a_blocking_external_script_is_fetched() {
+    let server = common::Server::start(|req| match req.path.as_str() {
+        "/" => common::Resp::html(&format!(
+            "<!doctype html><body><script>{WATCH_BODY}</script><div></div>\
+             <script src=/slow.js></script>"
+        )),
+        "/slow.js" => common::Resp::new(200, "text/javascript", "log.push('slow');")
+            .delay(std::time::Duration::from_millis(300)),
+        _ => common::Resp::not_found(),
+    });
+    let url = server.url("/");
+    let (tx, rx) = std::sync::mpsc::channel();
+    js::on_tab_thread(move || {
+        let mut p = ferrite_engine::HeadlessPage::new(
+            std::sync::Arc::new(ferrite_gfx::test_font::AhemFont),
+            Some(common::net()),
+            ferrite_gfx::Size::new(800.0, 600.0),
+        );
+        p.set_script_engine(Some(std::sync::Arc::new(ferrite_script::BoaEngine)));
+        p.load_url(&url).unwrap();
+        tx.send(js::eval(&mut p, "log.join('|')")).unwrap();
+    });
+    assert_eq!(rx.recv().unwrap(), "mo2|slow");
+}
+
+#[test]
+fn document_write_from_a_script_does_not_run_microtasks_early() {
+    // The nested script is prepared while the writer is still running: the
+    // stack is not empty, so no checkpoint.
+    let got = parsed_log(
+        "<!doctype html><body><script>window.log = []; \
+         Promise.resolve().then(() => log.push('promise')); \
+         document.write('<script>log.push(\"written\")<\\/script>'); \
+         log.push('end');</script>",
+    );
+    assert_eq!(got, "written|end|promise");
+}
+
+#[test]
+fn document_write_insertions_are_delivered_before_later_microtasks() {
+    let got = parsed_log(&format!(
+        "<!doctype html><body><script>{WATCH_BODY} \
+         document.write('<p></p>'); \
+         Promise.resolve().then(() => log.push('promise'));</script>"
+    ));
+    assert_eq!(got, "mo1|promise");
 }
 
 #[test]

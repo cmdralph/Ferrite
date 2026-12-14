@@ -1344,5 +1344,8 @@ pub(crate) fn document_write(
         }
     }
     super::parse::parse_to_insertion_point(realm, host);
+    // The insertions queue the mutation observer microtask (DOM §4.3.2)
+    // now, ahead of microtasks the writing script queues after this.
+    super::bindings::mutation_observer::flush(realm, host);
     Ok(())
 }

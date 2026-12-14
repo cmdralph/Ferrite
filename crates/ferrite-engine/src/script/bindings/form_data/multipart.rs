@@ -170,9 +170,13 @@ fn parameter(value: &str, name: &str) -> Option<String> {
     let mut rest = value;
     while let Some(semicolon) = rest.find(';') {
         rest = rest[semicolon + 1..].trim_start_matches([' ', '\t']);
-        let Some(equals) = rest.find('=') else {
+        // A parameter without a value ends at the next `;` and is skipped;
+        // looking for `=` past it would rescan the rest for every `;`.
+        let equals = rest.find(['=', ';'])?;
+        if rest[equals..].starts_with(';') {
+            rest = &rest[equals..];
             continue;
-        };
+        }
         let key = rest[..equals].trim_end_matches([' ', '\t']);
         let after = &rest[equals + 1..];
         let (text, remainder) = if let Some(quoted) = after.strip_prefix('"') {
@@ -230,12 +234,14 @@ pub(crate) fn parse(input: &Bytes, boundary: &str) -> Option<Vec<Part>> {
         if headers_end - position > MAX_HEADER_BYTES || parts.len() >= MAX_PARTS {
             return None;
         }
-        let headers = std::str::from_utf8(&input[position..headers_end]).ok();
+        // Names and filenames are decoded as UTF-8 with replacement, like
+        // the part bodies; the delimiters are ASCII.
+        let headers = String::from_utf8_lossy(&input[position..headers_end]);
         let body_start = headers_end + 4;
         let body_end = find(input, &next_delimiter, body_start)?;
         let mut disposition = None;
         let mut content_type = None;
-        for line in headers.unwrap_or("").split("\r\n") {
+        for line in headers.split("\r\n") {
             let Some((header, value)) = line.split_once(':') else {
                 continue;
             };
@@ -395,5 +401,59 @@ mod tests {
         many.extend_from_slice(b"--b--");
         assert_eq!(parse(&Bytes::from(many), "b").unwrap().len(), 50_000);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn parameters_without_a_value_are_skipped() {
+        assert_eq!(
+            parameter("form-data; foo; name=\"f\"", "name").as_deref(),
+            Some("f")
+        );
+        assert_eq!(
+            parameter("form-data; foo;; name=n; bar", "name").as_deref(),
+            Some("n")
+        );
+        assert_eq!(parameter("form-data; foo; bar", "name"), None);
+        assert_eq!(
+            parameter("form-data; name=\"a;b\"; filename=x", "filename").as_deref(),
+            Some("x")
+        );
+    }
+
+    #[test]
+    fn many_semicolons_in_a_header_cost_linear_time() {
+        let mut body = Vec::new();
+        for _ in 0..64 {
+            body.extend_from_slice(b"--b\r\nContent-Disposition: form-data; name=n");
+            body.extend_from_slice(&b";".repeat(16_000));
+            body.extend_from_slice(b"\r\n\r\nv\r\n");
+        }
+        body.extend_from_slice(b"--b--");
+        let input = Bytes::from(body);
+        let start = std::time::Instant::now();
+        let parts = parse(&input, "b").unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(parts.len(), 64);
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_in_a_header_becomes_a_replacement_character() {
+        let input = Bytes::from_static(
+            b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"caf\xE9.txt\"\r\n\r\nx\r\n--b--",
+        );
+        let parts = parse(&input, "b").unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].filename.as_deref(), Some("caf\u{FFFD}.txt"));
+        assert_eq!(&parts[0].body[..], b"x");
+        // Also in a header that is not looked at, and in a name.
+        let input = Bytes::from_static(
+            b"--b\r\nX-Other: \xFF\r\nContent-Disposition: form-data; name=\"n\xE9\"\r\n\r\ny\r\n--b--",
+        );
+        let parts = parse(&input, "b").unwrap();
+        assert_eq!(parts[0].name, "n\u{FFFD}");
     }
 }

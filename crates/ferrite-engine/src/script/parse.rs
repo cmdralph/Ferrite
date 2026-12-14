@@ -480,6 +480,12 @@ fn with_parser<R>(host: &ScriptHost, f: impl FnOnce(&mut ParserState) -> R) -> O
 /// flag to true, and abort the processing of any nested invocations of
 /// the tokenizer").
 fn script_end_tag(realm: &mut dyn Realm, host: &ScriptHost, node: NodeId) -> bool {
+    // Step 1: "If the JavaScript execution context stack is empty, perform
+    // a microtask checkpoint." A `document.write` from a running script
+    // has a non-empty stack and leaves the microtasks alone.
+    if host.depth.get() == 0 {
+        host.microtask_checkpoint(realm);
+    }
     with_parser(host, |p| {
         p.push_insertion_point();
         p.nesting += 1;

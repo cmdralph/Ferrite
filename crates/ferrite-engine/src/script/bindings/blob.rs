@@ -364,15 +364,36 @@ fn blob_slice(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw
     Ok(new_blob(realm, bytes, &content_type)?.into())
 }
 
+/// A promise already rejected with `error` (WebIDL §3.2.11: an exception
+/// thrown by an operation that returns a promise rejects it instead).
+fn rejected(realm: &mut dyn Realm, error: Throw) -> Value {
+    let deferred = realm.new_promise();
+    // The reject function of a fresh promise cannot throw.
+    let _ = realm.call(
+        &Value::Object(deferred.reject.clone()),
+        &Value::Undefined,
+        &[error.0],
+    );
+    Value::Object(deferred.promise)
+}
+
+/// `this` of a `Blob` method returning a promise, or the rejected promise
+/// to return.
+fn this_blob(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Rc<BlobData>, Value> {
+    this_data::<BlobData>(realm, args).map_err(|error| rejected(realm, error))
+}
+
 /// Queue a task on the file reading task source that settles `promise`
 /// with the result of `produce` (File API §3.3 `text()` and friends: the
-/// promise is resolved in a task, not synchronously).
+/// promise is resolved in a task, not synchronously). A full task queue
+/// rejects the promise.
 fn settle_later(
     realm: &mut dyn Realm,
     produce: impl FnOnce(&mut dyn Realm) -> Result<Value, Throw> + 'static,
 ) -> Result<Value, Throw> {
     let deferred = realm.new_promise();
     let promise = deferred.promise.clone();
+    let reject = deferred.reject.clone();
     let task: Task = Box::new(move |realm, _| {
         let (settle, value) = match produce(realm) {
             Ok(value) => (&deferred.resolve, value),
@@ -387,17 +408,18 @@ fn settle_later(
         .borrow_mut()
         .queue_task(TaskSource::Other, task);
     if !queued {
-        return Err(dom_exception(
-            realm,
-            "QuotaExceededError",
-            "Too many tasks are pending.",
-        ));
+        let error = dom_exception(realm, "QuotaExceededError", "Too many tasks are pending.");
+        // The promise capability's functions never throw.
+        let _ = realm.call(&Value::Object(reject), &Value::Undefined, &[error.0]);
     }
     Ok(promise.into())
 }
 
 fn blob_text(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    let blob = this_data::<BlobData>(realm, args)?;
+    let blob = match this_blob(realm, args) {
+        Ok(blob) => blob,
+        Err(promise) => return Ok(promise),
+    };
     settle_later(realm, move |realm| {
         if blob.bytes.len() > MAX_STRING_SOURCE {
             return Err(
@@ -409,7 +431,10 @@ fn blob_text(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw>
 }
 
 fn blob_array_buffer(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    let blob = this_data::<BlobData>(realm, args)?;
+    let blob = match this_blob(realm, args) {
+        Ok(blob) => blob,
+        Err(promise) => return Ok(promise),
+    };
     settle_later(realm, move |realm| {
         let Some(copy) = copy_bytes(&blob.bytes) else {
             return Err(too_large(realm));
@@ -419,7 +444,10 @@ fn blob_array_buffer(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value
 }
 
 fn blob_bytes(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
-    let blob = this_data::<BlobData>(realm, args)?;
+    let blob = match this_blob(realm, args) {
+        Ok(blob) => blob,
+        Err(promise) => return Ok(promise),
+    };
     settle_later(realm, move |realm| {
         let Some(copy) = copy_bytes(&blob.bytes) else {
             return Err(too_large(realm));
