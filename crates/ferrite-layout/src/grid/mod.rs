@@ -68,12 +68,12 @@ use ferrite_css::values::{
     WritingMode,
 };
 use ferrite_gfx::compat::{self, CompatArea};
-use ferrite_gfx::{Point, Rect};
+use ferrite_gfx::{Point, Rect, SideOffsets};
 
 use crate::box_tree::{BoxId, BoxKind, Outer};
 use crate::flow::{
-    BoxOutput, Cb, Hoisted, IntrinsicSizes, Layouter, WidthMode, overflow_of, positioned,
-    relative_offset,
+    BoxOutput, Cb, Hoisted, IntrinsicSizes, Layouter, WidthMode, overflow_of,
+    positioned_with_margin, relative_offset,
 };
 use crate::fragment::{BoxFragment, BoxFragmentKind, Fragment};
 use crate::style::{
@@ -1042,6 +1042,9 @@ struct Final {
     /// Border-box origin relative to the container's border box, before
     /// the item's relative offset.
     origin: Point,
+    /// The used margins: the fragment's, with `auto` margins solved
+    /// (the item is laid out with an exact size, where they are 0).
+    margin: SideOffsets,
 }
 
 /// Lay out the grid container `id` (border box at the origin), per grid
@@ -1370,6 +1373,18 @@ pub(crate) fn layout_grid_container(
         let (ms, me) = if rtl { (m[1], m[3]) } else { (m[3], m[1]) };
         let outer_w = bw + ms.unwrap_or(0.0) + me.unwrap_or(0.0);
         let free_w = aw - outer_w;
+        // Auto margins absorb the free space (none when it is negative).
+        let auto_share = match (ms, me) {
+            (None, None) => (free_w / 2.0).max(0.0),
+            _ => free_w.max(0.0),
+        };
+        let mut margin = out.frag.margin;
+        let (start_used, end_used) = (ms.unwrap_or(auto_share), me.unwrap_or(auto_share));
+        if rtl {
+            (margin.right, margin.left) = (start_used, end_used);
+        } else {
+            (margin.left, margin.right) = (start_used, end_used);
+        }
         let off_x = match (ms, me) {
             (None, None) => (free_w / 2.0).max(0.0),
             (None, Some(_)) => free_w.max(0.0),
@@ -1381,6 +1396,7 @@ pub(crate) fn layout_grid_container(
         finals.push(Final {
             out,
             origin: Point::new(x, content_top + ay),
+            margin,
         });
     }
     // Block axis, with baseline groups (§11.4, Box Alignment 3 §9).
@@ -1394,6 +1410,12 @@ pub(crate) fn layout_grid_container(
         let (mt, mb) = (m[0], m[2]);
         let outer_h = bh + mt.unwrap_or(0.0) + mb.unwrap_or(0.0);
         let free_h = ah - outer_h;
+        let auto_share = match (mt, mb) {
+            (None, None) => (free_h / 2.0).max(0.0),
+            _ => free_h.max(0.0),
+        };
+        finals[i].margin.top = mt.unwrap_or(auto_share);
+        finals[i].margin.bottom = mb.unwrap_or(auto_share);
         let off_y = match (mt, mb) {
             (None, None) => (free_h / 2.0).max(0.0),
             (None, Some(_)) => free_h.max(0.0),
@@ -1415,7 +1437,11 @@ pub(crate) fn layout_grid_container(
     let mut origins: std::collections::HashMap<BoxId, usize> = std::collections::HashMap::new();
     for (i, f) in finals.iter().enumerate() {
         let o = Point::new(f.origin.x + f.out.rel.x, f.origin.y + f.out.rel.y);
-        children.push(Fragment::Box(positioned(&f.out.frag, o)));
+        children.push(Fragment::Box(positioned_with_margin(
+            &f.out.frag,
+            o,
+            f.margin,
+        )));
         origins.insert(items[i].id, i);
     }
     let pad = Rect::new(

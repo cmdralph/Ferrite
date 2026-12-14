@@ -39,7 +39,10 @@ use ferrite_gfx::{Point, Rect};
 use super::item::FlexItem;
 use super::{layout_item, layout_item_indefinite};
 use crate::box_tree::{BoxId, BoxKind, Outer};
-use crate::flow::{BoxOutput, Cb, Children, Hoisted, Layouter, Placed, WidthMode, relative_offset};
+use crate::flow::{
+    BoxOutput, Cb, Children, Hoisted, Layouter, Placed, WidthMode, positioned_with_margin,
+    relative_offset,
+};
 use crate::style::{
     clamp_len, clamp_min_max, inset, lp_opt, margins_zero_auto, non_neg, pb_h, pb_v,
 };
@@ -431,8 +434,23 @@ pub(super) fn layout(
             continue;
         }
         let Some(out) = &it.out else { continue };
+        // Items are laid out with an exact size, where `auto` margins are
+        // 0: store the solved ones.
+        let mut margin = out.frag.margin;
+        let sides = [
+            &mut margin.top,
+            &mut margin.right,
+            &mut margin.bottom,
+            &mut margin.left,
+        ];
+        for (side, (specified, used)) in sides.into_iter().zip(it.margin.iter().zip(it.used_margin))
+        {
+            if specified.is_none() {
+                *side = used;
+            }
+        }
         kids.placed.push(Placed {
-            frag: out.frag.clone(),
+            frag: positioned_with_margin(&out.frag, out.frag.border_box.origin, margin),
             origin: Point::new(content_left + it.x, content_top + it.y),
             rel: out.rel,
             last_baseline: out.last_baseline,

@@ -901,12 +901,12 @@ impl Engine {
         self.request_animation_frame_if_needed(now);
     }
 
-    /// HTML §8.1.7.3 "update the rendering" for the document: run the
-    /// animation frame callbacks, then style, layout and paint, producing
-    /// the frame at once (not at the next [`FRAME_INTERVAL`]) so animation
-    /// keeps pace with the display.
+    /// HTML §8.1.7.3 "update the rendering" for the document: the resize
+    /// and scroll steps, the media query changes and the animation frame
+    /// callbacks ([`Engine::run_animation_frame_callbacks`]), then style,
+    /// layout and paint, producing the frame at once (not at the next
+    /// [`FRAME_INTERVAL`]) so animation keeps pace with the display.
     fn update_the_rendering(&mut self, now: Instant) {
-        self.report_media_query_changes();
         self.run_animation_frame_callbacks();
         let log = self.setup.compat.clone();
         let url = self.page.borrow().url_arc();
@@ -930,13 +930,17 @@ impl Engine {
         self.apply_script_requests();
     }
 
-    /// HTML §8.10 "run the animation frame callbacks" for the document.
+    /// The script-visible steps of HTML §8.1.7.3 "update the rendering", in
+    /// order: "run the resize steps", "run the scroll steps", CSSOM View
+    /// §4.2 "evaluate media queries and report changes", then HTML §8.10
+    /// "run the animation frame callbacks" for the document.
     pub(crate) fn run_animation_frame_callbacks(&mut self) {
         if self.script.is_none() {
             return;
         }
         self.sync_script_view();
         self.run_scroll_and_resize_steps();
+        self.report_media_query_changes();
         let log = self.setup.compat.clone();
         let url = self.page.borrow().url_arc();
         if let Some(runtime) = self.script.as_mut() {

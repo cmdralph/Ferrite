@@ -2543,11 +2543,23 @@ fn attach_to_inline(children: &mut [Fragment], path: &[usize], frag: Fragment, d
 
 /// The fragment at `origin` (reusing the `Arc` when it is already there).
 pub(crate) fn positioned(frag: &Arc<BoxFragment>, origin: Point) -> Arc<BoxFragment> {
-    if frag.border_box.origin == origin {
+    positioned_with_margin(frag, origin, frag.margin)
+}
+
+/// [`positioned`], also storing the used `margin`: boxes laid out with an
+/// exact size have their `auto` margins resolved by their parent, after
+/// the fragment is built.
+pub(crate) fn positioned_with_margin(
+    frag: &Arc<BoxFragment>,
+    origin: Point,
+    margin: SideOffsets,
+) -> Arc<BoxFragment> {
+    if frag.border_box.origin == origin && frag.margin == margin {
         return frag.clone();
     }
     let mut f = (**frag).clone();
     f.border_box.origin = Point::new(clamp_len(origin.x), clamp_len(origin.y));
+    f.margin = margin;
     Arc::new(f)
 }
 

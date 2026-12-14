@@ -8,11 +8,14 @@
 //! layout ([`BoxIndex`]) answers every read until the next layout.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use ferrite_css::computed::PseudoElement;
 use ferrite_css::cssom::{UsedValues, needs_layout, resolved_property_names, resolved_value};
-use ferrite_css::values::{BoxSizing, Display, DisplayInside, LengthPercentageOrAuto, Position};
+use ferrite_css::values::{
+    BoxSizing, Display, DisplayInside, LengthPercentageOrAuto, Position, Size as StyleSize,
+};
 use ferrite_css::{ComputedStyle, Device};
 use ferrite_dom::NodeId;
 use ferrite_gfx::{Point, Rect, SideOffsets, Size};
@@ -215,12 +218,33 @@ struct BoxInfo {
     border: SideOffsets,
     padding: SideOffsets,
     margin: SideOffsets,
-    /// The padding box of the box's containing fragment (the containing
-    /// block of positioned boxes, the basis of percentages).
+    /// The table box inside the wrapper box of a table with captions (both
+    /// fragments belong to the table element): `width`, `height`, border and
+    /// padding are the table box's, margins and insets the wrapper's
+    /// (CSS Tables 3 §3: the properties apply to the table grid box).
+    table_box: Option<(Rect, SideOffsets, SideOffsets)>,
+    /// The padding box of the containing block of absolutely positioned
+    /// boxes.
     container: Rect,
+    /// The content-box width and (when definite) height of the containing
+    /// block: the basis of percentages of a relatively positioned box's
+    /// insets.
+    rel_width: f32,
+    rel_height: Option<f32>,
     /// An inline box piece: `width`, `height`, margins and padding do not
     /// give used values.
     inline: bool,
+}
+
+/// What a box's children resolve their containing block against.
+#[derive(Clone, Copy)]
+struct Basis {
+    /// The containing block of absolutely positioned children.
+    container: Rect,
+    rel_width: f32,
+    rel_height: Option<f32>,
+    /// The element and pseudo-element of the parent box.
+    owner: Option<(NodeId, Option<PseudoElement>)>,
 }
 
 /// The first box each element and pseudo-element generated in the layout
@@ -240,21 +264,27 @@ impl BoxIndex {
         };
         let icb = tree.initial_containing_block;
         // A fragment, the page position of its parent's border box and the
-        // padding box of the box that contains it.
-        let mut stack: Vec<(&Fragment, Point, Rect)> = Vec::new();
-        self.record(root, root.border_box, icb);
-        push_children(root, root.border_box, &mut stack);
-        while let Some((fragment, origin, container)) = stack.pop() {
+        // basis its parent gives it.
+        let mut stack: Vec<(&Fragment, Point, Basis)> = Vec::new();
+        let root_basis = Basis {
+            container: icb,
+            rel_width: icb.width(),
+            rel_height: Some(icb.height()),
+            owner: None,
+        };
+        self.record(root, root.border_box, &root_basis);
+        push_children(root, root.border_box, &root_basis, Some(icb), &mut stack);
+        while let Some((fragment, origin, basis)) = stack.pop() {
             match fragment {
                 Fragment::Box(b) => {
                     let abs = b.border_box.translate(origin.x, origin.y);
-                    self.record(b, abs, container);
-                    push_children(b, abs, &mut stack);
+                    self.record(b, abs, &basis);
+                    push_children(b, abs, &basis, None, &mut stack);
                 }
                 Fragment::Line(line) => {
                     let abs = line.rect.translate(origin.x, origin.y);
                     for child in line.children.iter().rev() {
-                        stack.push((child, abs.origin, container));
+                        stack.push((child, abs.origin, basis));
                     }
                 }
                 Fragment::Text(_) => {}
@@ -262,33 +292,99 @@ impl BoxIndex {
         }
     }
 
-    fn record(&mut self, b: &BoxFragment, abs: Rect, container: Rect) {
+    fn record(&mut self, b: &BoxFragment, abs: Rect, basis: &Basis) {
         let Some(node) = b.node else {
             return;
         };
-        self.boxes.entry((node, b.pseudo)).or_insert(BoxInfo {
-            border_box: abs,
-            border: b.border,
-            padding: b.padding,
-            margin: b.margin,
-            container,
-            inline: matches!(b.kind, BoxFragmentKind::Inline { .. }),
-        });
+        let key = (node, b.pseudo);
+        match self.boxes.entry(key) {
+            Entry::Vacant(e) => {
+                e.insert(BoxInfo {
+                    border_box: abs,
+                    border: b.border,
+                    padding: b.padding,
+                    margin: b.margin,
+                    table_box: None,
+                    container: basis.container,
+                    rel_width: basis.rel_width,
+                    rel_height: basis.rel_height,
+                    inline: matches!(b.kind, BoxFragmentKind::Inline { .. }),
+                });
+            }
+            // A box directly inside a box of the same element is the
+            // table box in its wrapper (the collapsed-borders overlay and
+            // markers are no boxes of their own).
+            Entry::Occupied(mut e) => {
+                if basis.owner == Some(key)
+                    && e.get().table_box.is_none()
+                    && !matches!(
+                        b.kind,
+                        BoxFragmentKind::CollapsedBorders(_) | BoxFragmentKind::Marker
+                    )
+                {
+                    e.get_mut().table_box = Some((abs, b.border, b.padding));
+                }
+            }
+        }
     }
 }
 
-/// Push the children of `b` (whose border box is at `abs`), in reverse so
-/// they pop in tree order, with `b`'s padding box as their container.
-fn push_children<'a>(b: &'a BoxFragment, abs: Rect, stack: &mut Vec<(&'a Fragment, Point, Rect)>) {
-    let border = b.border;
+/// Does the root element establish the containing block of its absolutely
+/// positioned descendants, instead of the initial containing block (CSS
+/// Position 3 §2.1)?
+fn root_establishes_containing_block(style: &ComputedStyle) -> bool {
+    let b = &style.box_;
+    b.position != Position::Static || !b.transform.is_empty() || b.contain_layout || b.contain_paint
+}
+
+/// Push the children of `b` (whose border box is at `abs` and which its
+/// parent gives `basis`), in reverse so they pop in tree order. `icb` is
+/// given for the root element: its absolutely positioned children are laid
+/// out against the initial containing block unless it is positioned.
+fn push_children<'a>(
+    b: &'a BoxFragment,
+    abs: Rect,
+    basis: &Basis,
+    icb: Option<Rect>,
+    stack: &mut Vec<(&'a Fragment, Point, Basis)>,
+) {
+    let (border, padding) = (b.border, b.padding);
     let padding_box = Rect::new(
         abs.x() + border.left,
         abs.y() + border.top,
         (abs.width() - border.left - border.right).max(0.0),
         (abs.height() - border.top - border.bottom).max(0.0),
     );
-    for child in b.children.iter().rev() {
-        stack.push((child, abs.origin, padding_box));
+    let content_width = (padding_box.width() - padding.left - padding.right).max(0.0);
+    let content_height = (padding_box.height() - padding.top - padding.bottom).max(0.0);
+    // Percentages of a block's children refer to its content box; a height
+    // is definite when `height` is a length (or a percentage of a definite
+    // height), and anonymous boxes are transparent to percentages (CSS 2.1
+    // §10.5, §9.2.1.1). An inline box's children keep their block
+    // container's.
+    let (rel_width, rel_height) = if matches!(b.kind, BoxFragmentKind::Inline { .. }) {
+        (basis.rel_width, basis.rel_height)
+    } else if b.node.is_none() && b.pseudo.is_none() {
+        (content_width, basis.rel_height)
+    } else {
+        let definite = match &b.style.box_.height {
+            StyleSize::Length(lv) => lv.resolve_opt(basis.rel_height).map(|_| content_height),
+            _ => None,
+        };
+        (content_width, definite)
+    };
+    let container = match icb {
+        Some(icb) if !root_establishes_containing_block(&b.style) => icb,
+        _ => padding_box,
+    };
+    let child = Basis {
+        container,
+        rel_width,
+        rel_height,
+        owner: b.node.map(|n| (n, b.pseudo)),
+    };
+    for c in b.children.iter().rev() {
+        stack.push((c, abs.origin, child));
     }
 }
 
@@ -324,8 +420,10 @@ impl super::CssomState {
 /// The used values of one box.
 fn used_from_box(info: &BoxInfo, style: &ComputedStyle, device: &Device) -> UsedValues {
     let mut used = UsedValues::default();
-    let bb = info.border_box;
-    let (border, padding, margin) = (info.border, info.padding, info.margin);
+    let (bb, border, padding) =
+        info.table_box
+            .unwrap_or((info.border_box, info.border, info.padding));
+    let margin = info.margin;
     if !info.inline {
         used.border_box_width = Some(bb.width());
         used.border_box_height = Some(bb.height());
@@ -355,19 +453,22 @@ fn used_from_box(info: &BoxInfo, style: &ComputedStyle, device: &Device) -> Used
 /// when both are given; left-to-right assumed).
 fn relative_insets(info: &BoxInfo, style: &ComputedStyle) -> [Option<f32>; 4] {
     let inset = &style.box_.inset;
-    let basis = (info.container.height(), info.container.width());
-    let resolve = |lp: &LengthPercentageOrAuto, basis: f32| match lp {
+    // The containing block's content box; a percentage of an indefinite
+    // height is `auto` (CSS 2.1 §9.4.3).
+    let basis = (info.rel_height, Some(info.rel_width));
+    let resolve = |lp: &LengthPercentageOrAuto, basis: Option<f32>| match lp {
         LengthPercentageOrAuto::Auto => None,
-        LengthPercentageOrAuto::Length(l) => Some(l.resolve(basis)),
+        LengthPercentageOrAuto::Length(l) => l.resolve_opt(basis),
     };
-    let axis = |start: &LengthPercentageOrAuto, end: &LengthPercentageOrAuto, basis: f32| {
-        let start_used = match (resolve(start, basis), resolve(end, basis)) {
-            (Some(s), _) => s,
-            (None, Some(e)) => -e,
-            (None, None) => 0.0,
+    let axis =
+        |start: &LengthPercentageOrAuto, end: &LengthPercentageOrAuto, basis: Option<f32>| {
+            let start_used = match (resolve(start, basis), resolve(end, basis)) {
+                (Some(s), _) => s,
+                (None, Some(e)) => -e,
+                (None, None) => 0.0,
+            };
+            (start_used, -start_used)
         };
-        (start_used, -start_used)
-    };
     let (top, bottom) = axis(&inset[0], &inset[2], basis.0);
     let (left, right) = axis(&inset[3], &inset[1], basis.1);
     [Some(top), Some(right), Some(bottom), Some(left)]
