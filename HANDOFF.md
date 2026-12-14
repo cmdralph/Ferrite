@@ -317,10 +317,8 @@ From the owner:
   weaken a test.
 - Downloads need their OK. Granted so far: the Rust toolchain and the crates
   in `Cargo.lock`. Not granted: the W3C XML suite, more WPT suites.
-- Ask before deleting. Waiting for an answer: the crash-isolation choice, the
-  XML suite, and removing the 22 worktrees under `.claude/worktrees/` and the
-  74 `worktree-*` branches. All are merged, and no worktree has uncommitted
-  changes.
+- Ask before deleting. Waiting for an answer: the crash-isolation choice and
+  the XML suite.
 
 Traps:
 - `~/.claude/agents/worker.md` points to "Worker rules in CLAUDE.md", which
@@ -351,6 +349,12 @@ Cost time:
   make the wall-clock tests fail.
 - zsh does not split `$VAR` into words, so `for f in $FILES` runs once. Use
   an array. macOS has no `timeout`.
+- Do not wait with `until ! pgrep -f '<command>'`: the loop's own text
+  contains the command, so two such loops wait for each other for ever (two
+  ran for 15 hours). Start the command in the background and use its
+  completion notice. Before ending a session, look for leftover shells.
+- Old worktrees fill the disk: 22 of them held about 70 GB. Remove a pass's
+  worktrees once they are merged (ask first).
 - Piped cargo commands hide the exit code: search the log for `FAILED` and
   `error`.
 - A test that fails once and then passes is not always load. Three full runs
@@ -370,10 +374,11 @@ Worked well:
 
 Checked 2026-12-14, macOS arm64, Rust 1.99.1.
 
-- **Branch:** `main`, level with `m4-pass3` except for the commit that adds
-  this file. There is no remote; nothing has been pushed.
+- **Branch:** `main`, ahead of `m4-pass3` by docs only. `m4-pass3` and
+  `m4-pass2-integration` are merged leftovers; no worktrees remain. There is
+  no remote; nothing has been pushed.
 - **Last commits:** `34adfa6d` (last code change), `d10aeddb` (docs and
-  `fuzz/Cargo.lock`), then this file.
+  `fuzz/Cargo.lock`), `3df6c836` (`PROGRESS.md`), then this file.
 - **Uncommitted changes:** none. No stashes.
 - **Results at `34adfa6d`:**
 
