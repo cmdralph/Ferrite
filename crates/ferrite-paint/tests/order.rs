@@ -391,6 +391,71 @@ fn fixed_boxes_get_top_level_fixed_contexts() {
     );
 }
 
+/// r2-dom-css-3: paint pins a fixed box under the same rule as hit testing
+/// and the geometry index: a direct child of a root that opens no group.
+/// An identity transform on a wrapper or on the root does not change that
+/// (it is a containing block for fixed boxes, so they scroll with it).
+#[test]
+fn fixed_boxes_are_pinned_only_as_direct_children_of_a_pinning_root() {
+    let fixed = St::block().position(Position::Fixed).bg(RED);
+    let identity = || {
+        St::block().transform(vec![TransformFunction::Translate(
+            LengthPercentage::Px(0.0),
+            LengthPercentage::Px(0.0),
+        )])
+    };
+    let pinned = |o: &[String]| o.iter().any(|l| l.contains("fixed=true"));
+    // Under a wrapper with an identity transform.
+    let t = tree(
+        root(vec![block(
+            9,
+            r(0.0, 0.0, 400.0, 3000.0),
+            &identity(),
+            vec![block(10, r(0.0, 0.0, 100.0, 20.0), &fixed, vec![])],
+        )]),
+        400.0,
+        400.0,
+    );
+    let o = outline(&build(&t));
+    assert!(!pinned(&o), "{o:#?}");
+    assert!(
+        o.contains(&"rect (0.0, 0.0, 100.0, 20.0) #ff0000ff".to_string()),
+        "{o:#?}"
+    );
+    // Under a plain wrapper.
+    let t = tree(
+        root(vec![block(
+            9,
+            r(0.0, 0.0, 400.0, 3000.0),
+            &St::block(),
+            vec![block(10, r(0.0, 0.0, 100.0, 20.0), &fixed, vec![])],
+        )]),
+        400.0,
+        400.0,
+    );
+    assert!(!pinned(&outline(&build(&t))));
+    // A root with an identity transform.
+    let t = tree(
+        block(
+            1,
+            r(0.0, 0.0, 400.0, 400.0),
+            &identity(),
+            vec![block(10, r(0.0, 0.0, 100.0, 20.0), &fixed, vec![])],
+        ),
+        400.0,
+        400.0,
+    );
+    let o = outline(&build(&t));
+    assert!(!pinned(&o), "{o:#?}");
+    // An untransformed page still pins its direct fixed children.
+    let t = tree(
+        root(vec![block(10, r(0.0, 0.0, 100.0, 20.0), &fixed, vec![])]),
+        400.0,
+        400.0,
+    );
+    assert!(pinned(&outline(&build(&t))));
+}
+
 #[test]
 fn visibility_hidden_hides_only_the_box_itself() {
     let t = tree(
