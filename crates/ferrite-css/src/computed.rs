@@ -455,6 +455,12 @@ pub struct FlexGridGroup {
     /// auto` resolved from the parent's `justify-items` takes its flag).
     pub justify_items_safe: bool,
     pub justify_self_safe: bool,
+    /// `align-self` / `justify-self` are `auto`, which the style system
+    /// replaces by the parent's `align-items` / `justify-items` for layout:
+    /// the computed value is still `auto` (Box Alignment 3 §6.1, §6.2), and
+    /// that is what `getComputedStyle()` reports.
+    pub align_self_auto: bool,
+    pub justify_self_auto: bool,
 }
 
 impl Default for FlexGridGroup {
@@ -491,6 +497,8 @@ impl Default for FlexGridGroup {
             align_self_safe: false,
             justify_items_safe: false,
             justify_self_safe: false,
+            align_self_auto: false,
+            justify_self_auto: false,
         }
     }
 }

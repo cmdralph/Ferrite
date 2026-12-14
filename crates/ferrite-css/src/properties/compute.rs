@@ -1414,6 +1414,7 @@ impl<'a> Computer<'a> {
             L::AlignSelf => {
                 cp!(dst, src, flex_grid, [align_self]);
                 cp!(dst, src, flex_grid, [align_self_safe]);
+                cp!(dst, src, flex_grid, [align_self_auto]);
             }
             L::JustifyItems => {
                 cp!(dst, src, flex_grid, [justify_items]);
@@ -1422,6 +1423,7 @@ impl<'a> Computer<'a> {
             L::JustifySelf => {
                 cp!(dst, src, flex_grid, [justify_self]);
                 cp!(dst, src, flex_grid, [justify_self_safe]);
+                cp!(dst, src, flex_grid, [justify_self_auto]);
             }
             L::RowGap => cp!(dst, src, flex_grid, [row_gap]),
             L::ColumnGap => cp!(dst, src, flex_grid, [column_gap]),
@@ -1806,12 +1808,14 @@ impl<'a> Computer<'a> {
                 set!(self.style, flex_grid, [align_self], items);
                 let safe = self.parent.flex_grid.align_items_safe;
                 set!(self.style, flex_grid, [align_self_safe], safe);
+                set!(self.style, flex_grid, [align_self_auto], true);
             }
             let items = self.parent.flex_grid.justify_items;
             if self.style.flex_grid.justify_self == Align::Auto && items != Align::Normal {
                 set!(self.style, flex_grid, [justify_self], items);
                 let safe = self.parent.flex_grid.justify_items_safe;
                 set!(self.style, flex_grid, [justify_self_safe], safe);
+                set!(self.style, flex_grid, [justify_self_auto], true);
             }
         }
     }

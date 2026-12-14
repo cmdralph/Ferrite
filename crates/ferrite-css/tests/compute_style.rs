@@ -868,3 +868,29 @@ fn large_integers_compute_exactly() {
         assert_eq!(child(css).box_.z_index, ZIndex::Integer(want), "{css}");
     }
 }
+
+/// CSSOM 9 / Box Alignment 3 6.1: the computed value of `align-self: auto`
+/// is `auto`, although layout behaves as the parent's `align-items`.
+#[test]
+fn cssom_core_21_self_alignment_auto_is_reported_as_auto() {
+    use ferrite_css::cssom::{UsedValues, resolved_value};
+    let root = style_with(None, "");
+    let container = style_with(
+        Some(&root),
+        "display: flex; align-items: center; justify-items: end",
+    );
+    let item = style_with(Some(&container), "");
+    let read = |s: &ComputedStyle, p: &str| resolved_value(s, p, &UsedValues::default());
+    assert_eq!(
+        item.flex_grid.align_self,
+        Align::Center,
+        "layout still sees it"
+    );
+    assert_eq!(read(&item, "align-self").as_deref(), Some("auto"));
+    assert_eq!(read(&item, "justify-self").as_deref(), Some("auto"));
+    assert_eq!(read(&item, "place-self").as_deref(), Some("auto"));
+    let explicit = style_with(Some(&container), "align-self: center");
+    assert_eq!(read(&explicit, "align-self").as_deref(), Some("center"));
+    let explicit = style_with(Some(&container), "align-self: auto; justify-self: start");
+    assert_eq!(read(&explicit, "place-self").as_deref(), Some("auto start"));
+}
