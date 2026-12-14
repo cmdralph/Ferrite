@@ -99,8 +99,8 @@ pub(crate) struct Pending {
     /// being parsed (its ready state was "loading" at the call): the engine
     /// tries again after the next layouts.
     pub fragment_unresolved: bool,
-    /// The request came from a listener of a trusted input event (a user
-    /// gesture).
+    /// The request was made while the document had transient activation
+    /// (a user gesture: [`events::has_transient_activation`]).
     pub activated: bool,
 }
 
@@ -181,8 +181,8 @@ pub(crate) fn take_pending(host: &ScriptHost) -> Pending {
 /// Record `request`: it replaces the earlier request (consecutive
 /// traversals add up) and any hyperlink activation not followed yet that
 /// navigates.
-fn request(realm: &dyn Realm, host: &ScriptHost, request: NavigationRequest) {
-    let activated = events::handling_user_input_event(realm, host);
+fn request(host: &ScriptHost, request: NavigationRequest) {
+    let activated = events::has_transient_activation(host);
     {
         let mut pending = host.bindings.navigation.pending.borrow_mut();
         pending.activated = activated;
@@ -315,7 +315,7 @@ pub(super) fn navigate(realm: &mut dyn Realm, url: Url, replace: bool) -> Result
     if url.fragment().is_some() && !error_page && equal_except_fragment(&url, &current) {
         return navigate_to_fragment(realm, &host, url, replace);
     }
-    request(realm, &host, NavigationRequest::Navigate { url, replace });
+    request(&host, NavigationRequest::Navigate { url, replace });
     Ok(())
 }
 
@@ -442,9 +442,9 @@ pub(crate) fn update_document(realm: &mut dyn Realm, host: &ScriptHost, old: &Ur
 }
 
 /// Request a reload of the document (HTML §7.2.4 "reload").
-fn request_reload(realm: &dyn Realm, host: &ScriptHost) {
+fn request_reload(host: &ScriptHost) {
     if !events::unloading(host) {
-        request(realm, host, NavigationRequest::Reload);
+        request(host, NavigationRequest::Reload);
     }
 }
 

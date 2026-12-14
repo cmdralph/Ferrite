@@ -1671,22 +1671,18 @@ fn a_click_handler_that_activates_a_link_navigates_even_while_the_user_navigates
         "/next" => Resp::html("<!doctype html><title>next</title>"),
         _ => Resp::hang(),
     });
-    for page in ["/synthetic", "/awaited"] {
+    for (n, page) in ["/synthetic", "/awaited"].into_iter().enumerate() {
         let sink = FakeSink::new();
         let t = open(&server, &sink, page);
         assert!(t.send(EngineCommand::Navigate {
             input: server.url("/slow")
         }));
-        sink.wait_for("the user's request", |events| {
-            events.iter().any(|e| {
-                matches!(e, EngineEvent::NavigationStarted { url, .. } if url.ends_with("/slow"))
-            })
-        });
+        sink.wait_for("the user's request", |_| server.count("/slow") == n + 1);
         click(&t);
         sink.wait_for(&format!("the page's navigation ({page})"), |events| {
-            events.iter().any(
-                |e| matches!(e, EngineEvent::Committed { url, .. } if url.ends_with("/next")),
-            )
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Committed { url, .. } if url.ends_with("/next")))
         });
     }
 }
@@ -1697,6 +1693,7 @@ fn a_click_made_before_the_user_typed_a_url_cannot_cancel_that_navigation() {
         "/trap" => Resp::html(
             "<!doctype html><style>body { margin: 0; font: 20px/20px Ahem }</style>\
              <div id=d>press</div><script>d.onclick = function () {\
+               fetch('/clicked');\
                setTimeout(function () { location.href = '/hijack'; }, 300); };</script>",
         ),
         "/dest" => {
@@ -1707,6 +1704,7 @@ fn a_click_made_before_the_user_typed_a_url_cannot_cancel_that_navigation() {
     let sink = FakeSink::new();
     let t = open(&server, &sink, "/trap");
     click(&t);
+    sink.wait_for("the click's effect", |_| server.count("/clicked") == 1);
     assert!(t.send(EngineCommand::Navigate {
         input: server.url("/dest")
     }));
@@ -1974,7 +1972,10 @@ fn a_fragment_that_names_nothing_stays_pending_only_while_the_document_parses() 
         );
         page.render();
         assert_eq!(page.scroll_position().y, 0.0);
-        assert_eq!(eval(&mut page, "String(document.querySelector(':target'))"), "null");
+        assert_eq!(
+            eval(&mut page, "String(document.querySelector(':target'))"),
+            "null"
+        );
         // The same from a listener, which runs before the next layout.
         run(
             &mut page,
@@ -1983,7 +1984,10 @@ fn a_fragment_that_names_nothing_stays_pending_only_while_the_document_parses() 
         );
         page.render();
         assert_eq!(page.scroll_position().y, 0.0);
-        assert_eq!(eval(&mut page, "String(document.querySelector(':target'))"), "null");
+        assert_eq!(
+            eval(&mut page, "String(document.querySelector(':target'))"),
+            "null"
+        );
     });
 }
 
@@ -2139,7 +2143,10 @@ fn an_encoding_restart_does_not_cancel_the_navigation_the_user_started() {
         })
         .collect();
     assert_eq!(
-        committed.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>(),
+        committed
+            .iter()
+            .map(|(_, u)| u.as_str())
+            .collect::<Vec<_>>(),
         [server.url("/p"), server.url("/p"), server.url("/dest")],
         "the restart commits the document again"
     );

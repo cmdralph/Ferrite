@@ -348,6 +348,7 @@ impl DispatchHost<Object> for RealmDispatch<'_> {
                 button,
                 modifiers,
                 user_activated: event.is_trusted(),
+                gesture: event.is_trusted() || super::has_transient_activation(&self.host),
                 navigates,
             },
         );

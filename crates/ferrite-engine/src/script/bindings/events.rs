@@ -47,6 +47,7 @@ mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use ferrite_dom::events::{DispatchOptions, EventTarget};
 use ferrite_dom::{Atom, NodeId};
@@ -140,6 +141,9 @@ pub(crate) struct LinkActivation {
     /// The activating event was trusted (HTML "user navigation
     /// involvement" is "activation").
     pub user_activated: bool,
+    /// The user's doing: [`Self::user_activated`], or a script's
+    /// `click()` while the document has transient activation.
+    pub gesture: bool,
     /// Following it starts a navigation to another document, which
     /// replaces a navigation a script requested (a fragment of this
     /// document or a `javascript:` URL does not).
@@ -172,6 +176,9 @@ pub(crate) struct EventsState {
     /// lost to the no-op link it runs in.
     activation: RefCell<Option<LinkActivation>>,
     local_activation: RefCell<Option<LinkActivation>>,
+    /// When the last trusted event that triggers activation was dispatched
+    /// to the document ([`has_transient_activation`]).
+    last_activation_trigger: Cell<Option<Instant>>,
     /// HTML §7.4.6.1 the document's "unload counter": raised while its
     /// `beforeunload`, `pagehide` and `unload` listeners run (see
     /// [`with_unload_counter`]).
@@ -235,6 +242,47 @@ pub(crate) fn cancel_navigating_link_activation(host: &ScriptHost) {
 pub(crate) fn has_link_activation(host: &ScriptHost) -> bool {
     let events = &host.bindings.events;
     events.activation.borrow().is_some() || events.local_activation.borrow().is_some()
+}
+
+/// HTML §6.4.2 "transient activation duration": how long after a trusted
+/// activation-triggering event the document has transient activation.
+const TRANSIENT_ACTIVATION_DURATION: Duration = Duration::from_secs(5);
+
+/// HTML §6.4.2 "activation triggering input event": a `keydown` other than
+/// Escape, `mousedown`, `pointerdown` of a mouse (the engine's only
+/// pointer), `pointerup`, and `click`. Only the events the engine fires
+/// are trusted.
+fn is_activation_trigger(type_: &str, init: &EventInit) -> bool {
+    match init {
+        EventInit::KeyboardEvent(key) => type_ == "keydown" && key.key != "Escape",
+        EventInit::PointerEvent(_) => matches!(type_, "pointerdown" | "pointerup"),
+        EventInit::MouseEvent(_) => matches!(type_, "mousedown" | "click"),
+        _ => false,
+    }
+}
+
+/// Whether the document has transient activation (HTML §6.4.2 "has
+/// transient activation"): a trusted activation-triggering event was
+/// dispatched to it within the last [`TRANSIENT_ACTIVATION_DURATION`] of
+/// its clock, and no browser-initiated navigation started since
+/// ([`clear_transient_activation`]). This is what lets a navigation or a
+/// hyperlink activation a script starts count as the user's, also from a
+/// synthetic `click()` or after an `await`.
+pub(crate) fn has_transient_activation(host: &ScriptHost) -> bool {
+    host.bindings
+        .events
+        .last_activation_trigger
+        .get()
+        .is_some_and(|at| {
+            super::window::now(host).saturating_duration_since(at) < TRANSIENT_ACTIVATION_DURATION
+        })
+}
+
+/// Forget the document's transient activation: the user started a
+/// navigation from the browser's own UI, and what they did on the page
+/// before is not a gesture a script may use against that navigation.
+pub(crate) fn clear_transient_activation(host: &ScriptHost) {
+    host.bindings.events.last_activation_trigger.set(None);
 }
 
 /// Whether the listener running now handles a trusted event the user's
@@ -478,6 +526,12 @@ pub(crate) fn fire(
         && (matches!(type_, "load" | "unload")
             || matches!(init, EventInit::PageTransitionEvent { .. }));
     let before_unload = matches!(init, EventInit::BeforeUnloadEvent);
+    if is_activation_trigger(type_, &init) {
+        host.bindings
+            .events
+            .last_activation_trigger
+            .set(Some(super::window::now(&host)));
+    }
     let data = event::trusted_event(realm, &host, type_, flags, init)?;
     let options = if legacy_override {
         let document = with_doc(realm, |doc| doc.root())?;

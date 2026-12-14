@@ -139,7 +139,19 @@ impl Engine {
         self.finish_navigation(req, response, Duration::ZERO);
     }
 
+    /// The user started a navigation from the browser's own UI: what they
+    /// did on the page before is no gesture a script may use against it
+    /// (HTML §6.4.2 transient activation is consumed).
+    fn clear_transient_activation(&self) {
+        if let Some(runtime) = &self.script {
+            bindings::events::clear_transient_activation(&runtime.host);
+        }
+    }
+
     pub(super) fn begin_navigation(&mut self, mut req: NavRequest) {
+        if req.browser_initiated {
+            self.clear_transient_activation();
+        }
         let url = req.url.clone();
         if url.scheme() == "javascript" {
             report(
@@ -1012,6 +1024,9 @@ impl Engine {
     /// HTML §7.4.6 "traverse the history by a delta".
     /// `browser_initiated`: from the Back and Forward buttons, not a script.
     pub(super) fn traverse(&mut self, delta: isize, browser_initiated: bool) {
+        if browser_initiated {
+            self.clear_transient_activation();
+        }
         let Some(target) = self.history.offset(delta) else {
             return;
         };

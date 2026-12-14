@@ -1147,6 +1147,7 @@ impl Engine {
             button,
             activation.modifiers,
             activation.user_activated,
+            activation.gesture,
         );
     }
 
@@ -1327,12 +1328,13 @@ impl Engine {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.follow_link_with(link, url, button, modifiers, true);
+        self.follow_link_with(link, url, button, modifiers, true, true);
     }
 
     /// HTML §4.6.4 "follow the hyperlink"; `user_activated`: the user
     /// clicked (HTML "user navigation involvement" is "activation"), not a
-    /// script.
+    /// script; `gesture`: that, or a script's activation while the document
+    /// has transient activation.
     fn follow_link_with(
         &mut self,
         link: ferrite_dom::NodeId,
@@ -1340,10 +1342,11 @@ impl Engine {
         button: MouseButton,
         modifiers: Modifiers,
         user_activated: bool,
+        gesture: bool,
     ) {
         // A page's own link activation (`a.click()` from a timer) is not
         // the user's: it cannot cancel what the user started.
-        if !user_activated && self.browser_navigation_in_flight() {
+        if !gesture && self.browser_navigation_in_flight() {
             return;
         }
         let link_target = self.page.borrow().link_target(link);
