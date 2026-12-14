@@ -96,6 +96,10 @@ pub(crate) struct Originals {
     /// The `RegExp.prototype.unicodeSets` getter: JsRegExp has no reader
     /// for the `v` flag, and `flags` would run page-replaceable getters.
     pub(crate) regexp_unicode_sets: Option<JsObject>,
+    /// The `ArrayBuffer.prototype.resizable` and `maxByteLength` getters:
+    /// Boa has no reader for a buffer's maximum length.
+    pub(crate) array_buffer_resizable: Option<JsObject>,
+    pub(crate) array_buffer_max_byte_length: Option<JsObject>,
     /// `Error.prototype.toString` and `Object.prototype.toString`: error
     /// reports recognize objects that still use them, and the latter
     /// computes built-in tags (see [`super::errors`] and [`super::props`]).
@@ -402,6 +406,23 @@ fn capture(context: &mut Context) -> Option<Originals> {
     .ok()
     .and_then(|d| d.as_object())
     .and_then(|d| method(&d, js_string!("get"), context));
+    let buffer_proto = context
+        .intrinsics()
+        .constructors()
+        .array_buffer()
+        .prototype();
+    let buffer_getter = |name: JsString, context: &mut Context| {
+        OrdinaryObject::get_own_property_descriptor(
+            &JsValue::undefined(),
+            &[buffer_proto.clone().into(), name.into()],
+            context,
+        )
+        .ok()
+        .and_then(|d| d.as_object())
+        .and_then(|d| method(&d, js_string!("get"), context))
+    };
+    let array_buffer_resizable = buffer_getter(js_string!("resizable"), context);
+    let array_buffer_max_byte_length = buffer_getter(js_string!("maxByteLength"), context);
     let object_proto = context.intrinsics().constructors().object().prototype();
     Some(Originals {
         json_parse: method(&json, js_string!("parse"), context)?,
@@ -413,6 +434,8 @@ fn capture(context: &mut Context) -> Option<Originals> {
         reflect_define_property: method(&reflect, js_string!("defineProperty"), context)?,
         error_stack,
         regexp_unicode_sets,
+        array_buffer_resizable,
+        array_buffer_max_byte_length,
         error_to_string: method(&error_proto, js_string!("toString"), context)?,
         object_to_string: method(&object_proto, js_string!("toString"), context)?,
     })

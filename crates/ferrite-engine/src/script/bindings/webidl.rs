@@ -10,7 +10,9 @@
 
 use std::rc::Rc;
 
-use ferrite_script::{CallArgs, ErrorKind, Object, Realm, Throw, Value};
+use ferrite_script::{CallArgs, ErrorKind, Object, OwnProperty, Realm, Throw, Value};
+
+use super::body::has_enumerable_symbol;
 
 /// `DOMString` (WebIDL §3.2.10): ToString. Lone surrogates are already
 /// replaced by the backend, so this is also the `USVString` conversion.
@@ -167,6 +169,62 @@ pub(crate) fn sequence(realm: &mut dyn Realm, v: &Value, max: usize) -> Result<V
         ));
     }
     realm.iterate(v, max)
+}
+
+/// The errors of a [`record`] conversion that depend on the interface.
+pub(crate) struct RecordErrors<'a> {
+    /// The error for an object with more than `max` keys.
+    pub too_many: (ErrorKind, &'a str),
+    /// The TypeError message for an enumerable Symbol key.
+    pub symbol: &'a str,
+}
+
+/// `record<K, V>` (WebIDL §3.2.20) of an object: for each key, `key`
+/// converts the name to a `K` and then `value` the [[Get]] result to a `V`
+/// (both may run script, and both run before the next key is looked at).
+///
+/// Before each key's conversion the key must still be an own enumerable
+/// property (a getter or a conversion may have removed or hidden it), so a
+/// deleted key is skipped. A proxy's keys cannot be checked without
+/// running traps and are taken as they come. The Symbol keys that follow
+/// the string keys cannot be converted to a string: an enumerable one is a
+/// TypeError (`errors.symbol`) once the string keys are done. More than
+/// `max` keys is `errors.too_many`.
+pub(crate) fn record<K, V>(
+    realm: &mut dyn Realm,
+    object: &Object,
+    max: usize,
+    errors: &RecordErrors<'_>,
+    mut key: impl FnMut(&mut dyn Realm, &str) -> Result<K, Throw>,
+    mut value: impl FnMut(&mut dyn Realm, &Value) -> Result<V, Throw>,
+) -> Result<Vec<(K, V)>, Throw> {
+    let keys = realm.own_keys(object)?;
+    if keys.len() > max {
+        let (kind, message) = errors.too_many;
+        return Err(realm.new_error(kind, message));
+    }
+    let proxy = realm.is_proxy(object);
+    let mut entries = Vec::with_capacity(keys.len());
+    for name in keys {
+        if !proxy {
+            let enumerable = match realm.own_property(object, &name)? {
+                Some(
+                    OwnProperty::Data { enumerable, .. } | OwnProperty::Accessor { enumerable, .. },
+                ) => enumerable,
+                None => false,
+            };
+            if !enumerable {
+                continue;
+            }
+        }
+        let typed_key = key(realm, &name)?;
+        let got = realm.get(object, &name)?;
+        entries.push((typed_key, value(realm, &got)?));
+    }
+    if has_enumerable_symbol(realm, object)? {
+        return Err(realm.new_error(ErrorKind::TypeError, errors.symbol));
+    }
+    Ok(entries)
 }
 
 /// TypeError unless at least `n` arguments were passed (WebIDL §3.7.6:

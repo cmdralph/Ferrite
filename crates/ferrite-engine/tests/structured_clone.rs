@@ -629,3 +629,131 @@ fn oversized_values_are_refused() {
         );
     });
 }
+
+#[test]
+fn honest_values_within_the_limit_still_clone() {
+    js::on_tab_thread(|| {
+        let mut p = page();
+        // Snapshots of containers count against the limit, but a value that
+        // fits it clones: a Map sharing a 1 MiB string between entries, a Set
+        // of distinct large strings, and a 1 MiB key and value.
+        assert_eq!(
+            run(
+                &mut p,
+                "const s = 'x'.repeat(1 << 20), m = new Map(); \
+                 for (let i = 0; i < 20; i++) m.set(i, s); \
+                 const set = new Set(); for (let i = 0; i < 20; i++) set.add(s + i); \
+                 const o = { [s]: 1, big: s }; \
+                 const c = structuredClone({ m, set, o }); \
+                 return [c.m.size, c.m.get(19).length, c.set.size, Object.keys(c.o)[0].length, \
+                         c.o.big.length].join();"
+            ),
+            "20,1048576,20,1048576,1048576"
+        );
+    });
+}
+
+#[test]
+fn resizable_buffers_and_length_tracking_views_survive() {
+    js::on_tab_thread(|| {
+        let mut p = page();
+        // A resizable buffer keeps its maximum and can grow in the clone.
+        assert_eq!(
+            run(
+                &mut p,
+                "const b = new ArrayBuffer(8, { maxByteLength: 16 }); \
+                 new Uint8Array(b).set([1, 2, 3, 4, 5, 6, 7, 8]); \
+                 const c = structuredClone(b); \
+                 const before = [c.resizable, c.maxByteLength, c.byteLength].join(); \
+                 c.resize(16); \
+                 return [before, c.byteLength, new Uint8Array(c).join('')].join('|')"
+            ),
+            "true,16,8|16|1234567800000000"
+        );
+        // A fixed-length buffer stays fixed.
+        assert_eq!(
+            run(
+                &mut p,
+                "const c = structuredClone(new ArrayBuffer(8)); \
+                 return [c.resizable, c.maxByteLength, fails(() => c.resize(4))].join()"
+            ),
+            "false,8,js:TypeError"
+        );
+        // A length-tracking typed array tracks the clone's buffer; a view
+        // with an explicit length stays fixed.
+        assert_eq!(
+            run(
+                &mut p,
+                "const b = new ArrayBuffer(8, { maxByteLength: 16 }); \
+                 const o = structuredClone({ b, t: new Uint8Array(b), t2: new Uint16Array(b, 2), \
+                                             f: new Uint8Array(b, 0, 4) }); \
+                 const before = [o.t.length, o.t2.length, o.f.length].join(); \
+                 o.b.resize(16); \
+                 return [before, o.t.length, o.t2.length, o.f.length, o.t.buffer === o.b].join('|')"
+            ),
+            "8,3,4|16|7|4|true"
+        );
+        // A view out of bounds, or a DataView on a resizable buffer (whether
+        // it tracks the length cannot be told), is a DataCloneError.
+        assert_eq!(
+            run(
+                &mut p,
+                "const b = new ArrayBuffer(8, { maxByteLength: 16 }); \
+                 const v = new Uint8Array(b, 0, 8); b.resize(4); \
+                 return [fails(() => structuredClone(v)), \
+                         fails(() => structuredClone(new DataView(new ArrayBuffer(8, { maxByteLength: 16 }))))].join()"
+            ),
+            "DataCloneError:25,DataCloneError:25"
+        );
+    });
+}
+
+#[test]
+fn snapshots_of_shared_strings_count_against_the_limit() {
+    js::on_tab_thread(|| {
+        let mut p = page();
+        // One 4 MiB string shared by many Map entries or nested keys: the copies
+        // the serializer holds pass 256 MiB long before the value has been
+        // visited, so it is refused up front. A getter at the end of the
+        // walk (a tripwire) must never run: a serializer that copies every
+        // string first and charges them as it visits only fails after
+        // reaching it, with the getter's error and the copies alive.
+        assert_eq!(
+            run(
+                &mut p,
+                "const trip = { get g() { throw new Error('ran'); } }; \
+                 const s = 'x'.repeat(4 << 20), m = new Map([[trip, 0]]); \
+                 for (let i = 0; i < 100; i++) m.set(i, s); \
+                 const K = 'k'.repeat(4 << 20); let o = trip; \
+                 for (let i = 0; i < 100; i++) o = { a: o, [K]: 0 }; \
+                 return [fails(() => structuredClone(m)), fails(() => structuredClone(o)), \
+                         fails(() => history.pushState(o, ''))].join()"
+            ),
+            "DataCloneError:25,DataCloneError:25,DataCloneError:25"
+        );
+    });
+}
+
+#[test]
+fn a_string_near_the_limit_is_charged_once() {
+    js::on_tab_thread(|| {
+        let mut p = page();
+        // 130 MiB is just over half the limit: a snapshot share that is
+        // charged again when its entry is visited would be refused.
+        assert_eq!(
+            run(
+                &mut p,
+                "const s = 'x'.repeat(130 << 20); \
+                 const m = structuredClone(new Map([[1, s]])); \
+                 const l1 = m.get(1).length; \
+                 const set = structuredClone(new Set([s])); \
+                 const l2 = [...set][0].length; \
+                 const o = structuredClone({ [s]: 1 }); \
+                 const l3 = Object.keys(o)[0].length; \
+                 return [l1, l2, l3, fails(() => structuredClone(new Map([[1, s], [2, s]]))), \
+                         fails(() => structuredClone([s, s]))].join()"
+            ),
+            "136314880,136314880,136314880,DataCloneError:25,DataCloneError:25"
+        );
+    });
+}

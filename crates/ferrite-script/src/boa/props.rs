@@ -22,7 +22,9 @@ use boa_engine::object::builtins::JsTypedArray;
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::{Context, JsObject, JsString, JsSymbol, JsValue, js_string};
 
-use super::convert::rust_string;
+use crate::api::SNAPSHOT_ITEM_BYTES;
+
+use super::convert::{rust_string, rust_string_within};
 use super::interfaces::PlatformData;
 use super::legacy;
 
@@ -234,16 +236,19 @@ pub(crate) fn can_set_directly(object: &JsObject, key: &PropertyKey) -> bool {
 
 /// `Object.keys(object)` (ECMA-262 §20.1.2.18) without running script and
 /// without listing more than `max` keys: the first `max` keys and how many
-/// there are. `Err` for a proxy.
+/// there are. `Err` for a proxy; `Ok(None)` when the names listed take more
+/// than `budget` (each counts [`SNAPSHOT_ITEM_BYTES`] and its length), in
+/// which case no name beyond the budget was built.
 ///
 /// A typed array or String object counts its integer indices from its
 /// length; any other object's index keys are kept to the `max` smallest as
 /// they are scanned.
-pub(crate) fn own_keys_bounded(
+pub(crate) fn own_keys_within(
     object: &JsObject,
     max: usize,
+    mut budget: usize,
     context: &mut Context,
-) -> Result<(Vec<String>, usize), Opaque> {
+) -> Result<Option<(Vec<String>, usize)>, Opaque> {
     if object.is::<Proxy>() {
         return Err(Opaque);
     }
@@ -259,7 +264,7 @@ pub(crate) fn own_keys_bounded(
     };
     // Stored properties: ordinary [[OwnPropertyKeys]] (§10.1.11.1) order,
     // index keys ascending, then string keys in creation order.
-    let (mut indices, index_count, names) = {
+    let (indices, index_count, names) = {
         let borrowed = object.try_borrow().map_err(|_| Opaque)?;
         let properties = borrowed.properties();
         let mut smallest: BinaryHeap<u32> = BinaryHeap::new();
@@ -286,13 +291,20 @@ pub(crate) fn own_keys_bounded(
     // properties start after its characters.
     let mut keys: Vec<String> = Vec::with_capacity(max.min(64));
     let exotic_shown = exotic_len.min(max);
-    keys.extend((0..exotic_shown).map(|i| i.to_string()));
-    indices.retain(|&i| usize::try_from(i).unwrap_or(usize::MAX) >= exotic_len);
-    for index in indices {
-        if keys.len() >= max {
-            break;
-        }
-        keys.push(index.to_string());
+    let mut index_names = (0..exotic_shown).map(|i| i.to_string()).chain(
+        indices
+            .into_iter()
+            .filter(|&i| usize::try_from(i).unwrap_or(usize::MAX) >= exotic_len)
+            .map(|i| i.to_string()),
+    );
+    while keys.len() < max
+        && let Some(name) = index_names.next()
+    {
+        budget = match budget.checked_sub(SNAPSHOT_ITEM_BYTES + name.len()) {
+            Some(left) => left,
+            None => return Ok(None),
+        };
+        keys.push(name);
     }
     let mut total = exotic_len.saturating_add(index_count);
     for name in names {
@@ -309,10 +321,17 @@ pub(crate) fn own_keys_bounded(
         if keys.len() < max
             && let PropertyKey::String(name) = &name
         {
-            keys.push(rust_string(name));
+            budget = match budget.checked_sub(SNAPSHOT_ITEM_BYTES) {
+                Some(left) => left,
+                None => return Ok(None),
+            };
+            match rust_string_within(name, &mut budget) {
+                Some(name) => keys.push(name),
+                None => return Ok(None),
+            }
         }
     }
-    Ok((keys, total))
+    Ok(Some((keys, total)))
 }
 
 /// The tag `Object.prototype.toString` (ECMA-262 §20.1.3.6) shows for

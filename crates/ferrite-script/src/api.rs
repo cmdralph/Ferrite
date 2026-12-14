@@ -262,6 +262,13 @@ impl ViewKind {
     }
 }
 
+/// What a snapshot of a container's contents ([`Realm::map_entries`],
+/// [`Realm::set_values`], [`Realm::own_keys_within`]) counts for each item
+/// it holds, on top of the item's text: the readers' `budget` is in these
+/// units, and a host that charges a snapshot while it lives charges the
+/// same.
+pub const SNAPSHOT_ITEM_BYTES: usize = 32;
+
 /// What an object is, by its internal slots (ECMA-262 §10.4, §20–§25):
 /// the answer of [`Realm::builtin`], with the shallow data a host needs
 /// to copy the object (structured cloning, HTML §2.7).
@@ -282,6 +289,10 @@ pub enum Builtin {
     /// weak collections, Symbol wrappers, detached or shared buffers and
     /// views on them, and the like.
     Other,
+    /// The data of the object (a wrapper's string or BigInt digits, a
+    /// regular expression's source) is more than the `budget` given to
+    /// [`Realm::builtin`]; none of it was copied.
+    TooLarge,
     /// A `Boolean`, `Number`, `String` or `BigInt` wrapper object and its
     /// `[[BooleanData]]`, `[[NumberData]]`, `[[StringData]]` or
     /// `[[BigIntData]]` (as [`Realm::bigint_digits`] writes it).
@@ -297,19 +308,35 @@ pub enum Builtin {
         source: String,
         flags: String,
     },
-    /// An attached, non-shared `ArrayBuffer`. Its bytes:
+    /// An attached, non-shared `ArrayBuffer`: its current length and, for
+    /// a resizable one, `[[ArrayBufferMaxByteLength]]`. Its bytes:
     /// [`Realm::buffer_source_bytes`].
     ArrayBuffer {
         byte_length: u64,
+        max_byte_length: Option<u64>,
     },
     /// A typed array or `DataView` on an attached, non-shared buffer,
-    /// within the buffer's bounds.
+    /// within the buffer's bounds. `byte_length` is `None` for a
+    /// length-tracking typed array (one that follows the length of a
+    /// resizable buffer to its end). A `DataView` on a resizable buffer is
+    /// [`Builtin::Other`]: whether it tracks the length cannot be told.
     View {
         kind: ViewKind,
         buffer: Object,
         byte_offset: u64,
-        byte_length: u64,
+        byte_length: Option<u64>,
     },
+}
+
+/// The `message` of an `Error` object, as [`Realm::error_message`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ErrorMessage {
+    /// No own data property `message`.
+    Absent,
+    /// Its ToString.
+    Text(String),
+    /// Longer than the `budget`.
+    TooLarge,
 }
 
 /// A thrown value described for reporting (console, `window.onerror`,
@@ -656,8 +683,25 @@ pub trait Realm {
     /// the names beyond the first `max` (a typed array or String object
     /// counts its indices from its length). A [proxy](Realm::is_proxy) has
     /// none (its keys would need a trap).
-    fn own_keys_bounded(&mut self, obj: &Object, max: usize)
-    -> Result<(Vec<String>, usize), Throw>;
+    fn own_keys_bounded(
+        &mut self,
+        obj: &Object,
+        max: usize,
+    ) -> Result<(Vec<String>, usize), Throw> {
+        Ok(self
+            .own_keys_within(obj, max, usize::MAX)?
+            .unwrap_or_default())
+    }
+    /// [`Realm::own_keys_bounded`] that also stops once the names it has
+    /// built take more than `budget` (each counts [`SNAPSHOT_ITEM_BYTES`]
+    /// plus its UTF-8 length): `None` then, with no name beyond the
+    /// budget copied.
+    fn own_keys_within(
+        &mut self,
+        obj: &Object,
+        max: usize,
+        budget: usize,
+    ) -> Result<Option<(Vec<String>, usize)>, Throw>;
     /// The tag `Object.prototype.toString` (ECMA-262 §20.1.3.6) shows for
     /// `obj` — `"Math"` for `[object Math]` — without running script: an
     /// `@@toStringTag` behind a getter or a proxy is not consulted, the
@@ -776,18 +820,32 @@ pub trait Realm {
     // replaced, and a `*_insert` appends to the internal slot without
     // calling `Map.prototype.set` or `Set.prototype.add`.
 
-    /// What `obj` is: see [`Builtin`].
-    fn builtin(&mut self, obj: &Object) -> Builtin;
+    /// What `obj` is: see [`Builtin`]. Text of the object is copied only
+    /// up to `budget` bytes ([`Builtin::TooLarge`] beyond).
+    fn builtin(&mut self, obj: &Object, budget: usize) -> Builtin;
     /// A snapshot of a `Map`'s entries in insertion order (empty for any
-    /// other object).
-    fn map_entries(&mut self, obj: &Object) -> Vec<(Value, Value)>;
+    /// other object): `None` when it holds more than `budget` (each value
+    /// counts [`SNAPSHOT_ITEM_BYTES`] plus the UTF-8 length of a string),
+    /// with no string beyond the budget copied.
+    fn map_entries(&mut self, obj: &Object, budget: usize) -> Option<Vec<(Value, Value)>>;
     /// A snapshot of a `Set`'s values in insertion order (empty for any
-    /// other object).
-    fn set_values(&mut self, obj: &Object) -> Vec<Value>;
+    /// other object): `None` beyond `budget`, as [`Realm::map_entries`].
+    fn set_values(&mut self, obj: &Object, budget: usize) -> Option<Vec<Value>>;
+    /// How many bits the BigInt `v` has (its magnitude's), so that a host
+    /// can bound [`Realm::bigint_digits`] before it builds them; `None`
+    /// for a Symbol.
+    fn bigint_bits(&self, v: &Opaque) -> Option<u64>;
     /// The hexadecimal digits of a BigInt, with a leading `-` when it is
     /// negative; `None` for a Symbol. (Hexadecimal because converting a
-    /// BigInt of millions of bits to decimal takes quadratic time.)
+    /// BigInt of millions of bits to decimal takes quadratic time.) A
+    /// BigInt of `n` bits has about `n / 4` digits: see
+    /// [`Realm::bigint_bits`].
     fn bigint_digits(&self, v: &Opaque) -> Option<String>;
+    /// The `message` an `Error` object holds as an own data property, as
+    /// text (ToString; this runs script for a non-string, like
+    /// [`Realm::to_string`]); never more than `budget` bytes of it is
+    /// copied.
+    fn error_message(&mut self, obj: &Object, budget: usize) -> Result<ErrorMessage, Throw>;
     /// The BigInt with these hexadecimal digits (optionally signed); a
     /// SyntaxError if `digits` is not a hexadecimal integer.
     fn new_bigint(&mut self, digits: &str) -> Result<Value, Throw>;
@@ -800,15 +858,25 @@ pub trait Realm {
     /// A `RegExp` with this pattern and flags (SyntaxError if either is
     /// invalid); its `lastIndex` is 0.
     fn new_regexp(&mut self, source: &str, flags: &str) -> Result<Object, Throw>;
+    /// A resizable `ArrayBuffer` of these bytes that can grow to
+    /// `max_byte_length` bytes (a RangeError if that is less than their
+    /// number).
+    fn new_resizable_array_buffer(
+        &mut self,
+        bytes: Vec<u8>,
+        max_byte_length: u64,
+    ) -> Result<Object, Throw>;
     /// A typed array or `DataView` of `kind` on the `ArrayBuffer`
     /// `buffer`: `byte_length` bytes from `byte_offset` (a multiple of the
-    /// element size; a RangeError if they exceed the buffer).
+    /// element size; a RangeError if they exceed the buffer). `None` for
+    /// `byte_length` makes a typed array track the length of a resizable
+    /// buffer to its end (a TypeError for a `DataView`).
     fn new_view(
         &mut self,
         kind: ViewKind,
         buffer: &Object,
         byte_offset: u64,
-        byte_length: u64,
+        byte_length: Option<u64>,
     ) -> Result<Object, Throw>;
     /// An empty `Map`.
     fn new_map(&mut self) -> Object;

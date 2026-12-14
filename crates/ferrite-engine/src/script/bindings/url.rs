@@ -14,14 +14,14 @@ use std::rc::{Rc, Weak};
 
 use ferrite_script::{
     AttributeDef, CallArgs, ConstantDef, ErrorKind, HostData, InterfaceDef, MethodDef, Object,
-    OwnProperty, Realm, Throw, Value,
+    Realm, Throw, Value,
 };
 use url::Url;
 
-use super::body::{has_enumerable_symbol, iterator_method, prototype_from};
+use super::body::{iterator_method, prototype_from};
 use super::html_elements::hyperlink::{Component, apply_component, component_of};
 use super::iterable::{PairIterable, define_pair_iterable};
-use super::webidl::{dom_string, require_args, this_data};
+use super::webidl::{RecordErrors, dom_string, record, require_args, this_data};
 
 /// Most pairs a `URLSearchParams` constructor takes from a sequence or a
 /// record (RangeError beyond, protecting memory).
@@ -424,39 +424,18 @@ fn init_from_object(realm: &mut dyn Realm, init: &Value) -> Result<Vec<(String, 
         }
         return Ok(list);
     }
-    let keys = realm.own_keys(object)?;
-    if keys.len() > MAX_INIT_PAIRS {
-        return Err(realm.new_error(ErrorKind::RangeError, "Too many properties."));
-    }
-    // WebIDL §3.2.20 record conversion: before each [[Get]], the key must
-    // still be an own enumerable property (a getter may have removed or
-    // hidden it). A proxy's keys cannot be checked without running traps.
-    let proxy = realm.is_proxy(object);
-    let mut list = Vec::with_capacity(keys.len());
-    for key in keys {
-        if !proxy {
-            let enumerable = match realm.own_property(object, &key)? {
-                Some(OwnProperty::Data { enumerable, .. })
-                | Some(OwnProperty::Accessor { enumerable, .. }) => enumerable,
-                None => false,
-            };
-            if !enumerable {
-                continue;
-            }
-        }
-        let value = realm.get(object, &key)?;
-        list.push((key, dom_string(realm, &value)?));
-    }
-    // Symbol keys follow the string keys; converting one to a USVString
-    // throws.
-    if has_enumerable_symbol(realm, object)? {
-        return Err(realm.new_error(
-            ErrorKind::TypeError,
-            "Failed to construct 'URLSearchParams': \
-             A Symbol cannot be converted to a string.",
-        ));
-    }
-    Ok(list)
+    let errors = RecordErrors {
+        too_many: (ErrorKind::RangeError, "Too many properties."),
+        symbol: "Failed to construct 'URLSearchParams': A Symbol cannot be converted to a string.",
+    };
+    record(
+        realm,
+        object,
+        MAX_INIT_PAIRS,
+        &errors,
+        |_, key| Ok(key.to_string()),
+        dom_string,
+    )
 }
 
 /// `new URLSearchParams(init)` (URL Standard §6.2).

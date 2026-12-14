@@ -12,21 +12,35 @@
 //!
 //! Supported: primitives (including BigInt), Boolean, Number, String and
 //! BigInt wrapper objects, `Date`, `RegExp` (its `lastIndex` is not kept),
-//! `ArrayBuffer`, typed arrays and `DataView` (views on one buffer share
-//! it), `Array` (holes and extra properties), ordinary objects, `Map`,
-//! `Set`, and `Error` objects (name, message). Not supported, and a
-//! `DataCloneError`: functions, symbols, proxies, DOM nodes and other
-//! platform objects, promises, weak collections, shared or detached
-//! buffers, `Float16Array`. Transferring (`transfer`) is not supported
-//! either, so `structuredClone(value, { transfer: [buffer] })` throws.
+//! `ArrayBuffer` (a resizable one keeps its maximum length), typed arrays
+//! (a length-tracking one tracks the length of its clone's buffer) and
+//! `DataView` (views on one buffer share it), `Array` (holes and extra
+//! properties), ordinary objects, `Map`, `Set`, and `Error` objects (name,
+//! message). Not supported, and a `DataCloneError`: functions, symbols,
+//! proxies, DOM nodes and other platform objects, promises, weak
+//! collections, shared or detached buffers, views that are out of bounds,
+//! a `DataView` on a resizable buffer (whether it tracks the buffer's
+//! length cannot be read), `Float16Array`. Transferring (`transfer`) is not
+//! supported either, so `structuredClone(value, { transfer: [buffer] })`
+//! throws.
 //! Errors keep neither `stack` nor `cause`, and strings come across with
 //! lone surrogates replaced by U+FFFD (the contract's string conversion).
+//!
+//! Memory: everything the serializer holds counts against [`MAX_BYTES`]
+//! while it holds it, including the snapshots of a container's entries,
+//! values and keys that were not visited yet (each share is released when
+//! its entry is visited and charged as a record). The realm's readers are
+//! given what is left and stop before they copy past it. What remains is
+//! one copy of a page string at a time (a property value read through
+//! [[Get]], and the source of a `RegExp`), dropped before the next is read
+//! or charged right away.
 
 use std::collections::HashMap;
 use std::mem;
 
 use ferrite_script::{
-    Builtin, CallArgs, ErrorKind, NativeFn, Object, PropertyDef, Realm, Throw, Value, ViewKind,
+    Builtin, CallArgs, ErrorKind, ErrorMessage, NativeFn, Object, PropertyDef, Realm,
+    SNAPSHOT_ITEM_BYTES, Throw, Value, ViewKind,
 };
 
 use super::dom_exception::dom_exception;
@@ -89,13 +103,18 @@ enum Record {
         source: String,
         flags: String,
     },
-    ArrayBuffer(Vec<u8>),
+    ArrayBuffer {
+        bytes: Vec<u8>,
+        /// `[[ArrayBufferMaxByteLength]]` of a resizable buffer.
+        max_byte_length: Option<u64>,
+    },
     View {
         kind: ViewKind,
         /// The record of the buffer (an `ArrayBuffer`).
         buffer: u32,
         byte_offset: u64,
-        byte_length: u64,
+        /// `None` for a typed array tracking the buffer's length.
+        byte_length: Option<u64>,
     },
     Map(Vec<(Item, Item)>),
     Set(Vec<Item>),
@@ -132,10 +151,11 @@ pub(crate) fn serialize(realm: &mut dyn Realm, value: &Value) -> Result<Serializ
         stack: Vec::new(),
         count: 0,
         bytes: 0,
+        held: 0,
     };
-    let root = serializer.item(value)?;
+    let root = serializer.item(value.clone())?;
     while let Some((record, slot, child)) = serializer.next_child()? {
-        let item = serializer.item(&child)?;
+        let item = serializer.item(child)?;
         serializer.attach(record, slot, item);
     }
     Ok(Serialized {
@@ -153,7 +173,8 @@ enum Cursor {
         keys: Vec<String>,
         next: usize,
     },
-    /// A snapshot of a `Map`'s entries: keys and values alternately.
+    /// A snapshot of a `Map`'s entries: keys and values alternately. A
+    /// child is taken out of it (left `undefined`) when it is visited.
     Map {
         entries: Vec<(Value, Value)>,
         next: usize,
@@ -188,7 +209,19 @@ struct Serializer<'a> {
     /// The containers whose children are being visited, innermost last.
     stack: Vec<Frame>,
     count: usize,
+    /// What the records made so far cost.
     bytes: usize,
+    /// What the snapshots of the containers on the stack still hold.
+    held: usize,
+}
+
+/// What a value of a snapshot counts while the snapshot holds it (the
+/// realm's readers count the same).
+fn held_cost(value: &Value) -> usize {
+    match value {
+        Value::String(s) => SNAPSHOT_ITEM_BYTES.saturating_add(s.len()),
+        _ => SNAPSHOT_ITEM_BYTES,
+    }
 }
 
 impl Serializer<'_> {
@@ -196,36 +229,76 @@ impl Serializer<'_> {
         dom_exception(self.realm, "DataCloneError", message)
     }
 
-    /// Account for one more record of `size` bytes of its own.
-    fn charge(&mut self, size: usize) -> Result<(), Throw> {
-        self.count += 1;
-        self.bytes = self.bytes.saturating_add(RECORD_COST.saturating_add(size));
-        if self.count > MAX_RECORDS || self.bytes > MAX_BYTES {
-            return Err(self.data_clone_error("The value is too large to be cloned."));
+    fn too_large(&mut self) -> Throw {
+        self.data_clone_error("The value is too large to be cloned.")
+    }
+
+    /// Whether the records and snapshots so far are within the limits.
+    fn check(&mut self) -> Result<(), Throw> {
+        if self.count > MAX_RECORDS || self.bytes.saturating_add(self.held) > MAX_BYTES {
+            return Err(self.too_large());
         }
         Ok(())
     }
 
+    /// Account for one more record of `size` bytes of its own.
+    fn charge(&mut self, size: usize) -> Result<(), Throw> {
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(RECORD_COST.saturating_add(size));
+        self.check()
+    }
+
+    /// Count a snapshot of `size` bytes until it is [released](Self::release)
+    /// piece by piece.
+    fn hold(&mut self, size: usize) -> Result<(), Throw> {
+        self.held = self.held.saturating_add(size);
+        self.check()
+    }
+
+    fn release(&mut self, size: usize) {
+        self.held = self.held.saturating_sub(size);
+    }
+
+    /// How much the next record's own data (a string, a snapshot) may
+    /// take: what the limit leaves after the record itself.
+    fn budget(&self) -> usize {
+        MAX_BYTES
+            .saturating_sub(self.bytes.saturating_add(self.held))
+            .saturating_sub(RECORD_COST)
+    }
+
     /// HTML §2.7.3 steps 3–24: the serialized form of `value`, and for a
     /// container a frame to visit its children later.
-    fn item(&mut self, value: &Value) -> Result<Item, Throw> {
+    fn item(&mut self, value: Value) -> Result<Item, Throw> {
         match value {
             Value::Undefined => self.charge(0).map(|()| Item::Undefined),
             Value::Null => self.charge(0).map(|()| Item::Null),
-            Value::Bool(b) => self.charge(0).map(|()| Item::Bool(*b)),
-            Value::Number(n) => self.charge(0).map(|()| Item::Number(Number(*n))),
+            Value::Bool(b) => self.charge(0).map(|()| Item::Bool(b)),
+            Value::Number(n) => self.charge(0).map(|()| Item::Number(Number(n))),
             Value::String(s) => {
                 self.charge(s.len())?;
-                Ok(Item::String(s.clone()))
+                Ok(Item::String(s))
             }
-            Value::Other(opaque) => match self.realm.bigint_digits(opaque) {
-                Some(digits) => {
-                    self.charge(digits.len())?;
-                    Ok(Item::BigInt(digits))
+            Value::Other(opaque) => {
+                let Some(bits) = self.realm.bigint_bits(&opaque) else {
+                    return Err(self.data_clone_error("A Symbol could not be cloned."));
+                };
+                // The digits are built only when they fit (a BigInt of
+                // `bits` bits has at most a quarter of that many, plus the
+                // sign).
+                let digits = usize::try_from(bits.div_ceil(4)).unwrap_or(usize::MAX);
+                if digits.saturating_add(1) > self.budget() {
+                    return Err(self.too_large());
                 }
-                None => Err(self.data_clone_error("A Symbol could not be cloned.")),
-            },
-            Value::Object(object) => self.object(object),
+                match self.realm.bigint_digits(&opaque) {
+                    Some(digits) => {
+                        self.charge(digits.len())?;
+                        Ok(Item::BigInt(digits))
+                    }
+                    None => Err(self.data_clone_error("A Symbol could not be cloned.")),
+                }
+            }
+            Value::Object(object) => self.object(&object),
         }
     }
 
@@ -236,7 +309,8 @@ impl Serializer<'_> {
         if *object == self.global || self.realm.host_data(object).is_some() {
             return Err(self.data_clone_error("A platform object could not be cloned."));
         }
-        let record = match self.realm.builtin(object) {
+        let budget = self.budget();
+        let record = match self.realm.builtin(object, budget) {
             Builtin::Ordinary => {
                 self.container(object, Record::Object(Vec::new()))?;
                 return self.reference(object);
@@ -256,8 +330,14 @@ impl Serializer<'_> {
                 return self.reference(object);
             }
             Builtin::Map => {
-                let entries = self.realm.map_entries(object);
-                self.charge(entries.len().saturating_mul(2 * RECORD_COST))?;
+                let Some(entries) = self.realm.map_entries(object, budget) else {
+                    return Err(self.too_large());
+                };
+                let held = entries.iter().fold(0usize, |sum, (key, value)| {
+                    sum.saturating_add(held_cost(key))
+                        .saturating_add(held_cost(value))
+                });
+                self.hold(held)?;
                 self.push(object, Record::Map(Vec::new()), |record| Frame {
                     object: object.clone(),
                     record,
@@ -266,8 +346,13 @@ impl Serializer<'_> {
                 return self.reference(object);
             }
             Builtin::Set => {
-                let values = self.realm.set_values(object);
-                self.charge(values.len().saturating_mul(RECORD_COST))?;
+                let Some(values) = self.realm.set_values(object, budget) else {
+                    return Err(self.too_large());
+                };
+                let held = values
+                    .iter()
+                    .fold(0usize, |sum, value| sum.saturating_add(held_cost(value)));
+                self.hold(held)?;
                 self.push(object, Record::Set(Vec::new()), |record| Frame {
                     object: object.clone(),
                     record,
@@ -275,6 +360,7 @@ impl Serializer<'_> {
                 })?;
                 return self.reference(object);
             }
+            Builtin::TooLarge => return Err(self.too_large()),
             Builtin::Error => self.error(object)?,
             Builtin::Boolean(b) => Record::Boolean(b),
             Builtin::Number(n) => Record::Number(Number(n)),
@@ -291,12 +377,18 @@ impl Serializer<'_> {
                 self.charge(source.len() + flags.len())?;
                 Record::RegExp { source, flags }
             }
-            Builtin::ArrayBuffer { byte_length } => {
+            Builtin::ArrayBuffer {
+                byte_length,
+                max_byte_length,
+            } => {
                 // The size is checked before the bytes are copied.
                 self.charge(usize::try_from(byte_length).unwrap_or(usize::MAX))?;
                 let value = Value::Object(object.clone());
                 match self.realm.buffer_source_bytes(&value) {
-                    Some(bytes) => Record::ArrayBuffer(bytes),
+                    Some(bytes) => Record::ArrayBuffer {
+                        bytes,
+                        max_byte_length,
+                    },
                     None => return Err(self.data_clone_error("The buffer could not be cloned.")),
                 }
             }
@@ -364,13 +456,22 @@ impl Serializer<'_> {
     }
 
     /// An `Array` or ordinary object: its enumerable own string keys, with
-    /// the cost of the keys checked before they are built.
+    /// the cost of the keys checked before they are built, and counted
+    /// while they wait to be visited.
     fn container(&mut self, object: &Object, record: Record) -> Result<(), Throw> {
         let room = MAX_RECORDS.saturating_sub(self.count);
-        let (keys, total) = self.realm.own_keys_bounded(object, room)?;
+        let budget = self.budget();
+        let Some((keys, total)) = self.realm.own_keys_within(object, room, budget)? else {
+            return Err(self.too_large());
+        };
         if total > room {
-            return Err(self.data_clone_error("The value is too large to be cloned."));
+            return Err(self.too_large());
         }
+        let held = keys.iter().fold(0usize, |sum, key| {
+            sum.saturating_add(SNAPSHOT_ITEM_BYTES)
+                .saturating_add(key.len())
+        });
+        self.hold(held)?;
         self.push(object, record, |record| Frame {
             object: object.clone(),
             record,
@@ -391,13 +492,14 @@ impl Serializer<'_> {
             Some("URIError") => ErrorKind::UriError,
             _ => ErrorKind::Error,
         };
-        let message = match self.realm.own_property(object, "message")? {
-            Some(ferrite_script::OwnProperty::Data { value, .. }) => {
-                let message = self.realm.to_string(&value)?;
+        let budget = self.budget();
+        let message = match self.realm.error_message(object, budget)? {
+            ErrorMessage::Absent => None,
+            ErrorMessage::Text(message) => {
                 self.charge(message.len())?;
                 Some(message)
             }
-            _ => None,
+            ErrorMessage::TooLarge => return Err(self.too_large()),
         };
         Ok(Record::Error { kind, message })
     }
@@ -423,6 +525,7 @@ impl Serializer<'_> {
                     let key = mem::take(key);
                     *next += 1;
                     let object = frame.object.clone();
+                    self.release(SNAPSHOT_ITEM_BYTES.saturating_add(key.len()));
                     if self.realm.own_property(&object, &key)?.is_none() {
                         continue;
                     }
@@ -431,25 +534,27 @@ impl Serializer<'_> {
                     return Ok(Some((record, Slot::Prop(key), value)));
                 }
                 Cursor::Map { entries, next } => {
-                    let Some((key, value)) = entries.get(*next / 2) else {
+                    let Some(entry) = entries.get_mut(*next / 2) else {
                         self.stack.pop();
                         continue;
                     };
                     let (slot, child) = if *next % 2 == 0 {
-                        (Slot::MapKey, key.clone())
+                        (Slot::MapKey, mem::replace(&mut entry.0, Value::Undefined))
                     } else {
-                        (Slot::MapValue, value.clone())
+                        (Slot::MapValue, mem::replace(&mut entry.1, Value::Undefined))
                     };
                     *next += 1;
+                    self.release(held_cost(&child));
                     return Ok(Some((record, slot, child)));
                 }
                 Cursor::Set { values, next } => {
-                    let Some(value) = values.get(*next) else {
+                    let Some(value) = values.get_mut(*next) else {
                         self.stack.pop();
                         continue;
                     };
-                    let child = value.clone();
+                    let child = mem::replace(value, Value::Undefined);
                     *next += 1;
+                    self.release(held_cost(&child));
                     return Ok(Some((record, Slot::SetValue, child)));
                 }
             }
@@ -489,7 +594,14 @@ pub(crate) fn deserialize(realm: &mut dyn Realm, serialized: &Serialized) -> Res
             }
             Record::Date(time) => Some(realm.new_date(time.0)?),
             Record::RegExp { source, flags } => Some(realm.new_regexp(source, flags)?),
-            Record::ArrayBuffer(bytes) => Some(realm.new_array_buffer(bytes.clone())?),
+            Record::ArrayBuffer {
+                bytes,
+                max_byte_length: None,
+            } => Some(realm.new_array_buffer(bytes.clone())?),
+            Record::ArrayBuffer {
+                bytes,
+                max_byte_length: Some(max_byte_length),
+            } => Some(realm.new_resizable_array_buffer(bytes.clone(), *max_byte_length)?),
             Record::View { .. } => None,
             Record::Map(_) => Some(realm.new_map()),
             Record::Set(_) => Some(realm.new_set()),

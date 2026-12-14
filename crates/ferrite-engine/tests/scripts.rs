@@ -36,9 +36,9 @@ use ferrite_engine::{ConsoleLevel, DocumentReadyState, HeadlessPage};
 use ferrite_gfx::Size;
 use ferrite_gfx::test_font::AhemFont;
 use ferrite_script::{
-    Builtin, Deferred, ErrorKind, ErrorReport, Handle, HostData, InterfaceDef, LegacyHooks,
-    Microtask, NativeFn, Object, Opaque, OwnProperty, PropertyDef, Realm, RealmOptions,
-    ScriptEngine, ScriptOrigin, Throw, Value, ViewKind,
+    Builtin, Deferred, ErrorKind, ErrorMessage, ErrorReport, Handle, HostData, InterfaceDef,
+    LegacyHooks, Microtask, NativeFn, Object, Opaque, OwnProperty, PropertyDef, Realm,
+    RealmOptions, ScriptEngine, ScriptOrigin, Throw, Value, ViewKind,
 };
 
 type Log = Arc<Mutex<Vec<(String, Instant)>>>;
@@ -284,11 +284,12 @@ impl Realm for FakeRealm {
     fn own_property(&mut self, _obj: &Object, _key: &str) -> Result<Option<OwnProperty>, Throw> {
         fail()
     }
-    fn own_keys_bounded(
+    fn own_keys_within(
         &mut self,
         _obj: &Object,
         _max: usize,
-    ) -> Result<(Vec<String>, usize), Throw> {
+        _budget: usize,
+    ) -> Result<Option<(Vec<String>, usize)>, Throw> {
         fail()
     }
     fn to_string_tag(&mut self, _obj: &Object) -> String {
@@ -393,17 +394,23 @@ impl Realm for FakeRealm {
     fn buffer_source_bytes(&mut self, _v: &Value) -> Option<Vec<u8>> {
         None
     }
-    fn builtin(&mut self, _obj: &Object) -> Builtin {
+    fn builtin(&mut self, _obj: &Object, _budget: usize) -> Builtin {
         Builtin::Other
     }
-    fn map_entries(&mut self, _obj: &Object) -> Vec<(Value, Value)> {
-        Vec::new()
+    fn map_entries(&mut self, _obj: &Object, _budget: usize) -> Option<Vec<(Value, Value)>> {
+        Some(Vec::new())
     }
-    fn set_values(&mut self, _obj: &Object) -> Vec<Value> {
-        Vec::new()
+    fn set_values(&mut self, _obj: &Object, _budget: usize) -> Option<Vec<Value>> {
+        Some(Vec::new())
+    }
+    fn bigint_bits(&self, _v: &Opaque) -> Option<u64> {
+        None
     }
     fn bigint_digits(&self, _v: &Opaque) -> Option<String> {
         None
+    }
+    fn error_message(&mut self, _obj: &Object, _budget: usize) -> Result<ErrorMessage, Throw> {
+        Ok(ErrorMessage::Absent)
     }
     fn new_bigint(&mut self, _digits: &str) -> Result<Value, Throw> {
         fail()
@@ -417,12 +424,19 @@ impl Realm for FakeRealm {
     fn new_regexp(&mut self, _source: &str, _flags: &str) -> Result<Object, Throw> {
         fail()
     }
+    fn new_resizable_array_buffer(
+        &mut self,
+        _bytes: Vec<u8>,
+        _max_byte_length: u64,
+    ) -> Result<Object, Throw> {
+        fail()
+    }
     fn new_view(
         &mut self,
         _kind: ViewKind,
         _buffer: &Object,
         _byte_offset: u64,
-        _byte_length: u64,
+        _byte_length: Option<u64>,
     ) -> Result<Object, Throw> {
         fail()
     }
