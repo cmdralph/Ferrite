@@ -9,7 +9,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 
 use ferrite_gfx::ImageData;
@@ -30,6 +30,14 @@ pub(crate) const MAX_SCRIPT_BYTES: usize = 16 << 20;
 /// The most body bytes one `fetch()` or `XMLHttpRequest` receives; a longer
 /// body is a network error.
 pub(crate) const MAX_SCRIPT_FETCH_BYTES: usize = 256 << 20;
+
+/// The most request body bytes the keepalive fetches of one document may
+/// have in flight together (Fetch §4.6 "HTTP-network-or-cache fetch" step
+/// 8.10: 64 KiB).
+pub(crate) const MAX_KEEPALIVE_BYTES: usize = 64 << 10;
+/// The most keepalive fetches of a tab that may keep running after their
+/// document went away; a further one is cancelled at that moment.
+pub(crate) const MAX_OUTLIVING_KEEPALIVE: usize = 32;
 
 /// Navigation progress messages are sent at most every this many bytes.
 const PROGRESS_STEP: usize = 64 << 10;
@@ -96,6 +104,51 @@ pub(crate) enum SinkMode {
     Script,
 }
 
+/// What a keepalive fetch (Fetch §5.6 `keepalive`) shares between its
+/// document and its network task.
+struct KeepaliveShared {
+    /// The document went away and the fetch runs on: nobody listens, so
+    /// the task stops reading once the response starts.
+    detached: AtomicBool,
+    /// The tab's count of fetches that outlive their document.
+    outliving: Arc<AtomicUsize>,
+}
+
+impl Drop for KeepaliveShared {
+    fn drop(&mut self) {
+        if self.detached.load(Ordering::SeqCst) {
+            self.outliving.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The document's handle on a keepalive fetch. Unlike other script
+/// fetches it is not cancelled when its document is: [`Keepalive::release`]
+/// lets it run on.
+pub(crate) struct Keepalive {
+    canceller: Canceller,
+    shared: Arc<KeepaliveShared>,
+}
+
+impl Keepalive {
+    /// The fetch is aborted by its owner.
+    pub(crate) fn cancel(self) {
+        self.canceller.cancel();
+    }
+
+    /// The document goes away: the fetch keeps going unless
+    /// [`MAX_OUTLIVING_KEEPALIVE`] others already do.
+    pub(crate) fn release(self) {
+        let outliving = &self.shared.outliving;
+        if outliving.fetch_add(1, Ordering::SeqCst) >= MAX_OUTLIVING_KEEPALIVE {
+            outliving.fetch_sub(1, Ordering::SeqCst);
+            self.canceller.cancel();
+            return;
+        }
+        self.shared.detached.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Collects a fetch's body on the network thread and forwards it to the
 /// engine channel in one message (plus the head and throttled progress for
 /// navigations), enforcing a body size limit.
@@ -110,6 +163,8 @@ struct CollectSink {
     /// Body bytes forwarded so far ([`SinkMode::Script`]).
     script_received: usize,
     finished: bool,
+    /// Set for a keepalive fetch.
+    keepalive: Option<Arc<KeepaliveShared>>,
 }
 
 impl CollectSink {
@@ -134,6 +189,13 @@ impl CollectSink {
     /// A script fetch: forward the head, the chunks and the end as they
     /// come, keeping count against the body limit.
     fn deliver_script(&mut self, event: FetchEvent) -> bool {
+        if let Some(keepalive) = &self.keepalive
+            && keepalive.detached.load(Ordering::SeqCst)
+        {
+            // Its document is gone and the request has been sent: the
+            // response has no reader, so stop at its head.
+            return !matches!(event, FetchEvent::Head(_) | FetchEvent::Data(_));
+        }
         match event {
             FetchEvent::Head(head) => self.send_script(ScriptEvent::Head(head)),
             FetchEvent::Data(bytes) => {
@@ -225,6 +287,8 @@ pub(crate) struct Loader {
     net: Option<Arc<NetService>>,
     tx: Sender<Msg>,
     tokens: Arc<AtomicU64>,
+    /// Keepalive fetches that outlive their document ([`Keepalive`]).
+    outliving: Arc<AtomicUsize>,
 }
 
 impl Loader {
@@ -233,6 +297,7 @@ impl Loader {
             net,
             tx,
             tokens: Arc::new(AtomicU64::new(1)),
+            outliving: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -253,11 +318,39 @@ impl Loader {
         mode: SinkMode,
         max_bytes: usize,
     ) -> (u64, Option<Canceller>) {
+        let (token, canceller, _) = self.fetch_with(request, mode, max_bytes, false);
+        (token, canceller)
+    }
+
+    /// Start a script fetch that survives its document ([`Keepalive`]);
+    /// the handle is `None` without a network service.
+    pub(crate) fn fetch_keepalive(
+        &self,
+        request: Request,
+        max_bytes: usize,
+    ) -> (u64, Option<Keepalive>) {
+        let (token, _, keepalive) = self.fetch_with(request, SinkMode::Script, max_bytes, true);
+        (token, keepalive)
+    }
+
+    fn fetch_with(
+        &self,
+        request: Request,
+        mode: SinkMode,
+        max_bytes: usize,
+        keepalive: bool,
+    ) -> (u64, Option<Canceller>, Option<Keepalive>) {
         let token = self.token();
         let Some(net) = &self.net else {
             self.fetch_offline(token, &request, mode);
-            return (token, None);
+            return (token, None, None);
         };
+        let shared = keepalive.then(|| {
+            Arc::new(KeepaliveShared {
+                detached: AtomicBool::new(false),
+                outliving: Arc::clone(&self.outliving),
+            })
+        });
         let sink = CollectSink {
             tx: self.tx.clone(),
             token,
@@ -268,9 +361,14 @@ impl Loader {
             next_progress: PROGRESS_STEP,
             script_received: 0,
             finished: false,
+            keepalive: shared.clone(),
         };
         let (_, canceller) = net.fetch_with_sink(request, sink);
-        (token, Some(canceller))
+        let keepalive = shared.map(|shared| Keepalive {
+            canceller: canceller.clone(),
+            shared,
+        });
+        (token, Some(canceller), keepalive)
     }
 
     fn fetch_offline(&self, token: u64, request: &Request, mode: SinkMode) {
@@ -366,5 +464,70 @@ fn decoder_panicked() -> DecodeError {
     DecodeError {
         unsupported: Some("image decoder failure"),
         detail: "the decoder panicked".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A keepalive fetch of `loader`; the second value stands for its
+    /// network task's reference.
+    fn keepalive_fetch(loader: &Loader) -> (Keepalive, Arc<KeepaliveShared>) {
+        let shared = Arc::new(KeepaliveShared {
+            detached: AtomicBool::new(false),
+            outliving: Arc::clone(&loader.outliving),
+        });
+        let handle = Keepalive {
+            canceller: Canceller::default(),
+            shared: Arc::clone(&shared),
+        };
+        (handle, shared)
+    }
+
+    #[test]
+    fn only_a_bounded_number_of_keepalive_fetches_outlive_their_documents() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let loader = Loader::new(None, tx);
+        let mut tasks = Vec::new();
+        let mut cancellers = Vec::new();
+        for _ in 0..MAX_OUTLIVING_KEEPALIVE + 8 {
+            let (handle, task) = keepalive_fetch(&loader);
+            cancellers.push(handle.canceller.clone());
+            tasks.push(task);
+            handle.release();
+        }
+        let kept = cancellers.iter().filter(|c| !c.is_cancelled()).count();
+        assert_eq!(kept, MAX_OUTLIVING_KEEPALIVE);
+        assert!(
+            cancellers[..MAX_OUTLIVING_KEEPALIVE]
+                .iter()
+                .all(|c| !c.is_cancelled())
+        );
+        assert_eq!(
+            loader.outliving.load(Ordering::SeqCst),
+            MAX_OUTLIVING_KEEPALIVE
+        );
+
+        // A fetch that ends frees its place.
+        tasks.remove(0);
+        assert_eq!(
+            loader.outliving.load(Ordering::SeqCst),
+            MAX_OUTLIVING_KEEPALIVE - 1
+        );
+        let (handle, _task) = keepalive_fetch(&loader);
+        let canceller = handle.canceller.clone();
+        handle.release();
+        assert!(!canceller.is_cancelled());
+    }
+
+    #[test]
+    fn a_keepalive_fetch_that_ends_before_its_document_leaves_counts_nothing() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let loader = Loader::new(None, tx);
+        let (handle, task) = keepalive_fetch(&loader);
+        drop(task);
+        handle.release();
+        assert_eq!(loader.outliving.load(Ordering::SeqCst), 0);
     }
 }

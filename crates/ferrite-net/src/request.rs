@@ -272,6 +272,11 @@ pub struct Request {
 }
 
 impl Request {
+    /// Most distinct header names a request may carry. The HTTP header map
+    /// holds 24,576 names and this layer adds about twenty of its own; a
+    /// request above this limit fails with [`NetError::HeadersTooLarge`].
+    pub const MAX_HEADER_NAMES: usize = 8192;
+
     /// A request with every option at its default.
     pub fn new(method: Method, url: Url) -> Self {
         Self {
@@ -323,9 +328,10 @@ impl Request {
         self
     }
 
-    /// Appends a header.
+    /// Appends a header. A header that does not fit in the header map
+    /// (which is far beyond [`Request::MAX_HEADER_NAMES`]) is dropped.
     pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
-        self.headers.append(name, value);
+        let _ = self.headers.try_append(name, value);
         self
     }
 

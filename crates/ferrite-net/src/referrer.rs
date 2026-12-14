@@ -93,8 +93,10 @@ pub(crate) fn determine_referrer(
 }
 
 /// Fetch §3.2 "append a request `Origin` header": the serialized origin to
-/// send, or `None` when no header is appended. `cors_mode` is true for
-/// requests in `cors` mode.
+/// send, or `None` when no header is appended. `cors_mode` is true when
+/// the header is not subject to the referrer-policy rules: the response
+/// tainting is "cors", or the mode is `cors` and the method is not GET or
+/// HEAD (the caller decides; see `build_headers`).
 pub(crate) fn origin_header_value(
     origin: Option<&Origin>,
     redirect_tainted: bool,

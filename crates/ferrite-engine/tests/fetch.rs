@@ -1511,3 +1511,534 @@ fn bodies_become_blobs_and_form_data() {
         );
     });
 }
+
+// ----- review fixes -----
+
+/// network-1: a huge header list is a `TypeError`, never a panic, and it
+/// does not hang a fetch.
+#[test]
+fn huge_header_lists_are_a_type_error_not_a_panic() {
+    js::on_tab_thread(|| {
+        let server = echo_server();
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var o = {}; for (var i = 0; i < 25000; i++) o['x' + i] = '1';
+             var p = [];
+             try { new Response('x', { headers: o }); log.push('response-ok'); }
+             catch (e) { log.push('response', e instanceof TypeError); }
+             try { new Headers(o); log.push('headers-ok'); }
+             catch (e) { log.push('headers', e instanceof TypeError); }
+             var x = new XMLHttpRequest(); x.open('GET', '/text');
+             try { for (var i = 0; i < 25000; i++) x.setRequestHeader('x' + i, '1'); log.push('xhr-ok'); }
+             catch (e) { log.push('xhr', e instanceof TypeError); }
+             fetch('/text', { method: 'POST', body: 'b', headers: o })
+               .then(() => log.push('fetch-ok'), e => log.push('fetch', e instanceof TypeError))
+               .then(() => { done = true; });",
+        );
+        assert_eq!(log, "response|true|headers|true|xhr|true|fetch|true");
+    });
+}
+
+/// network-1: a list just under the cap still goes out, and the network
+/// layer adds its own headers to it without trouble.
+#[test]
+fn a_large_but_allowed_header_list_is_sent() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", "ok"));
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var o = {}; for (var i = 0; i < 2000; i++) o['x' + i] = '1';
+             fetch('/many', { headers: o })
+               .then(r => r.text()).then(t => { log.push(t); done = true; },
+                                         e => { log.push('error', String(e)); done = true; });",
+        );
+        assert_eq!(log, "ok");
+        let requests = server.requests();
+        let req = requests.iter().find(|r| r.path == "/many").unwrap();
+        assert_eq!(req.header("x1999"), Some("1"));
+    });
+}
+
+/// network-8: same-origin GETs from fetch() and XHR carry no `Origin`; a
+/// same-origin POST does, even under `no-referrer`.
+#[test]
+fn same_origin_gets_have_no_origin_header() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", "ok"));
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "fetch('/api').then(r => r.text()).then(() => {
+               var x = new XMLHttpRequest();
+               x.onloadend = () => {
+                 fetch('/p', { method: 'POST', body: 'x', referrerPolicy: 'no-referrer' })
+                   .then(r => r.text()).then(() => { done = true; });
+               };
+               x.open('GET', '/api2'); x.send(); });",
+        );
+        assert_eq!(log, "");
+        let requests = server.requests();
+        let find = |p: &str| requests.iter().find(|r| r.path == p).unwrap();
+        assert_eq!(find("/api").header("origin"), None);
+        assert_eq!(find("/api2").header("origin"), None);
+        assert_eq!(
+            find("/p").header("origin"),
+            Some(server.url("").trim_end_matches('/'))
+        );
+    });
+}
+
+/// network-9: a redirect response whose Location cannot be parsed is an
+/// opaque redirect in manual mode.
+#[test]
+fn manual_redirect_with_an_unparsable_location_resolves() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|req| match req.path.as_str() {
+            "/bad" => Resp::redirect(302, "http://[::bad/"),
+            _ => Resp::not_found(),
+        });
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "fetch('/bad', { redirect: 'manual' }).then(r => { log.push(r.type + r.status); done = true; },
+               e => { log.push('error'); done = true; });",
+        );
+        assert_eq!(log, "opaqueredirect0");
+    });
+}
+
+fn xhr_page_on_slow_server(pause: Duration) -> HeadlessPage {
+    let (addr, _) = slow_body_server(pause);
+    let mut page = HeadlessPage::new(
+        Arc::new(AhemFont),
+        Some(common::net()),
+        Size::new(800.0, 600.0),
+    );
+    page.set_script_engine(Some(Arc::new(BoaEngine)));
+    page.load_html("<!doctype html>", &format!("http://{addr}/page.html"));
+    page
+}
+
+/// network-3: `readystatechange` fires again in the LOADING state with
+/// every (throttled) chunk, so streaming transports see them all.
+#[test]
+fn xhr_readystatechange_fires_with_every_chunk() {
+    js::on_tab_thread(|| {
+        let mut page = xhr_page_on_slow_server(Duration::from_millis(300));
+        let log = run(
+            &mut page,
+            &format!(
+                "{LOG_EVENTS}
+                 xhr.addEventListener('readystatechange', function () {{ if (xhr.readyState === 3) {{ log.push('partial=' + xhr.responseText); }} }});
+                 xhr.open('GET', '/slow'); xhr.send();"
+            ),
+        );
+        let events: Vec<&str> = log.split('|').collect();
+        let first = events.iter().position(|e| *e == "partial=01234").unwrap();
+        let second = events
+            .iter()
+            .position(|e| *e == "partial=0123456789")
+            .unwrap_or_else(|| panic!("{log}"));
+        let done = events
+            .iter()
+            .position(|e| *e == "readystatechange:4")
+            .unwrap();
+        assert!(first < second && second < done, "{log}");
+    });
+}
+
+/// network-2: a request started by the final `progress` handler is not
+/// orphaned by the old request finishing.
+#[test]
+fn a_request_started_in_the_final_progress_event_completes() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|req| match req.path.as_str() {
+            "/empty" => Resp::new(200, "text/plain", ""),
+            "/text" => Resp::new(200, "text/plain", "hello"),
+            _ => Resp::not_found(),
+        });
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             x.onprogress = () => { x.onprogress = null; x.open('GET', '/text'); x.send(); };
+             x.onloadend = () => { log.push(x.status + ':' + x.responseText); if (x.responseText === 'hello') done = true; };
+             x.open('GET', '/empty'); x.send();",
+        );
+        assert!(log.ends_with("200:hello"), "{log}");
+        // The second request's in-flight entry was released.
+        assert_eq!(js::eval(&mut page, "typeof x.responseText"), "string");
+    });
+}
+
+/// network-2: `abort()` in the final `progress` handler ends the request
+/// without `load`.
+#[test]
+fn aborting_in_the_final_progress_event_stops_the_request() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", ""));
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             ['progress', 'load', 'abort', 'loadend'].forEach(t => x.addEventListener(t, () => {
+               log.push(t + ':' + x.readyState);
+               if (t === 'progress') x.abort();
+               if (t === 'loadend') setTimeout(() => { log.push('end:' + x.readyState); done = true; }, 50);
+             }));
+             x.open('GET', '/'); x.send();",
+        );
+        assert_eq!(
+            log, "progress:2|abort:4|loadend:4|end:0",
+            "no `load` after abort, and the state ends at UNSENT"
+        );
+    });
+}
+
+/// network-5: `abort()` in the `loadstart` handler stops the request before
+/// it is sent.
+#[test]
+fn abort_in_loadstart_keeps_the_request_from_the_server() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", "ok"));
+        let mut page = page_on(&server);
+        run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             x.onloadstart = () => { var t = performance.now(); while (performance.now() - t < 300); x.abort(); };
+             x.open('POST', '/buy'); x.send('1');
+             setTimeout(() => { done = true; }, 500);",
+        );
+        assert_eq!(server.count("/buy"), 0);
+    });
+}
+
+/// network-6: a `send()` argument whose conversion re-enters the XHR.
+#[test]
+fn send_converts_its_argument_before_it_looks_at_the_state() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::new(200, "text/plain", "ok"));
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             x.open('POST', '/a');
+             try { x.send({ toString() { x.send('inner'); return 'outer'; } }); log.push('no-throw'); }
+             catch (e) { log.push(e.name); }
+             var y = new XMLHttpRequest();
+             y.open('POST', '/a');
+             y.send({ toString() { y.open('GET', '/b'); return 'body'; } });
+             y.onloadend = () => { done = true; };",
+        );
+        assert_eq!(log, "InvalidStateError");
+        let requests = server.requests();
+        let a: Vec<_> = requests.iter().filter(|r| r.path == "/a").collect();
+        assert_eq!(a.len(), 1, "{requests:?}");
+        assert_eq!(a[0].body, b"inner");
+        let b = requests.iter().find(|r| r.path == "/b").unwrap();
+        assert_eq!(b.method, "GET");
+        assert!(b.body.is_empty());
+    });
+}
+
+/// network-7: `timeout` set after `send()` applies, measured from the
+/// start of the request, and clearing it disarms the timer.
+#[test]
+fn xhr_timeout_set_after_send_applies() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::hang());
+        let mut page = page_on(&server);
+        page.enable_virtual_time();
+        js::run_clean(
+            &mut page,
+            &format!(
+                "window.log = []; {LOG_EVENTS}
+                 xhr.open('GET', '/hang'); xhr.send(); xhr.timeout = 500;"
+            ),
+        );
+        page.advance_time(Duration::from_millis(499));
+        assert!(!js::eval(&mut page, "log.join('|')").contains("timeout"));
+        page.advance_time(Duration::from_millis(2));
+        assert!(
+            js::eval(&mut page, "log.join('|')")
+                .ends_with("timeout:4(0/0,false)|loadend:4(0/0,false)")
+        );
+
+        // Cleared after send(): no timeout.
+        js::run_clean(
+            &mut page,
+            &format!(
+                "window.log = []; {LOG_EVENTS}
+                 xhr.timeout = 500; xhr.open('GET', '/hang'); xhr.send(); xhr.timeout = 0;"
+            ),
+        );
+        page.advance_time(Duration::from_millis(1000));
+        assert!(!js::eval(&mut page, "log.join('|')").contains("timeout"));
+
+        // Measured from the start of the request, not from the assignment.
+        js::run_clean(
+            &mut page,
+            &format!(
+                "window.log = []; {LOG_EVENTS}
+                 xhr.open('GET', '/hang'); xhr.send();
+                 setTimeout(function () {{ xhr.timeout = 200; }}, 300);"
+            ),
+        );
+        page.advance_time(Duration::from_millis(290));
+        assert!(!js::eval(&mut page, "log.join('|')").contains("timeout"));
+        page.advance_time(Duration::from_millis(30));
+        assert!(js::eval(&mut page, "log.join('|')").contains("timeout:4"));
+    });
+}
+
+/// A server that notes when a request has fully arrived, waits, then
+/// reports whether the client had closed the connection by then.
+fn watching_server(
+    wait: Duration,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicI32>,
+) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let got = Arc::new(AtomicBool::new(false));
+    // 0: not checked yet, 1: the client was still connected, 2: gone.
+    let state = Arc::new(AtomicI32::new(0));
+    let (got2, state2) = (got.clone(), state.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (got, state) = (got2.clone(), state2.clone());
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Page loads ask for a favicon: answer those at once. The
+                // request that counts is complete once its 3-byte body
+                // arrived.
+                while !buf.ends_with(b"bye") {
+                    if buf.starts_with(b"GET") && buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                got.store(true, Ordering::SeqCst);
+                std::thread::sleep(wait);
+                stream.set_nonblocking(true).unwrap();
+                let verdict = match stream.read(&mut chunk) {
+                    Ok(0) => 2,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 1,
+                    _ => 2,
+                };
+                state.store(verdict, Ordering::SeqCst);
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    (addr, got, state)
+}
+
+fn leave_page_with_fetch(options: &'static str) -> i32 {
+    use std::sync::atomic::Ordering;
+    let (addr, got, state) = watching_server(Duration::from_millis(500));
+    let seen = state.clone();
+    js::on_tab_thread(move || {
+        let mut page = HeadlessPage::new(
+            Arc::new(AhemFont),
+            Some(common::net()),
+            Size::new(800.0, 600.0),
+        );
+        page.set_script_engine(Some(Arc::new(BoaEngine)));
+        page.load_html(
+            "<!doctype html><p>x</p>",
+            &format!("http://{addr}/page.html"),
+        );
+        js::run_clean(
+            &mut page,
+            &format!(
+                "fetch('/log', {{ method: 'POST', body: 'bye', {options} }}).catch(() => {{}});"
+            ),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !got.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the request never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        page.load_html(
+            "<!doctype html><p>next</p>",
+            &format!("http://{addr}/next.html"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the server never looked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The new document still works.
+        js::run_clean(&mut page, "window.ok = 1");
+    });
+    seen.load(Ordering::SeqCst)
+}
+
+/// network-4: a fetch that is not `keepalive` is cancelled when the
+/// document goes away (the control for the next test).
+#[test]
+fn a_plain_fetch_is_cancelled_by_navigation() {
+    assert_eq!(leave_page_with_fetch(""), 2);
+}
+
+/// network-4: a `keepalive` fetch is not.
+#[test]
+fn a_keepalive_fetch_outlives_its_document() {
+    assert_eq!(leave_page_with_fetch("keepalive: true"), 1);
+}
+
+/// network-4: `window.stop()` does not cancel a keepalive fetch either, and
+/// its response still arrives while the document lives.
+#[test]
+fn stop_leaves_keepalive_fetches_alone() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| {
+            Resp::new(200, "text/plain", "late").delay(Duration::from_millis(150))
+        });
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "fetch('/k', { keepalive: true }).then(r => r.text()).then(t => { log.push(t); done = true; });
+             setTimeout(() => window.stop(), 30);",
+        );
+        assert_eq!(log, "late");
+    });
+}
+
+/// network-4: the keepalive request bodies of a document in flight are
+/// limited to 64 KiB (Fetch §4.6 step 8.10).
+#[test]
+fn keepalive_request_bodies_are_limited_to_64_kib() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|_| Resp::hang());
+        let mut page = page_on(&server);
+        let log = run(
+            &mut page,
+            "var big = 'a'.repeat(40000);
+             var c = new AbortController();
+             var fail = (n) => (e) => log.push(n + ':' + (e instanceof TypeError));
+             fetch('/1', { method: 'POST', body: big, keepalive: true, signal: c.signal }).catch(() => {});
+             fetch('/2', { method: 'POST', body: big, keepalive: true }).catch(fail('second'));
+             fetch('/3', { method: 'POST', body: 'a'.repeat(70000), keepalive: true }).catch(fail('huge'));
+             fetch('/4', { method: 'POST', body: 'a'.repeat(20000), keepalive: true }).catch(fail('small'));
+             setTimeout(() => {
+               c.abort();
+               fetch('/5', { method: 'POST', body: big, keepalive: true }).catch(fail('after-abort'));
+               fetch('/6', { method: 'POST', body: big }).catch(fail('not-keepalive'));
+               setTimeout(() => { log.push('end'); done = true; }, 100);
+             }, 100);",
+        );
+        assert_eq!(log, "second:true|huge:true|end");
+    });
+}
+
+/// network-2 (the same pattern elsewhere in xhr.rs): a handler that ends
+/// or replaces the request stops the events that were still to come for
+/// the old one.
+#[test]
+fn handlers_that_replace_the_request_stop_the_old_requests_events() {
+    js::on_tab_thread(|| {
+        let server = Server::start(|req| match req.path.as_str() {
+            "/text" => Resp::new(200, "text/plain", "hello"),
+            _ => Resp::new(200, "text/plain", "post"),
+        });
+        let mut page = page_on(&server);
+
+        // An upload handler that aborts: no more upload events, and the
+        // old request's own `load` never fires.
+        let log = run(
+            &mut page,
+            "var x = new XMLHttpRequest();
+             ['abort', 'load', 'loadend'].forEach(t => x.addEventListener(t, () => log.push(t + ':' + x.readyState)));
+             x.upload.onprogress = () => { log.push('upload-progress'); x.abort(); };
+             x.upload.onload = () => log.push('upload-load');
+             x.upload.onloadend = () => log.push('upload-loadend');
+             x.open('POST', '/p'); x.send('body');
+             setTimeout(() => { done = true; }, 200);",
+        );
+        assert_eq!(log, "upload-progress|abort:4|loadend:4");
+
+        // `readystatechange` at DONE reopens and resends: only the new
+        // request's `load` and `loadend` follow.
+        let log = run(
+            &mut page,
+            "var y = new XMLHttpRequest(); var again = true;
+             ['load', 'loadend'].forEach(t => y.addEventListener(t, () => log.push(t + ':' + y.responseText)));
+             y.onreadystatechange = () => {
+               if (y.readyState === 4 && again) { again = false; y.open('GET', '/text'); y.send(); }
+             };
+             y.open('GET', '/p'); y.send();
+             setTimeout(() => { done = true; }, 400);",
+        );
+        assert_eq!(log, "load:hello|loadend:hello");
+
+        // An upload `error` handler that resends: the old request's `error`
+        // and `loadend` do not reach the new one.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let log = run(
+            &mut page,
+            &format!(
+                "var z = new XMLHttpRequest();
+                 ['error', 'load', 'loadend'].forEach(t => z.addEventListener(t, () => log.push(t + ':' + z.readyState)));
+                 z.upload.onerror = () => {{ z.upload.onerror = null; z.open('GET', '/text'); z.send(); }};
+                 z.open('POST', 'http://{closed}/x'); z.send('body');
+                 setTimeout(() => {{ done = true; }}, 400);"
+            ),
+        );
+        assert_eq!(log, "load:4|loadend:4");
+    });
+}
+
+/// network-4: the finding's own scenario, a keepalive fetch started in
+/// `pagehide`.
+#[test]
+fn a_keepalive_fetch_started_in_pagehide_reaches_the_server() {
+    use std::sync::atomic::Ordering;
+    let (addr, got, _) = watching_server(Duration::from_millis(100));
+    js::on_tab_thread(move || {
+        let mut page = HeadlessPage::new(
+            Arc::new(AhemFont),
+            Some(common::net()),
+            Size::new(800.0, 600.0),
+        );
+        page.set_script_engine(Some(Arc::new(BoaEngine)));
+        page.load_html(
+            "<!doctype html><p>x</p>",
+            &format!("http://{addr}/page.html"),
+        );
+        js::run_clean(
+            &mut page,
+            "addEventListener('pagehide', () => { fetch('/log', { method: 'POST', body: 'bye', keepalive: true }).catch(() => {}); });",
+        );
+        page.load_html(
+            "<!doctype html><p>next</p>",
+            &format!("http://{addr}/next.html"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !got.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the beacon never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}

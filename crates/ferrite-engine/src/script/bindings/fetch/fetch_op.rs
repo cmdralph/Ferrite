@@ -202,10 +202,10 @@ fn begin(realm: &mut dyn Realm, args: &CallArgs<'_>, deferred: &Deferred) -> Res
         origin,
         context,
     });
-    let Some(token) = start(realm, net, op.clone())? else {
+    let Some(token) = start(realm, net, request.keepalive, op.clone())? else {
         return Err(type_error(
             realm,
-            "Failed to execute 'fetch': too many requests are in flight.",
+            "Failed to execute 'fetch': too many requests are in flight, or the keepalive request bodies are over 64 KiB.",
         ));
     };
     op.token.set(token);
