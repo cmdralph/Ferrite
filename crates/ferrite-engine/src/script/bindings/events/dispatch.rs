@@ -324,8 +324,12 @@ impl DispatchHost<Object> for RealmDispatch<'_> {
                     }));
             page.link_for(node)
                 .filter(|(link, _)| *link == node && can_navigate)
+                .map(|(link, url)| {
+                    let navigates = super::super::navigation::starts_navigation(page, &url);
+                    (link, url, navigates)
+                })
         });
-        let Ok(Some((link, url))) = found else {
+        let Ok(Some((link, url, navigates))) = found else {
             return;
         };
         let (button, modifiers) = self
@@ -342,9 +346,14 @@ impl DispatchHost<Object> for RealmDispatch<'_> {
             button,
             modifiers,
             user_activated: event.is_trusted(),
+            navigates,
         });
-        // A later navigation replaces an earlier one a script requested.
-        super::super::navigation::cancel_request(&self.host);
+        // A later navigation replaces an earlier one a script requested,
+        // if it is a navigation to another document: the listener of
+        // `<a href="#" onclick="location.href = '/next'">` still navigates.
+        if navigates {
+            super::super::navigation::cancel_request(&self.host);
+        }
     }
 }
 

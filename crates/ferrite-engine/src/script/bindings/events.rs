@@ -140,6 +140,10 @@ pub(crate) struct LinkActivation {
     /// The activating event was trusted (HTML "user navigation
     /// involvement" is "activation").
     pub user_activated: bool,
+    /// Following it starts a navigation to another document, which
+    /// replaces a navigation a script requested (a fragment of this
+    /// document or a `javascript:` URL does not).
+    pub navigates: bool,
 }
 
 /// This area's per-realm state ([`super::State`]).
@@ -191,6 +195,28 @@ pub(crate) fn set_root_scroll(host: &ScriptHost, x: f64, y: f64) {
 /// (as a later navigation cancels an earlier one).
 pub(crate) fn take_link_activation(host: &ScriptHost) -> Option<LinkActivation> {
     host.bindings.events.activation.borrow_mut().take()
+}
+
+/// Like [`take_link_activation`], for an activation that does not start a
+/// navigation to another document (it neither cancels nor is cancelled by
+/// a navigation a script requested): the engine follows it first.
+pub(crate) fn take_link_activation_unless_navigating(host: &ScriptHost) -> Option<LinkActivation> {
+    let mut activation = host.bindings.events.activation.borrow_mut();
+    if activation.as_ref().is_some_and(|a| !a.navigates) {
+        activation.take()
+    } else {
+        None
+    }
+}
+
+/// Forget the hyperlink activation not followed yet, if following it
+/// would start a navigation to another document: a navigation a script
+/// requests later replaces it.
+pub(crate) fn cancel_navigating_link_activation(host: &ScriptHost) {
+    let mut activation = host.bindings.events.activation.borrow_mut();
+    if activation.as_ref().is_some_and(|a| a.navigates) {
+        *activation = None;
+    }
 }
 
 /// Whether a hyperlink activation waits for the engine.

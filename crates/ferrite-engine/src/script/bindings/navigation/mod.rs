@@ -14,8 +14,11 @@
 //! **Requests.** `location.href = …`, `assign`, `replace`, `reload` and
 //! `history.go()` do not act on their own: they record a [`NavigationRequest`]. The
 //! last request wins over earlier ones and over an earlier hyperlink
-//! activation ([`cancel_request`] is the other half), like a later
-//! navigation cancels an earlier one; consecutive traversals add up
+//! activation that navigates to another document ([`cancel_request`] is the
+//! other half), like a later navigation cancels an earlier one; a link to a
+//! fragment of the document or a `javascript:` URL cancels nothing and is
+//! not cancelled (the engine follows it first, then carries out the
+//! request); consecutive traversals add up
 //! (`back(); back()` goes back two entries). A script navigation is
 //! ignored while the document's unload counter is raised (HTML §7.4.2.2
 //! "navigate"). `history.go(n)` and friends are requests too (HTML §7.2.5
@@ -92,6 +95,12 @@ pub(crate) struct Pending {
     /// A fragment navigation scrolled (HTML §7.4.2.3.3): a scroll position
     /// still waiting to be restored is void.
     pub scrolled_to_fragment: bool,
+    /// ... but the fragment named nothing (yet): the document is still
+    /// being parsed, and the engine tries again after the next layouts.
+    pub fragment_unresolved: bool,
+    /// The request came from a listener of a trusted input event (a user
+    /// gesture).
+    pub activated: bool,
 }
 
 /// This area's per-realm state ([`super::State`]).
@@ -121,8 +130,20 @@ pub(crate) fn attach(host: &ScriptHost, history: HistoryHandle) {
     *host.bindings.navigation.history.borrow_mut() = Some(history);
 }
 
+/// Whether following the hyperlink to `url` starts a navigation to another
+/// document: not for a `javascript:` URL (which is not supported, and
+/// `void(0)` does not navigate anyway) and not for a fragment of this
+/// document (HTML §7.4.2.2 "navigate": a fragment navigation does not
+/// replace a navigation that is going on).
+pub(crate) fn starts_navigation(page: &crate::page::Page, url: &Url) -> bool {
+    url.scheme() != "javascript"
+        && !(url.fragment().is_some()
+            && page.kind != DocKind::Error
+            && equal_except_fragment(url, &page.url))
+}
+
 /// Forget the navigation the script requested (an hyperlink activated
-/// later replaces it).
+/// later that navigates replaces it).
 pub(crate) fn cancel_request(host: &ScriptHost) {
     host.bindings.navigation.pending.borrow_mut().request = None;
 }
@@ -157,10 +178,13 @@ pub(crate) fn take_pending(host: &ScriptHost) -> Pending {
 }
 
 /// Record `request`: it replaces the earlier request (consecutive
-/// traversals add up) and any hyperlink activation not followed yet.
-fn request(host: &ScriptHost, request: NavigationRequest) {
+/// traversals add up) and any hyperlink activation not followed yet that
+/// navigates.
+fn request(realm: &dyn Realm, host: &ScriptHost, request: NavigationRequest) {
+    let activated = events::handling_user_input_event(realm, host);
     {
         let mut pending = host.bindings.navigation.pending.borrow_mut();
+        pending.activated = activated;
         pending.request = match (pending.request.take(), request) {
             (Some(NavigationRequest::Traverse(a)), NavigationRequest::Traverse(b)) => {
                 Some(NavigationRequest::Traverse(
@@ -170,7 +194,7 @@ fn request(host: &ScriptHost, request: NavigationRequest) {
             (_, request) => Some(request),
         };
     }
-    events::take_link_activation(host);
+    events::cancel_navigating_link_activation(host);
 }
 
 fn mark_committed(host: &ScriptHost) {
@@ -290,7 +314,7 @@ pub(super) fn navigate(realm: &mut dyn Realm, url: Url, replace: bool) -> Result
     if url.fragment().is_some() && !error_page && equal_except_fragment(&url, &current) {
         return navigate_to_fragment(realm, &host, url, replace);
     }
-    request(&host, NavigationRequest::Navigate { url, replace });
+    request(realm, &host, NavigationRequest::Navigate { url, replace });
     Ok(())
 }
 
@@ -348,7 +372,15 @@ fn scroll_to_fragment(realm: &mut dyn Realm) -> Result<(), Throw> {
     match indicated {
         Indicated::Element(node) => geometry::scroll_element_into_view(realm, node),
         Indicated::Top => geometry::scroll_to_top(realm),
-        Indicated::Nothing => Ok(()),
+        Indicated::Nothing => {
+            host(realm)?
+                .bindings
+                .navigation
+                .pending
+                .borrow_mut()
+                .fragment_unresolved = true;
+            Ok(())
+        }
     }
 }
 
@@ -403,9 +435,9 @@ pub(crate) fn update_document(realm: &mut dyn Realm, host: &ScriptHost, old: &Ur
 }
 
 /// Request a reload of the document (HTML §7.2.4 "reload").
-fn request_reload(host: &ScriptHost) {
+fn request_reload(realm: &dyn Realm, host: &ScriptHost) {
     if !events::unloading(host) {
-        request(host, NavigationRequest::Reload);
+        request(realm, host, NavigationRequest::Reload);
     }
 }
 

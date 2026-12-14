@@ -254,7 +254,7 @@ fn replace(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
 fn reload(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     brand(realm, args)?;
     let host = host(realm)?;
-    request_reload(&host);
+    request_reload(realm, &host);
     Ok(Value::Undefined)
 }
 

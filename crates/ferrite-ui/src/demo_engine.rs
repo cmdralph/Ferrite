@@ -182,7 +182,10 @@ impl DemoPage {
         let Some(url) = self.history.get(self.index).cloned() else {
             return;
         };
-        self.emit(EngineEvent::NavigationStarted { url: url.clone() });
+        self.emit(EngineEvent::NavigationStarted {
+            url: url.clone(),
+            browser_initiated: true,
+        });
         self.emit(EngineEvent::LoadProgress(0.4));
         self.emit(EngineEvent::Committed {
             url: url.clone(),
