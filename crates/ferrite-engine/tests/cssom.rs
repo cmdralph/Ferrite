@@ -928,6 +928,105 @@ fn computed_auto_margins_of_abspos_flex_and_grid_boxes() {
     });
 }
 
+/// An absolutely positioned box without a positioned ancestor is placed
+/// against the initial containing block, not the root element's box.
+#[test]
+fn computed_insets_of_abspos_boxes_use_the_initial_containing_block() {
+    js::on_tab_thread(|| {
+        let ins = "const g = id => getComputedStyle(document.getElementById(id)); \
+                   ['top', 'right', 'bottom', 'left'].map(k => g('m')[k]).join(' ')";
+        // 800x600 viewport, a 100px high document.
+        let mut p = page(
+            "<style>body { margin: 0 } #m { position: absolute; bottom: 10px; width: 40px; height: 50px }</style>\
+             <div style='height: 100px'></div><div id=m></div>",
+        );
+        assert_eq!(eval(&mut p, ins), "540px 760px 10px 0px");
+        let mut p = page(
+            "<style>body { margin: 0 } #m { position: absolute; top: 20px; width: 40px; height: 50px }</style>\
+             <div style='height: 100px'></div><div id=m></div>",
+        );
+        assert_eq!(eval(&mut p, ins), "20px 760px 530px 0px");
+        // A document taller than the viewport.
+        let mut p = page(
+            "<style>body { margin: 0 } #m { position: absolute; bottom: 10px; width: 40px; height: 50px }</style>\
+             <div style='height: 3000px'></div><div id=m></div>",
+        );
+        assert_eq!(eval(&mut p, ins), "540px 760px 10px 0px");
+        // A border on the root element does not shift the insets.
+        let mut p = page(
+            "<style>html { border: 5px solid } body { margin: 0 } \
+             #m { position: absolute; top: 20px; left: 30px; width: 40px; height: 50px }</style>\
+             <div id=m></div>",
+        );
+        assert_eq!(eval(&mut p, ins), "20px 730px 530px 30px");
+        // A positioned root element is the containing block.
+        let mut p = page(
+            "<style>html { position: relative; border: 5px solid } body { margin: 0 } \
+             #m { position: absolute; top: 20px; left: 30px; width: 40px; height: 50px }</style>\
+             <div id=m></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const g = id => getComputedStyle(document.getElementById(id)); \
+                   [g('m').top, g('m').left].join(' ')"
+            ),
+            "20px 30px"
+        );
+    });
+}
+
+/// Percentage insets of a relatively positioned box refer to the content
+/// box of its containing block; a percentage of an auto height is auto.
+#[test]
+fn computed_relative_percentage_insets_use_the_content_box() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>body { margin: 0 } #o { width: 100px; padding: 0 20px } \
+             #r { position: relative; left: 50%; height: 100px } \
+             #p { height: 200px; padding: 10px 0 } \
+             #q { position: relative; top: 50%; height: 10px } \
+             #a { position: relative; top: 50%; height: 10px } \
+             #w { position: relative; left: auto; right: 10%; height: 10px }</style>\
+             <div id=o><div id=r>x</div></div><div id=p><div id=q></div></div>\
+             <div><div id=a></div></div><div style='width: 100px; padding: 0 20px'><div id=w></div></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const g = id => getComputedStyle(document.getElementById(id)); \
+                 [g('r').left, g('r').right, g('q').top, g('q').bottom, g('a').top, g('a').bottom, \
+                  g('w').left, g('w').right].join(' ')"
+            ),
+            "50px -50px 100px -100px 0px 0px -10px 10px"
+        );
+    });
+}
+
+/// A table with a caption has a wrapper box and the table box; the table's
+/// padding, border and size come from the latter.
+#[test]
+fn computed_values_of_a_table_with_a_caption() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>body { margin: 0 } table { padding: 10px; border: 5px solid; width: 200px; \
+             box-sizing: content-box; margin-left: 30px; border-spacing: 0 } td { padding: 0; height: 20px }</style>\
+             <table id=t><caption>Title</caption><tr><td>x</td></tr></table>\
+             <table id=u><tr><td>x</td></tr></table>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const g = id => getComputedStyle(document.getElementById(id)); \
+                 const v = id => [g(id).paddingTop, g(id).paddingLeft, g(id).borderTopWidth, \
+                   g(id).width, g(id).height, g(id).marginLeft].join(' '); \
+                 v('t') === v('u') ? v('t') : v('t') + ' != ' + v('u')"
+            ),
+            "10px 10px 5px 200px 20px 30px"
+        );
+    });
+}
+
 #[test]
 fn computed_transform_uses_the_border_box() {
     js::on_tab_thread(|| {
