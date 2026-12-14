@@ -997,17 +997,19 @@ fn computed_relative_percentage_insets_use_the_content_box() {
             "<style>.r { position: relative; top: 50%; height: 10px }</style>\
              <div style='position:fixed;top:0;right:0;bottom:0;left:0'><div id=a class=r></div></div>\
              <div style='position:fixed;top:0;left:0;width:100%;height:100%'><div id=b class=r></div></div>\
-             <div style='position:absolute;top:0'><div id=c class=r></div></div>",
+             <div style='position:absolute;top:0'><div id=c class=r></div></div>\
+             <div style='position:fixed;top:0;left:0;width:100%;height:-webkit-fill-available'>\
+             <div id=d class=r></div></div>",
         );
         assert_eq!(
             eval(
                 &mut p,
-                "const h = innerHeight / 2; ['a', 'b', 'c'].map(id => { \
+                "const h = innerHeight / 2; ['a', 'b', 'c', 'd'].map(id => { \
                    const e = document.getElementById(id), c = getComputedStyle(e); \
                    return [parseFloat(c.top) / h, parseFloat(c.bottom) / h, \
                            e.getBoundingClientRect().top / h].join(); }).join(' ')"
             ),
-            "1,-1,1 1,-1,1 0,0,0"
+            "1,-1,1 1,-1,1 0,0,0 1,-1,1"
         );
     });
 }
@@ -1491,6 +1493,14 @@ fn removing_a_longhand_of_a_var_shorthand_uncovers_an_earlier_counterpart() {
                 "marginBlockStart",
                 "[c.marginTop, c.marginRight, c.marginBottom, c.marginLeft]",
                 "5px,5px,8px,5px",
+            ),
+            // Declared after the shorthand, but written before it as a
+            // part of `margin`.
+            (
+                "--v: 8px; margin: 5px; margin-block: var(--v); margin-bottom: 12px",
+                "marginBlockEnd",
+                "[c.marginTop, c.marginRight, c.marginBottom, c.marginLeft]",
+                "8px,5px,12px,5px",
             ),
         ] {
             let mut p = page(&format!("<div id=d style='{style}'>x</div>"));

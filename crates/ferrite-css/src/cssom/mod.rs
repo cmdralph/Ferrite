@@ -399,13 +399,14 @@ impl StyleDeclaration {
     /// afterwards is written as `<longhand>: revert-layer` right behind it,
     /// with the shorthand's importance: the style attribute is a cascade
     /// layer of its own, so that rolls it back to what it was before the
-    /// attribute, which is what removing it means. Where the block also
-    /// declares the longhand's logical or physical counterpart before the
-    /// shorthand, removing it uncovers that one, so the counterpart's value
-    /// is written instead. No text says this for every writing mode: the
-    /// counterpart is the one of horizontal left-to-right text. A block
-    /// parsed from the result holds these declarations where the removed
-    /// longhand read `""`.
+    /// attribute, which is what removing it means. Where the longhand's
+    /// logical or physical counterpart is written before the shorthand,
+    /// removing it uncovers that one, so the counterpart's value is written
+    /// instead. No text says this for every writing mode (the counterpart
+    /// is the one of horizontal left-to-right text), nor when the
+    /// counterpart itself comes from such a shorthand and has no value of
+    /// its own: it is then rolled back too. A block parsed from the result
+    /// holds these declarations where the removed longhand read `""`.
     pub fn css_text(&self) -> String {
         let live = self.live_sources();
         let mut w = CssTextWriter {
@@ -554,33 +555,25 @@ impl StyleDeclaration {
             }
         }
         for l in &mut live {
-            let last = l.members.iter().filter_map(|m| self.get(m)).map(|e| e.seq);
-            let last = last.max().unwrap_or(0);
             l.removed = longhands_of(l.src.shorthand)
                 .into_iter()
                 .filter(|lh| self.get(&Name::Longhand(*lh)).is_none())
-                .map(|lh| {
-                    let uncovered = self.uncovered_counterpart(lh, last, l.important);
-                    (lh, uncovered.unwrap_or("revert-layer"))
-                })
+                .map(|lh| (lh, self.uncovered_counterpart(lh, l.important)))
                 .collect();
         }
         live
     }
 
-    /// The value of the counterpart of `removed` that takes effect in
-    /// horizontal left-to-right text, if it is declared before sequence
-    /// number `before` with the same importance (another importance wins or
-    /// loses whatever the order).
-    fn uncovered_counterpart(&self, removed: L, before: u64, important: bool) -> Option<&str> {
+    /// The declaration of the counterpart of `removed` in horizontal
+    /// left-to-right text, if it has a value of its own and the same
+    /// importance (another importance wins or loses whatever the order).
+    fn uncovered_counterpart(&self, removed: L, important: bool) -> Option<&Entry> {
         let physical = |l| to_physical(l, WritingMode::HorizontalTb, Direction::Ltr);
         counterparts(removed)
             .iter()
             .filter(|c| physical(**c) == physical(removed))
             .filter_map(|c| self.get(&Name::Longhand(*c)))
-            .filter(|e| e.seq < before && e.important == important && !e.text.is_empty())
-            .max_by_key(|e| e.seq)
-            .map(|e| &*e.text)
+            .find(|e| e.important == important && !e.text.is_empty())
     }
 
     /// Whether collapsing `parts` into `id` at the position of the first of
@@ -757,8 +750,8 @@ struct LiveSource<'a> {
     /// The longhands of those entries.
     owned: Vec<L>,
     /// The longhands of the shorthand that are no longer in the block, each
-    /// with the value that stands for its absence.
-    removed: Vec<(L, &'a str)>,
+    /// with the counterpart its removal uncovers.
+    removed: Vec<(L, Option<&'a Entry>)>,
     /// The last member that has a logical or physical counterpart declared
     /// before it (and not part of the shorthand): where the source is
     /// written, so that it comes after that counterpart (CSSOM 6.7.2, CSS
@@ -954,7 +947,11 @@ impl<'a> CssTextWriter<'a> {
             for name in &cur.members {
                 self.done.insert(name);
             }
-            for (l, value) in &cur.removed {
+            for (l, uncovered) in &cur.removed {
+                // A counterpart that is still to be written wins anyway.
+                let value = uncovered
+                    .filter(|e| self.done.contains(&e.name))
+                    .map_or("revert-layer", |e| &*e.text);
                 push_declaration(&mut self.out, l.name(), value, cur.important);
             }
             stack.pop();

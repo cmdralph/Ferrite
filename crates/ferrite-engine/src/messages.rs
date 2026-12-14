@@ -67,7 +67,11 @@ pub enum MouseButton {
     Left,
     Middle,
     Right,
+    /// Only reported to the page: the traversal is the browser UI's, which
+    /// sends [`EngineCommand::GoBack`] (it also handles presses outside the
+    /// page, and only one of the two may act on a press).
     Back,
+    /// As [`Self::Back`], with [`EngineCommand::GoForward`].
     Forward,
 }
 

@@ -378,6 +378,8 @@ fn push_children<'a>(
                     && !matches!(top, LengthPercentageOrAuto::Auto)
                     && !matches!(bottom, LengthPercentageOrAuto::Auto)
             }
+            // Fills a containing block of definite height.
+            StyleSize::Stretch => abspos || basis.rel_height.is_some(),
             _ => false,
         };
         (content_width, definite.then_some(content_height))

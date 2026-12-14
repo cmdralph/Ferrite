@@ -427,18 +427,29 @@ fn engine_events_update_the_chrome() {
     );
     cx.simulate_keystrokes(back);
     assert!(drain(&log, id).contains(&EngineCommand::GoBack));
-    // The mouse back button too (on release).
-    cx.simulate_mouse_down(
-        point(px(500.), px(400.)),
-        MouseButton::Navigate(NavigationDirection::Back),
-        Modifiers::default(),
-    );
-    cx.simulate_mouse_up(
-        point(px(500.), px(400.)),
-        MouseButton::Navigate(NavigationDirection::Back),
-        Modifiers::default(),
-    );
-    assert!(drain(&log, id).contains(&EngineCommand::GoBack));
+    // The mouse back button too: once per click, on the press (a swipe on
+    // macOS has no release), over the page (which hears of it first) and
+    // over the toolbar.
+    for (at, over_page) in [((500., 400.), true), ((500., 20.), false)] {
+        let at = point(px(at.0), px(at.1));
+        let button = MouseButton::Navigate(NavigationDirection::Back);
+        cx.simulate_mouse_down(at, button, Modifiers::default());
+        let sent = drain(&log, id);
+        let press = sent.iter().position(|c| {
+            matches!(
+                c,
+                EngineCommand::Input(ferrite_engine::messages::InputEvent::MouseDown {
+                    button: ferrite_engine::messages::MouseButton::Back,
+                    ..
+                })
+            )
+        });
+        assert_eq!(press.is_some(), over_page, "{sent:?}");
+        let back = sent.iter().position(|c| *c == EngineCommand::GoBack);
+        assert!(back.is_some() && press < back, "{sent:?}");
+        cx.simulate_mouse_up(at, button, Modifiers::default());
+        assert!(!drain(&log, id).contains(&EngineCommand::GoBack));
+    }
 
     // Stop while loading, then reload / hard reload.
     cx.simulate_keystrokes("escape");

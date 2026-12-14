@@ -1681,13 +1681,14 @@ impl Render for BrowserWindow {
             .on_action(cx.listener(Self::zoom_in))
             .on_action(cx.listener(Self::zoom_out))
             .on_action(cx.listener(Self::zoom_reset))
-            // Mouse back/forward buttons navigate on release, anywhere in
-            // the window.
-            .on_mouse_up(
+            // Mouse back/forward buttons navigate on the press, anywhere in
+            // the window: macOS reports a swipe as a press without a
+            // release. The page hears of the press first.
+            .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, w, cx| this.back(&Back, w, cx)),
             )
-            .on_mouse_up(
+            .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, w, cx| this.forward(&Forward, w, cx)),
             )

@@ -1716,8 +1716,9 @@ fn a_click_made_before_the_user_typed_a_url_cannot_cancel_that_navigation() {
     assert_eq!(server.count("/hijack"), 0);
 }
 
-/// Pressing the mouse's Back button starts the traversal; its release is
-/// not a gesture the page can use against it.
+/// Pressing the mouse's Back button starts the traversal (the window sends
+/// `GoBack` after the press); its release is not a gesture the page can use
+/// against it.
 #[test]
 fn releasing_the_mouses_back_button_gives_the_page_no_gesture() {
     use ferrite_engine::messages::{InputEvent, MouseButton};
@@ -1747,20 +1748,21 @@ fn releasing_the_mouses_back_button_gives_the_page_no_gesture() {
     });
     sink.clear();
     let position = ferrite_gfx::Point::new(10.0, 10.0);
-    for event in [
-        InputEvent::MouseDown {
+    for command in [
+        EngineCommand::Input(InputEvent::MouseDown {
             position,
             button: MouseButton::Back,
             modifiers: Default::default(),
             click_count: 1,
-        },
-        InputEvent::MouseUp {
+        }),
+        EngineCommand::GoBack,
+        EngineCommand::Input(InputEvent::MouseUp {
             position,
             button: MouseButton::Back,
             modifiers: Default::default(),
-        },
+        }),
     ] {
-        assert!(t.send(EngineCommand::Input(event)));
+        assert!(t.send(command));
     }
     sink.wait_for("the previous page", |events| {
         events

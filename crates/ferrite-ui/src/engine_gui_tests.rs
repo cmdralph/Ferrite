@@ -24,8 +24,8 @@ use ferrite_gfx::test_font::AhemFont;
 use ferrite_gfx::{CompatLog, Size};
 use ferrite_net::{NetConfig, NetService, Url};
 use gpui::{
-    Entity, Modifiers, NoopTextSystem, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
-    point, px, size,
+    Entity, Modifiers, MouseButton, NavigationDirection, NoopTextSystem, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, point, px, size,
 };
 
 use super::{BrowserWindow, BrowserWindowOptions};
@@ -333,6 +333,59 @@ fn typing_clicking_hovering_history_scrolling_zoom_and_tabs_with_the_real_engine
         page(&view, cx).title == "Three"
     });
     assert_eq!(bar_text(&view, cx), three);
+}
+
+/// A click of the mouse's Back or Forward button over the page is one step,
+/// also between entries of one document (the traversal is then over before
+/// the button comes up).
+#[test]
+fn the_mouses_back_and_forward_buttons_move_one_entry() {
+    let pages = Pages::new("mouse-buttons");
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx);
+    let one = pages.url("one.html");
+    for url in [one.clone(), format!("{one}#a"), format!("{one}#b")] {
+        cx.simulate_keystrokes(&format!("{P}-l"));
+        cx.simulate_input(&url);
+        cx.simulate_keystrokes("enter");
+        wait_for(cx, &url, |cx| {
+            let p = page(&view, cx);
+            p.url == url && !p.loading
+        });
+    }
+    let origin = content_origin(&view, cx);
+    let at = point(origin.x + px(500.), origin.y + px(300.));
+    let click = |cx: &mut VisualTestContext, direction| {
+        let button = MouseButton::Navigate(direction);
+        cx.simulate_mouse_down(at, button, Modifiers::default());
+        // The press is over: the window has its effect.
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.simulate_mouse_up(at, button, Modifiers::default());
+    };
+    let at_entry = |cx: &mut VisualTestContext, hash: &str, back: bool, forward: bool| {
+        let url = format!("{one}{hash}");
+        wait_for(cx, &format!("{url} {back} {forward}"), |cx| {
+            let p = page(&view, cx);
+            p.url == url && p.can_go_back == back && p.can_go_forward == forward
+        });
+    };
+    at_entry(cx, "#b", true, false);
+    // One step back, undone by one step forward.
+    click(cx, NavigationDirection::Back);
+    at_entry(cx, "#a", true, true);
+    cx.simulate_keystrokes(FORWARD);
+    at_entry(cx, "#b", true, false);
+    // Two steps back, then one forward with the mouse.
+    cx.simulate_keystrokes(BACK);
+    at_entry(cx, "#a", true, true);
+    cx.simulate_keystrokes(BACK);
+    at_entry(cx, "", false, true);
+    click(cx, NavigationDirection::Forward);
+    at_entry(cx, "#a", true, true);
+    cx.simulate_keystrokes(BACK);
+    at_entry(cx, "", false, true);
 }
 
 #[test]

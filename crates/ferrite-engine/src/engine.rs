@@ -1250,9 +1250,8 @@ impl Engine {
             }
         }
         match button {
-            MouseButton::Back => return self.traverse(-1, true),
-            MouseButton::Forward => return self.traverse(1, true),
-            MouseButton::Right => return,
+            // The browser's window turns Back and Forward into commands.
+            MouseButton::Back | MouseButton::Forward | MouseButton::Right => return,
             MouseButton::Left | MouseButton::Middle => {}
         }
         if button == MouseButton::Left {
