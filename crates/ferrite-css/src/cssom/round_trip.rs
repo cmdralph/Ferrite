@@ -295,6 +295,16 @@ const TABLE: &[&str] = &[
     "rotate: atan2(1em, 10px); opacity: cos(atan2(1em, 2px))",
     "border-top-left-radius: calc(infinity * 1em)",
     "flex: 1 1 content; place-self: center end",
+    // Keyword colors read back as the keyword, other forms as rgb().
+    "color: Red; background-color: #00F; border-color: TRANSPARENT CurrentColor ButtonFace rgb(1 2 3)",
+    "color: -WebKit-Link; caret-color: CanvasText; accent-color: Teal; outline: 1px dotted RebeccaPurple",
+    "border: 2px SOLID Red; border-left-color: #fff; text-decoration: underline Wavy Blue",
+    "background: url(a.png) Red, linear-gradient(to right, Red, Transparent 30%, #00f, hsl(0 0% 0%)), Lime",
+    "box-shadow: 1px 2px 3px Gray, inset 0 0 1px #000, 0 0 Currentcolor; text-shadow: 1px 1px White",
+    "color: light-dark(Red, #00f); background-color: color-mix(in srgb, Red 30%, currentcolor)",
+    "background: radial-gradient(circle, Red, Blue), conic-gradient(from 10deg, Lime, Teal)",
+    "color: Red !important; color: blue; border: 1px solid GREEN; border-top-color: Black",
+    "color: var(--c); border-color: Red; background: var(--b) Red",
 ];
 
 #[test]
@@ -318,7 +328,7 @@ fn removing_a_longhand_of_a_pending_shorthand_does_not_bring_it_back() {
     let mut d = StyleDeclaration::parse("margin: var(--m); color: red", &c);
     assert!(d.remove_property("margin-top"));
     let text = d.css_text();
-    assert_eq!(text, "color: rgb(255, 0, 0);");
+    assert_eq!(text, "color: red;");
     assert_eq!(d.property_value("margin-top"), "");
     assert_eq!(StyleDeclaration::parse(&text, &c).css_text(), text);
 }

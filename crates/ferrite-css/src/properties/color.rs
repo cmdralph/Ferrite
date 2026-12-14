@@ -25,13 +25,43 @@ use crate::values::ColorValue;
 /// A specified color.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SpecColor {
-    /// Absolute sRGB color.
+    /// Absolute sRGB color written as a hex or functional color.
     Abs(Color),
+    /// An absolute color written as a keyword (named color, `transparent`
+    /// or system color). The color is what the keyword stands for; the
+    /// keyword is kept so that the specified value reads back as written
+    /// (Color 4 §15 "serializing <color> values").
+    Keyword(Color, ColorKeyword),
     CurrentColor,
     /// `light-dark(light, dark)` (CSS Color 5 §2.3).
     LightDark(Box<SpecColor>, Box<SpecColor>),
     /// A `color-mix()` whose inputs are not all absolute.
     Mix(Box<ColorMix>),
+}
+
+// The keyword is stored in the padding of the largest variant: a specified
+// color stays 24 bytes (it sits inside `Specified`, the cascade's value type).
+const _: () = assert!(std::mem::size_of::<SpecColor>() <= 24);
+
+/// A color keyword: an index into the named colors, the system colors, or
+/// the `transparent` keyword. One byte, so that `SpecColor` does not grow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColorKeyword(u8);
+
+impl ColorKeyword {
+    pub(crate) const TRANSPARENT: ColorKeyword = ColorKeyword(u8::MAX);
+
+    /// The keyword in ASCII lowercase.
+    pub(crate) fn name(self) -> &'static str {
+        let i = usize::from(self.0);
+        match NAMED_COLORS.get(i) {
+            Some((n, _)) => n,
+            None if self == Self::TRANSPARENT => "transparent",
+            None => SYSTEM_COLORS
+                .get(i - NAMED_COLORS.len())
+                .map_or("", |(n, _)| n),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,7 +75,8 @@ pub(crate) struct ColorMix {
 }
 
 impl SpecColor {
-    pub(crate) const TRANSPARENT: SpecColor = SpecColor::Abs(Color::TRANSPARENT);
+    pub(crate) const TRANSPARENT: SpecColor =
+        SpecColor::Keyword(Color::TRANSPARENT, ColorKeyword::TRANSPARENT);
 
     /// Computed value (CSS Color 4 §4.6): absolute colors stay, `currentcolor`
     /// stays symbolic, `light-dark()` picks a branch for the used color
@@ -53,7 +84,7 @@ impl SpecColor {
     /// `currentcolor`.
     pub(crate) fn compute(&self, dark: bool, current: Color) -> ColorValue {
         match self {
-            SpecColor::Abs(c) => ColorValue::Rgba(*c),
+            SpecColor::Abs(c) | SpecColor::Keyword(c, _) => ColorValue::Rgba(*c),
             SpecColor::CurrentColor => ColorValue::CurrentColor,
             SpecColor::LightDark(l, d) => {
                 if dark {
@@ -78,7 +109,7 @@ impl SpecColor {
 
     fn is_abs(&self) -> Option<Color> {
         match self {
-            SpecColor::Abs(c) => Some(*c),
+            SpecColor::Abs(c) | SpecColor::Keyword(c, _) => Some(*c),
             _ => None,
         }
     }
@@ -953,11 +984,8 @@ fn parse_color_inner(i: &mut Input<'_>, cx: &ParseCx<'_>, depth: u32) -> PResult
             if name.eq_ignore_ascii_case("transparent") {
                 return Ok(SpecColor::TRANSPARENT);
             }
-            if let Some(c) = named_color(name) {
-                return Ok(SpecColor::Abs(c));
-            }
-            if let Some(c) = system_color(name) {
-                return Ok(SpecColor::Abs(c));
+            if let Some((k, c)) = named_keyword(name).or_else(|| system_keyword(name)) {
+                return Ok(SpecColor::Keyword(c, k));
             }
             if cx.quirky_color {
                 i.reset(start);
@@ -1214,72 +1242,83 @@ fn lower<'b>(name: &str, buf: &'b mut [u8; 32]) -> Option<&'b str> {
     std::str::from_utf8(&buf[..bytes.len()]).ok()
 }
 
-pub(crate) fn named_color(name: &str) -> Option<Color> {
+/// A named color with its keyword (lookup is ASCII case-insensitive).
+fn named_keyword(name: &str) -> Option<(ColorKeyword, Color)> {
     let mut buf = [0u8; 32];
     let l = lower(name, &mut buf)?;
     let idx = NAMED_COLORS.binary_search_by(|(n, _)| (*n).cmp(l)).ok()?;
-    NAMED_COLORS
-        .get(idx)
-        .map(|(_, rgb)| Color::from_hex_rgb(*rgb))
+    let (_, rgb) = NAMED_COLORS.get(idx)?;
+    Some((
+        ColorKeyword(u8::try_from(idx).ok()?),
+        Color::from_hex_rgb(*rgb),
+    ))
 }
 
 /// System colors (Color 4 §6.2), light color-scheme values, plus the
 /// deprecated system colors mapped as §6.2.1 requires.
-pub(crate) fn system_color(name: &str) -> Option<Color> {
-    const SYSTEM: &[(&str, u32)] = &[
-        ("accentcolor", 0x0075ff),
-        ("accentcolortext", 0xffffff),
-        ("activetext", 0xff0000),
-        ("buttonborder", 0x767676),
-        ("buttonface", 0xefefef),
-        ("buttontext", 0x000000),
-        ("canvas", 0xffffff),
-        ("canvastext", 0x000000),
-        ("field", 0xffffff),
-        ("fieldtext", 0x000000),
-        ("graytext", 0x808080),
-        ("highlight", 0xb5d5ff),
-        ("highlighttext", 0x000000),
-        ("linktext", 0x0000ee),
-        ("mark", 0xffff00),
-        ("marktext", 0x000000),
-        ("selecteditem", 0x0075ff),
-        ("selecteditemtext", 0xffffff),
-        ("visitedtext", 0x551a8b),
-        // Deprecated system colors (§6.2.1).
-        ("activeborder", 0x767676),
-        ("activecaption", 0xffffff),
-        ("appworkspace", 0xffffff),
-        ("background", 0xffffff),
-        ("buttonhighlight", 0xefefef),
-        ("buttonshadow", 0xefefef),
-        ("captiontext", 0x000000),
-        ("inactiveborder", 0x767676),
-        ("inactivecaption", 0xffffff),
-        ("inactivecaptiontext", 0x808080),
-        ("infobackground", 0xffffff),
-        ("infotext", 0x000000),
-        ("menu", 0xffffff),
-        ("menutext", 0x000000),
-        ("scrollbar", 0xffffff),
-        ("threeddarkshadow", 0x767676),
-        ("threedface", 0xefefef),
-        ("threedhighlight", 0x767676),
-        ("threedlightshadow", 0x767676),
-        ("threedshadow", 0x767676),
-        ("window", 0xffffff),
-        ("windowframe", 0x767676),
-        ("windowtext", 0x000000),
-        // Widely used non-standard aliases (browsers' UA sheets and pages).
-        ("-webkit-link", 0x0000ee),
-        ("-webkit-focus-ring-color", 0x101010),
-        ("-webkit-activelink", 0xff0000),
-        ("-webkit-text", 0x000000),
-    ];
-    SYSTEM
+const SYSTEM_COLORS: &[(&str, u32)] = &[
+    ("accentcolor", 0x0075ff),
+    ("accentcolortext", 0xffffff),
+    ("activetext", 0xff0000),
+    ("buttonborder", 0x767676),
+    ("buttonface", 0xefefef),
+    ("buttontext", 0x000000),
+    ("canvas", 0xffffff),
+    ("canvastext", 0x000000),
+    ("field", 0xffffff),
+    ("fieldtext", 0x000000),
+    ("graytext", 0x808080),
+    ("highlight", 0xb5d5ff),
+    ("highlighttext", 0x000000),
+    ("linktext", 0x0000ee),
+    ("mark", 0xffff00),
+    ("marktext", 0x000000),
+    ("selecteditem", 0x0075ff),
+    ("selecteditemtext", 0xffffff),
+    ("visitedtext", 0x551a8b),
+    // Deprecated system colors (§6.2.1).
+    ("activeborder", 0x767676),
+    ("activecaption", 0xffffff),
+    ("appworkspace", 0xffffff),
+    ("background", 0xffffff),
+    ("buttonhighlight", 0xefefef),
+    ("buttonshadow", 0xefefef),
+    ("captiontext", 0x000000),
+    ("inactiveborder", 0x767676),
+    ("inactivecaption", 0xffffff),
+    ("inactivecaptiontext", 0x808080),
+    ("infobackground", 0xffffff),
+    ("infotext", 0x000000),
+    ("menu", 0xffffff),
+    ("menutext", 0x000000),
+    ("scrollbar", 0xffffff),
+    ("threeddarkshadow", 0x767676),
+    ("threedface", 0xefefef),
+    ("threedhighlight", 0x767676),
+    ("threedlightshadow", 0x767676),
+    ("threedshadow", 0x767676),
+    ("window", 0xffffff),
+    ("windowframe", 0x767676),
+    ("windowtext", 0x000000),
+    // Widely used non-standard aliases (browsers' UA sheets and pages).
+    ("-webkit-link", 0x0000ee),
+    ("-webkit-focus-ring-color", 0x101010),
+    ("-webkit-activelink", 0xff0000),
+    ("-webkit-text", 0x000000),
+];
+
+// The keyword index space (named, then system colors) must leave
+// `ColorKeyword::TRANSPARENT` free.
+const _: () = assert!(NAMED_COLORS.len() + SYSTEM_COLORS.len() < u8::MAX as usize);
+
+/// A system color with its keyword (lookup is ASCII case-insensitive).
+fn system_keyword(name: &str) -> Option<(ColorKeyword, Color)> {
+    let idx = SYSTEM_COLORS
         .iter()
-        .find(|(n, _)| name.eq_ignore_ascii_case(n))
-        .map(|(_, v)| Color::from_hex_rgb(*v))
+        .position(|(n, _)| name.eq_ignore_ascii_case(n))?;
+    let (_, rgb) = SYSTEM_COLORS.get(idx)?;
+    let k = u8::try_from(NAMED_COLORS.len() + idx).ok()?;
+    Some((ColorKeyword(k), Color::from_hex_rgb(*rgb)))
 }
 
 /// One color-function component: number/percentage/`none`, scaled so that
@@ -1734,7 +1773,7 @@ mod tests {
 
     fn rgba8(s: &str) -> Option<[u8; 4]> {
         match parse(s)? {
-            SpecColor::Abs(c) => Some(c.to_rgba8()),
+            SpecColor::Abs(c) | SpecColor::Keyword(c, _) => Some(c.to_rgba8()),
             _ => None,
         }
     }

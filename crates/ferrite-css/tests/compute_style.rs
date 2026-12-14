@@ -966,3 +966,23 @@ fn cssom_core_23_flex_basis_content_and_max_content_stay_apart() {
         "max-content"
     );
 }
+
+/// Keyword colors read back as the keyword when specified, but computed
+/// and resolved values are unchanged (CSS Color 4 "serializing <color>
+/// values" only concerns specified values).
+#[test]
+fn keyword_colors_keep_their_computed_and_resolved_values() {
+    use ferrite_css::cssom::{UsedValues, resolved_value};
+    let s = style_with(
+        None,
+        "color: Red; background-color: Transparent; border-top-color: CanvasText",
+    );
+    assert_eq!(s.inherited.color, Color::from_rgba8(255, 0, 0, 255));
+    let read = |p: &str| resolved_value(&s, p, &UsedValues::default());
+    assert_eq!(read("color").as_deref(), Some("rgb(255, 0, 0)"));
+    assert_eq!(
+        read("background-color").as_deref(),
+        Some("rgba(0, 0, 0, 0)")
+    );
+    assert_eq!(read("border-top-color").as_deref(), Some("rgb(0, 0, 0)"));
+}

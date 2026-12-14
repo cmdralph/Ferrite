@@ -1017,22 +1017,22 @@ fn numbers_are_canonical() {
 
 #[test]
 fn colors_serialize_as_rgb() {
-    assert_eq!(value("color: red", "color"), "rgb(255, 0, 0)");
+    assert_eq!(value("color: red", "color"), "red");
     assert_eq!(value("color: #00f", "color"), "rgb(0, 0, 255)");
     assert_eq!(
         value("color: RGB(1 2 3 / 50%)", "color"),
         "rgba(1, 2, 3, 0.5)"
     );
-    assert_eq!(value("color: transparent", "color"), "rgba(0, 0, 0, 0)");
+    assert_eq!(value("color: transparent", "color"), "transparent");
     assert_eq!(value("color: CurrentColor", "color"), "currentcolor");
-    assert_eq!(value("color: ButtonFace", "color"), "rgb(239, 239, 239)");
+    assert_eq!(value("color: ButtonFace", "color"), "buttonface");
     assert_eq!(
         value("color: light-dark(red, blue)", "color"),
-        "light-dark(rgb(255, 0, 0), rgb(0, 0, 255))"
+        "light-dark(red, blue)"
     );
     assert!(
         value("color: color-mix(in srgb, currentcolor 25%, blue)", "color")
-            .starts_with("color-mix(in srgb, currentcolor 25%, rgb(0, 0, 255) 75%)")
+            .starts_with("color-mix(in srgb, currentcolor 25%, blue 75%)")
     );
     assert_eq!(value("color: color(srgb 1 0 0)", "color"), "rgb(255, 0, 0)");
     // Wide-gamut colors are stored mapped into sRGB.
@@ -1233,7 +1233,7 @@ fn cssom_core_12_text_that_needs_the_end_of_input_is_closed() {
         d.set_property("color", "red", false, &cx());
         let text = d.css_text();
         let b = block(&text);
-        assert_eq!(b.property_value("color"), "rgb(255, 0, 0)", "{css}: {text}");
+        assert_eq!(b.property_value("color"), "red", "{css}: {text}");
         assert_eq!(b.len(), 2, "{css}: {text}");
     }
 }
@@ -1307,30 +1307,24 @@ fn box_shorthands() {
 
 #[test]
 fn border_shorthands() {
-    assert_eq!(
-        value("border: 1px solid red", "border"),
-        "1px solid rgb(255, 0, 0)"
-    );
+    assert_eq!(value("border: 1px solid red", "border"), "1px solid red");
     assert_eq!(value("border: solid", "border"), "solid");
     assert_eq!(value("border: none", "border"), "none");
     assert_eq!(value("border: 2px", "border"), "2px");
-    assert_eq!(value("border: red", "border-top"), "rgb(255, 0, 0)");
+    assert_eq!(value("border: red", "border-top"), "red");
     assert_eq!(value("border: 1px solid red", "border-width"), "1px");
     assert_eq!(value("border: 1px solid red", "border-style"), "solid");
     assert_eq!(value("border: 1px solid red", "border-left-width"), "1px");
     assert_eq!(
         value("border-top: 3px dotted blue", "border-top"),
-        "3px dotted rgb(0, 0, 255)"
+        "3px dotted blue"
     );
     assert_eq!(value("border-width: 1px 2px", "border-width"), "1px 2px");
     assert_eq!(
         value("border-style: solid dotted", "border-style"),
         "solid dotted"
     );
-    assert_eq!(
-        value("border-color: red blue", "border-color"),
-        "rgb(255, 0, 0) rgb(0, 0, 255)"
-    );
+    assert_eq!(value("border-color: red blue", "border-color"), "red blue");
     assert_eq!(
         value("border: 1px solid red; border-top-color: blue", "border"),
         ""
@@ -1340,7 +1334,7 @@ fn border_shorthands() {
             "border: 1px solid red; border-top-color: blue",
             "border-top"
         ),
-        "1px solid rgb(0, 0, 255)"
+        "1px solid blue"
     );
     assert_eq!(
         value(
@@ -1385,7 +1379,7 @@ fn border_shorthands() {
     assert_eq!(value("border-image: none", "border-image"), "none");
     assert_eq!(
         value("outline: 2px dotted red", "outline"),
-        "2px dotted rgb(255, 0, 0)"
+        "2px dotted red"
     );
     assert_eq!(value("outline: none", "outline"), "none");
     assert_eq!(value("outline: auto", "outline-style"), "auto");
@@ -1393,21 +1387,21 @@ fn border_shorthands() {
 
 #[test]
 fn background_shorthand() {
-    assert_eq!(value("background: red", "background"), "rgb(255, 0, 0)");
+    assert_eq!(value("background: red", "background"), "red");
     assert_eq!(value("background: none", "background"), "none");
     assert_eq!(
         value(
             "background: url(a.png) no-repeat center / cover red",
             "background"
         ),
-        "url(\"a.png\") 50% 50% / cover no-repeat rgb(255, 0, 0)"
+        "url(\"a.png\") 50% 50% / cover no-repeat red"
     );
     assert_eq!(
         value(
             "background: url(a.png) 10px 20px, linear-gradient(red, blue) fixed",
             "background"
         ),
-        "url(\"a.png\") 10px 20px, linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) fixed"
+        "url(\"a.png\") 10px 20px, linear-gradient(red, blue) fixed"
     );
     assert_eq!(
         value("background: border-box content-box", "background"),
@@ -1441,11 +1435,11 @@ fn background_shorthand() {
     );
     assert_eq!(
         value("background: red; background-size: cover", "background"),
-        "0% 0% / cover rgb(255, 0, 0)"
+        "0% 0% / cover red"
     );
     assert_eq!(
         value("background: red; background-color: blue", "background"),
-        "rgb(0, 0, 255)"
+        "blue"
     );
 }
 
@@ -1504,7 +1498,7 @@ fn other_shorthands() {
     );
     assert_eq!(
         value("text-decoration: underline red wavy", "text-decoration"),
-        "underline wavy rgb(255, 0, 0)"
+        "underline wavy red"
     );
     assert_eq!(value("text-decoration: none", "text-decoration"), "none");
     assert_eq!(
@@ -1723,14 +1717,14 @@ fn shorthand_parts_are_reset() {
 #[test]
 fn important_and_duplicates() {
     let d = block("color: red !important; color: blue; width: 1px; width: 2px");
-    assert_eq!(d.property_value("color"), "rgb(255, 0, 0)");
+    assert_eq!(d.property_value("color"), "red");
     assert_eq!(d.property_priority("color"), "important");
     assert_eq!(d.property_value("width"), "2px");
     assert_eq!(d.property_priority("width"), "");
     assert_eq!(d.len(), 2);
     let d = block("color: blue; color: red !important");
-    assert_eq!(d.property_value("color"), "rgb(255, 0, 0)");
-    assert_eq!(d.css_text(), "color: rgb(255, 0, 0) !important;");
+    assert_eq!(d.property_value("color"), "red");
+    assert_eq!(d.css_text(), "color: red !important;");
     let d = block("margin: 1px !important");
     assert_eq!(d.property_priority("margin"), "important");
     assert_eq!(d.property_priority("margin-top"), "important");
@@ -1758,7 +1752,7 @@ fn set_property_semantics() {
     let c = cx();
     let mut d = StyleDeclaration::default();
     assert!(d.set_property("COLOR", "red", false, &c));
-    assert_eq!(d.property_value("color"), "rgb(255, 0, 0)");
+    assert_eq!(d.property_value("color"), "red");
     assert!(!d.set_property("color", "red", false, &c), "same value");
     assert!(d.set_property("color", "red", true, &c), "priority changed");
     assert_eq!(d.property_priority("color"), "important");
@@ -1766,7 +1760,7 @@ fn set_property_semantics() {
     assert!(!d.set_property("nonsense", "1", false, &c));
     assert!(!d.set_property("color", "red !important", false, &c));
     assert!(!d.set_property("color", "red; blue", false, &c));
-    assert_eq!(d.property_value("color"), "rgb(255, 0, 0)");
+    assert_eq!(d.property_value("color"), "red");
     assert!(d.set_property("margin", "1px 2px", false, &c));
     assert_eq!(d.len(), 5);
     assert_eq!(d.property_value("margin"), "1px 2px");
@@ -1819,19 +1813,13 @@ fn css_text_collapses_to_shorthands() {
     let d = block(
         "margin-top: 1px; margin-right: 1px; margin-bottom: 1px; margin-left: 1px; color: red",
     );
-    assert_eq!(d.css_text(), "margin: 1px; color: rgb(255, 0, 0);");
+    assert_eq!(d.css_text(), "margin: 1px; color: red;");
     let d = block("border: 1px solid red; margin: 0");
-    assert_eq!(
-        d.css_text(),
-        "border: 1px solid rgb(255, 0, 0); margin: 0px;"
-    );
+    assert_eq!(d.css_text(), "border: 1px solid red; margin: 0px;");
     let d = block("padding: 0 1px; padding-left: 2px");
     assert_eq!(d.css_text(), "padding: 0px 1px 0px 2px;");
     let d = block("background: url(a.png) red; color: blue");
-    assert_eq!(
-        d.css_text(),
-        "background: url(\"a.png\") rgb(255, 0, 0); color: rgb(0, 0, 255);"
-    );
+    assert_eq!(d.css_text(), "background: url(\"a.png\") red; color: blue;");
     // A shorthand that cannot be written keeps its longhands.
     let d = block("font: 12px serif; font-stretch: 80%");
     assert!(
@@ -2248,10 +2236,7 @@ fn cssom_core_1_override_of_a_pending_shorthand_keeps_the_shorthand_first() {
     assert_eq!(d.css_text(), "padding: var(--p); padding-top: 0px;");
     assert_eq!(block(&d.css_text()).property_value("padding-top"), "0px");
     let d = block("border: var(--b); border-top: 1px solid red");
-    assert_eq!(
-        d.css_text(),
-        "border: var(--b); border-top: 1px solid rgb(255, 0, 0);"
-    );
+    assert_eq!(d.css_text(), "border: var(--b); border-top: 1px solid red;");
     let d = block("background: var(--bg); background-image: none");
     assert_eq!(
         d.css_text(),
@@ -2295,7 +2280,7 @@ fn cssom_core_1_overlapping_shorthands_keep_their_order() {
     );
     let text = d.css_text();
     assert!(
-        text.find("border-top: var(--x)") < text.find("rgb(255, 0, 0)"),
+        text.find("border-top: var(--x)") < text.find("border-color: red"),
         "{text}"
     );
 }
@@ -2371,9 +2356,9 @@ fn cssom_core_9_only_the_empty_string_removes() {
     let c = cx();
     let mut d = block("color: red");
     assert!(!d.set_property("color", " ", false, &c));
-    assert_eq!(d.property_value("color"), "rgb(255, 0, 0)");
+    assert_eq!(d.property_value("color"), "red");
     assert!(d.set_property("--t", " ", false, &c));
-    assert_eq!(d.css_text(), "color: rgb(255, 0, 0); --t: ;");
+    assert_eq!(d.css_text(), "color: red; --t: ;");
     assert!(d.set_property("color", "", false, &c));
     assert_eq!(d.property_value("color"), "");
 }
@@ -2416,21 +2401,18 @@ fn cssom_core_11_resetting_a_shorthand_updates_every_source() {
 
 #[test]
 fn cssom_core_17_an_explicit_border_width_is_kept() {
-    assert_eq!(
-        value("border: 3px solid red", "border"),
-        "3px solid rgb(255, 0, 0)"
-    );
+    assert_eq!(value("border: 3px solid red", "border"), "3px solid red");
     assert_eq!(value("border: 3px", "border"), "3px");
     assert_eq!(value("outline: 3px dashed", "outline"), "3px dashed");
     assert_eq!(value("border-top: 3px solid", "border-top"), "3px solid");
     // An omitted width is still left out.
-    assert_eq!(value("border: solid red", "border"), "solid rgb(255, 0, 0)");
+    assert_eq!(value("border: solid red", "border"), "solid red");
     assert_eq!(value("outline: dashed", "outline"), "dashed");
     assert_eq!(value("border: none", "border"), "none");
     // Setting the width explicitly to the initial value counts as explicit.
     let mut d = block("border: solid red");
     d.set_property("border-top-width", "3px", false, &cx());
-    assert_eq!(d.property_value("border-top"), "3px solid rgb(255, 0, 0)");
+    assert_eq!(d.property_value("border-top"), "3px solid red");
 }
 
 #[test]
@@ -2797,4 +2779,77 @@ fn cssom_core_25_identifiers_in_resolved_values_are_escaped() {
     );
     Arc::make_mut(&mut s.inherited).list_style_type = ListStyleType::Other(Arc::from("a.b"));
     assert_eq!(resolved(&s, "list-style-type").as_deref(), Some("a\\.b"));
+}
+
+/// CSS Color 4 "serializing <color> values": a specified color given as a
+/// keyword (named color, `transparent`, `currentcolor`, system color)
+/// reads back as the keyword in ASCII lowercase; hex and functional forms
+/// keep the `rgb()` serialization.
+#[test]
+fn keyword_colors_read_back_as_the_keyword() {
+    assert_eq!(value("color: Red", "color"), "red");
+    assert_eq!(value("color: ReBeccaPurple", "color"), "rebeccapurple");
+    assert_eq!(value("color: TRANSPARENT", "color"), "transparent");
+    assert_eq!(value("color: CurrentColor", "color"), "currentcolor");
+    assert_eq!(value("color: ButtonFace", "color"), "buttonface");
+    assert_eq!(value("color: CanvasText", "color"), "canvastext");
+    assert_eq!(value("color: -WebKit-Link", "color"), "-webkit-link");
+    assert_eq!(value("color: #F00", "color"), "rgb(255, 0, 0)");
+    assert_eq!(value("color: rgb(255 0 0)", "color"), "rgb(255, 0, 0)");
+    assert_eq!(value("color: rgba(0 0 0 / 0)", "color"), "rgba(0, 0, 0, 0)");
+    assert_eq!(value("color: hsl(0 100% 50%)", "color"), "rgb(255, 0, 0)");
+    // Longhands and shorthands that contain colors.
+    assert_eq!(value("background-color: Blue", "background-color"), "blue");
+    assert_eq!(value("border: 1px Solid RED", "border"), "1px solid red");
+    assert_eq!(value("border: 1px solid RED", "border-top-color"), "red");
+    assert_eq!(
+        value("border-color: Red #00f GREEN", "border-color"),
+        "red rgb(0, 0, 255) green"
+    );
+    assert_eq!(
+        value("outline: 1px solid Teal", "outline"),
+        "1px solid teal"
+    );
+    assert_eq!(value("background: Red", "background"), "red");
+    assert_eq!(
+        value("background: url(a.png) Red", "background"),
+        "url(\"a.png\") red"
+    );
+    assert_eq!(
+        value(
+            "background: linear-gradient(Red, Transparent 50%, #00f)",
+            "background"
+        ),
+        "linear-gradient(red, transparent 50%, rgb(0, 0, 255))"
+    );
+    assert_eq!(
+        value(
+            "box-shadow: 1px 2px 3px Blue, inset 0 0 1px Currentcolor",
+            "box-shadow"
+        ),
+        "blue 1px 2px 3px, currentcolor 0px 0px 1px inset"
+    );
+    assert_eq!(
+        value("text-shadow: 1px 1px Gray", "text-shadow"),
+        "gray 1px 1px"
+    );
+    assert_eq!(
+        value("text-decoration: Underline WAVY Red", "text-decoration"),
+        "underline wavy red"
+    );
+    assert_eq!(value("caret-color: Red", "caret-color"), "red");
+    assert_eq!(value("accent-color: Red", "accent-color"), "red");
+    assert_eq!(
+        value("color: light-dark(Red, #00f)", "color"),
+        "light-dark(red, rgb(0, 0, 255))"
+    );
+    assert_eq!(
+        value("color: color-mix(in srgb, Red 25%, currentcolor)", "color"),
+        "color-mix(in srgb, red 25%, currentcolor 75%)"
+    );
+    // css_text keeps the keyword too.
+    assert_eq!(
+        block("color: RED; background-color: #fff").css_text(),
+        "color: red; background-color: rgb(255, 255, 255);"
+    );
 }
