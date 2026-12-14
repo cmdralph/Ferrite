@@ -165,8 +165,13 @@ pub(crate) struct EventsState {
     originals: RefCell<Option<Originals>>,
     /// The root scroll position in CSS px (`MouseEvent.pageX`).
     root_scroll: Cell<(f64, f64)>,
-    /// The last hyperlink activated and not yet followed.
+    /// The last hyperlink activated and not yet followed that starts a
+    /// navigation to another document, and the last one that does not (a
+    /// fragment of this document, `javascript:`): the latter cancels
+    /// nothing and is not cancelled, so a listener's `link.click()` is not
+    /// lost to the no-op link it runs in.
     activation: RefCell<Option<LinkActivation>>,
+    local_activation: RefCell<Option<LinkActivation>>,
     /// HTML §7.4.6.1 the document's "unload counter": raised while its
     /// `beforeunload`, `pagehide` and `unload` listeners run (see
     /// [`with_unload_counter`]).
@@ -190,38 +195,46 @@ pub(crate) fn set_root_scroll(host: &ScriptHost, x: f64, y: f64) {
     host.bindings.events.root_scroll.set((clean(x), clean(y)));
 }
 
-/// The hyperlink activated by the last dispatched event, if the engine
-/// has not followed it yet. A later activation replaces an earlier one
-/// (as a later navigation cancels an earlier one).
-pub(crate) fn take_link_activation(host: &ScriptHost) -> Option<LinkActivation> {
-    host.bindings.events.activation.borrow_mut().take()
+/// Record `activation`, as the engine follows it: a later one replaces an
+/// earlier one of its kind (as a later navigation cancels an earlier one),
+/// but one that does not navigate to another document does not replace
+/// one that does.
+pub(super) fn record_link_activation(host: &ScriptHost, activation: LinkActivation) {
+    let slot = if activation.navigates {
+        &host.bindings.events.activation
+    } else {
+        &host.bindings.events.local_activation
+    };
+    *slot.borrow_mut() = Some(activation);
 }
 
-/// Like [`take_link_activation`], for an activation that does not start a
-/// navigation to another document (it neither cancels nor is cancelled by
-/// a navigation a script requested): the engine follows it first.
-pub(crate) fn take_link_activation_unless_navigating(host: &ScriptHost) -> Option<LinkActivation> {
-    let mut activation = host.bindings.events.activation.borrow_mut();
-    if activation.as_ref().is_some_and(|a| !a.navigates) {
-        activation.take()
-    } else {
-        None
-    }
+/// The hyperlink activated by the last dispatched event that starts a
+/// navigation to another document, or else the one that does not, if the
+/// engine has not followed it yet.
+pub(crate) fn take_link_activation(host: &ScriptHost) -> Option<LinkActivation> {
+    let events = &host.bindings.events;
+    let navigating = events.activation.borrow_mut().take();
+    navigating.or_else(|| events.local_activation.borrow_mut().take())
+}
+
+/// The hyperlink activation that does not start a navigation to another
+/// document (it neither cancels nor is cancelled by a navigation a script
+/// requested): the engine follows it first.
+pub(crate) fn take_local_link_activation(host: &ScriptHost) -> Option<LinkActivation> {
+    host.bindings.events.local_activation.borrow_mut().take()
 }
 
 /// Forget the hyperlink activation not followed yet, if following it
 /// would start a navigation to another document: a navigation a script
 /// requests later replaces it.
 pub(crate) fn cancel_navigating_link_activation(host: &ScriptHost) {
-    let mut activation = host.bindings.events.activation.borrow_mut();
-    if activation.as_ref().is_some_and(|a| a.navigates) {
-        *activation = None;
-    }
+    host.bindings.events.activation.borrow_mut().take();
 }
 
 /// Whether a hyperlink activation waits for the engine.
 pub(crate) fn has_link_activation(host: &ScriptHost) -> bool {
-    host.bindings.events.activation.borrow().is_some()
+    let events = &host.bindings.events;
+    events.activation.borrow().is_some() || events.local_activation.borrow().is_some()
 }
 
 /// Whether the listener running now handles a trusted event the user's

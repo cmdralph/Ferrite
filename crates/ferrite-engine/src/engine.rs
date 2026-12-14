@@ -1108,9 +1108,7 @@ impl Engine {
         let mut acted = false;
         if let Some(runtime) = self.script.as_ref()
             && let Some(activation) =
-                crate::script::bindings::events::take_link_activation_unless_navigating(
-                    &runtime.host,
-                )
+                crate::script::bindings::events::take_local_link_activation(&runtime.host)
         {
             self.follow_activation(activation);
             acted = true;
