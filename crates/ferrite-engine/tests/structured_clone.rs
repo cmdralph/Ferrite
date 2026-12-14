@@ -448,6 +448,42 @@ fn maps_and_sets_survive() {
     });
 }
 
+/// Deleting an entry while an iterator is live leaves a hole in Boa's
+/// table; cloning steps over it.
+#[test]
+fn maps_and_sets_with_entries_deleted_during_iteration_survive() {
+    js::on_tab_thread(|| {
+        let mut p = page();
+        assert_eq!(
+            run(
+                &mut p,
+                "const m = new Map([['a', 1], ['b', 2], ['c', 3]]); const it = m.keys(); \
+                 m.delete(it.next().value); const c = structuredClone(m); \
+                 history.replaceState(m, ''); \
+                 return [c.size, c.has('a'), [...c].join('+'), history.state.size].join()"
+            ),
+            "2,false,b,2+c,3,2"
+        );
+        assert_eq!(
+            run(
+                &mut p,
+                "const s = new Set([1, 2, 3]); const it = s.values(); \
+                 s.delete(it.next().value); return [...structuredClone(s)].join()"
+            ),
+            "2,3"
+        );
+        assert_eq!(
+            run(
+                &mut p,
+                "const m = new Map([['a', 1], ['b', 2]]); let n; \
+                 m.forEach((v, k) => { if (k === 'a') { m.delete('a'); n = structuredClone(m).size; } }); \
+                 return n"
+            ),
+            "1"
+        );
+    });
+}
+
 #[test]
 fn errors_keep_name_and_message() {
     js::on_tab_thread(|| {

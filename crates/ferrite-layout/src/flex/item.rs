@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use ferrite_css::ComputedStyle;
-use ferrite_css::values::{Align, DisplayInside, MaxSize, Position, Size, Visibility};
+use ferrite_css::values::{
+    Align, DisplayInside, LengthPercentageOrAuto, MaxSize, Position, Size, Visibility,
+};
 use ferrite_gfx::SideOffsets;
 
 use super::algo::Ctx;
@@ -740,7 +742,13 @@ fn content_block_size(f: &BoxFragment, st: &ComputedStyle) -> Option<f32> {
                 {
                     continue;
                 }
-                bottom = bottom.max(b.border_box.max_y() + b.margin.bottom);
+                // An `auto` margin is free space, not content: it counts
+                // as 0 (the fragment holds its used value).
+                let margin = match b.style.spacing.margin[2] {
+                    LengthPercentageOrAuto::Auto => 0.0,
+                    LengthPercentageOrAuto::Length(_) => b.margin.bottom,
+                };
+                bottom = bottom.max(b.border_box.max_y() + margin);
             }
             Fragment::Line(ln) => bottom = bottom.max(ln.rect.max_y()),
             Fragment::Text(t) => bottom = bottom.max(t.rect.max_y()),

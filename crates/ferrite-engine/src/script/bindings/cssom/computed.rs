@@ -360,18 +360,27 @@ fn push_children<'a>(
     // Percentages of a block's children refer to its content box; a height
     // is definite when `height` is a length (or a percentage of a definite
     // height), and anonymous boxes are transparent to percentages (CSS 2.1
-    // §10.5, §9.2.1.1). An inline box's children keep their block
-    // container's.
+    // §10.5, §9.2.1.1). An absolutely positioned box's percentages always
+    // resolve, and opposite insets fix its height too (CSS Positioned
+    // Layout 3 §4). An inline box's children keep their block container's.
     let (rel_width, rel_height) = if matches!(b.kind, BoxFragmentKind::Inline { .. }) {
         (basis.rel_width, basis.rel_height)
     } else if b.node.is_none() && b.pseudo.is_none() {
         (content_width, basis.rel_height)
     } else {
-        let definite = match &b.style.box_.height {
-            StyleSize::Length(lv) => lv.resolve_opt(basis.rel_height).map(|_| content_height),
-            _ => None,
+        let style = &b.style.box_;
+        let abspos = matches!(style.position, Position::Absolute | Position::Fixed);
+        let [top, _, bottom, _] = &style.inset;
+        let definite = match &style.height {
+            StyleSize::Length(lv) => abspos || lv.resolve_opt(basis.rel_height).is_some(),
+            StyleSize::Auto => {
+                abspos
+                    && !matches!(top, LengthPercentageOrAuto::Auto)
+                    && !matches!(bottom, LengthPercentageOrAuto::Auto)
+            }
+            _ => false,
         };
-        (content_width, definite)
+        (content_width, definite.then_some(content_height))
     };
     let container = match icb {
         Some(icb) if !root_establishes_containing_block(&b.style) => icb,

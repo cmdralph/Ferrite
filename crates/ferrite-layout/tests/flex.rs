@@ -604,3 +604,24 @@ fn table_items_with_percentage_cells_take_their_max_content_width() {
     ));
     assert_eq!(l.rect("t").width(), 20.0);
 }
+
+/// An `auto` margin of a grid item is free space: it does not add to the
+/// automatic minimum size of a grid container in a column flexbox.
+#[test]
+fn auto_margins_of_grid_items_do_not_stop_the_grid_from_shrinking() {
+    let page = |header: u32, item: &str| {
+        css(&doc(
+            &format!(
+                "<div class=f style='flex-direction:column;height:600px'>\
+                 <div style='height:{header}px;flex-shrink:0'></div>\
+                 <div id=m style='display:grid;height:600px'>\
+                 <div id=c style='{item};width:200px;height:100px'></div></div></div>"
+            ),
+            "",
+        ))
+    };
+    let l = page(60, "margin:auto");
+    assert_eq!(l.rect("m"), r(0.0, 60.0, 800.0, 540.0));
+    assert_eq!(l.rect("c"), r(300.0, 280.0, 200.0, 100.0));
+    assert_eq!(page(450, "margin-bottom:auto").rect("m").height(), 150.0);
+}

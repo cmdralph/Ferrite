@@ -991,6 +991,24 @@ fn computed_relative_percentage_insets_use_the_content_box() {
             ),
             "50px -50px 100px -100px 0px 0px -10px 10px"
         );
+        // The height of an absolutely positioned parent is definite when it
+        // is a percentage or fixed by both insets, not when it is `auto`.
+        let mut p = page(
+            "<style>.r { position: relative; top: 50%; height: 10px }</style>\
+             <div style='position:fixed;top:0;right:0;bottom:0;left:0'><div id=a class=r></div></div>\
+             <div style='position:fixed;top:0;left:0;width:100%;height:100%'><div id=b class=r></div></div>\
+             <div style='position:absolute;top:0'><div id=c class=r></div></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const h = innerHeight / 2; ['a', 'b', 'c'].map(id => { \
+                   const e = document.getElementById(id), c = getComputedStyle(e); \
+                   return [parseFloat(c.top) / h, parseFloat(c.bottom) / h, \
+                           e.getBoundingClientRect().top / h].join(); }).join(' ')"
+            ),
+            "1,-1,1 1,-1,1 0,0,0"
+        );
     });
 }
 
@@ -1447,6 +1465,47 @@ fn removing_a_longhand_of_a_var_shorthand_keeps_the_others_rendering() {
             ),
             "0px,0px,10px"
         );
+    });
+}
+
+/// Removing a longhand of a `var()` shorthand uncovers the logical or
+/// physical counterpart the block declares before the shorthand.
+#[test]
+fn removing_a_longhand_of_a_var_shorthand_uncovers_an_earlier_counterpart() {
+    js::on_tab_thread(|| {
+        for (style, removed, read, expected) in [
+            (
+                "--p: 10px; padding-inline-start: 3px; padding: var(--p)",
+                "paddingLeft",
+                "[c.paddingTop, c.paddingRight, c.paddingBottom, c.paddingLeft]",
+                "10px,10px,10px,3px",
+            ),
+            (
+                "--p: 10px; padding: var(--p); padding-inline-start: 3px",
+                "paddingLeft",
+                "[c.paddingTop, c.paddingRight, c.paddingBottom, c.paddingLeft]",
+                "10px,10px,10px,3px",
+            ),
+            (
+                "--v: 8px; margin: 5px; margin-block: var(--v)",
+                "marginBlockStart",
+                "[c.marginTop, c.marginRight, c.marginBottom, c.marginLeft]",
+                "5px,5px,8px,5px",
+            ),
+        ] {
+            let mut p = page(&format!("<div id=d style='{style}'>x</div>"));
+            assert_eq!(
+                eval(
+                    &mut p,
+                    &format!(
+                        "const d = document.getElementById('d'); d.style.{removed} = ''; \
+                         const c = getComputedStyle(d); {read}.join() + d.style.{removed}"
+                    )
+                ),
+                expected,
+                "{style}"
+            );
+        }
     });
 }
 

@@ -737,20 +737,21 @@ fn transient_activation_lasts_five_seconds_after_a_trusted_trigger() {
             })
         };
         let mouse = || EventInit::MouseEvent(MouseInit::default());
+        let pointer = || EventInit::PointerEvent(MouseInit::default());
         // Not activation triggering: Escape, key releases, mouse movement,
         // script's own events.
         h.fire(d, "keydown", bubbling(), key("Escape"));
         h.fire(d, "keyup", bubbling(), key("a"));
         h.fire(d, "mousemove", bubbling(), mouse());
         h.fire(d, "mouseup", bubbling(), mouse());
+        h.fire(d, "pointerup", bubbling(), pointer());
         assert!(!has_transient_activation(&host));
         // Triggering: other keys, mouse and pointer presses, clicks.
         for (type_, init) in [
             ("keydown", key("a")),
             ("mousedown", mouse()),
-            ("pointerdown", EventInit::PointerEvent(MouseInit::default())),
-            ("pointerup", EventInit::PointerEvent(MouseInit::default())),
-            ("click", mouse()),
+            ("pointerdown", pointer()),
+            ("click", pointer()),
         ] {
             clear_transient_activation(&host);
             h.fire(d, type_, bubbling(), init);
@@ -762,7 +763,7 @@ fn transient_activation_lasts_five_seconds_after_a_trusted_trigger() {
         clock.advance_to(t0 + Duration::from_secs(5));
         assert!(!has_transient_activation(&host));
         // A browser-initiated navigation consumes it.
-        h.fire(d, "click", bubbling(), mouse());
+        h.fire(d, "click", bubbling(), pointer());
         assert!(has_transient_activation(&host));
         clear_transient_activation(&host);
         assert!(!has_transient_activation(&host));

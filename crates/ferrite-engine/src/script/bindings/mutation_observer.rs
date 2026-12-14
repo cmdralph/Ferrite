@@ -395,7 +395,7 @@ pub(crate) fn flush(realm: &mut dyn Realm, host: &ScriptHost) {
         report(
             CompatArea::Script,
             "MutationObserver queue limit",
-            "a MutationObserver's record queue is full (more than 1,000,000 records or 64 MiB); \
+            "a MutationObserver's record queue is full (more than 1,000,000 records, 64 MiB of old values or 16 MiB of node lists); \
              further records are dropped until it is read",
         );
     }

@@ -8,7 +8,9 @@
 
 use boa_engine::bigint::JsBigInt;
 use boa_engine::builtins::error::Error as ErrorData;
+use boa_engine::builtins::map::ordered_map::OrderedMap;
 use boa_engine::builtins::object::OrdinaryObject;
+use boa_engine::builtins::set::ordered_set::OrderedSet;
 use boa_engine::builtins::typed_array::{TypedArray, TypedArrayKind};
 use boa_engine::object::builtins::{
     AlignedVec, JsArrayBuffer, JsDataView, JsDate, JsMap, JsRegExp, JsSet, JsTypedArray,
@@ -266,47 +268,31 @@ fn view(target: &JsObject, context: &mut Context) -> Option<Builtin> {
 
 /// A snapshot of a map's entries, at most `budget` (see
 /// [`crate::api::Realm::map_entries`]); `None` beyond it, which stops the
-/// walk.
+/// walk. Reads the entry table itself: Boa's `for_each_native` never
+/// returns from a map with an entry deleted under a live iterator (the
+/// deletion leaves a hole it does not step over).
 pub(crate) fn map_entries(target: &JsObject, mut budget: usize) -> Option<Vec<(Value, Value)>> {
-    let mut out = Vec::new();
-    let mut over = false;
-    if let Ok(map) = JsMap::from_object(target.clone()) {
-        let _ = map.for_each_native(|key, value| {
-            match (
-                to_value_within(&key, &mut budget),
-                to_value_within(&value, &mut budget),
-            ) {
-                (Some(key), Some(value)) => {
-                    out.push((key, value));
-                    Ok(())
-                }
-                _ => {
-                    over = true;
-                    Err(JsError::from_opaque(JsValue::undefined()))
-                }
-            }
-        });
-    }
-    (!over).then_some(out)
+    let Some(map) = target.downcast_ref::<OrderedMap<JsValue>>() else {
+        return Some(Vec::new());
+    };
+    map.iter()
+        .map(|(key, value)| {
+            Some((
+                to_value_within(key, &mut budget)?,
+                to_value_within(value, &mut budget)?,
+            ))
+        })
+        .collect()
 }
 
 /// A snapshot of a set's values, as [`map_entries`].
 pub(crate) fn set_values(target: &JsObject, mut budget: usize) -> Option<Vec<Value>> {
-    let mut out = Vec::new();
-    let mut over = false;
-    if let Ok(set) = JsSet::from_object(target.clone()) {
-        let _ = set.for_each_native(|value| match to_value_within(&value, &mut budget) {
-            Some(value) => {
-                out.push(value);
-                Ok(())
-            }
-            None => {
-                over = true;
-                Err(JsError::from_opaque(JsValue::undefined()))
-            }
-        });
-    }
-    (!over).then_some(out)
+    let Some(set) = target.downcast_ref::<OrderedSet>() else {
+        return Some(Vec::new());
+    };
+    set.iter()
+        .map(|value| to_value_within(value, &mut budget))
+        .collect()
 }
 
 /// The bits of a BigInt value; `None` for a Symbol.

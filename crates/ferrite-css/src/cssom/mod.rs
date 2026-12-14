@@ -42,13 +42,14 @@ use std::sync::{Arc, LazyLock};
 use crate::parser::{
     parse_component_values, parse_declaration_list, parse_declaration_list_with_text,
 };
-use crate::properties::longhands::{L, Specified};
+use crate::properties::longhands::{L, Specified, to_physical};
 use crate::properties::shorthands::{SHORTHANDS, Sh};
 use crate::properties::{
     CssWideKeyword, DeclaredValue, ParserContext, PropId, PropertyDeclaration, SpecifiedValue,
     all_longhands, lookup,
 };
 use crate::syntax::{ComponentValue, RawDeclaration, Token};
+use crate::values::{Direction, WritingMode};
 
 pub use resolved::{UsedValues, needs_layout, resolved_property_names, resolved_value};
 
@@ -398,9 +399,13 @@ impl StyleDeclaration {
     /// afterwards is written as `<longhand>: revert-layer` right behind it,
     /// with the shorthand's importance: the style attribute is a cascade
     /// layer of its own, so that rolls it back to what it was before the
-    /// attribute, which is what removing it means. A block parsed from that
-    /// text holds the `revert-layer` declaration where the removed longhand
-    /// read `""`.
+    /// attribute, which is what removing it means. Where the block also
+    /// declares the longhand's logical or physical counterpart before the
+    /// shorthand, removing it uncovers that one, so the counterpart's value
+    /// is written instead. No text says this for every writing mode: the
+    /// counterpart is the one of horizontal left-to-right text. A block
+    /// parsed from the result holds these declarations where the removed
+    /// longhand read `""`.
     pub fn css_text(&self) -> String {
         let live = self.live_sources();
         let mut w = CssTextWriter {
@@ -549,12 +554,33 @@ impl StyleDeclaration {
             }
         }
         for l in &mut live {
+            let last = l.members.iter().filter_map(|m| self.get(m)).map(|e| e.seq);
+            let last = last.max().unwrap_or(0);
             l.removed = longhands_of(l.src.shorthand)
                 .into_iter()
                 .filter(|lh| self.get(&Name::Longhand(*lh)).is_none())
+                .map(|lh| {
+                    let uncovered = self.uncovered_counterpart(lh, last, l.important);
+                    (lh, uncovered.unwrap_or("revert-layer"))
+                })
                 .collect();
         }
         live
+    }
+
+    /// The value of the counterpart of `removed` that takes effect in
+    /// horizontal left-to-right text, if it is declared before sequence
+    /// number `before` with the same importance (another importance wins or
+    /// loses whatever the order).
+    fn uncovered_counterpart(&self, removed: L, before: u64, important: bool) -> Option<&str> {
+        let physical = |l| to_physical(l, WritingMode::HorizontalTb, Direction::Ltr);
+        counterparts(removed)
+            .iter()
+            .filter(|c| physical(**c) == physical(removed))
+            .filter_map(|c| self.get(&Name::Longhand(*c)))
+            .filter(|e| e.seq < before && e.important == important && !e.text.is_empty())
+            .max_by_key(|e| e.seq)
+            .map(|e| &*e.text)
     }
 
     /// Whether collapsing `parts` into `id` at the position of the first of
@@ -730,8 +756,9 @@ struct LiveSource<'a> {
     members: Vec<&'a Name>,
     /// The longhands of those entries.
     owned: Vec<L>,
-    /// The longhands of the shorthand that are no longer in the block.
-    removed: Vec<L>,
+    /// The longhands of the shorthand that are no longer in the block, each
+    /// with the value that stands for its absence.
+    removed: Vec<(L, &'a str)>,
     /// The last member that has a logical or physical counterpart declared
     /// before it (and not part of the shorthand): where the source is
     /// written, so that it comes after that counterpart (CSSOM 6.7.2, CSS
@@ -826,8 +853,7 @@ fn is_in_all(l: L) -> bool {
 /// Logical 1 §4).
 fn counterparts(l: L) -> &'static [L] {
     static MAP: LazyLock<Vec<Vec<L>>> = LazyLock::new(|| {
-        use crate::properties::longhands::{logical, to_physical};
-        use crate::values::{Direction, WritingMode};
+        use crate::properties::longhands::logical;
         let mut m: Vec<Vec<L>> = vec![Vec::new(); crate::properties::longhands::COUNT];
         for lg in crate::properties::longhands::ALL {
             if logical(*lg).is_none() {
@@ -928,8 +954,8 @@ impl<'a> CssTextWriter<'a> {
             for name in &cur.members {
                 self.done.insert(name);
             }
-            for l in &cur.removed {
-                push_declaration(&mut self.out, l.name(), "revert-layer", cur.important);
+            for (l, value) in &cur.removed {
+                push_declaration(&mut self.out, l.name(), value, cur.important);
             }
             stack.pop();
         }

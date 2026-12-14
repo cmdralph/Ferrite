@@ -250,13 +250,15 @@ const TRANSIENT_ACTIVATION_DURATION: Duration = Duration::from_secs(5);
 
 /// HTML §6.4.2 "activation triggering input event": a `keydown` other than
 /// Escape, `mousedown`, `pointerdown` of a mouse (the engine's only
-/// pointer), `pointerup`, and `click`. Only the events the engine fires
-/// are trusted.
+/// pointer), and `click`. `pointerup` counts only for other pointers: the
+/// release of the mouse's Back button must not give the page a gesture
+/// against the traversal its press started. Only the events the engine
+/// fires are trusted.
 fn is_activation_trigger(type_: &str, init: &EventInit) -> bool {
     match init {
         EventInit::KeyboardEvent(key) => type_ == "keydown" && key.key != "Escape",
-        EventInit::PointerEvent(_) => matches!(type_, "pointerdown" | "pointerup"),
-        EventInit::MouseEvent(_) => matches!(type_, "mousedown" | "click"),
+        EventInit::PointerEvent(_) => matches!(type_, "pointerdown" | "click"),
+        EventInit::MouseEvent(_) => type_ == "mousedown",
         _ => false,
     }
 }

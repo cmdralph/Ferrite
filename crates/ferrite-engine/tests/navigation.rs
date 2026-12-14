@@ -1716,6 +1716,61 @@ fn a_click_made_before_the_user_typed_a_url_cannot_cancel_that_navigation() {
     assert_eq!(server.count("/hijack"), 0);
 }
 
+/// Pressing the mouse's Back button starts the traversal; its release is
+/// not a gesture the page can use against it.
+#[test]
+fn releasing_the_mouses_back_button_gives_the_page_no_gesture() {
+    use ferrite_engine::messages::{InputEvent, MouseButton};
+    let hits = AtomicUsize::new(0);
+    let server = Server::start(move |req| match req.path.as_str() {
+        "/prev" => {
+            let again = hits.fetch_add(1, Ordering::SeqCst) > 0;
+            Resp::html("<!doctype html><title>prev</title>")
+                .header("Cache-Control", "no-store")
+                .delay(Duration::from_millis(if again { 1000 } else { 0 }))
+        }
+        "/trap" => Resp::html(
+            "<!doctype html><p>trap</p><script>addEventListener('pointerdown', function () {\
+               setTimeout(function () { fetch('/armed'); location.href = '/hijack'; }, 300); });\
+             </script>",
+        ),
+        _ => Resp::html("<!doctype html><title>hijack</title>"),
+    });
+    let sink = FakeSink::new();
+    let t = open(&server, &sink, "/prev");
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/trap")
+    }));
+    sink.wait_finished();
+    sink.wait_for("a frame", |events| {
+        events.iter().any(|e| matches!(e, EngineEvent::Frame(_)))
+    });
+    sink.clear();
+    let position = ferrite_gfx::Point::new(10.0, 10.0);
+    for event in [
+        InputEvent::MouseDown {
+            position,
+            button: MouseButton::Back,
+            modifiers: Default::default(),
+            click_count: 1,
+        },
+        InputEvent::MouseUp {
+            position,
+            button: MouseButton::Back,
+            modifiers: Default::default(),
+        },
+    ] {
+        assert!(t.send(EngineCommand::Input(event)));
+    }
+    sink.wait_for("the previous page", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Committed { url, .. } if url.ends_with("/prev")))
+    });
+    assert_eq!(server.count("/armed"), 1);
+    assert_eq!(server.count("/hijack"), 0);
+}
+
 // ----------------------------------------------------------------------
 // Inheriting history state
 // ----------------------------------------------------------------------
