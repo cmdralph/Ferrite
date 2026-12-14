@@ -424,6 +424,9 @@ pub struct FlexGridGroup {
     pub flex_shrink: f32,
     /// `auto` = `Size::Auto`; `content` = `Size::MaxContent`.
     pub flex_basis: Size,
+    /// `flex_basis` is the keyword `content` and not `max-content`, which
+    /// lay out the same but are not the same value.
+    pub flex_basis_content: bool,
     pub order: i32,
     pub justify_content: Align,
     pub align_content: Align,
@@ -472,6 +475,7 @@ impl Default for FlexGridGroup {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Size::Auto,
+            flex_basis_content: false,
             order: 0,
             justify_content: Align::Normal,
             align_content: Align::Normal,

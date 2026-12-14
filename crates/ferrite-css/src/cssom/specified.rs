@@ -1401,6 +1401,7 @@ fn push_size(out: &mut String, s: &SizeValue) {
         SizeValue::Length(l) => push_length(out, l),
         SizeValue::MinContent => out.push_str("min-content"),
         SizeValue::MaxContent => out.push_str("max-content"),
+        SizeValue::Content => out.push_str("content"),
         SizeValue::FitContent(None) => out.push_str("fit-content"),
         SizeValue::FitContent(Some(l)) => {
             out.push_str("fit-content(");

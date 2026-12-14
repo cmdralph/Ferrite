@@ -554,7 +554,7 @@ impl<'a> Computer<'a> {
             SizeValue::Auto | SizeValue::None => Size::Auto,
             SizeValue::Length(l) => Size::Length(self.length(l)),
             SizeValue::MinContent => Size::MinContent,
-            SizeValue::MaxContent => Size::MaxContent,
+            SizeValue::MaxContent | SizeValue::Content => Size::MaxContent,
             SizeValue::FitContent(l) => Size::FitContent(l.as_ref().map(|l| self.length(l))),
             SizeValue::Stretch => Size::Stretch,
         }
@@ -565,7 +565,7 @@ impl<'a> Computer<'a> {
             SizeValue::Auto | SizeValue::None => MaxSize::None,
             SizeValue::Length(l) => MaxSize::Length(self.length(l)),
             SizeValue::MinContent => MaxSize::MinContent,
-            SizeValue::MaxContent => MaxSize::MaxContent,
+            SizeValue::MaxContent | SizeValue::Content => MaxSize::MaxContent,
             SizeValue::FitContent(l) => MaxSize::FitContent(l.as_ref().map(|l| self.length(l))),
             SizeValue::Stretch => MaxSize::Stretch,
         }
@@ -1051,6 +1051,8 @@ impl<'a> Computer<'a> {
             (L::FlexBasis, S::Size(s)) => {
                 let v = self.size(s);
                 set!(self.style, flex_grid, [flex_basis], v);
+                let content = matches!(s, SizeValue::Content);
+                set!(self.style, flex_grid, [flex_basis_content], content);
             }
             (L::Order, S::Integer(n)) => {
                 let v = to_i32(self.number(n));
@@ -1397,7 +1399,10 @@ impl<'a> Computer<'a> {
             L::FlexWrap => cp!(dst, src, flex_grid, [flex_wrap]),
             L::FlexGrow => cp!(dst, src, flex_grid, [flex_grow]),
             L::FlexShrink => cp!(dst, src, flex_grid, [flex_shrink]),
-            L::FlexBasis => cp!(dst, src, flex_grid, [flex_basis]),
+            L::FlexBasis => {
+                cp!(dst, src, flex_grid, [flex_basis]);
+                cp!(dst, src, flex_grid, [flex_basis_content]);
+            }
             L::Order => cp!(dst, src, flex_grid, [order]),
             L::JustifyContent => {
                 cp!(dst, src, flex_grid, [justify_content]);

@@ -1514,7 +1514,7 @@ fn resolve_longhand(style: &ComputedStyle, l: L, used: &UsedValues) -> Option<St
         L::FlexGrow => num(fg.flex_grow),
         L::FlexShrink => num(fg.flex_shrink),
         L::FlexBasis => match &fg.flex_basis {
-            Size::MaxContent => "content".to_string(),
+            Size::MaxContent if fg.flex_basis_content => "content".to_string(),
             other => size(other),
         },
         L::Order => fg.order.to_string(),

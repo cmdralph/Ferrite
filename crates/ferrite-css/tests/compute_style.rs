@@ -937,3 +937,32 @@ fn cssom_core_22_three_dimensional_individual_transforms() {
         assert_eq!(read(&format!("{p}: {first}"), p), first, "{p}: {css}");
     }
 }
+
+/// `flex-basis: content` and `max-content` both lay out as max-content but
+/// are different keywords (Flexbox 1 §7.1.1).
+#[test]
+fn cssom_core_23_flex_basis_content_and_max_content_stay_apart() {
+    use ferrite_css::cssom::{UsedValues, resolved_value};
+    let read = |css: &str| {
+        let s = child(css);
+        (
+            s.flex_grid.flex_basis.clone(),
+            resolved_value(&s, "flex-basis", &UsedValues::default()).unwrap_or_default(),
+        )
+    };
+    assert_eq!(
+        read("flex-basis: content"),
+        (Size::MaxContent, "content".into())
+    );
+    assert_eq!(
+        read("flex-basis: max-content"),
+        (Size::MaxContent, "max-content".into())
+    );
+    assert_eq!(read("flex: 1 content").1, "content");
+    assert_eq!(read("flex-basis: auto").1, "auto");
+    // The later declaration wins, flag included.
+    assert_eq!(
+        read("flex-basis: content; flex-basis: max-content").1,
+        "max-content"
+    );
+}

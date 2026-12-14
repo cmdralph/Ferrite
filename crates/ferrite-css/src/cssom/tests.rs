@@ -2688,3 +2688,13 @@ fn cssom_core_15_automatic_minimum_size_resolves_to_zero() {
     );
     assert_eq!(resolved(&s, "min-width").as_deref(), Some("5px"));
 }
+
+#[test]
+fn cssom_core_23_flex_basis_content_reads_back_as_content() {
+    assert_eq!(value("flex-basis: content", "flex-basis"), "content");
+    assert_eq!(
+        value("flex-basis: max-content", "flex-basis"),
+        "max-content"
+    );
+    assert_eq!(value("flex: 1 1 content", "flex-basis"), "content");
+}
