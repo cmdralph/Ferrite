@@ -26,8 +26,6 @@ Waiting on the owner:
 - **Tab crash isolation** (see Known issues): (A) tabs in their own
   processes, (B) depth guards patched into Boa, or (C) both. Recommended:
   C. Until then the browser runs without scripting.
-- The worktrees under `.claude/worktrees/` and their `worktree-*` branches
-  can be removed: all are merged and clean.
 - The W3C XML Conformance Test Suite is not vendored (it is a download).
   The runner `crates/ferrite-xml/tests/xmlconf.rs` is ready for it.
 
