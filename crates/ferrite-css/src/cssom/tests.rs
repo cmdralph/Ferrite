@@ -2604,3 +2604,55 @@ fn cssom_core_16_urls_read_back_as_written() {
     let b = StyleDeclaration::parse(&d.css_text(), &c);
     assert_eq!(b.css_text(), d.css_text());
 }
+
+#[test]
+fn cssom_core_13_inverse_trigonometry_round_trips() {
+    let t = value("rotate: atan2(1em, 10px)", "rotate");
+    assert_eq!(t, "atan2(1em, 10px)");
+    assert_eq!(value(&format!("rotate: {t}"), "rotate"), t);
+    for css in [
+        "rotate: asin(0.5em / 10px)",
+        "rotate: calc(atan2(1em, 10px) + 10deg)",
+        "opacity: cos(atan2(1em, 2px))",
+        "opacity: sin(atan2(1em, 2px) + 10deg)",
+        "opacity: tan(atan(1em / 10px) / 2)",
+    ] {
+        let name = css.split(':').next().unwrap();
+        let t = value(css, name);
+        assert!(!t.contains("57.29") && !t.contains("0.0174"), "{css}: {t}");
+        assert_eq!(value(&format!("{name}: {t}"), name), t, "{css}");
+    }
+    // A number that happens to be the factor stays a number.
+    let t = value("opacity: sin(2 * 0.017453292)", "opacity");
+    assert_eq!(value(&format!("opacity: {t}"), "opacity"), t);
+}
+
+#[test]
+fn cssom_core_14_infinity_inside_a_calc_is_kept() {
+    assert_eq!(
+        value(
+            "border-top-left-radius: calc(infinity * 1em)",
+            "border-top-left-radius"
+        ),
+        "calc(infinity * 1em)"
+    );
+    assert_eq!(
+        value(
+            "width: clamp(0px, (100% - 500px) * infinity, 10px)",
+            "width"
+        ),
+        "clamp(0px, (100% - 500px) * infinity, 10px)"
+    );
+    assert_eq!(
+        value("left: calc(-infinity * 1em)", "left"),
+        "calc(-infinity * 1em)"
+    );
+    // A computed percentage that overflowed.
+    let mut s = style();
+    Arc::make_mut(&mut s.box_).max_width =
+        MaxSize::Length(LengthPercentage::Percent(f32::INFINITY));
+    assert_eq!(
+        resolved(&s, "max-width").as_deref(),
+        Some("calc(infinity * 1%)")
+    );
+}

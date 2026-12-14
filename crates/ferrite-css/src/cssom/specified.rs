@@ -27,7 +27,9 @@ use crate::properties::image::{
 use crate::properties::longhands::{
     SizeValue, SpecBgSize, SpecVerticalAlign, Specified, TabSizeValue,
 };
-use crate::properties::numeric::{CalcNode, NumberOrPercent, SpecLength, SpecNumber, TrigFn};
+use crate::properties::numeric::{
+    CalcNode, DEG_PER_RAD, NumberOrPercent, RAD_PER_DEG, SpecLength, SpecNumber, TrigFn,
+};
 use crate::properties::shapes::{SpecClipPath, SpecRadius, SpecShape};
 use crate::syntax::{Token, serialize_token};
 use crate::values::*;
@@ -125,9 +127,94 @@ enum Slot {
     Factor,
 }
 
+/// `asin()`, `acos()`, `atan()` and `atan2()` are stored as the function
+/// (in radians) times `180/π`, so that they are angles in degrees. The
+/// function itself, when `node` is that product.
+fn inverse_trig(node: &CalcNode) -> Option<&CalcNode> {
+    match node {
+        CalcNode::Product(f) => match f.as_slice() {
+            [
+                inner @ (CalcNode::Trig(TrigFn::Asin | TrigFn::Acos | TrigFn::Atan, _)
+                | CalcNode::Atan2(..)),
+                CalcNode::Number(k),
+            ] if k.to_bits() == DEG_PER_RAD.to_bits() => Some(inner),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `node` is a number expression made of an angle: it has a
+/// dimension leaf or an inverse trigonometric function, which is what the
+/// parser turns into radians for `sin()`, `cos()` and `tan()`.
+fn is_angle(node: &CalcNode, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let any = |items: &[CalcNode]| items.iter().any(|n| is_angle(n, depth + 1));
+    match node {
+        CalcNode::Dimension(_) => true,
+        n if inverse_trig(n).is_some() => true,
+        CalcNode::Sum(v) | CalcNode::Product(v) | CalcNode::Min(v) | CalcNode::Max(v) => any(v),
+        CalcNode::Negate(a) | CalcNode::Invert(a) | CalcNode::Abs(a) => is_angle(a, depth + 1),
+        CalcNode::Clamp(lo, v, hi) => {
+            is_angle(v, depth + 1)
+                || lo.as_deref().is_some_and(|n| is_angle(n, depth + 1))
+                || hi.as_deref().is_some_and(|n| is_angle(n, depth + 1))
+        }
+        CalcNode::Round(_, a, b) | CalcNode::Mod(a, b) | CalcNode::Rem(a, b) => {
+            is_angle(a, depth + 1) || is_angle(b, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// The angle (in degrees) a `sin()`, `cos()` or `tan()` argument was
+/// converted from: `x * π/180`.
+fn trig_angle(arg: &CalcNode) -> Option<&CalcNode> {
+    match arg {
+        CalcNode::Product(f) => match f.as_slice() {
+            [x, CalcNode::Number(k)] if k.to_bits() == RAD_PER_DEG.to_bits() && is_angle(x, 0) => {
+                Some(x)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A number inside a math function: `infinity` and `NaN` are keywords
+/// there, not the `0` a plain number falls back to.
+fn push_calc_number(out: &mut String, v: f32) {
+    if v.is_nan() {
+        out.push_str("NaN");
+    } else if v == f32::INFINITY {
+        out.push_str("infinity");
+    } else if v == f32::NEG_INFINITY {
+        out.push_str("-infinity");
+    } else {
+        push_f32(out, v);
+    }
+}
+
+/// A dimension inside a math function; a non-finite one is written as the
+/// number times one unit.
+fn calc_dimension(out: &mut String, v: f32, unit: &str) {
+    if v.is_finite() {
+        dimension(out, v, unit);
+    } else {
+        out.push('(');
+        push_calc_number(out, v);
+        out.push_str(" * 1");
+        out.push_str(unit);
+        out.push(')');
+    }
+}
+
 /// Serialize a specified math expression. `unit` is appended to
 /// canonical-unit dimension leaves (`deg` in angle contexts).
 pub(crate) fn push_calc(out: &mut String, node: &CalcNode, unit: &str) {
+    let node = inverse_trig(node).unwrap_or(node);
     match node {
         CalcNode::Sum(_)
         | CalcNode::Product(_)
@@ -158,11 +245,14 @@ fn push_func(out: &mut String, name: &str, args: &[&CalcNode], unit: &str) {
 }
 
 fn push_node(out: &mut String, node: &CalcNode, slot: Slot, unit: &str) {
+    if let Some(inner) = inverse_trig(node) {
+        return push_node(out, inner, slot, unit);
+    }
     match node {
-        CalcNode::Number(v) => push_f32(out, *v),
-        CalcNode::Percent(v) => dimension(out, *v, "%"),
-        CalcNode::Length(v, u) => dimension(out, *v, u.as_css()),
-        CalcNode::Dimension(v) => dimension(out, *v, unit),
+        CalcNode::Number(v) => push_calc_number(out, *v),
+        CalcNode::Percent(v) => calc_dimension(out, *v, "%"),
+        CalcNode::Length(v, u) => calc_dimension(out, *v, u.as_css()),
+        CalcNode::Dimension(v) => calc_dimension(out, *v, unit),
         CalcNode::Sum(terms) => {
             let paren = matches!(slot, Slot::Factor | Slot::Sub | Slot::Term);
             if paren {
@@ -275,7 +365,12 @@ fn push_node(out: &mut String, node: &CalcNode, slot: Slot, unit: &str) {
                 TrigFn::Acos => "acos",
                 TrigFn::Atan => "atan",
             };
-            push_func(out, name, &[a], "");
+            match trig_angle(a) {
+                Some(angle) if matches!(f, TrigFn::Sin | TrigFn::Cos | TrigFn::Tan) => {
+                    push_func(out, name, &[angle], "deg");
+                }
+                _ => push_func(out, name, &[a], ""),
+            }
         }
         CalcNode::Atan2(a, b) => push_func(out, "atan2", &[a, b], unit),
         CalcNode::Pow(a, b) => push_func(out, "pow", &[a, b], unit),

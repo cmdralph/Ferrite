@@ -198,6 +198,9 @@ fn color(style: &ComputedStyle, c: ColorValue) -> String {
 fn lp(l: &LengthPercentage) -> String {
     match l {
         LengthPercentage::Px(v) => px(*v),
+        LengthPercentage::Percent(p) if !p.is_finite() => {
+            format!("calc({} * 1%)", unbounded_keyword(*p))
+        }
         LengthPercentage::Percent(p) => {
             let mut s = num(*p);
             s.push('%');
@@ -280,6 +283,31 @@ fn push_calc_expr(out: &mut String, e: &CalcExpr) {
     }
 }
 
+fn unbounded_keyword(v: f32) -> &'static str {
+    if v.is_nan() {
+        "NaN"
+    } else if v > 0.0 {
+        "infinity"
+    } else {
+        "-infinity"
+    }
+}
+
+/// A non-finite number inside a `calc()`: the keyword, times one `unit`
+/// for a dimension.
+fn push_unbounded(out: &mut String, v: f32, unit: &str) {
+    let keyword = unbounded_keyword(v);
+    if unit.is_empty() {
+        out.push_str(keyword);
+    } else {
+        out.push('(');
+        out.push_str(keyword);
+        out.push_str(" * 1");
+        out.push_str(unit);
+        out.push(')');
+    }
+}
+
 fn push_expr(out: &mut String, e: &CalcExpr, depth: usize) {
     if depth > MAX_EXPR_DEPTH {
         out.push_str("0px");
@@ -299,6 +327,7 @@ fn push_expr(out: &mut String, e: &CalcExpr, depth: usize) {
     };
     match e {
         CalcExpr::Px(v) => out.push_str(&px(*v)),
+        CalcExpr::Percent(p) if !p.is_finite() => push_unbounded(out, *p, "%"),
         CalcExpr::Percent(p) => {
             push_f32(out, *p);
             out.push('%');
@@ -333,7 +362,11 @@ fn push_expr(out: &mut String, e: &CalcExpr, depth: usize) {
                 out.push(')');
             }
             out.push_str(" * ");
-            push_f32(out, *k);
+            if k.is_finite() {
+                push_f32(out, *k);
+            } else {
+                push_unbounded(out, *k, "");
+            }
         }
         CalcExpr::Min(items) => args(out, "min", items),
         CalcExpr::Max(items) => args(out, "max", items),

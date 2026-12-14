@@ -1529,7 +1529,7 @@ impl CalcParser<'_> {
                 let a = if t.is_number() {
                     a
                 } else if t == CalcType::of(Dim::Angle) {
-                    CalcNode::Product(vec![a, CalcNode::Number(std::f32::consts::PI / 180.0)])
+                    CalcNode::Product(vec![a, CalcNode::Number(RAD_PER_DEG)])
                 } else {
                     return Err(ParseError);
                 };
@@ -1604,8 +1604,15 @@ impl CalcParser<'_> {
     }
 }
 
+/// Degrees per radian and radians per degree: the factors the parser puts
+/// around the trigonometric functions of angles (which work in radians),
+/// so that an angle is stored in degrees. The serializer takes them out
+/// again by comparing exactly.
+pub(crate) const DEG_PER_RAD: f32 = 180.0 / std::f32::consts::PI;
+pub(crate) const RAD_PER_DEG: f32 = std::f32::consts::PI / 180.0;
+
 fn to_degrees(n: CalcNode) -> CalcNode {
-    CalcNode::Product(vec![n, CalcNode::Number(180.0 / std::f32::consts::PI)])
+    CalcNode::Product(vec![n, CalcNode::Number(DEG_PER_RAD)])
 }
 
 #[cfg(test)]
