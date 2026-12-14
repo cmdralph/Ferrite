@@ -544,6 +544,9 @@ pub(crate) enum SizeValue {
     Length(SpecLength),
     MinContent,
     MaxContent,
+    /// `flex-basis: content`: laid out as `max-content`, but another
+    /// keyword (Flexbox 1 §7.1.1).
+    Content,
     FitContent(Option<SpecLength>),
     Stretch,
 }
@@ -2425,7 +2428,7 @@ fn parse_longhand_inner(l: L, i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Sp
         L::FlexGrow | L::FlexShrink => S::Number(parse_number(i, cx, Range::NonNegative)?),
         L::FlexBasis => {
             if i.try_ident("content") {
-                S::Size(SizeValue::MaxContent)
+                S::Size(SizeValue::Content)
             } else {
                 S::Size(parse_size(i, cx, false)?)
             }

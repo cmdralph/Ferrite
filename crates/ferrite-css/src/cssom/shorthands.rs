@@ -154,9 +154,12 @@ fn join_nonempty(parts: &[&str]) -> String {
 }
 
 /// `<line-width> || <line-style> || <color>` with initial parts omitted
-/// (`none` when all are initial).
+/// (`none` when all are initial). A width is initial when it reads
+/// `medium`: the caller hands that text in for a width the declaration
+/// left out, and the written `3px` stays.
 fn border_side(w: &str, s: &str, c: &str, omit: bool) -> String {
-    let w_default = omit && w == "3px";
+    // The caller passes `medium` for a width the shorthand filled in.
+    let w_default = omit && w == "medium";
     let s_default = omit && s == "none";
     let c_default = omit && c == "currentcolor";
     let out = join_nonempty(&[
@@ -176,14 +179,44 @@ fn all_equal(items: &[&str]) -> bool {
 }
 
 /// Whether a `<grid-line>` text is a lone custom identifier (for which an
-/// omitted end copies the start).
+/// omitted end copies the start): not `auto`, not a `span` or integer form,
+/// and one word (an escape may hold a space).
 fn is_ident_line(text: &str) -> bool {
-    text != "auto"
-        && !text.starts_with("span")
-        && !text
+    if text == "auto" || text == "span" || text.starts_with("span ") {
+        return false;
+    }
+    let mut chars = text.chars().peekable();
+    let numeric = match chars.peek() {
+        None => return false,
+        Some(c) if c.is_ascii_digit() => true,
+        Some('+' | '-') => text
             .chars()
-            .next()
-            .is_none_or(|c| c.is_ascii_digit() || c == '-' || c == '+')
+            .nth(1)
+            .is_some_and(|c| c.is_ascii_digit() || c == '.'),
+        _ => false,
+    };
+    if numeric {
+        return false;
+    }
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                // An escape: one character, or up to six hex digits and
+                // the whitespace that ends them.
+                if chars.next().is_some_and(|h| h.is_ascii_hexdigit()) {
+                    for _ in 0..5 {
+                        if chars.next_if(char::is_ascii_hexdigit).is_none() {
+                            break;
+                        }
+                    }
+                    chars.next_if(|c| *c == ' ');
+                }
+            }
+            ' ' => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 fn omitted_line(start: &str) -> &str {
@@ -706,7 +739,10 @@ fn grid_template(rows: &str, cols: &str, areas: &str) -> Option<String> {
     // area strings, names before them.
     let strings = split_words(areas);
     let items = split_words(rows);
-    if rows == "none" || rows.contains("repeat(") || rows.starts_with("subgrid") {
+    // The areas form takes an <explicit-track-list> after the `/`, and
+    // plain <track-size>s for the rows: no repeat(), no subgrid.
+    let not_explicit = |t: &str| t.contains("repeat(") || t.starts_with("subgrid");
+    if rows == "none" || not_explicit(rows) || not_explicit(cols) {
         return None;
     }
     let mut out = Vec::new();
@@ -875,9 +911,8 @@ pub(super) fn split_unstored(sh: Sh, values: &[ComponentValue]) -> Option<Vec<(L
         Sh::Transition => tokens::split_transition(values),
         Sh::Animation => tokens::split_animation(values),
         Sh::ScrollMargin | Sh::ScrollPadding => tokens::split_box(values, sh.longhands()),
-        Sh::OverscrollBehavior | Sh::ContainIntrinsicSize => {
-            tokens::split_pair(values, sh.longhands())
-        }
+        Sh::OverscrollBehavior => tokens::split_pair(values, sh.longhands()),
+        Sh::ContainIntrinsicSize => tokens::split_contain_intrinsic(values, sh.longhands()),
         Sh::Columns => tokens::split_columns(values),
         Sh::ColumnRule => tokens::split_column_rule(values),
         Sh::Container => tokens::split_container(values),

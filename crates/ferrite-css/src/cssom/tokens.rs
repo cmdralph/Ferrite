@@ -304,6 +304,34 @@ pub(crate) fn split_pair(values: &[ComponentValue], sides: &[L]) -> Option<Split
     }
 }
 
+/// `contain-intrinsic-size: [ auto? [ none | <length> ] ]{1,2}`: an `auto`
+/// belongs to the value after it.
+pub(crate) fn split_contain_intrinsic(values: &[ComponentValue], sides: &[L]) -> Option<Split> {
+    let mut groups: Vec<String> = Vec::with_capacity(2);
+    let mut auto = false;
+    for v in values.iter().filter(|v| !v.is_whitespace()) {
+        let text = text_of(v, true);
+        if !auto && text == "auto" {
+            auto = true;
+            continue;
+        }
+        groups.push(if auto { format!("auto {text}") } else { text });
+        auto = false;
+    }
+    if auto {
+        return None;
+    }
+    let (a, b) = match groups.as_slice() {
+        [a] => (a, a),
+        [a, b] => (a, b),
+        _ => return None,
+    };
+    match sides {
+        [x, y] => Some(vec![(*x, a.clone()), (*y, b.clone())]),
+        _ => None,
+    }
+}
+
 /// `columns: <'column-width'> || <'column-count'>`.
 pub(crate) fn split_columns(values: &[ComponentValue]) -> Option<Split> {
     let vals: Vec<&ComponentValue> = values.iter().filter(|v| !v.is_whitespace()).collect();

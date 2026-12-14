@@ -724,6 +724,9 @@ fn apply_range(v: f32, range: Range) -> f32 {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SpecNumber {
     Value(f32),
+    /// An `<integer>` literal that an `f32` cannot hold exactly (beyond
+    /// 2^24), such as a large `z-index`.
+    Int(i32),
     Calc(Arc<CalcNode>, Range),
 }
 
@@ -731,6 +734,7 @@ impl SpecNumber {
     pub(crate) fn compute(&self, r: &dyn UnitResolver) -> f32 {
         match self {
             SpecNumber::Value(v) => *v,
+            SpecNumber::Int(v) => *v as f32,
             SpecNumber::Calc(node, range) => apply_range(finite(node.eval(r, 0.0)), *range),
         }
     }
@@ -739,6 +743,7 @@ impl SpecNumber {
     pub(crate) fn constant(&self) -> Option<f32> {
         match self {
             SpecNumber::Value(v) => Some(*v),
+            SpecNumber::Int(v) => Some(*v as f32),
             SpecNumber::Calc(..) => None,
         }
     }
@@ -1018,6 +1023,22 @@ pub(crate) fn parse_integer(
                 _ => Ok(v),
             }
         };
+        // Integers beyond 2^24 are not exact as an f32.
+        let exact = i.try_parse(|i| match i.next() {
+            Some(ComponentValue::Token(Token::Number(n)))
+                if n.is_integer
+                    && n.value.abs() > 16_777_216.0
+                    && n.value >= f64::from(i32::MIN)
+                    && n.value <= f64::from(i32::MAX)
+                    && min.is_none_or(|m| n.value >= f64::from(m)) =>
+            {
+                Ok(n.value as i32)
+            }
+            _ => Err(ParseError),
+        });
+        if let Ok(v) = exact {
+            return Ok(SpecNumber::Int(v));
+        }
         match parse_one(i, cx, want, None)? {
             Parsed::Number(v, true) => Ok(SpecNumber::Value(check(v)?)),
             Parsed::Calc(node, ty) if ty.is_number() => match fold(node) {
@@ -1508,7 +1529,7 @@ impl CalcParser<'_> {
                 let a = if t.is_number() {
                     a
                 } else if t == CalcType::of(Dim::Angle) {
-                    CalcNode::Product(vec![a, CalcNode::Number(std::f32::consts::PI / 180.0)])
+                    CalcNode::Product(vec![a, CalcNode::Number(RAD_PER_DEG)])
                 } else {
                     return Err(ParseError);
                 };
@@ -1583,8 +1604,15 @@ impl CalcParser<'_> {
     }
 }
 
+/// Degrees per radian and radians per degree: the factors the parser puts
+/// around the trigonometric functions of angles (which work in radians),
+/// so that an angle is stored in degrees. The serializer takes them out
+/// again by comparing exactly.
+pub(crate) const DEG_PER_RAD: f32 = 180.0 / std::f32::consts::PI;
+pub(crate) const RAD_PER_DEG: f32 = std::f32::consts::PI / 180.0;
+
 fn to_degrees(n: CalcNode) -> CalcNode {
-    CalcNode::Product(vec![n, CalcNode::Number(180.0 / std::f32::consts::PI)])
+    CalcNode::Product(vec![n, CalcNode::Number(DEG_PER_RAD)])
 }
 
 #[cfg(test)]

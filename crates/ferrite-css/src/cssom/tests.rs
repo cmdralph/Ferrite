@@ -1170,15 +1170,19 @@ fn var_values_keep_their_tokens() {
 
 #[test]
 fn custom_properties() {
+    // A custom property keeps the author's text, trimmed (CSS Variables 1 §2).
     let mut d = block("--A:  1px   2px ; --b: {a: b}; --empty:;");
-    assert_eq!(d.property_value("--A"), "1px 2px");
+    assert_eq!(d.property_value("--A"), "1px   2px");
     assert_eq!(d.property_value("--a"), "");
     assert_eq!(d.property_value("--b"), "{a: b}");
     assert_eq!(d.property_value("--empty"), "");
     assert_eq!(d.len(), 3);
     assert!(d.set_property("--x", "Foo  Bar", false, &cx()));
-    assert_eq!(d.property_value("--x"), "Foo Bar");
-    assert!(!d.set_property("--x", "Foo Bar", false, &cx()), "unchanged");
+    assert_eq!(d.property_value("--x"), "Foo  Bar");
+    assert!(
+        !d.set_property("--x", "Foo  Bar", false, &cx()),
+        "unchanged"
+    );
     assert!(
         !d.set_property("--y", "a; b", false, &cx()),
         "semicolon is invalid"
@@ -1186,7 +1190,52 @@ fn custom_properties() {
     assert!(!d.set_property("--y", "1 !important", false, &cx()));
     assert!(d.remove_property("--x"));
     assert!(!d.remove_property("--x"));
-    assert_eq!(d.css_text(), "--A: 1px 2px; --b: {a: b}; --empty: ;");
+    assert_eq!(d.css_text(), "--A: 1px   2px; --b: {a: b}; --empty: ;");
+}
+
+#[test]
+fn cssom_core_12_custom_property_values_keep_the_authors_text() {
+    assert_eq!(value("--j: '{\"a\":1}'", "--j"), "'{\"a\":1}'");
+    assert_eq!(value("--bp: 'md'", "--bp"), "'md'");
+    assert_eq!(value("--n: 1.50", "--n"), "1.50");
+    assert_eq!(value("--n: 1e3", "--n"), "1e3");
+    assert_eq!(value("--a: a  b", "--a"), "a  b");
+    assert_eq!(value("--c: a /* c */ b", "--c"), "a /* c */ b");
+    assert_eq!(value("--i:   x y  !important ", "--i"), "x y");
+    assert_eq!(
+        block("--i: x !important").property_priority("--i"),
+        "important"
+    );
+    assert_eq!(value("--u: url(a.png)", "--u"), "url(a.png)");
+    assert_eq!(value("--s:\n\t{ a : b }\n", "--s"), "{ a : b }");
+    let mut d = StyleDeclaration::default();
+    assert!(d.set_property("--bp", "'md'", false, &cx()));
+    assert_eq!(d.property_value("--bp"), "'md'");
+    assert!(d.set_property("--sp", "  1.50  ", false, &cx()));
+    assert_eq!(d.property_value("--sp"), "1.50");
+    assert_eq!(d.css_text(), "--bp: 'md'; --sp: 1.50;");
+}
+
+#[test]
+fn cssom_core_12_text_that_needs_the_end_of_input_is_closed() {
+    // Written verbatim these would swallow the declarations after them.
+    for css in [
+        "--x: \"abc",
+        "--x: (a",
+        "--x: url(a",
+        "--x: a\\",
+        "--x: a /* c",
+        "--x: {a: b",
+        "--x: f(1, 2",
+    ] {
+        let mut d = block(css);
+        assert_eq!(d.len(), 1, "{css}");
+        d.set_property("color", "red", false, &cx());
+        let text = d.css_text();
+        let b = block(&text);
+        assert_eq!(b.property_value("color"), "rgb(255, 0, 0)", "{css}: {text}");
+        assert_eq!(b.len(), 2, "{css}: {text}");
+    }
 }
 
 #[test]
@@ -1271,7 +1320,7 @@ fn border_shorthands() {
     assert_eq!(value("border: 1px solid red", "border-left-width"), "1px");
     assert_eq!(
         value("border-top: 3px dotted blue", "border-top"),
-        "dotted rgb(0, 0, 255)"
+        "3px dotted rgb(0, 0, 255)"
     );
     assert_eq!(value("border-width: 1px 2px", "border-width"), "1px 2px");
     assert_eq!(
@@ -1736,7 +1785,7 @@ fn set_property_semantics() {
     assert!(d.set_property("word-wrap", "break-word", false, &c));
     assert_eq!(d.property_value("overflow-wrap"), "break-word");
     // An empty value removes.
-    assert!(d.set_property("margin", "  ", false, &c));
+    assert!(d.set_property("margin", "", false, &c));
     assert_eq!(d.property_value("margin-top"), "");
     assert!(d.set_property("width", "var(--w)", false, &c));
     assert_eq!(d.property_value("width"), "var(--w)");
@@ -2104,4 +2153,648 @@ fn resolved_names_are_sorted_and_resolve() {
     }
     assert!(!names.contains(&"margin"));
     assert!(!names.contains(&"transition-duration"));
+}
+
+// --- review findings (cssom-core) --------------------------------------------
+
+#[test]
+fn cssom_core_2_grid_template_areas_with_repeat_is_not_composed() {
+    let d = block(
+        "grid-template-columns: repeat(2, 1fr); grid-template-rows: auto auto; grid-template-areas: \"a b\" \"c d\"",
+    );
+    assert_eq!(d.property_value("grid-template"), "");
+    assert_eq!(d.property_value("grid"), "");
+    assert_eq!(block(&d.css_text()).len(), 3, "{}", d.css_text());
+    // Without repeat() the areas form is still composed.
+    let d = block("grid-template: \"a b\" auto \"c d\" auto / 1fr 2fr");
+    assert_eq!(
+        d.property_value("grid-template"),
+        "\"a b\" auto \"c d\" auto / 1fr 2fr"
+    );
+}
+
+#[test]
+fn cssom_core_3_white_space_resolves_from_its_stored_parts() {
+    let mut s = style();
+    assert_eq!(resolved(&s, "white-space").as_deref(), Some("normal"));
+    Arc::make_mut(&mut s.inherited).white_space_collapse = WhiteSpaceCollapse::Preserve;
+    assert_eq!(resolved(&s, "white-space").as_deref(), Some("pre-wrap"));
+    Arc::make_mut(&mut s.inherited).text_wrap_mode = TextWrapMode::NoWrap;
+    assert_eq!(resolved(&s, "white-space").as_deref(), Some("pre"));
+    assert_eq!(resolved(&s, "text-wrap").as_deref(), Some("nowrap"));
+    assert_eq!(style_resolved("font-variant"), Some("normal".to_string()));
+}
+
+fn style_resolved(property: &str) -> Option<String> {
+    resolved(&style(), property)
+}
+
+#[test]
+fn cssom_core_4_transform_leaves_out_the_individual_properties() {
+    let mut s = style();
+    let b = Arc::make_mut(&mut s.box_);
+    let t = TransformFunction::Translate(LengthPercentage::Px(10.0), LengthPercentage::Px(0.0));
+    b.individual_transforms[0] = Arc::from(vec![t.clone()]);
+    b.transform = Arc::from(vec![t]);
+    assert_eq!(resolved(&s, "transform").as_deref(), Some("none"));
+    assert_eq!(resolved(&s, "translate").as_deref(), Some("10px"));
+    // The property's own functions stay.
+    let b = Arc::make_mut(&mut s.box_);
+    b.individual_transforms[2] = Arc::from(vec![TransformFunction::Scale(2.0, 2.0)]);
+    b.transform = Arc::from(vec![
+        b.individual_transforms[0][0].clone(),
+        TransformFunction::Scale(2.0, 2.0),
+        TransformFunction::Rotate(0.0),
+    ]);
+    assert_eq!(
+        resolved(&s, "transform").as_deref(),
+        Some("matrix(1, 0, 0, 1, 0, 0)")
+    );
+}
+
+#[test]
+fn cssom_core_5_numbers_come_from_the_f32() {
+    assert_eq!(value("width: 33.3%", "width"), "33.3%");
+    assert_eq!(value("left: 100.1px", "left"), "100.1px");
+    assert_eq!(value("top: 300.7px", "top"), "300.7px");
+    assert_eq!(value("height: 16.8px", "height"), "16.8px");
+    assert_eq!(value("opacity: 0.1", "opacity"), "0.1");
+    // More than six decimals are cut to six.
+    assert_eq!(value("opacity: 0.1234567", "opacity"), "0.123457");
+    assert_eq!(value("width: 16777216px", "width"), "16777216px");
+    // Computed values: a number line-height and an angle.
+    let mut s = style();
+    Arc::make_mut(&mut s.font).line_height = LineHeight::Number(1.2);
+    assert_eq!(resolved(&s, "line-height").as_deref(), Some("19.2px"));
+    let b = Arc::make_mut(&mut s.box_);
+    b.individual_transforms[1] = Arc::from(vec![TransformFunction::Rotate(30f32.to_radians())]);
+    assert_eq!(resolved(&s, "rotate").as_deref(), Some("30deg"));
+}
+
+#[test]
+fn cssom_core_18_large_integers_read_back_exactly() {
+    assert_eq!(value("z-index: 2147483647", "z-index"), "2147483647");
+    assert_eq!(value("z-index: 999999999", "z-index"), "999999999");
+    assert_eq!(value("z-index: -2147483648", "z-index"), "-2147483648");
+    assert_eq!(value("z-index: 16777217", "z-index"), "16777217");
+    assert_eq!(value("order: 123456789", "order"), "123456789");
+    // Beyond i32 the value is clamped by the computed value, not rewritten.
+    assert_eq!(value("z-index: 5", "z-index"), "5");
+}
+
+#[test]
+fn cssom_core_1_override_of_a_pending_shorthand_keeps_the_shorthand_first() {
+    let d = block("padding: var(--p); padding-top: 0");
+    assert_eq!(d.css_text(), "padding: var(--p); padding-top: 0px;");
+    assert_eq!(block(&d.css_text()).property_value("padding-top"), "0px");
+    let d = block("border: var(--b); border-top: 1px solid red");
+    assert_eq!(
+        d.css_text(),
+        "border: var(--b); border-top: 1px solid rgb(255, 0, 0);"
+    );
+    let d = block("background: var(--bg); background-image: none");
+    assert_eq!(
+        d.css_text(),
+        "background: var(--bg); background-image: none;"
+    );
+    // An override that replaces a part set before the shorthand.
+    let mut d = block("margin-left: 1px; margin: var(--m)");
+    assert!(d.set_property("margin-left", "5px", false, &cx()));
+    assert_eq!(d.css_text(), "margin: var(--m); margin-left: 5px;");
+    assert_eq!(block(&d.css_text()).property_value("margin-left"), "5px");
+}
+
+#[test]
+fn cssom_core_1_overlapping_shorthands_keep_their_order() {
+    let d = block("text-wrap: balance; white-space: nowrap");
+    assert_eq!(d.css_text(), "text-wrap: balance; white-space: nowrap;");
+    assert_eq!(
+        block(&d.css_text()).property_value("text-wrap-mode"),
+        "nowrap"
+    );
+    // `text-wrap` resets the mode, so `white-space` is written as `normal`
+    // after it, which is what the block holds.
+    let d = block("white-space: nowrap; text-wrap: balance");
+    assert_eq!(d.css_text(), "text-wrap: balance; white-space: normal;");
+    assert_eq!(
+        block(&d.css_text()).property_value("text-wrap-mode"),
+        "wrap"
+    );
+    let d = block("font-variant: small-caps; font-variant-caps: normal");
+    assert_eq!(
+        d.css_text(),
+        "font-variant: small-caps; font-variant-caps: normal;"
+    );
+    assert_eq!(
+        block(&d.css_text()).property_value("font-variant-caps"),
+        "normal"
+    );
+    // A collapsed typed shorthand must not be undone by a later source text.
+    let d = block(
+        "border-right-color: blue; border-top: var(--x); border-top-color: red; border-bottom-color: green; border-left-color: black",
+    );
+    let text = d.css_text();
+    assert!(
+        text.find("border-top: var(--x)") < text.find("rgb(255, 0, 0)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn cssom_core_1_a_removed_part_is_not_resurrected() {
+    let mut d = block("margin: var(--m)");
+    assert!(d.remove_property("margin-top"));
+    assert!(
+        !d.css_text().contains("margin: var(--m)"),
+        "{}",
+        d.css_text()
+    );
+    assert_eq!(block(&d.css_text()).property_value("margin-top"), "");
+}
+
+#[test]
+fn cssom_core_6_custom_property_names_are_escaped() {
+    let mut d = StyleDeclaration::default();
+    assert!(d.set_property("--size-1.5", "6px", false, &cx()));
+    let text = d.css_text();
+    assert_eq!(text, "--size-1\\.5: 6px;");
+    assert_eq!(block(&text).property_value("--size-1.5"), "6px");
+    assert!(d.set_property("--x: 1; color", "red", false, &cx()));
+    let b = block(&d.css_text());
+    assert_eq!(b.property_value("color"), "");
+    assert_eq!(b.property_value("--x: 1; color"), "red");
+    let d = block("--spacing-0\\.5: 2px; color: red");
+    assert_eq!(block(&d.css_text()).property_value("--spacing-0.5"), "2px");
+    assert_eq!(block(&d.css_text()).len(), 2);
+}
+
+#[test]
+fn cssom_core_7_a_later_logical_declaration_moves_the_set_one_after_it() {
+    let mut d = block("margin-left: 1px; margin-inline-start: 2px");
+    assert!(d.set_property("margin-left", "3px", false, &cx()));
+    assert_eq!(d.css_text(), "margin-inline-start: 2px; margin-left: 3px;");
+    assert_eq!(d.item(1), Some("margin-left"));
+    // Parsing a repeated declaration does the same.
+    let d = block("margin-left: 1px; margin-inline-start: 2px; margin-left: 3px");
+    assert_eq!(d.css_text(), "margin-inline-start: 2px; margin-left: 3px;");
+    // Unrelated neighbours keep their place; the same group, same mapping stays.
+    let d = block("margin-left: 1px; margin-top: 2px; margin-left: 3px");
+    assert_eq!(d.css_text(), "margin-left: 3px; margin-top: 2px;");
+    let d = block("width: 1px; inline-size: 2px; width: 3px");
+    assert_eq!(d.css_text(), "inline-size: 2px; width: 3px;");
+    let d = block(
+        "border-top-left-radius: 1px; border-start-start-radius: 2px; border-top-left-radius: 3px",
+    );
+    assert_eq!(
+        d.css_text(),
+        "border-start-start-radius: 2px; border-top-left-radius: 3px;"
+    );
+}
+
+#[test]
+fn cssom_core_8_collapsing_keeps_the_winner_of_a_logical_pair() {
+    let d = block(
+        "margin-top:1px; margin-right:1px; margin-bottom:1px; margin-inline-start:9px; margin-left:1px",
+    );
+    let t = d.css_text();
+    assert!(t.ends_with("margin-left: 1px;"), "{t}");
+    assert!(!t.starts_with("margin: 1px"), "{t}");
+    // Without the interleaved logical declaration the sides collapse.
+    let d = block(
+        "margin-inline-start:9px; margin-top:1px; margin-right:1px; margin-bottom:1px; margin-left:1px",
+    );
+    assert_eq!(d.css_text(), "margin-inline-start: 9px; margin: 1px;");
+}
+
+#[test]
+fn cssom_core_9_only_the_empty_string_removes() {
+    let c = cx();
+    let mut d = block("color: red");
+    assert!(!d.set_property("color", " ", false, &c));
+    assert_eq!(d.property_value("color"), "rgb(255, 0, 0)");
+    assert!(d.set_property("--t", " ", false, &c));
+    assert_eq!(d.css_text(), "color: rgb(255, 0, 0); --t: ;");
+    assert!(d.set_property("color", "", false, &c));
+    assert_eq!(d.property_value("color"), "");
+}
+
+#[test]
+fn cssom_core_10_removing_keeps_the_hash_index() {
+    let mut css = String::new();
+    for i in 0..30000 {
+        css.push_str(&format!("--p{i}: {i};"));
+    }
+    css.push_str("all: initial; color: red");
+    let mut d = block(&css);
+    assert!(d.remove_property("--p0"));
+    assert!(d.index.is_some(), "the index survives a removal");
+    assert_eq!(d.property_value("--p29999"), "29999");
+    assert_eq!(d.property_value("--p0"), "");
+    assert!(d.remove_property("--p5"));
+    let t0 = std::time::Instant::now();
+    let text = d.css_text();
+    assert!(text.contains("--p29999: 29999;"));
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn cssom_core_11_resetting_a_shorthand_updates_every_source() {
+    let mut d = block("text-wrap: balance");
+    assert_eq!(d.property_value("text-wrap"), "balance");
+    assert!(d.set_property("text-wrap", "pretty", false, &cx()));
+    assert_eq!(d.property_value("text-wrap"), "pretty");
+    let mut d = block("font-variant: small-caps");
+    assert!(d.set_property("font-variant", "small-caps tabular-nums", false, &cx()));
+    assert_eq!(d.property_value("font-variant"), "small-caps tabular-nums");
+    let d = block("font-variant: small-caps; font-variant: small-caps tabular-nums");
+    assert_eq!(d.property_value("font-variant"), "small-caps tabular-nums");
+}
+
+#[test]
+fn cssom_core_17_an_explicit_border_width_is_kept() {
+    assert_eq!(
+        value("border: 3px solid red", "border"),
+        "3px solid rgb(255, 0, 0)"
+    );
+    assert_eq!(value("border: 3px", "border"), "3px");
+    assert_eq!(value("outline: 3px dashed", "outline"), "3px dashed");
+    assert_eq!(value("border-top: 3px solid", "border-top"), "3px solid");
+    // An omitted width is still left out.
+    assert_eq!(value("border: solid red", "border"), "solid rgb(255, 0, 0)");
+    assert_eq!(value("outline: dashed", "outline"), "dashed");
+    assert_eq!(value("border: none", "border"), "none");
+    // Setting the width explicitly to the initial value counts as explicit.
+    let mut d = block("border: solid red");
+    d.set_property("border-top-width", "3px", false, &cx());
+    assert_eq!(d.property_value("border-top"), "3px solid rgb(255, 0, 0)");
+}
+
+#[test]
+fn initial_values_agree_with_the_computed_initial_style() {
+    // `text-wrap: balance` leaves `text-wrap-mode` at its initial `wrap`.
+    assert_eq!(value("text-wrap: balance", "text-wrap-mode"), "wrap");
+    let s = style();
+    for l in [
+        "text-wrap-mode",
+        "flex-wrap",
+        "white-space-collapse",
+        "visibility",
+    ] {
+        let longhand = ALL.iter().find(|x| x.name() == l).copied().unwrap();
+        assert_eq!(
+            resolved(&s, l).as_deref(),
+            Some(initial::initial_text(longhand)),
+            "{l}"
+        );
+    }
+}
+
+#[test]
+fn cssom_core_7_many_moves_stay_fast() {
+    // The conflicting pair sits before 30000 other declarations and is
+    // declared over and over: each move shifts the later entries once.
+    let mut css = String::from("margin-left: 1px; margin-inline-start: 2px;");
+    for i in 0..30000 {
+        css.push_str(&format!("--p{i}: {i};"));
+    }
+    for _ in 0..5000 {
+        css.push_str("margin-left: 1px; margin-inline-start: 2px;");
+    }
+    let t0 = std::time::Instant::now();
+    let d = block(&css);
+    assert_eq!(d.len(), 30002);
+    assert_eq!(d.item(30001), Some("margin-inline-start"));
+    assert!(
+        d.css_text()
+            .ends_with("margin-left: 1px; margin-inline-start: 2px;")
+    );
+    eprintln!("{:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn cssom_core_19_grid_line_names_that_look_like_keywords() {
+    for css in [
+        "grid-column: span-start / auto",
+        "grid-column: --main / auto",
+        "grid-row: spanner / auto",
+        "grid-area: -x / auto / -y / auto",
+    ] {
+        let d = block(css);
+        let b = block(&d.css_text());
+        for p in [
+            "grid-row-start",
+            "grid-row-end",
+            "grid-column-start",
+            "grid-column-end",
+        ] {
+            assert_eq!(b.property_value(p), d.property_value(p), "{css}: {p}");
+        }
+    }
+    assert_eq!(
+        value("grid-column: span-start / auto", "grid-column"),
+        "span-start / auto"
+    );
+    // Numbers, `span` and lone names keep their forms.
+    assert_eq!(value("grid-column: 2 / auto", "grid-column"), "2");
+    assert_eq!(value("grid-column: span 2 / auto", "grid-column"), "span 2");
+    assert_eq!(value("grid-column: -1 / auto", "grid-column"), "-1");
+    assert_eq!(value("grid-column: a / a", "grid-column"), "a");
+    assert_eq!(value("grid-column: a 2 / auto", "grid-column"), "2 a");
+}
+
+#[test]
+fn cssom_core_20_contain_intrinsic_size_groups_auto_with_its_length() {
+    let d = block("contain-intrinsic-size: auto 300px");
+    assert_eq!(d.property_value("contain-intrinsic-width"), "auto 300px");
+    assert_eq!(d.property_value("contain-intrinsic-height"), "auto 300px");
+    assert_eq!(d.property_value("contain-intrinsic-size"), "auto 300px");
+    let d = block("contain-intrinsic-size: auto 300px none");
+    assert_eq!(d.property_value("contain-intrinsic-width"), "auto 300px");
+    assert_eq!(d.property_value("contain-intrinsic-height"), "none");
+    let d = block("contain-intrinsic-size: 10px auto 20px");
+    assert_eq!(d.property_value("contain-intrinsic-width"), "10px");
+    assert_eq!(d.property_value("contain-intrinsic-height"), "auto 20px");
+    assert_eq!(d.property_value("contain-intrinsic-size"), "10px auto 20px");
+    let mut d = block("contain-intrinsic-size: auto 300px");
+    assert!(d.set_property("contain-intrinsic-height", "5px", false, &cx()));
+    assert_eq!(d.property_value("contain-intrinsic-size"), "auto 300px 5px");
+    assert_eq!(
+        value("contain-intrinsic-size: 3px 4px", "contain-intrinsic-size"),
+        "3px 4px"
+    );
+}
+
+#[test]
+fn cssom_core_26_break_spaces_with_a_wrap_mode_parses() {
+    let d = block("white-space: break-spaces; text-wrap-mode: nowrap");
+    assert_eq!(d.css_text(), "white-space: break-spaces nowrap;");
+    assert_eq!(block(&d.css_text()).len(), 3);
+    assert_eq!(
+        value("white-space: break-spaces nowrap", "white-space-collapse"),
+        "break-spaces"
+    );
+    assert_eq!(
+        value("white-space: break-spaces nowrap", "text-wrap-mode"),
+        "nowrap"
+    );
+    assert_eq!(
+        value("white-space: break-spaces", "white-space"),
+        "break-spaces"
+    );
+    assert_eq!(value("white-space: pre-line", "white-space"), "pre-line");
+}
+
+#[test]
+fn cssom_core_27_family_names_that_would_not_read_back() {
+    let d = block("font-family: \"Default Sans\", serif");
+    assert_eq!(d.property_value("font-family"), "\"Default Sans\", serif");
+    assert_eq!(block(&d.css_text()).len(), 1);
+    for name in [
+        "BlinkMacSystemFont",
+        "-apple-system",
+        "initial thing",
+        "inherit",
+    ] {
+        let css = format!("font-family: \"{name}\"");
+        let v = value(&css, "font-family");
+        assert_eq!(v, format!("\"{name}\""), "{name}");
+        assert_eq!(value(&format!("font-family: {v}"), "font-family"), v);
+    }
+    // A name made of identifiers stays unquoted.
+    assert_eq!(
+        value("font-family: \"Helvetica Neue\"", "font-family"),
+        "Helvetica Neue"
+    );
+}
+
+#[test]
+fn cssom_core_16_urls_read_back_as_written() {
+    let c = ParserContext {
+        base_url: Some(Arc::from("https://h/p/")),
+        ..ParserContext::default()
+    };
+    let mut d = StyleDeclaration::parse(
+        "background-image: url(a.png); clip-path: url(#c); list-style-image: url(\"\")",
+        &c,
+    );
+    assert_eq!(d.property_value("background-image"), "url(\"a.png\")");
+    assert_eq!(d.property_value("clip-path"), "url(\"#c\")");
+    assert_eq!(d.property_value("list-style-image"), "url(\"\")");
+    assert!(d.set_property(
+        "background-image",
+        "url(../b.png), url(\"HTTP://X.com/a b\")",
+        false,
+        &c
+    ));
+    assert_eq!(
+        d.property_value("background-image"),
+        "url(\"../b.png\"), url(\"HTTP://X.com/a b\")"
+    );
+    assert!(d.set_property("filter", "url(#f)", false, &c));
+    assert_eq!(d.property_value("filter"), "url(\"#f\")");
+    assert_eq!(d.css_text().matches("https://h/p/").count(), 0);
+    // The rewritten text parses back to the same.
+    let b = StyleDeclaration::parse(&d.css_text(), &c);
+    assert_eq!(b.css_text(), d.css_text());
+}
+
+#[test]
+fn cssom_core_13_inverse_trigonometry_round_trips() {
+    let t = value("rotate: atan2(1em, 10px)", "rotate");
+    assert_eq!(t, "atan2(1em, 10px)");
+    assert_eq!(value(&format!("rotate: {t}"), "rotate"), t);
+    for css in [
+        "rotate: asin(0.5em / 10px)",
+        "rotate: calc(atan2(1em, 10px) + 10deg)",
+        "opacity: cos(atan2(1em, 2px))",
+        "opacity: sin(atan2(1em, 2px) + 10deg)",
+        "opacity: tan(atan(1em / 10px) / 2)",
+    ] {
+        let name = css.split(':').next().unwrap();
+        let t = value(css, name);
+        assert!(!t.contains("57.29") && !t.contains("0.0174"), "{css}: {t}");
+        assert_eq!(value(&format!("{name}: {t}"), name), t, "{css}");
+    }
+    // A number that happens to be the factor stays a number.
+    let t = value("opacity: sin(2 * 0.017453292)", "opacity");
+    assert_eq!(value(&format!("opacity: {t}"), "opacity"), t);
+}
+
+#[test]
+fn cssom_core_14_infinity_inside_a_calc_is_kept() {
+    assert_eq!(
+        value(
+            "border-top-left-radius: calc(infinity * 1em)",
+            "border-top-left-radius"
+        ),
+        "calc(infinity * 1em)"
+    );
+    assert_eq!(
+        value(
+            "width: clamp(0px, (100% - 500px) * infinity, 10px)",
+            "width"
+        ),
+        "clamp(0px, (100% - 500px) * infinity, 10px)"
+    );
+    assert_eq!(
+        value("left: calc(-infinity * 1em)", "left"),
+        "calc(-infinity * 1em)"
+    );
+    // A computed percentage that overflowed.
+    let mut s = style();
+    Arc::make_mut(&mut s.box_).max_width =
+        MaxSize::Length(LengthPercentage::Percent(f32::INFINITY));
+    assert_eq!(
+        resolved(&s, "max-width").as_deref(),
+        Some("calc(infinity * 1%)")
+    );
+}
+
+#[test]
+fn cssom_core_15_automatic_minimum_size_resolves_to_zero() {
+    // CSS Sizing 3 §5.1: `auto` resolves to 0px except on flex and grid items.
+    let mut s = style();
+    Arc::make_mut(&mut s.box_).display = Display::BLOCK;
+    for p in [
+        "min-width",
+        "min-height",
+        "min-inline-size",
+        "min-block-size",
+    ] {
+        assert_eq!(resolved(&s, p).as_deref(), Some("0px"), "{p}");
+    }
+    let item = UsedValues {
+        flex_or_grid_item: true,
+        ..UsedValues::default()
+    };
+    for p in ["min-width", "min-height", "min-inline-size"] {
+        assert_eq!(
+            resolved_value(&s, p, &item).as_deref(),
+            Some("auto"),
+            "{p} of an item"
+        );
+    }
+    Arc::make_mut(&mut s.box_).min_width = Size::Length(LengthPercentage::Px(5.0));
+    assert_eq!(
+        resolved_value(&s, "min-width", &item).as_deref(),
+        Some("5px")
+    );
+    assert_eq!(resolved(&s, "min-width").as_deref(), Some("5px"));
+}
+
+#[test]
+fn cssom_core_23_flex_basis_content_reads_back_as_content() {
+    assert_eq!(value("flex-basis: content", "flex-basis"), "content");
+    assert_eq!(
+        value("flex-basis: max-content", "flex-basis"),
+        "max-content"
+    );
+    assert_eq!(value("flex: 1 1 content", "flex-basis"), "content");
+}
+
+fn line_names(n: &[&str]) -> TrackListItem {
+    TrackListItem::LineNames(n.iter().map(|s| Arc::from(*s)).collect())
+}
+
+fn fr(v: f32) -> TrackListItem {
+    TrackListItem::Track(TrackSize::Breadth(TrackBreadth::Fr(v)))
+}
+
+fn px_track(v: f32) -> TrackListItem {
+    TrackListItem::Track(TrackSize::Breadth(TrackBreadth::Length(
+        LengthPercentage::Px(v),
+    )))
+}
+
+#[test]
+fn cssom_core_24_used_track_sizes_keep_the_line_names() {
+    let mut s = style();
+    Arc::make_mut(&mut s.flex_grid).grid_template_columns = GridTemplate::Tracks(vec![
+        line_names(&["full"]),
+        px_track(100.0),
+        line_names(&["main", "x"]),
+        fr(1.0),
+        line_names(&["end"]),
+    ]);
+    let used = UsedValues {
+        grid_template_columns: Some(vec![100.0, 300.0]),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-columns", &used).as_deref(),
+        Some("[full] 100px [main x] 300px [end]")
+    );
+    // repeat() is expanded to the tracks that were made.
+    Arc::make_mut(&mut s.flex_grid).grid_template_columns = GridTemplate::Tracks(vec![
+        line_names(&["a"]),
+        TrackListItem::Repeat(
+            RepeatCount::AutoFill,
+            vec![px_track(50.0), line_names(&["b"])],
+        ),
+        line_names(&["z"]),
+    ]);
+    let used = UsedValues {
+        grid_template_columns: Some(vec![50.0, 50.0, 50.0]),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-columns", &used).as_deref(),
+        Some("[a] 50px [b] 50px [b] 50px [b z]")
+    );
+    // Names with no tracks (an implicit end) and no names at all.
+    Arc::make_mut(&mut s.flex_grid).grid_template_rows =
+        GridTemplate::Tracks(vec![px_track(10.0), px_track(20.0)]);
+    let used = UsedValues {
+        grid_template_rows: Some(vec![10.0, 20.0]),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-rows", &used).as_deref(),
+        Some("10px 20px")
+    );
+    // Sizes with a different count than the template: sizes only.
+    let used = UsedValues {
+        grid_template_rows: Some(vec![10.0, 20.0, 30.0]),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-rows", &used).as_deref(),
+        Some("10px 20px 30px")
+    );
+}
+
+#[test]
+fn cssom_core_25_identifiers_in_resolved_values_are_escaped() {
+    let mut s = style();
+    Arc::make_mut(&mut s.flex_grid).grid_template_columns =
+        GridTemplate::Tracks(vec![line_names(&["a.b", "1x"]), fr(1.0)]);
+    assert_eq!(
+        resolved(&s, "grid-template-columns").as_deref(),
+        Some("[a\\.b \\31 x] 1fr")
+    );
+    Arc::make_mut(&mut s.content).counter_reset = Arc::from(vec![CounterChange {
+        name: Arc::from("a.b"),
+        value: 0,
+    }]);
+    assert_eq!(resolved(&s, "counter-reset").as_deref(), Some("a\\.b 0"));
+    Arc::make_mut(&mut s.content).content = Content::Items(vec![
+        ContentItem::Attr(Arc::from("a.b")),
+        ContentItem::Counter(Arc::from("c.d"), ListStyleType::Other(Arc::from("e.f"))),
+        ContentItem::Counters(Arc::from("g.h"), Arc::from("."), ListStyleType::Decimal),
+    ]);
+    assert_eq!(
+        resolved(&s, "content").as_deref(),
+        Some("attr(a\\.b) counter(c\\.d, e\\.f) counters(g\\.h, \".\")")
+    );
+    Arc::make_mut(&mut s.inherited).list_style_type = ListStyleType::Other(Arc::from("a.b"));
+    assert_eq!(resolved(&s, "list-style-type").as_deref(), Some("a\\.b"));
 }

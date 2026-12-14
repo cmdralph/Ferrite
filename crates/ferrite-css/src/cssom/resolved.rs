@@ -47,6 +47,9 @@ pub struct UsedValues {
     /// Used track sizes of a grid container, px.
     pub grid_template_rows: Option<Vec<f32>>,
     pub grid_template_columns: Option<Vec<f32>>,
+    /// The element is a flex or grid item: its automatic minimum size
+    /// resolves to `auto` instead of `0px` (CSS Sizing 3 §5.1).
+    pub flex_or_grid_item: bool,
 }
 
 /// Longhands whose resolved value depends on layout.
@@ -144,9 +147,17 @@ fn resolve_shorthand(style: &ComputedStyle, sh: Sh, used: &UsedValues) -> Option
     for l in sh.longhands() {
         match resolve_longhand(style, *l, used) {
             Some(t) => texts.push(t),
-            // `font` resets longhands this engine does not keep; they are
-            // initial as far as anything can tell.
-            None if sh == Sh::Font => texts.push(initial_text(*l).to_string()),
+            // `font` resets longhands this engine does not keep, and
+            // `white-space`, `font-variant` and `text-wrap` have a part
+            // that is not kept (`white-space-trim`, ...): they are initial
+            // as far as anything can tell.
+            None if matches!(
+                sh,
+                Sh::Font | Sh::WhiteSpace | Sh::FontVariant | Sh::TextWrap
+            ) =>
+            {
+                texts.push(initial_text(*l).to_string());
+            }
             None => return None,
         }
     }
@@ -163,6 +174,12 @@ fn px(v: f32) -> String {
     push_f32(&mut s, v);
     s.push_str("px");
     s
+}
+
+/// Radians to degrees, converted in `f64` so that `30deg` comes back as 30
+/// and not `30.000002`.
+fn degrees(radians: f32) -> f32 {
+    f64::from(radians).to_degrees() as f32
 }
 
 fn num(v: f32) -> String {
@@ -184,6 +201,9 @@ fn color(style: &ComputedStyle, c: ColorValue) -> String {
 fn lp(l: &LengthPercentage) -> String {
     match l {
         LengthPercentage::Px(v) => px(*v),
+        LengthPercentage::Percent(p) if !p.is_finite() => {
+            format!("calc({} * 1%)", unbounded_keyword(*p))
+        }
         LengthPercentage::Percent(p) => {
             let mut s = num(*p);
             s.push('%');
@@ -221,6 +241,16 @@ fn size(s: &Size) -> String {
         Size::FitContent(None) => "fit-content".to_string(),
         Size::FitContent(Some(l)) => format!("fit-content({})", lp(l)),
         Size::Stretch => "stretch".to_string(),
+    }
+}
+
+/// `min-width` and friends: for compatibility an `auto` that is not a
+/// flex or grid item's automatic minimum size resolves to `0px` (CSS Sizing
+/// 3 §5.1, CSSOM §9).
+fn min_size(s: &Size, used: &UsedValues) -> String {
+    match s {
+        Size::Auto if !used.flex_or_grid_item => "0px".to_string(),
+        s => size(s),
     }
 }
 
@@ -266,6 +296,31 @@ fn push_calc_expr(out: &mut String, e: &CalcExpr) {
     }
 }
 
+fn unbounded_keyword(v: f32) -> &'static str {
+    if v.is_nan() {
+        "NaN"
+    } else if v > 0.0 {
+        "infinity"
+    } else {
+        "-infinity"
+    }
+}
+
+/// A non-finite number inside a `calc()`: the keyword, times one `unit`
+/// for a dimension.
+fn push_unbounded(out: &mut String, v: f32, unit: &str) {
+    let keyword = unbounded_keyword(v);
+    if unit.is_empty() {
+        out.push_str(keyword);
+    } else {
+        out.push('(');
+        out.push_str(keyword);
+        out.push_str(" * 1");
+        out.push_str(unit);
+        out.push(')');
+    }
+}
+
 fn push_expr(out: &mut String, e: &CalcExpr, depth: usize) {
     if depth > MAX_EXPR_DEPTH {
         out.push_str("0px");
@@ -285,6 +340,7 @@ fn push_expr(out: &mut String, e: &CalcExpr, depth: usize) {
     };
     match e {
         CalcExpr::Px(v) => out.push_str(&px(*v)),
+        CalcExpr::Percent(p) if !p.is_finite() => push_unbounded(out, *p, "%"),
         CalcExpr::Percent(p) => {
             push_f32(out, *p);
             out.push('%');
@@ -319,7 +375,11 @@ fn push_expr(out: &mut String, e: &CalcExpr, depth: usize) {
                 out.push(')');
             }
             out.push_str(" * ");
-            push_f32(out, *k);
+            if k.is_finite() {
+                push_f32(out, *k);
+            } else {
+                push_unbounded(out, *k, "");
+            }
         }
         CalcExpr::Min(items) => args(out, "min", items),
         CalcExpr::Max(items) => args(out, "max", items),
@@ -454,7 +514,7 @@ fn gradient(style: &ComputedStyle, g: &Gradient) -> String {
         } => {
             let dir = match direction {
                 LinearDirection::Angle(a) => {
-                    let mut s = num(a.to_degrees());
+                    let mut s = num(degrees(*a));
                     s.push_str("deg");
                     s
                 }
@@ -511,7 +571,7 @@ fn gradient(style: &ComputedStyle, g: &Gradient) -> String {
         } => format!(
             "{}(from {}deg at {}, {})",
             rep(*repeating, "conic"),
-            num(from_angle.to_degrees()),
+            num(degrees(*from_angle)),
             position_text(position),
             items(it)
         ),
@@ -537,7 +597,7 @@ fn filter(style: &ComputedStyle, f: &FilterFunction) -> String {
         FilterFunction::Contrast(v) => format!("contrast({})", num(*v)),
         FilterFunction::DropShadow(s) => format!("drop-shadow({})", shadow(style, s, false)),
         FilterFunction::Grayscale(v) => format!("grayscale({})", num(*v)),
-        FilterFunction::HueRotate(a) => format!("hue-rotate({}deg)", num(a.to_degrees())),
+        FilterFunction::HueRotate(a) => format!("hue-rotate({}deg)", num(degrees(*a))),
         FilterFunction::Invert(v) => format!("invert({})", num(*v)),
         FilterFunction::Opacity(v) => format!("opacity({})", num(*v)),
         FilterFunction::Saturate(v) => format!("saturate({})", num(*v)),
@@ -780,25 +840,123 @@ fn transform_text(list: &[TransformFunction], used: &UsedValues) -> String {
 /// `translate` / `rotate` / `scale` (CSS Transforms 2 §6) from their
 /// computed functions.
 fn individual_text(list: &[TransformFunction], which: usize) -> String {
-    match (which, list.first()) {
-        (_, None) => "none".to_string(),
-        (0, Some(TransformFunction::Translate(x, y))) => {
-            if y.is_zero() && list.len() == 1 {
-                lp(x)
-            } else {
-                format!("{} {}", lp(x), lp(y))
+    // 3D values are computed as a `matrix3d()` following (translate,
+    // scale) or replacing (rotate) the 2D function (see
+    // `compute_transform`): read the z component or the axis and angle
+    // back out of it.
+    let z_of = |m: &[f32; 16], at: usize, rest: &[usize]| {
+        let others_are_identity = (0..16)
+            .filter(|k| *k != at && !rest.contains(k))
+            .all(|k| m[k] == if k % 5 == 0 { 1.0 } else { 0.0 });
+        others_are_identity.then_some(m[at])
+    };
+    match (which, list.first(), list.get(1)) {
+        (_, None, _) => "none".to_string(),
+        (0, Some(TransformFunction::Translate(x, y)), rest) => {
+            let z = match (rest, list.len()) {
+                (Some(TransformFunction::Matrix3d(m)), 2) => z_of(m, 14, &[]),
+                _ => None,
+            };
+            match z {
+                Some(z) => format!("{} {} {}", lp(x), lp(y), px(z)),
+                None if y.is_zero() && list.len() == 1 => lp(x),
+                None => format!("{} {}", lp(x), lp(y)),
             }
         }
-        (1, Some(TransformFunction::Rotate(a))) => format!("{}deg", num(a.to_degrees())),
-        (2, Some(TransformFunction::Scale(x, y))) => {
-            if x == y {
-                num(*x)
-            } else {
-                format!("{} {}", num(*x), num(*y))
+        (1, Some(TransformFunction::Rotate(a)), _) => format!("{}deg", num(degrees(*a))),
+        (1, Some(TransformFunction::Matrix3d(m)), None) => rotation_text(m),
+        (2, Some(TransformFunction::Scale(x, y)), rest) => {
+            let z = match (rest, list.len()) {
+                (Some(TransformFunction::Matrix3d(m)), 2) => z_of(m, 10, &[]),
+                _ => None,
+            };
+            match z {
+                Some(z) => format!("{} {} {}", num(*x), num(*y), num(z)),
+                None if x == y => num(*x),
+                None => format!("{} {}", num(*x), num(*y)),
             }
         }
         _ => "none".to_string(),
     }
+}
+
+/// `rotate` of a 3D rotation matrix (column-major, Transforms 2 §12):
+/// `x | y | z | <number>{3}` and the angle (0 to 180 degrees about the
+/// axis that makes it so; the sign of the specified angle and axis are
+/// not kept by a matrix).
+fn rotation_text(m: &[f32; 16]) -> String {
+    let m = m.map(f64::from);
+    // sin(a) times the axis, and cos(a), from the matrix.
+    let v = [
+        (m[6] - m[9]) / 2.0,
+        (m[8] - m[2]) / 2.0,
+        (m[1] - m[4]) / 2.0,
+    ];
+    let cos = ((m[0] + m[5] + m[10] - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let sin = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let angle = sin.atan2(cos).to_degrees();
+    let axis = if sin > 1e-5 {
+        [v[0] / sin, v[1] / sin, v[2] / sin]
+    } else if cos > 0.0 {
+        // No rotation: any axis will do.
+        return "0deg".to_string();
+    } else {
+        // A half turn: the axis is in the diagonal, its signs in the
+        // off-diagonal products.
+        let d = [
+            ((m[0] + 1.0) / 2.0).max(0.0).sqrt(),
+            ((m[5] + 1.0) / 2.0).max(0.0).sqrt(),
+            ((m[10] + 1.0) / 2.0).max(0.0).sqrt(),
+        ];
+        let big = if d[0] >= d[1] && d[0] >= d[2] {
+            0
+        } else if d[1] >= d[2] {
+            1
+        } else {
+            2
+        };
+        // The square root magnifies the matrix's single precision noise.
+        let mut a = d.map(|c| if c < 1e-3 { 0.0 } else { c });
+        for (k, c) in a.iter_mut().enumerate() {
+            if k != big && *c != 0.0 {
+                let product = match (big.min(k), big.max(k)) {
+                    (0, 1) => m[4] / 2.0,
+                    (0, 2) => m[8] / 2.0,
+                    _ => m[9] / 2.0,
+                };
+                if product < 0.0 {
+                    *c = -*c;
+                }
+            }
+        }
+        a
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-5;
+    let keyword = [
+        ([1.0, 0.0, 0.0], "x"),
+        ([0.0, 1.0, 0.0], "y"),
+        ([0.0, 0.0, 1.0], "z"),
+    ]
+    .iter()
+    .find(|(k, _)| near(axis[0], k[0]) && near(axis[1], k[1]) && near(axis[2], k[2]))
+    .map(|(_, name)| *name);
+    let mut out = String::new();
+    match keyword {
+        Some(name) => out.push_str(name),
+        None => {
+            for (k, c) in axis.iter().enumerate() {
+                if k > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&num(*c as f32));
+            }
+        }
+    }
+    out.push(' ');
+    // The matrix is single precision: drop its noise.
+    out.push_str(&num(((angle * 1e4).round() / 1e4) as f32));
+    out.push_str("deg");
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -823,8 +981,15 @@ fn track_size(t: &TrackSize) -> String {
     }
 }
 
+/// An identifier as CSS text (CSSOM §2.1: escaped as needed).
+fn ident(s: &str) -> String {
+    let mut out = String::new();
+    super::specified::push_ident(&mut out, s);
+    out
+}
+
 fn names(n: &[std::sync::Arc<str>]) -> String {
-    format!("[{}]", join(n, " ", |s| s.to_string()))
+    format!("[{}]", join(n, " ", |s| ident(s)))
 }
 
 fn track_items(items: &[TrackListItem], depth: usize) -> String {
@@ -845,6 +1010,114 @@ fn track_items(items: &[TrackListItem], depth: usize) -> String {
     })
 }
 
+/// The used track list (Grid 2 §7.2.6): the used `sizes` with the line
+/// names of the template placed before the tracks they precede, `repeat()`
+/// expanded to as many tracks as were made. Tracks beyond the template
+/// (implicit ones) follow with no names.
+fn used_track_list(items: &[TrackListItem], sizes: &[f32]) -> String {
+    /// One level of the walk: the items, how far we are, and the number
+    /// of times the whole list still is to be run.
+    struct Frame<'a> {
+        items: &'a [TrackListItem],
+        next: usize,
+        runs_left: u64,
+    }
+    // Tracks the fixed part of the template makes, to know how many the
+    // auto repeat is to make.
+    fn track_count(items: &[TrackListItem], auto: bool) -> u64 {
+        let mut n = 0u64;
+        let mut stack = vec![(items, 1u64)];
+        while let Some((list, times)) = stack.pop() {
+            for it in list {
+                match it {
+                    TrackListItem::Track(_) => n = n.saturating_add(times),
+                    TrackListItem::LineNames(_) => {}
+                    TrackListItem::Repeat(RepeatCount::Count(c), inner) => {
+                        stack.push((inner, times.saturating_mul(u64::from(*c))));
+                    }
+                    TrackListItem::Repeat(_, inner) if auto => stack.push((inner, times)),
+                    TrackListItem::Repeat(..) => {}
+                }
+            }
+        }
+        n
+    }
+    let mut out = String::new();
+    let mut pending: Vec<std::sync::Arc<str>> = Vec::new();
+    let mut made = 0usize;
+    let fixed = track_count(items, false);
+    let push_track =
+        |out: &mut String, pending: &mut Vec<std::sync::Arc<str>>, made: &mut usize| {
+            if let Some(size) = sizes.get(*made) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                if !pending.is_empty() {
+                    out.push_str(&names(pending));
+                    out.push(' ');
+                    pending.clear();
+                }
+                out.push_str(&px(*size));
+                *made += 1;
+            }
+        };
+    let mut stack = vec![Frame {
+        items,
+        next: 0,
+        runs_left: 1,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(item) = frame.items.get(frame.next) else {
+            frame.runs_left -= 1;
+            frame.next = 0;
+            // Done with this list, or no more tracks to make by running
+            // it again (the template then has more repeats than tracks).
+            if frame.runs_left == 0 || made >= sizes.len() {
+                stack.pop();
+            }
+            continue;
+        };
+        frame.next += 1;
+        match item {
+            TrackListItem::LineNames(n) => pending.extend(n.iter().cloned()),
+            TrackListItem::Track(_) => push_track(&mut out, &mut pending, &mut made),
+            TrackListItem::Repeat(count, inner) => {
+                let per_run = track_count(inner, true);
+                let runs = match count {
+                    RepeatCount::Count(c) => u64::from(*c),
+                    // As many runs as are needed for the tracks the
+                    // fixed part leaves over.
+                    RepeatCount::AutoFill | RepeatCount::AutoFit if per_run > 0 => {
+                        let left = (sizes.len() as u64).saturating_sub(fixed);
+                        left.div_ceil(per_run)
+                    }
+                    _ => 0,
+                };
+                if per_run > 0 && runs > 0 && stack.len() <= MAX_EXPR_DEPTH {
+                    stack.push(Frame {
+                        items: inner,
+                        next: 0,
+                        runs_left: runs,
+                    });
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&names(&pending));
+    }
+    for size in sizes.iter().skip(made) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&px(*size));
+    }
+    out
+}
+
 fn grid_template(t: &GridTemplate, used: &Option<Vec<f32>>) -> String {
     match t {
         GridTemplate::None => "none".to_string(),
@@ -862,7 +1135,7 @@ fn grid_template(t: &GridTemplate, used: &Option<Vec<f32>>) -> String {
             s
         }
         GridTemplate::Tracks(items) => match used {
-            Some(sizes) if !sizes.is_empty() => join(sizes, " ", |v| px(*v)),
+            Some(sizes) if !sizes.is_empty() => used_track_list(items, sizes),
             _ => track_items(items, 0),
         },
     }
@@ -900,7 +1173,7 @@ fn list_style_type(t: &ListStyleType) -> String {
             push_string(&mut o, s);
             o
         }
-        ListStyleType::Other(n) => n.to_string(),
+        ListStyleType::Other(n) => ident(n),
         other => other.keyword().unwrap_or("disc").to_string(),
     }
 }
@@ -912,8 +1185,9 @@ fn content_item(style: &ComputedStyle, it: &ContentItem) -> String {
             push_string(&mut o, s);
             o
         }
-        ContentItem::Attr(a) => format!("attr({a})"),
+        ContentItem::Attr(a) => format!("attr({})", ident(a)),
         ContentItem::Counter(n, st) => {
+            let n = ident(n);
             if *st == ListStyleType::Decimal {
                 format!("counter({n})")
             } else {
@@ -921,6 +1195,7 @@ fn content_item(style: &ComputedStyle, it: &ContentItem) -> String {
             }
         }
         ContentItem::Counters(n, sep, st) => {
+            let n = ident(n);
             let mut q = String::new();
             push_string(&mut q, sep);
             if *st == ListStyleType::Decimal {
@@ -943,10 +1218,11 @@ fn counters(list: &[CounterChange], reversed: &[ReversedCounterReset]) -> String
     }
     join(list, " ", |c| {
         let rev = reversed.iter().any(|r| r.name == c.name);
+        let name = ident(&c.name);
         if rev {
-            format!("reversed({}) {}", c.name, c.value)
+            format!("reversed({name}) {}", c.value)
         } else {
-            format!("{} {}", c.name, c.value)
+            format!("{name} {}", c.value)
         }
     })
 }
@@ -1146,8 +1422,8 @@ fn resolve_longhand(style: &ComputedStyle, l: L, used: &UsedValues) -> Option<St
         },
         L::Width => used.width.map_or_else(|| size(&b.width), px),
         L::Height => used.height.map_or_else(|| size(&b.height), px),
-        L::MinWidth => size(&b.min_width),
-        L::MinHeight => size(&b.min_height),
+        L::MinWidth => min_size(&b.min_width, used),
+        L::MinHeight => min_size(&b.min_height, used),
         L::MaxWidth => max_size(&b.max_width),
         L::MaxHeight => max_size(&b.max_height),
         L::BoxSizing => b.box_sizing.as_css().to_string(),
@@ -1165,7 +1441,7 @@ fn resolve_longhand(style: &ComputedStyle, l: L, used: &UsedValues) -> Option<St
             other => other.keyword().unwrap_or("baseline").to_string(),
         },
         L::Opacity => num(b.opacity),
-        L::Transform => transform_text(&b.transform, used),
+        L::Transform => transform_text(b.transform_property(), used),
         L::Translate => individual_text(&b.individual_transforms[0], 0),
         L::Rotate => individual_text(&b.individual_transforms[1], 1),
         L::Scale => individual_text(&b.individual_transforms[2], 2),
@@ -1356,15 +1632,17 @@ fn resolve_longhand(style: &ComputedStyle, l: L, used: &UsedValues) -> Option<St
         L::FlexGrow => num(fg.flex_grow),
         L::FlexShrink => num(fg.flex_shrink),
         L::FlexBasis => match &fg.flex_basis {
-            Size::MaxContent => "content".to_string(),
+            Size::MaxContent if fg.flex_basis_content => "content".to_string(),
             other => size(other),
         },
         L::Order => fg.order.to_string(),
         L::JustifyContent => align(fg.justify_content, fg.justify_content_safe),
         L::AlignContent => align(fg.align_content, fg.align_content_safe),
         L::AlignItems => align(fg.align_items, fg.align_items_safe),
+        L::AlignSelf if fg.align_self_auto => align(Align::Auto, false),
         L::AlignSelf => align(fg.align_self, fg.align_self_safe),
         L::JustifyItems => align(fg.justify_items, fg.justify_items_safe),
+        L::JustifySelf if fg.justify_self_auto => align(Align::Auto, false),
         L::JustifySelf => align(fg.justify_self, fg.justify_self_safe),
         L::RowGap => gap(&fg.row_gap),
         L::ColumnGap => gap(&fg.column_gap),

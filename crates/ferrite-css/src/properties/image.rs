@@ -3,7 +3,7 @@
 //! legacy `-webkit-` gradient aliases of the Compatibility Standard §3.3.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use ferrite_gfx::compat::{CompatArea, report};
 
@@ -30,9 +30,18 @@ thread_local! {
     static BASE_CACHE: RefCell<Option<(Arc<str>, url::Url)>> = const { RefCell::new(None) };
 }
 
+/// The base URL that keeps every `url()` as the author wrote it (the
+/// object model reads specified values back unresolved, CSSOM 6.7.2; a
+/// computed value is the absolute URL). Compared by identity.
+pub(crate) static URL_AS_WRITTEN: LazyLock<Arc<str>> =
+    LazyLock::new(|| Arc::from("about:ferrite-url-as-written"));
+
 /// Resolve `s` against `base` (CSS Values 4 §4.5.1). An empty URL must
 /// not resolve to the base document, so it becomes `about:invalid`.
 pub(crate) fn resolve_url(s: &str, base: Option<&Arc<str>>) -> Arc<str> {
+    if base.is_some_and(|b| Arc::ptr_eq(b, &URL_AS_WRITTEN)) {
+        return Arc::from(s);
+    }
     if s.trim().is_empty() {
         return Arc::from("about:invalid");
     }

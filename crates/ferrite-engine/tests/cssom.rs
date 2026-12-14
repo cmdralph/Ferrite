@@ -553,6 +553,23 @@ fn style_writes_restyle_incrementally() {
 // ----------------------------------------------------------------------
 
 #[test]
+fn automatic_minimum_size_resolves_to_zero_except_on_flex_and_grid_items() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<div id=b>x</div><div id=f style='display:flex'><i id=i>y</i>\
+             <i id=o style='position:absolute'>z</i></div>\
+             <div style='display:grid'><i id=g>w</i></div>",
+        );
+        let min = |id: &str| format!("getComputedStyle(document.getElementById('{id}')).minWidth");
+        assert_eq!(eval(&mut p, &min("b")), "0px");
+        assert_eq!(eval(&mut p, &min("i")), "auto");
+        assert_eq!(eval(&mut p, &min("g")), "auto");
+        assert_eq!(eval(&mut p, &min("o")), "0px");
+        assert_eq!(eval(&mut p, &min("f")), "0px");
+    });
+}
+
+#[test]
 fn computed_values_follow_the_cascade_live() {
     js::on_tab_thread(|| {
         let mut p = page(

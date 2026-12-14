@@ -424,6 +424,9 @@ pub struct FlexGridGroup {
     pub flex_shrink: f32,
     /// `auto` = `Size::Auto`; `content` = `Size::MaxContent`.
     pub flex_basis: Size,
+    /// `flex_basis` is the keyword `content` and not `max-content`, which
+    /// lay out the same but are not the same value.
+    pub flex_basis_content: bool,
     pub order: i32,
     pub justify_content: Align,
     pub align_content: Align,
@@ -455,6 +458,12 @@ pub struct FlexGridGroup {
     /// auto` resolved from the parent's `justify-items` takes its flag).
     pub justify_items_safe: bool,
     pub justify_self_safe: bool,
+    /// `align-self` / `justify-self` are `auto`, which the style system
+    /// replaces by the parent's `align-items` / `justify-items` for layout:
+    /// the computed value is still `auto` (Box Alignment 3 §6.1, §6.2), and
+    /// that is what `getComputedStyle()` reports.
+    pub align_self_auto: bool,
+    pub justify_self_auto: bool,
 }
 
 impl Default for FlexGridGroup {
@@ -466,6 +475,7 @@ impl Default for FlexGridGroup {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Size::Auto,
+            flex_basis_content: false,
             order: 0,
             justify_content: Align::Normal,
             align_content: Align::Normal,
@@ -491,6 +501,8 @@ impl Default for FlexGridGroup {
             align_self_safe: false,
             justify_items_safe: false,
             justify_self_safe: false,
+            align_self_auto: false,
+            justify_self_auto: false,
         }
     }
 }

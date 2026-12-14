@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use ferrite_css::computed::PseudoElement;
 use ferrite_css::cssom::{UsedValues, needs_layout, resolved_property_names, resolved_value};
-use ferrite_css::values::{BoxSizing, Display, LengthPercentageOrAuto, Position};
+use ferrite_css::values::{BoxSizing, Display, DisplayInside, LengthPercentageOrAuto, Position};
 use ferrite_css::{ComputedStyle, Device};
 use ferrite_dom::NodeId;
 use ferrite_gfx::{Point, Rect, SideOffsets, Size};
@@ -106,6 +106,34 @@ fn style_of(page: &mut Page, element: NodeId, target: Target) -> Option<Arc<Comp
     }
 }
 
+/// Whether the box of `target` is a flex or grid item: in-flow child of a
+/// flex or grid container (a pseudo-element's container is its element).
+fn is_flex_or_grid_item(
+    page: &Page,
+    element: NodeId,
+    target: Target,
+    style: &ComputedStyle,
+) -> bool {
+    if style.position().is_absolutely_positioned() {
+        return false;
+    }
+    let container = match target {
+        Target::Pseudo(_) => Some(element),
+        _ => page.doc.parent_element(element),
+    };
+    container
+        .and_then(|c| page.styles().get(c))
+        .is_some_and(|c| {
+            matches!(
+                c.display(),
+                Display::Normal {
+                    inside: DisplayInside::Flex | DisplayInside::Grid,
+                    ..
+                }
+            )
+        })
+}
+
 /// The resolved value of `property` (CSSOM §9): `""` when the declaration
 /// is empty or the property is unknown or not kept by the style system.
 pub(super) fn value(
@@ -134,6 +162,13 @@ pub(super) fn value(
             state.used_values(page, element, target, &style)
         } else {
             UsedValues::default()
+        };
+        let used = UsedValues {
+            flex_or_grid_item: matches!(
+                name,
+                "min-width" | "min-height" | "min-inline-size" | "min-block-size"
+            ) && is_flex_or_grid_item(page, element, target, &style),
+            ..used
         };
         resolved_value(&style, name, &used).unwrap_or_default()
     })

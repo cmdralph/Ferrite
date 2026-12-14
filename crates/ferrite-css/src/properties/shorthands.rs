@@ -1239,15 +1239,23 @@ fn parse_flex(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Expanded> {
 fn parse_white_space(i: &mut Input<'_>, cx: &ParseCx<'_>) -> PResult<Expanded> {
     use TextWrapMode as W;
     use WhiteSpaceCollapse as C;
-    let single = i.try_keyword(&[
-        ("normal", (C::Collapse, W::Wrap)),
-        ("pre", (C::Preserve, W::NoWrap)),
-        ("pre-wrap", (C::Preserve, W::Wrap)),
-        ("pre-line", (C::PreserveBreaks, W::Wrap)),
-        ("nowrap", (C::Collapse, W::NoWrap)),
-        ("break-spaces", (C::BreakSpaces, W::Wrap)),
-        ("-webkit-nowrap", (C::Collapse, W::NoWrap)),
-    ]);
+    // The single keyword stands alone: `break-spaces nowrap` is the
+    // two-value form.
+    let single = i
+        .try_parse(|i| {
+            let k = i.try_keyword(&[
+                ("normal", (C::Collapse, W::Wrap)),
+                ("pre", (C::Preserve, W::NoWrap)),
+                ("pre-wrap", (C::Preserve, W::Wrap)),
+                ("pre-line", (C::PreserveBreaks, W::Wrap)),
+                ("nowrap", (C::Collapse, W::NoWrap)),
+                ("break-spaces", (C::BreakSpaces, W::Wrap)),
+                ("-webkit-nowrap", (C::Collapse, W::NoWrap)),
+            ]);
+            i.expect_exhausted()?;
+            k.ok_or(ParseError)
+        })
+        .ok();
     if let Some((c, w)) = single {
         return Ok(vec![
             val(L::WhiteSpaceCollapse, Specified::WhiteSpaceCollapse(c)),

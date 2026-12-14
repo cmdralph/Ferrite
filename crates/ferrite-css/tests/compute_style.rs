@@ -854,3 +854,115 @@ fn hostile_values_do_not_panic() {
     };
     assert!(w.is_finite() && w < 1e8);
 }
+
+#[test]
+fn large_integers_compute_exactly() {
+    // 2^24 + 1 and above do not fit an f32; z-index is an i32.
+    for (css, want) in [
+        ("z-index: 999999999", 999_999_999),
+        ("z-index: 16777217", 16_777_217),
+        ("z-index: 2147483647", i32::MAX),
+        ("z-index: -2147483648", i32::MIN),
+        ("z-index: 99999999999999999999", i32::MAX),
+    ] {
+        assert_eq!(child(css).box_.z_index, ZIndex::Integer(want), "{css}");
+    }
+}
+
+/// CSSOM 9 / Box Alignment 3 6.1: the computed value of `align-self: auto`
+/// is `auto`, although layout behaves as the parent's `align-items`.
+#[test]
+fn cssom_core_21_self_alignment_auto_is_reported_as_auto() {
+    use ferrite_css::cssom::{UsedValues, resolved_value};
+    let root = style_with(None, "");
+    let container = style_with(
+        Some(&root),
+        "display: flex; align-items: center; justify-items: end",
+    );
+    let item = style_with(Some(&container), "");
+    let read = |s: &ComputedStyle, p: &str| resolved_value(s, p, &UsedValues::default());
+    assert_eq!(
+        item.flex_grid.align_self,
+        Align::Center,
+        "layout still sees it"
+    );
+    assert_eq!(read(&item, "align-self").as_deref(), Some("auto"));
+    assert_eq!(read(&item, "justify-self").as_deref(), Some("auto"));
+    assert_eq!(read(&item, "place-self").as_deref(), Some("auto"));
+    let explicit = style_with(Some(&container), "align-self: center");
+    assert_eq!(read(&explicit, "align-self").as_deref(), Some("center"));
+    let explicit = style_with(Some(&container), "align-self: auto; justify-self: start");
+    assert_eq!(read(&explicit, "place-self").as_deref(), Some("auto start"));
+}
+
+/// 3D individual transforms are computed to a `matrix3d()`; their resolved
+/// value must not be `none` and must keep z and the axis.
+#[test]
+fn cssom_core_22_three_dimensional_individual_transforms() {
+    use ferrite_css::cssom::{UsedValues, resolved_value};
+    let read = |css: &str, p: &str| {
+        let s = child(css);
+        resolved_value(&s, p, &UsedValues::default()).unwrap_or_default()
+    };
+    assert_eq!(read("rotate: x 45deg", "rotate"), "x 45deg");
+    assert_eq!(read("rotate: y 90deg", "rotate"), "y 90deg");
+    assert_eq!(read("rotate: 1 0 0 180deg", "rotate"), "x 180deg");
+    assert_eq!(read("rotate: 0 1 0 180deg", "rotate"), "y 180deg");
+    assert_eq!(
+        read("rotate: 1 1 0 90deg", "rotate"),
+        "0.707107 0.707107 0 90deg"
+    );
+    assert_eq!(
+        read("rotate: 1 1 0 180deg", "rotate"),
+        "0.707107 0.707107 0 180deg"
+    );
+    assert_eq!(
+        read("rotate: 1 -1 0 180deg", "rotate"),
+        "0.707107 -0.707107 0 180deg"
+    );
+    assert_eq!(read("rotate: 45deg", "rotate"), "45deg");
+    assert_eq!(read("scale: 1 1 2", "scale"), "1 1 2");
+    assert_eq!(read("scale: 2 3", "scale"), "2 3");
+    assert_eq!(read("scale: 2", "scale"), "2");
+    assert_eq!(read("translate: 10px 0 5px", "translate"), "10px 0px 5px");
+    assert_eq!(read("translate: 10px", "translate"), "10px");
+    // What is reported is what was set.
+    for (p, css) in [
+        ("rotate", "x 45deg"),
+        ("rotate", "0.707107 0.707107 0 90deg"),
+        ("scale", "1 1 2"),
+        ("translate", "10px 0px 5px"),
+    ] {
+        let first = read(&format!("{p}: {css}"), p);
+        assert_eq!(read(&format!("{p}: {first}"), p), first, "{p}: {css}");
+    }
+}
+
+/// `flex-basis: content` and `max-content` both lay out as max-content but
+/// are different keywords (Flexbox 1 §7.1.1).
+#[test]
+fn cssom_core_23_flex_basis_content_and_max_content_stay_apart() {
+    use ferrite_css::cssom::{UsedValues, resolved_value};
+    let read = |css: &str| {
+        let s = child(css);
+        (
+            s.flex_grid.flex_basis.clone(),
+            resolved_value(&s, "flex-basis", &UsedValues::default()).unwrap_or_default(),
+        )
+    };
+    assert_eq!(
+        read("flex-basis: content"),
+        (Size::MaxContent, "content".into())
+    );
+    assert_eq!(
+        read("flex-basis: max-content"),
+        (Size::MaxContent, "max-content".into())
+    );
+    assert_eq!(read("flex: 1 content").1, "content");
+    assert_eq!(read("flex-basis: auto").1, "auto");
+    // The later declaration wins, flag included.
+    assert_eq!(
+        read("flex-basis: content; flex-basis: max-content").1,
+        "max-content"
+    );
+}
