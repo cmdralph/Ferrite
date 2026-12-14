@@ -1,62 +1,33 @@
 # Ferrite progress
 
 **Current milestone:** 4 (JavaScript and DOM APIs), in progress
-**Last updated:** 2026-12-07
+**Last updated:** 2026-12-14 (a fresh session starts with HANDOFF.md)
 
 ## Resume here
 
-**Status (2026-12-07, paused for the weekly usage limit):** Milestone 4
-pass 2 (bindings) is done on branch `m4-pass2-integration` (see Milestone
-4 below). One scanner fix round is still open.
+**Status (2026-12-14):** Milestone 4 pass 3 (Web APIs) is done and on `main`.
+Pass 4 (hardening) is next.
 
-- **Tier 3 on the merged branch (`9eff9b8f`):**
-  - fmt and workspace clippy clean on macOS, Windows x64 and Windows ARM64.
-  - All 2,084 workspace tests pass.
-  - WPT 7,255 / 9,135, the baseline unchanged. Script tests stay NOTRUN
-    until pass 4.
-- **Scanner follow-up `1c0a5043` (merged):**
-  - Regex literals are bounded at 10,000 `|`, 5,000 groups and 1,000
-    named groups per literal.
-  - Declarator false positives after `in`/`of` and `let` + line break
-    are fixed.
-  - 0 of 4,673 corpus files rejected.
-  - All 2,090 workspace tests pass with it.
-  - Its verifier found four remaining gaps (details:
-    `scratchpad/scan-followup-round1.json` in the session scratchpad, if
-    it still exists):
-    - **F1, critical.** Boa also lexes `/…/` as a regex where the scanner
-      reads a division, so the bounds above are skipped there and a
-      262 KB alternation still aborts. Examples: after object or class
-      keys, after `let`/`async`/`using`, after `new super`. Suggested
-      fix: in `slash()`, also run `scan_regex` as a check only at
-      divisions, charged to the lookahead budget.
-    - **F3, high.** `\k<a>` references × duplicate named groups grow
-      memory without bound (3.6 GB at 40k × 1,000). Fix: bound
-      references × named groups at about 100,000.
-    - **F2, medium.** regress copies the rest of a literal at every
-      lookahead clone (`(`, `{`, `\x`, `\u`, back references), so 400k
-      `{` take 16 s to lex. Fix: bound an estimate of that work per
-      literal.
-    - **F4, low.** A 10,000-alternative literal compiles in about
-      0.09 s. Document it; it is a hang-watchdog matter.
-  - Round 2 (one fixer, then an attack verifier and a false-positive and
-    linearity verifier) was started and stopped before its fixer
-    finished. Its script is
-    `~/.claude/projects/-Users-ralph-Developer-Rust-Ferrite/30cbb1e9-2c20-4b57-8e38-6ef3c5d1238c/workflows/scripts/m4-pass2-scanner-round2-wf_247d0f34-f7e.js`.
-    Its unfinished edit sits uncommitted in
-    `.claude/worktrees/wf_247d0f34-f7e-1`. Discard it and re-run the
-    round from scratch. That round is the last fix attempt for these
-    items; whatever stays open becomes a known issue.
+Pass 4 plan (details and traps: HANDOFF.md):
+1. Run the WPT reftests that need script: 457 scripted and 89
+   `reftest-wait`.
+2. Run the vendored `testharness.js` tests; about 1,070 need no further
+   file. More suites and missing helpers are downloads and need the owner's
+   OK.
+3. A watchdog for tabs that hang, and hostile scripts: nesting, memory,
+   endless loops.
+4. Input methods on `HeadlessPage` for testdriver.
+5. Turn scripting on in the shipped binary. This waits for the crash
+   isolation decision below.
+6. Live sites with scripting, release build, GPUI-vs-software comparison,
+   docs.
 
-Next:
-1. Scanner round 2 (F1–F3, plus F4 docs), then `cargo test --workspace`.
-2. Fast-forward `main`.
-3. Pass 3 (Web APIs): `fetch`/XHR, storage, history, `location`,
-   `MutationObserver`, CSSOM, `getComputedStyle`, geometry.
-
-Housekeeping waiting on the owner:
-- The worktrees `.claude/worktrees/wf_200e2f45-227-1` (merged) and
-  `wf_247d0f34-f7e-1` (stopped) can be removed.
+Waiting on the owner:
+- **Tab crash isolation** (see Known issues): (A) tabs in their own
+  processes, (B) depth guards patched into Boa, or (C) both. Recommended:
+  C. Until then the browser runs without scripting.
+- The worktrees under `.claude/worktrees/` and their `worktree-*` branches
+  can be removed: all are merged and clean.
 - The W3C XML Conformance Test Suite is not vendored (it is a download).
   The runner `crates/ferrite-xml/tests/xmlconf.rs` is ready for it.
 
@@ -67,7 +38,7 @@ Housekeeping waiting on the owner:
 | 1 | Foundations | **done** (Windows: type-checked only) |
 | 2 | Static CSS rendering | **done** (Windows: type-checked only) |
 | 3 | Full CSS 2.1 and modern layout | **done** (Windows: type-checked only) |
-| 4 | JavaScript and DOM APIs | in progress (pass 2 of 4 done) |
+| 4 | JavaScript and DOM APIs | in progress (pass 3 of 4 done) |
 | 5 | Forms and interaction | not started |
 | 6 | Browser features | not started |
 | 7 | Customization | not started |
@@ -294,7 +265,33 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   - CSSOM View: `getBoundingClientRect`, `offset*`, `client*`, `scroll*`,
     `elementFromPoint`, `scrollIntoView`, `scroll`/`resize` events.
 
-  @@TIER3@@
+  *Done.* Tier 3 at `34adfa6d`: fmt and clippy clean, 2,651 tests passed and
+  none failed (36 ignored) in two full runs in a row, WPT unchanged (7,255
+  of 9,135 pass, 570 not run), fuzz regressions pass, release build works,
+  Windows type-checks for x64 and ARM64. Reviewed area by area, with every finding
+  checked by a second reader: 59 findings on the nine branches, 9 on the
+  last two, then 14, 5 and 4 on the fixes. All are fixed, nearly all with a
+  regression test, except one that is now a known issue. The last four
+  fixes were tested but not reviewed again.
+  The ones that mattered most:
+  - **Security.** `history.state` no longer crosses origins through a
+    redirect or an in-flight traversal; the address bar shows a pending
+    URL only for navigations the user started, and goes back to the
+    document's own when one ends without a document; a page cannot cancel
+    the user's navigation without a gesture; header lists cannot panic
+    the network layer.
+  - **Same-document URL changes** have their own event
+    (`DocumentUrlChanged`), so `pushState` keeps the window's scroll
+    position, title and icon.
+  - **CSSOM round trips.** `cssText` output parses back to the same
+    declarations (one exception under Known issues); a table-driven test
+    covers every shorthand.
+  - **Bounds.** Storage notices, mutation records, structured clones and
+    `keepalive` requests are all bounded in bytes; `scrollIntoView`,
+    `FormData` of disabled fieldsets and observer bookkeeping are linear.
+  - **The nesting pre-scan** gained its second round: regex literals that
+    Boa reads where the scanner reads a division, back references times
+    named groups, and lookahead copies are all bounded.
 - **Pass 4 (hardening):** script-dependent WPT reftests (546 NOTRUN), live
   sites, hostile-script tests, tab hang handling, docs.
 
@@ -308,10 +305,7 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   built in a loop can still overflow the 16 MiB tab stack. So can one
   `new RegExp(s)` (or `s.match(p)`) whose pattern string has about 110k
   alternatives: regress builds and walks alternation as a right-nested
-  chain. Until the open scanner round lands (see Resume here), a long
-  alternation in a regex literal at a position the pre-scan reads as a
-  division still aborts at lex time. Scripting stays off in the shipped
-  binary until this is resolved
+  chain. Scripting stays off in the shipped binary until this is resolved
   (options under consideration: out-of-process tabs, depth guards in Boa,
   or both).
 - **Boa's VM operand stack after failed calls.** When a call fails before
@@ -345,6 +339,9 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   - **WindowProperties deviations.** The Window's named properties
     object accepts property definitions and reports `EventTarget` as its
     `@@toStringTag`.
+  - **`Location` navigations** before the document has loaded replace the
+    entry unless a trusted listener is running; HTML asks for transient
+    activation.
   - **No source positions in console entries.**
   - **`HeadlessPage` has no input methods yet.** They are needed for WPT
     testdriver in pass 4.
@@ -352,6 +349,42 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
     overflows the mutation journal (more than 2^20 records), its
     parser-made `on*` attributes are not compiled. Other journal
     consumers have the same limit.
+- **Nesting pre-scan limits.** Lexing and compiling a regex literal takes
+  time and memory in proportion to its length (seconds for one of
+  megabytes) and cannot be interrupted; several literals just under the
+  bounds add up. Very long `v`-flag literals, 250 or more `\p{…}` in one
+  literal, and very long one-line divisions next to `'['` strings can be
+  rejected although they are valid.
+- **Web APIs (pass 3 residuals):**
+  - **fetch/XHR:** no streams (`Response.body`), no `integrity` (such
+    requests are refused), no synchronous XHR, no `responseType =
+    "document"`; upload progress is reported once, as a whole. Preflights
+    are invisible to the interception hook, and clearing the HTTP cache
+    does not clear the preflight cache.
+  - **Geometry:** scrollbars are overlays, so `clientWidth` never
+    excludes them; `scrollIntoView` assumes left-to-right; smooth
+    scrolling jumps; scroll offsets of containers are clamped when they
+    are measured.
+  - **Storage:** `localStorage` lives in memory until profiles arrive
+    (Milestone 6). When frames get documents (Milestone 10), `storage`
+    events must also reach same-origin frames of the tab that wrote.
+  - **Structured clone:** functions, platform objects (including `Blob`
+    and `File`), `DataView`s on resizable buffers and transfer lists throw
+    `DataCloneError`; lone surrogates become U+FFFD.
+  - **CSSOM:** no `document.styleSheets`/`CSSStyleSheet`; transition and
+    animation longhands, the SVG paint properties and pseudo-elements
+    without a box read as empty; 3D `rotate` values read back normalised.
+    A longhand removed from a `var()` shorthand is written to the style
+    attribute as `revert-layer`, or as the value of an earlier logical or
+    physical counterpart. That is exact in horizontal left-to-right text
+    only, and not when the counterpart comes from a `var()` shorthand too.
+  - **Layout:** a grid container with a fixed height in a column flexbox
+    measures its content with that height, so centred items can make its
+    automatic minimum size too large. An absolutely positioned box with
+    `height: fit-content`, `min-content` or `max-content` and both `top`
+    and `bottom` is stretched between them instead of fitting its content.
+  - **Forms:** a control moved to another form of the same tree keeps the
+    form owner the parser gave it (Milestone 5).
 
 - **Windows is unverified beyond type-checking.** The development host is
   macOS arm64. GPUI (at this pin) compiles HLSL only when the build machine
@@ -400,13 +433,15 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   Milestone 2 (2.5% more items).
 - **Flaky under load:** the wall-clock tests (`hostile_inputs_scale_linearly`
   in ferrite-html and ferrite-xml, `hostile_sheets_scale_linearly`, and
-  ferrite-layout's perf time bounds and flex ratio) can fail when parallel
+  ferrite-layout's perf time bounds and flex ratio, and in ferrite-engine
+  `many_semicolons_in_a_header_cost_linear_time` and
+  `iterating_a_large_select_scales_linearly`) can fail when parallel
   builds saturate the machine; they pass on rerun (see TESTING.md).
 - **Network:** `http://github.com` (port 80) is unreachable from the
   development network. HSTS, certificate revocation and CT, Private Network
   Access, and DNS-cache partitioning are not implemented yet.
-- Script-dependent reftests (546) and `reftest-wait` tests are NOTRUN until
-  Milestone 4.
+- The 546 reftests that need script (89 of them `reftest-wait`) are NOTRUN
+  until pass 4 of Milestone 4.
 
 ## Pinned versions
 

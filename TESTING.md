@@ -4,7 +4,7 @@ Pass rates per suite, updated after every milestone. A number here may only
 go down with an explanation in the same commit: suites with a floor
 (`PASS_FLOOR`, reftest baselines) fail `cargo test` on a silent regression.
 
-**Last updated:** 2026-12-07 (end of Milestone 3)
+**Last updated:** 2026-12-14 (Milestone 4 pass 3)
 **Host:** macOS arm64, Rust 1.99.1. Windows is type-checked only (see
 `docs/BUILDING-WINDOWS.md`).
 
@@ -42,7 +42,7 @@ fragment scrolls the page as Acid2 instructs).
 
 ## Reftests (WPT and Ferrite)
 
-Last full run: 2026-12-07 (UTC) at `b8dd8b78`, release build, 8 workers, 9135 tests in 5 s. Every font is Ahem; 800×600 viewport; software compositor.
+Last full run: 2026-12-14 (UTC) at `34adfa6d`, release build, 9 workers, 9135 tests in 4 s. Every font is Ahem; 800×600 viewport; software compositor.
 
 Engine canary: paints. 24 PASS rest on blank-vs-blank equality (legitimate for "no red" references; sanity-check with `wpt show`).
 
@@ -275,9 +275,10 @@ Thresholds are measured only on macOS at scale 2.
 
 ## Unit and integration tests
 
-`cargo test --workspace`: **1522 passed, 0 failed, 36 ignored** (end of
-Milestone 3; 1185 / 32 at the end of Milestone 2; the ignored tests are benchmarks or
-timing probes, or need the network or a local page). Wall-clock checks:
+`cargo test --workspace`: **2651 passed, 0 failed, 36 ignored**
+(Milestone 4 pass 3; 1522 / 36 at the end of Milestone 3; the ignored
+tests are benchmarks or timing probes, or need the network or a local
+page). Wall-clock checks:
 `hostile_inputs_scale_linearly` in ferrite-html and ferrite-xml retries
 with 3, 5, 7 and 9 runs before failing; `hostile_sheets_scale_linearly` in
 ferrite-css and the 5,000-vs-2,500-item ratio in ferrite-layout's
@@ -289,6 +290,14 @@ bounds. All of them can fail when parallel builds saturate the machine
 seed corpora): pass. `cargo clippy --workspace --all-targets -- -D warnings`
 (also with `-p ferrite --features gpui-capture`) and
 `cargo fmt --all -- --check` are clean.
+
+Window tests (`compare_backends`, `chrome_capture` in `crates/ferrite`)
+need an unlocked macOS session with the display on. macOS 27.0.1 rounds
+window heights up to odd numbers, so they ask for odd heights (601, 641).
+Once, on 2026-12-13, `chrome_capture` waited 300 s for a frame three times
+in a row and then passed 16 times out of 16 with the same binary; GPUI
+stops drawing for windows that are not visible, which would explain it,
+but the cause was not confirmed.
 
 GUI behaviour verified by automated interaction against real engine threads
 (GPUI test platform, `crates/ferrite-ui/src/engine_gui_tests.rs`): typing a

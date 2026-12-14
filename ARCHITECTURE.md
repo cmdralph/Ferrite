@@ -125,9 +125,9 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
   a channel that the engine's event loop waits on with a timeout until its
   next timer.
 - **Crashes.** Each engine thread runs under `catch_unwind`. A panic becomes
-  `EngineEvent::Crashed` and the UI shows a "tab crashed" page. Hangs are
-  detected through heartbeat timeouts. Boa runtime limits bound runaway
-  scripts. True preemption arrives with process isolation.
+  `EngineEvent::Crashed` and the UI shows a "tab crashed" page. Detecting
+  hung tabs (heartbeat timeouts) is planned for Milestone 4 pass 4. Boa
+  runtime limits bound runaway scripts. True preemption arrives with process isolation.
 - **Text across threads.** The `ferrite` binary creates the GPUI platform
   itself (`gpui_platform::current_platform`). It takes
   `Platform::text_system()`, which is the same `Arc<dyn PlatformTextSystem>`
@@ -336,6 +336,19 @@ last navigation asked for.
 right on the next line. Fragment navigations scroll through the CSSOM View
 code at once. A script's navigations and traversals carry its document as
 the initiator, so every check on content navigations applies to them.
+Entries have a stable id that a reload or traversal carries while its
+fetch runs; the new document inherits the entry's state, scroll position
+and restoration mode only if that entry still exists and the response was
+not redirected.
+
+**What the address bar may show.** `Committed` announces a new document,
+`DocumentUrlChanged` a new URL of the same one (the UI keeps scroll
+position, title and icon). A pending URL is shown only for navigations
+started from the browser's own UI; when a navigation ends without a
+document, the document's own URL is sent again. While such a navigation is
+in flight, script can replace it only within five seconds of a user
+gesture on the page (HTML's transient activation), and starting one clears
+that activation.
 
 **Geometry.** Measuring members flush style and layout, then read one
 index of boxes cached per layout, so a loop of reads costs one layout. The
@@ -370,9 +383,9 @@ contract (`Realm::builtin`), not from the engine's types.
 
 **Web Storage** (`ferrite_engine::web_storage`) belongs to the browser:
 all tabs share one `WebStorage` from `EngineConfig`, whose lock is never
-held while script runs. A change is posted to the other open tabs as a
-message, and each fires `storage` at its same-origin document from its own
-event loop. `sessionStorage` belongs to the tab and survives navigations
+held while script runs. A change is posted to the other tabs that show a
+document of the same origin, and each fires `storage` from its own event
+loop. What waits for a tab is bounded in bytes and count. `sessionStorage` belongs to the tab and survives navigations
 and crash recovery. Until profiles arrive (Milestone 6) `localStorage`
 lives in memory.
 

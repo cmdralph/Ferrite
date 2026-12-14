@@ -64,8 +64,9 @@ WPT conventions (manifest `sourcefile.py`): documents with
 `tools`, `crashtests` and `common` directories, not `-manual`/`-crash`/
 `-visual`, not testharness.js tests. References with their own references
 form chains. **NOTRUN**: print reftests, `<meta name=flags>` `paged`,
-`interact`, `userstyle`, `animated`; `reftest-wait` and any `<script>` (no
-script before Milestone 4; `--run-script-tests` overrides); `.sub.` and
+`interact`, `userstyle`, `animated`; `reftest-wait` and any `<script>` (the
+runner has no script engine yet; `--run-script-tests` lifts the second, still
+without one); `.sub.` and
 other wptserve-only files; SVG documents; missing references.
 
 Pass condition: at least one `match` reference matches (if there are any)
