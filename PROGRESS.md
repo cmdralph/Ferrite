@@ -279,12 +279,22 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
     - `range` values snap to `step`.
     - Fixed `progress.position`, `tabIndex` defaults and
       `select.add(o, select)`.
-- **Pass 3 (Web APIs):** `fetch`/`Headers`/`Request`/`Response`/
-  `AbortController`, `XMLHttpRequest`, `localStorage`/`sessionStorage`,
-  `history.pushState`/`replaceState`/`popstate`, `location`,
-  `MutationObserver`, `requestAnimationFrame`, `element.style` (CSSOM),
-  `getComputedStyle`, geometry (`getBoundingClientRect`, `offset*`,
-  `client*`, `scroll*`).
+- **Pass 3 (Web APIs):**
+  - `fetch`/`Headers`/`Request`/`Response`/`AbortController` and
+    `XMLHttpRequest`, with the CORS protocol, preflights and their cache in
+    `ferrite-net`; `keepalive` requests outlive their document.
+  - `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `Blob`/`File`/
+    `FileReader`, `FormData` (multipart both ways).
+  - `localStorage`/`sessionStorage` with `storage` events between tabs, and
+    `structuredClone`.
+  - `history`, `location`, `popstate`/`hashchange`, scroll restoration.
+  - `MutationObserver`, `requestAnimationFrame`.
+  - `element.style`, `getComputedStyle`, `matchMedia`, `CSS.supports`/
+    `escape`.
+  - CSSOM View: `getBoundingClientRect`, `offset*`, `client*`, `scroll*`,
+    `elementFromPoint`, `scrollIntoView`, `scroll`/`resize` events.
+
+  @@TIER3@@
 - **Pass 4 (hardening):** script-dependent WPT reftests (546 NOTRUN), live
   sites, hostile-script tests, tab hang handling, docs.
 
