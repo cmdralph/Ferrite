@@ -840,25 +840,123 @@ fn transform_text(list: &[TransformFunction], used: &UsedValues) -> String {
 /// `translate` / `rotate` / `scale` (CSS Transforms 2 §6) from their
 /// computed functions.
 fn individual_text(list: &[TransformFunction], which: usize) -> String {
-    match (which, list.first()) {
-        (_, None) => "none".to_string(),
-        (0, Some(TransformFunction::Translate(x, y))) => {
-            if y.is_zero() && list.len() == 1 {
-                lp(x)
-            } else {
-                format!("{} {}", lp(x), lp(y))
+    // 3D values are computed as a `matrix3d()` following (translate,
+    // scale) or replacing (rotate) the 2D function (see
+    // `compute_transform`): read the z component or the axis and angle
+    // back out of it.
+    let z_of = |m: &[f32; 16], at: usize, rest: &[usize]| {
+        let others_are_identity = (0..16)
+            .filter(|k| *k != at && !rest.contains(k))
+            .all(|k| m[k] == if k % 5 == 0 { 1.0 } else { 0.0 });
+        others_are_identity.then_some(m[at])
+    };
+    match (which, list.first(), list.get(1)) {
+        (_, None, _) => "none".to_string(),
+        (0, Some(TransformFunction::Translate(x, y)), rest) => {
+            let z = match (rest, list.len()) {
+                (Some(TransformFunction::Matrix3d(m)), 2) => z_of(m, 14, &[]),
+                _ => None,
+            };
+            match z {
+                Some(z) => format!("{} {} {}", lp(x), lp(y), px(z)),
+                None if y.is_zero() && list.len() == 1 => lp(x),
+                None => format!("{} {}", lp(x), lp(y)),
             }
         }
-        (1, Some(TransformFunction::Rotate(a))) => format!("{}deg", num(degrees(*a))),
-        (2, Some(TransformFunction::Scale(x, y))) => {
-            if x == y {
-                num(*x)
-            } else {
-                format!("{} {}", num(*x), num(*y))
+        (1, Some(TransformFunction::Rotate(a)), _) => format!("{}deg", num(degrees(*a))),
+        (1, Some(TransformFunction::Matrix3d(m)), None) => rotation_text(m),
+        (2, Some(TransformFunction::Scale(x, y)), rest) => {
+            let z = match (rest, list.len()) {
+                (Some(TransformFunction::Matrix3d(m)), 2) => z_of(m, 10, &[]),
+                _ => None,
+            };
+            match z {
+                Some(z) => format!("{} {} {}", num(*x), num(*y), num(z)),
+                None if x == y => num(*x),
+                None => format!("{} {}", num(*x), num(*y)),
             }
         }
         _ => "none".to_string(),
     }
+}
+
+/// `rotate` of a 3D rotation matrix (column-major, Transforms 2 §12):
+/// `x | y | z | <number>{3}` and the angle (0 to 180 degrees about the
+/// axis that makes it so; the sign of the specified angle and axis are
+/// not kept by a matrix).
+fn rotation_text(m: &[f32; 16]) -> String {
+    let m = m.map(f64::from);
+    // sin(a) times the axis, and cos(a), from the matrix.
+    let v = [
+        (m[6] - m[9]) / 2.0,
+        (m[8] - m[2]) / 2.0,
+        (m[1] - m[4]) / 2.0,
+    ];
+    let cos = ((m[0] + m[5] + m[10] - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let sin = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let angle = sin.atan2(cos).to_degrees();
+    let axis = if sin > 1e-5 {
+        [v[0] / sin, v[1] / sin, v[2] / sin]
+    } else if cos > 0.0 {
+        // No rotation: any axis will do.
+        return "0deg".to_string();
+    } else {
+        // A half turn: the axis is in the diagonal, its signs in the
+        // off-diagonal products.
+        let d = [
+            ((m[0] + 1.0) / 2.0).max(0.0).sqrt(),
+            ((m[5] + 1.0) / 2.0).max(0.0).sqrt(),
+            ((m[10] + 1.0) / 2.0).max(0.0).sqrt(),
+        ];
+        let big = if d[0] >= d[1] && d[0] >= d[2] {
+            0
+        } else if d[1] >= d[2] {
+            1
+        } else {
+            2
+        };
+        // The square root magnifies the matrix's single precision noise.
+        let mut a = d.map(|c| if c < 1e-3 { 0.0 } else { c });
+        for k in 0..3 {
+            if k != big && a[k] != 0.0 {
+                let product = match (big.min(k), big.max(k)) {
+                    (0, 1) => m[4] / 2.0,
+                    (0, 2) => m[8] / 2.0,
+                    _ => m[9] / 2.0,
+                };
+                if product < 0.0 {
+                    a[k] = -a[k];
+                }
+            }
+        }
+        a
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-5;
+    let keyword = [
+        ([1.0, 0.0, 0.0], "x"),
+        ([0.0, 1.0, 0.0], "y"),
+        ([0.0, 0.0, 1.0], "z"),
+    ]
+    .iter()
+    .find(|(k, _)| near(axis[0], k[0]) && near(axis[1], k[1]) && near(axis[2], k[2]))
+    .map(|(_, name)| *name);
+    let mut out = String::new();
+    match keyword {
+        Some(name) => out.push_str(name),
+        None => {
+            for (k, c) in axis.iter().enumerate() {
+                if k > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&num(*c as f32));
+            }
+        }
+    }
+    out.push(' ');
+    // The matrix is single precision: drop its noise.
+    out.push_str(&num(((angle * 1e4).round() / 1e4) as f32));
+    out.push_str("deg");
+    out
 }
 
 // ---------------------------------------------------------------------------

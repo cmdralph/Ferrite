@@ -894,3 +894,46 @@ fn cssom_core_21_self_alignment_auto_is_reported_as_auto() {
     let explicit = style_with(Some(&container), "align-self: auto; justify-self: start");
     assert_eq!(read(&explicit, "place-self").as_deref(), Some("auto start"));
 }
+
+/// 3D individual transforms are computed to a `matrix3d()`; their resolved
+/// value must not be `none` and must keep z and the axis.
+#[test]
+fn cssom_core_22_three_dimensional_individual_transforms() {
+    use ferrite_css::cssom::{UsedValues, resolved_value};
+    let read = |css: &str, p: &str| {
+        let s = child(css);
+        resolved_value(&s, p, &UsedValues::default()).unwrap_or_default()
+    };
+    assert_eq!(read("rotate: x 45deg", "rotate"), "x 45deg");
+    assert_eq!(read("rotate: y 90deg", "rotate"), "y 90deg");
+    assert_eq!(read("rotate: 1 0 0 180deg", "rotate"), "x 180deg");
+    assert_eq!(read("rotate: 0 1 0 180deg", "rotate"), "y 180deg");
+    assert_eq!(
+        read("rotate: 1 1 0 90deg", "rotate"),
+        "0.707107 0.707107 0 90deg"
+    );
+    assert_eq!(
+        read("rotate: 1 1 0 180deg", "rotate"),
+        "0.707107 0.707107 0 180deg"
+    );
+    assert_eq!(
+        read("rotate: 1 -1 0 180deg", "rotate"),
+        "0.707107 -0.707107 0 180deg"
+    );
+    assert_eq!(read("rotate: 45deg", "rotate"), "45deg");
+    assert_eq!(read("scale: 1 1 2", "scale"), "1 1 2");
+    assert_eq!(read("scale: 2 3", "scale"), "2 3");
+    assert_eq!(read("scale: 2", "scale"), "2");
+    assert_eq!(read("translate: 10px 0 5px", "translate"), "10px 0px 5px");
+    assert_eq!(read("translate: 10px", "translate"), "10px");
+    // What is reported is what was set.
+    for (p, css) in [
+        ("rotate", "x 45deg"),
+        ("rotate", "0.707107 0.707107 0 90deg"),
+        ("scale", "1 1 2"),
+        ("translate", "10px 0px 5px"),
+    ] {
+        let first = read(&format!("{p}: {css}"), p);
+        assert_eq!(read(&format!("{p}: {first}"), p), first, "{p}: {css}");
+    }
+}
