@@ -340,14 +340,18 @@ impl DispatchHost<Object> for RealmDispatch<'_> {
             .map_or((0, Default::default()), |m| {
                 (m.button, m.modifiers.to_keys())
             });
-        *self.host.bindings.events.activation.borrow_mut() = Some(LinkActivation {
-            link,
-            url,
-            button,
-            modifiers,
-            user_activated: event.is_trusted(),
-            navigates,
-        });
+        super::record_link_activation(
+            &self.host,
+            LinkActivation {
+                link,
+                url,
+                button,
+                modifiers,
+                user_activated: event.is_trusted(),
+                gesture: event.is_trusted() || super::has_transient_activation(&self.host),
+                navigates,
+            },
+        );
         // A later navigation replaces an earlier one a script requested,
         // if it is a navigation to another document: the listener of
         // `<a href="#" onclick="location.href = '/next'">` still navigates.

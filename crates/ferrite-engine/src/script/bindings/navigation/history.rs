@@ -161,9 +161,9 @@ fn traverse(realm: &mut dyn Realm, delta: i32) -> Result<Value, Throw> {
         return Ok(Value::Undefined);
     }
     if delta == 0 {
-        request_reload(realm, &host);
+        request_reload(&host);
     } else {
-        request(realm, &host, NavigationRequest::Traverse(delta as isize));
+        request(&host, NavigationRequest::Traverse(delta as isize));
     }
     Ok(Value::Undefined)
 }

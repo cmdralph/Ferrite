@@ -47,6 +47,7 @@ mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use ferrite_dom::events::{DispatchOptions, EventTarget};
 use ferrite_dom::{Atom, NodeId};
@@ -140,6 +141,9 @@ pub(crate) struct LinkActivation {
     /// The activating event was trusted (HTML "user navigation
     /// involvement" is "activation").
     pub user_activated: bool,
+    /// The user's doing: [`Self::user_activated`], or a script's
+    /// `click()` while the document has transient activation.
+    pub gesture: bool,
     /// Following it starts a navigation to another document, which
     /// replaces a navigation a script requested (a fragment of this
     /// document or a `javascript:` URL does not).
@@ -165,8 +169,16 @@ pub(crate) struct EventsState {
     originals: RefCell<Option<Originals>>,
     /// The root scroll position in CSS px (`MouseEvent.pageX`).
     root_scroll: Cell<(f64, f64)>,
-    /// The last hyperlink activated and not yet followed.
+    /// The last hyperlink activated and not yet followed that starts a
+    /// navigation to another document, and the last one that does not (a
+    /// fragment of this document, `javascript:`): the latter cancels
+    /// nothing and is not cancelled, so a listener's `link.click()` is not
+    /// lost to the no-op link it runs in.
     activation: RefCell<Option<LinkActivation>>,
+    local_activation: RefCell<Option<LinkActivation>>,
+    /// When the last trusted event that triggers activation was dispatched
+    /// to the document ([`has_transient_activation`]).
+    last_activation_trigger: Cell<Option<Instant>>,
     /// HTML §7.4.6.1 the document's "unload counter": raised while its
     /// `beforeunload`, `pagehide` and `unload` listeners run (see
     /// [`with_unload_counter`]).
@@ -190,46 +202,97 @@ pub(crate) fn set_root_scroll(host: &ScriptHost, x: f64, y: f64) {
     host.bindings.events.root_scroll.set((clean(x), clean(y)));
 }
 
-/// The hyperlink activated by the last dispatched event, if the engine
-/// has not followed it yet. A later activation replaces an earlier one
-/// (as a later navigation cancels an earlier one).
-pub(crate) fn take_link_activation(host: &ScriptHost) -> Option<LinkActivation> {
-    host.bindings.events.activation.borrow_mut().take()
+/// Record `activation`, as the engine follows it: a later one replaces an
+/// earlier one of its kind (as a later navigation cancels an earlier one),
+/// but one that does not navigate to another document does not replace
+/// one that does.
+pub(super) fn record_link_activation(host: &ScriptHost, activation: LinkActivation) {
+    let slot = if activation.navigates {
+        &host.bindings.events.activation
+    } else {
+        &host.bindings.events.local_activation
+    };
+    *slot.borrow_mut() = Some(activation);
 }
 
-/// Like [`take_link_activation`], for an activation that does not start a
-/// navigation to another document (it neither cancels nor is cancelled by
-/// a navigation a script requested): the engine follows it first.
-pub(crate) fn take_link_activation_unless_navigating(host: &ScriptHost) -> Option<LinkActivation> {
-    let mut activation = host.bindings.events.activation.borrow_mut();
-    if activation.as_ref().is_some_and(|a| !a.navigates) {
-        activation.take()
-    } else {
-        None
-    }
+/// The hyperlink activated by the last dispatched event that starts a
+/// navigation to another document, or else the one that does not, if the
+/// engine has not followed it yet.
+pub(crate) fn take_link_activation(host: &ScriptHost) -> Option<LinkActivation> {
+    let events = &host.bindings.events;
+    let navigating = events.activation.borrow_mut().take();
+    navigating.or_else(|| events.local_activation.borrow_mut().take())
+}
+
+/// The hyperlink activation that does not start a navigation to another
+/// document (it neither cancels nor is cancelled by a navigation a script
+/// requested): the engine follows it first.
+pub(crate) fn take_local_link_activation(host: &ScriptHost) -> Option<LinkActivation> {
+    host.bindings.events.local_activation.borrow_mut().take()
 }
 
 /// Forget the hyperlink activation not followed yet, if following it
 /// would start a navigation to another document: a navigation a script
 /// requests later replaces it.
 pub(crate) fn cancel_navigating_link_activation(host: &ScriptHost) {
-    let mut activation = host.bindings.events.activation.borrow_mut();
-    if activation.as_ref().is_some_and(|a| a.navigates) {
-        *activation = None;
-    }
+    host.bindings.events.activation.borrow_mut().take();
 }
 
 /// Whether a hyperlink activation waits for the engine.
 pub(crate) fn has_link_activation(host: &ScriptHost) -> bool {
-    host.bindings.events.activation.borrow().is_some()
+    let events = &host.bindings.events;
+    events.activation.borrow().is_some() || events.local_activation.borrow().is_some()
+}
+
+/// HTML §6.4.2 "transient activation duration": how long after a trusted
+/// activation-triggering event the document has transient activation.
+const TRANSIENT_ACTIVATION_DURATION: Duration = Duration::from_secs(5);
+
+/// HTML §6.4.2 "activation triggering input event": a `keydown` other than
+/// Escape, `mousedown`, `pointerdown` of a mouse (the engine's only
+/// pointer), `pointerup`, and `click`. Only the events the engine fires
+/// are trusted.
+fn is_activation_trigger(type_: &str, init: &EventInit) -> bool {
+    match init {
+        EventInit::KeyboardEvent(key) => type_ == "keydown" && key.key != "Escape",
+        EventInit::PointerEvent(_) => matches!(type_, "pointerdown" | "pointerup"),
+        EventInit::MouseEvent(_) => matches!(type_, "mousedown" | "click"),
+        _ => false,
+    }
+}
+
+/// Whether the document has transient activation (HTML §6.4.2 "has
+/// transient activation"): a trusted activation-triggering event was
+/// dispatched to it within the last [`TRANSIENT_ACTIVATION_DURATION`] of
+/// its clock, and no browser-initiated navigation started since
+/// ([`clear_transient_activation`]). This is what lets a navigation or a
+/// hyperlink activation a script starts count as the user's, also from a
+/// synthetic `click()` or after an `await`.
+pub(crate) fn has_transient_activation(host: &ScriptHost) -> bool {
+    host.bindings
+        .events
+        .last_activation_trigger
+        .get()
+        .is_some_and(|at| {
+            super::window::now(host).saturating_duration_since(at) < TRANSIENT_ACTIVATION_DURATION
+        })
+}
+
+/// Forget the document's transient activation: the user started a
+/// navigation from the browser's own UI, and what they did on the page
+/// before is not a gesture a script may use against that navigation.
+pub(crate) fn clear_transient_activation(host: &ScriptHost) {
+    host.bindings.events.last_activation_trigger.set(None);
 }
 
 /// Whether the listener running now handles a trusted event the user's
-/// input caused (a click, a key press, a touch or a submission): the
-/// approximation of HTML "history-action activation" / transient user
-/// activation for navigations a script starts from an event handler. Trusted
-/// events the user agent fires on its own (`load`, `popstate`, ...) do not
-/// count.
+/// input caused (a click, a key press, a touch or a submission): what
+/// `Location`'s "not completely loaded, so replace unless the user acted"
+/// rule asks (an approximation of HTML "history-action activation").
+/// Whether a script's navigation counts as the user's against one the
+/// browser started is [`has_transient_activation`]'s question instead.
+/// Trusted events the user agent fires on its own (`load`, `popstate`, ...)
+/// do not count.
 pub(crate) fn handling_user_input_event(realm: &dyn Realm, host: &ScriptHost) -> bool {
     const INPUT: &[&str] = &[
         "click",
@@ -465,6 +528,12 @@ pub(crate) fn fire(
         && (matches!(type_, "load" | "unload")
             || matches!(init, EventInit::PageTransitionEvent { .. }));
     let before_unload = matches!(init, EventInit::BeforeUnloadEvent);
+    if is_activation_trigger(type_, &init) {
+        host.bindings
+            .events
+            .last_activation_trigger
+            .set(Some(super::window::now(&host)));
+    }
     let data = event::trusted_event(realm, &host, type_, flags, init)?;
     let options = if legacy_override {
         let document = with_doc(realm, |doc| doc.root())?;

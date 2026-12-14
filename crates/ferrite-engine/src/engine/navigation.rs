@@ -139,7 +139,19 @@ impl Engine {
         self.finish_navigation(req, response, Duration::ZERO);
     }
 
+    /// The user started a navigation from the browser's own UI: what they
+    /// did on the page before is no gesture a script may use against it
+    /// (HTML §6.4.2 transient activation is consumed).
+    fn clear_transient_activation(&self) {
+        if let Some(runtime) = &self.script {
+            bindings::events::clear_transient_activation(&runtime.host);
+        }
+    }
+
     pub(super) fn begin_navigation(&mut self, mut req: NavRequest) {
+        if req.browser_initiated {
+            self.clear_transient_activation();
+        }
         let url = req.url.clone();
         if url.scheme() == "javascript" {
             report(
@@ -179,7 +191,14 @@ impl Engine {
             return;
         }
         self.fire_before_unload();
+        // The bar shows the target of a navigation the user started; one
+        // the page starts instead names the document on screen again, not
+        // the target that was just cancelled.
+        let replaced_the_users = self.browser_navigation_in_flight() && !req.browser_initiated;
         self.cancel_navigation();
+        if replaced_the_users {
+            self.send_current_url();
+        }
         self.send(EngineEvent::NavigationStarted {
             url: url.to_string(),
             browser_initiated: req.browser_initiated,
@@ -553,7 +572,12 @@ impl Engine {
         security: SecurityState,
         mut extras: DocExtras,
     ) {
-        self.nav = None;
+        // A navigation still in flight is dropped with its fetch (the one
+        // this commits was taken by now), except for an encoding restart,
+        // which replaces only the document.
+        if !extras.restart {
+            self.cancel_navigation();
+        }
         let init = PageInit {
             doc,
             url: url.clone(),
@@ -658,10 +682,34 @@ impl Engine {
         self.send(EngineEvent::TitleChanged(title));
         self.send(EngineEvent::Favicon(None));
         self.send_history();
-        self.set_progress(0.5);
+        if extras.restart && self.nav.is_some() {
+            self.announce_pending_navigation();
+        } else {
+            self.set_progress(0.5);
+        }
         self.page.borrow_mut().take_title_changed();
         // Parse the rest and run the scripts that are ready.
         self.run_scripts();
+    }
+
+    /// Tell the UI about the navigation in flight again, after a commit
+    /// (which the UI takes for the end of what it showed): its URL, if the
+    /// user started it, and its progress.
+    fn announce_pending_navigation(&mut self) {
+        let Some(nav) = &self.nav else {
+            return;
+        };
+        let (url, browser_initiated, progress) = (
+            nav.request.url.to_string(),
+            nav.request.browser_initiated,
+            nav.progress,
+        );
+        self.send(EngineEvent::NavigationStarted {
+            url,
+            browser_initiated,
+        });
+        self.progress = progress;
+        self.send(EngineEvent::LoadProgress(progress));
     }
 
     pub(super) fn reset_document_state(&mut self) {
@@ -719,7 +767,7 @@ impl Engine {
         self.pending_scroll = None;
         let fragment = url.fragment().unwrap_or("").to_string();
         self.scroll_to_fragment(&fragment);
-        self.send_document_url_changed();
+        self.send_same_document_change();
         self.send_history();
         self.fire_history_events(&old_url, &url);
     }
@@ -734,11 +782,32 @@ impl Engine {
         self.send(EngineEvent::DocumentUrlChanged { url, security });
     }
 
-    /// A navigation ended without a document to commit (`204`, `205`):
-    /// the load is over, and the address bar, which may show the URL it
-    /// was going to, names the document on screen again.
-    fn end_without_commit(&mut self) {
+    /// The address bar, which may show the URL of a navigation that ended
+    /// or was replaced, names the document on screen again. A tab that
+    /// has no document yet (its initial blank page, no history entry) has
+    /// nothing to name: the URL the user typed stays.
+    fn send_current_url(&self) {
+        if self.page.borrow().kind == DocKind::Blank && self.history.current().is_none() {
+            return;
+        }
         self.send_document_url_changed();
+    }
+
+    /// Tell the UI where the document is after a step within it (a
+    /// fragment navigation, a traversal, `pushState()`): the URL, and for a
+    /// document without a `<title>`, whose title is its URL, the title.
+    pub(super) fn send_same_document_change(&self) {
+        self.send_document_url_changed();
+        if self.page.borrow().title.is_none() {
+            self.send(EngineEvent::TitleChanged(self.display_title()));
+        }
+    }
+
+    /// A navigation ended without a document to commit (`204`, `205`):
+    /// the load is over, and the address bar names the document on screen
+    /// again.
+    fn end_without_commit(&mut self) {
+        self.send_current_url();
         self.send(EngineEvent::LoadFinished);
         self.load_finished_sent = true;
     }
@@ -770,13 +839,8 @@ impl Engine {
         };
         let pending = bindings::navigation::take_pending(&runtime.host);
         if pending.committed {
-            self.send_document_url_changed();
+            self.send_same_document_change();
             self.send_history();
-            if self.page.borrow().title.is_none() {
-                // Without a `<title>` the URL is the title.
-                let title = self.display_title();
-                self.send(EngineEvent::TitleChanged(title));
-            }
         }
         if pending.scrolled_to_fragment {
             // A restored position is void. If the fragment named nothing yet
@@ -919,7 +983,7 @@ impl Engine {
     pub(super) fn stop(&mut self) {
         if self.nav.is_some() {
             self.cancel_navigation();
-            self.send_document_url_changed();
+            self.send_current_url();
         }
         self.page.borrow_mut().cancel_all();
         if !self.load_finished_sent {
@@ -960,6 +1024,9 @@ impl Engine {
     /// HTML §7.4.6 "traverse the history by a delta".
     /// `browser_initiated`: from the Back and Forward buttons, not a script.
     pub(super) fn traverse(&mut self, delta: isize, browser_initiated: bool) {
+        if browser_initiated {
+            self.clear_transient_activation();
+        }
         let Some(target) = self.history.offset(delta) else {
             return;
         };
@@ -1002,7 +1069,7 @@ impl Engine {
             Indicated::Element(n) => self.page.borrow_mut().set_target(Some(n)),
             _ => self.page.borrow_mut().set_target(None),
         }
-        self.send_document_url_changed();
+        self.send_same_document_change();
         self.send_history();
         let page_id = self.page.borrow().id;
         // Where to restore, as the entry had it before the listeners ran:

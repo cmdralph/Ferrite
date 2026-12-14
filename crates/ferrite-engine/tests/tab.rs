@@ -264,6 +264,26 @@ fn no_content_and_stop_show_the_document_in_the_address_bar_again() {
 }
 
 #[test]
+fn stop_and_no_content_keep_the_typed_url_while_the_tab_has_no_document() {
+    // A new tab shows its initial blank page, which is no document the bar
+    // could name: the URL the user typed stays.
+    let server = site();
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    navigate(&t, &server.url("/slow"));
+    sink.wait_for("request", |_| server.count("/slow") == 1);
+    t.send(EngineCommand::Stop);
+    let events = sink.wait_finished();
+    assert_eq!(address_bar(&events), Some(server.url("/slow")));
+    // The same for a first load that ends with 204.
+    let sink = FakeSink::new();
+    let t = tab(&sink);
+    navigate(&t, &server.url("/nocontent"));
+    let events = sink.wait_finished();
+    assert_eq!(address_bar(&events), Some(server.url("/nocontent")));
+}
+
+#[test]
 fn stop_cancels_a_pending_navigation() {
     let server = site();
     let sink = FakeSink::new();

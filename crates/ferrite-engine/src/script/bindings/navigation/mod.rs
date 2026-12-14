@@ -95,11 +95,12 @@ pub(crate) struct Pending {
     /// A fragment navigation scrolled (HTML §7.4.2.3.3): a scroll position
     /// still waiting to be restored is void.
     pub scrolled_to_fragment: bool,
-    /// ... but the fragment named nothing (yet): the document is still
-    /// being parsed, and the engine tries again after the next layouts.
+    /// ... but the fragment named nothing (yet) and the document is still
+    /// being parsed (its ready state was "loading" at the call): the engine
+    /// tries again after the next layouts.
     pub fragment_unresolved: bool,
-    /// The request came from a listener of a trusted input event (a user
-    /// gesture).
+    /// The request was made while the document had transient activation
+    /// (a user gesture: [`events::has_transient_activation`]).
     pub activated: bool,
 }
 
@@ -180,8 +181,8 @@ pub(crate) fn take_pending(host: &ScriptHost) -> Pending {
 /// Record `request`: it replaces the earlier request (consecutive
 /// traversals add up) and any hyperlink activation not followed yet that
 /// navigates.
-fn request(realm: &dyn Realm, host: &ScriptHost, request: NavigationRequest) {
-    let activated = events::handling_user_input_event(realm, host);
+fn request(host: &ScriptHost, request: NavigationRequest) {
+    let activated = events::has_transient_activation(host);
     {
         let mut pending = host.bindings.navigation.pending.borrow_mut();
         pending.activated = activated;
@@ -314,7 +315,7 @@ pub(super) fn navigate(realm: &mut dyn Realm, url: Url, replace: bool) -> Result
     if url.fragment().is_some() && !error_page && equal_except_fragment(&url, &current) {
         return navigate_to_fragment(realm, &host, url, replace);
     }
-    request(realm, &host, NavigationRequest::Navigate { url, replace });
+    request(&host, NavigationRequest::Navigate { url, replace });
     Ok(())
 }
 
@@ -361,24 +362,30 @@ fn navigate_to_fragment(
 /// indicated element, which scrolls into view (the top of the document if
 /// the fragment means that).
 fn scroll_to_fragment(realm: &mut dyn Realm) -> Result<(), Throw> {
-    let indicated = with_page(realm, |page| {
+    let (indicated, parsing) = with_page(realm, |page| {
         let indicated = page.indicated_part(page.url.fragment().unwrap_or(""));
         page.set_target(match indicated {
             Indicated::Element(node) => Some(node),
             Indicated::Top | Indicated::Nothing => None,
         });
-        indicated
+        (indicated, page.ready_state() == DocumentReadyState::Loading)
     })?;
     match indicated {
         Indicated::Element(node) => geometry::scroll_element_into_view(realm, node),
         Indicated::Top => geometry::scroll_to_top(realm),
         Indicated::Nothing => {
+            // HTML §7.4.6.4 "try to scroll to the fragment" keeps trying
+            // only while the document is still being parsed: a loaded
+            // document is looked at once, so an element that appears later
+            // does not move the page. (Decided here, where the parser
+            // state at the time of the call is known; the engine's hook
+            // runs after the script, perhaps after the parser finished.)
             host(realm)?
                 .bindings
                 .navigation
                 .pending
                 .borrow_mut()
-                .fragment_unresolved = true;
+                .fragment_unresolved = parsing;
             Ok(())
         }
     }
@@ -435,9 +442,9 @@ pub(crate) fn update_document(realm: &mut dyn Realm, host: &ScriptHost, old: &Ur
 }
 
 /// Request a reload of the document (HTML §7.2.4 "reload").
-fn request_reload(realm: &dyn Realm, host: &ScriptHost) {
+fn request_reload(host: &ScriptHost) {
     if !events::unloading(host) {
-        request(realm, host, NavigationRequest::Reload);
+        request(host, NavigationRequest::Reload);
     }
 }
 

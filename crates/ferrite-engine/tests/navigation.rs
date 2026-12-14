@@ -1583,6 +1583,139 @@ fn a_link_the_user_clicks_is_not_ignored_while_the_user_navigates() {
     });
 }
 
+/// The user clicks at (10, 10) of the page.
+fn click(t: &ferrite_engine::TabHandle) {
+    let position = ferrite_gfx::Point::new(10.0, 10.0);
+    for event in [
+        ferrite_engine::messages::InputEvent::MouseDown {
+            position,
+            button: ferrite_engine::messages::MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 1,
+        },
+        ferrite_engine::messages::InputEvent::MouseUp {
+            position,
+            button: ferrite_engine::messages::MouseButton::Left,
+            modifiers: Default::default(),
+        },
+    ] {
+        assert!(t.send(EngineCommand::Input(event)));
+    }
+}
+
+/// Load `path` of `server` in a scripted tab and wait for its first frame.
+fn open(server: &Server, sink: &Arc<FakeSink>, path: &str) -> ferrite_engine::TabHandle {
+    let t = script_tab(sink);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url(path)
+    }));
+    sink.wait_finished();
+    sink.wait_for("a frame", |events| {
+        events.iter().any(|e| matches!(e, EngineEvent::Frame(_)))
+    });
+    sink.clear();
+    t
+}
+
+#[test]
+fn a_page_navigation_that_replaces_the_users_names_the_document_in_the_address_bar() {
+    // A click on the page while the user's navigation (typed URL) is in
+    // flight starts the page's own navigation, which then hangs: the bar
+    // must not keep naming the user's cancelled target.
+    let server = Server::start(|req| match req.path.as_str() {
+        "/link" => Resp::html(
+            "<!doctype html><style>body { margin: 0; font: 20px/20px Ahem }</style>\
+             <a href=/next>link</a>",
+        ),
+        "/script" => Resp::html(
+            "<!doctype html><style>body { margin: 0; font: 20px/20px Ahem }</style>\
+             <div onclick=\"location.href = '/next'\">div</div>",
+        ),
+        _ => Resp::hang(),
+    });
+    for (n, page) in ["/link", "/script"].into_iter().enumerate() {
+        let sink = FakeSink::new();
+        let t = open(&server, &sink, page);
+        assert!(t.send(EngineCommand::Navigate {
+            input: server.url("/slow")
+        }));
+        sink.wait_for("the user's request", |_| server.count("/slow") == n + 1);
+        assert_eq!(address_bar(&sink.events()), Some(server.url("/slow")));
+        click(&t);
+        sink.wait_for("the page's request", |_| server.count("/next") == n + 1);
+        assert_eq!(
+            address_bar(&sink.events()),
+            Some(server.url(page)),
+            "{page}"
+        );
+    }
+}
+
+#[test]
+fn a_click_handler_that_activates_a_link_navigates_even_while_the_user_navigates() {
+    // The handler's `click()` is synthetic, and the second handler
+    // navigates after an `await`: both are still the user's click's doing
+    // (transient user activation).
+    let server = Server::start(|req| match req.path.as_str() {
+        "/synthetic" => Resp::html(
+            "<!doctype html><style>body { margin: 0; font: 20px/20px Ahem }</style>\
+             <div onclick=\"document.getElementById('l').click()\">press</div>\
+             <a id=l href=/next>l</a>",
+        ),
+        "/awaited" => Resp::html(
+            "<!doctype html><style>body { margin: 0; font: 20px/20px Ahem }</style>\
+             <div id=d>press</div><script>d.onclick = async () => {\
+               await fetch('/ok'); location.href = '/next'; };</script>",
+        ),
+        "/ok" => Resp::new(200, "text/plain", "ok"),
+        "/next" => Resp::html("<!doctype html><title>next</title>"),
+        _ => Resp::hang(),
+    });
+    for (n, page) in ["/synthetic", "/awaited"].into_iter().enumerate() {
+        let sink = FakeSink::new();
+        let t = open(&server, &sink, page);
+        assert!(t.send(EngineCommand::Navigate {
+            input: server.url("/slow")
+        }));
+        sink.wait_for("the user's request", |_| server.count("/slow") == n + 1);
+        click(&t);
+        sink.wait_for(&format!("the page's navigation ({page})"), |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Committed { url, .. } if url.ends_with("/next")))
+        });
+    }
+}
+
+#[test]
+fn a_click_made_before_the_user_typed_a_url_cannot_cancel_that_navigation() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/trap" => Resp::html(
+            "<!doctype html><style>body { margin: 0; font: 20px/20px Ahem }</style>\
+             <div id=d>press</div><script>d.onclick = function () {\
+               fetch('/clicked');\
+               setTimeout(function () { location.href = '/hijack'; }, 300); };</script>",
+        ),
+        "/dest" => {
+            Resp::html("<!doctype html><title>dest</title>").delay(Duration::from_millis(800))
+        }
+        _ => Resp::html("<!doctype html><title>hijack</title>"),
+    });
+    let sink = FakeSink::new();
+    let t = open(&server, &sink, "/trap");
+    click(&t);
+    sink.wait_for("the click's effect", |_| server.count("/clicked") == 1);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/dest")
+    }));
+    sink.wait_for("the user's navigation", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Committed { url, .. } if url.ends_with("/dest")))
+    });
+    assert_eq!(server.count("/hijack"), 0);
+}
+
 // ----------------------------------------------------------------------
 // Inheriting history state
 // ----------------------------------------------------------------------
@@ -1779,6 +1912,85 @@ fn a_links_activation_keeps_the_navigation_a_listener_recorded_unless_it_navigat
     });
 }
 
+#[test]
+fn a_link_that_navigates_from_inside_the_handler_of_one_that_does_not_still_navigates() {
+    js::on_tab_thread(|| {
+        let server = site();
+        let mut page = net_page();
+        for href in ["javascript:void(0)", "#"] {
+            // The nested click activates a link to another document; the
+            // outer link, a no-op, must not take its place.
+            load(&mut page, &server, "/a");
+            run(
+                &mut page,
+                &format!(
+                    "document.body.innerHTML = `<a id=r href=\"/b\">r</a>\
+                     <a id=j href=\"{href}\" \
+                     onclick=\"document.getElementById('r').click()\">n</a>`; \
+                     document.getElementById('j').click();"
+                ),
+            );
+            assert_eq!(page.url(), server.url("/b"), "{href}");
+            // The same with a link that is never inserted.
+            load(&mut page, &server, "/a");
+            run(
+                &mut page,
+                &format!(
+                    "document.body.innerHTML = `<a id=j href=\"{href}\">n</a>`; \
+                     document.getElementById('j').onclick = function () {{ var a = document.createElement('a'); \
+                       a.href = '/b'; a.click(); }}; \
+                     document.getElementById('j').click();"
+                ),
+            );
+            assert_eq!(page.url(), server.url("/b"), "{href} (detached)");
+        }
+        // A fragment link followed first still happens: both are followed.
+        load(&mut page, &server, "/a");
+        run(
+            &mut page,
+            "document.body.innerHTML = `<a id=r href=\"/b\">r</a>\
+             <a id=j href=\"#top\" onclick=\"document.getElementById('r').click()\">n</a>`; \
+             document.getElementById('j').click();",
+        );
+        assert_eq!(page.url(), server.url("/b"));
+        run(&mut page, "history.back()");
+        assert_eq!(page.url(), server.url("/a#top"));
+    });
+}
+
+#[test]
+fn a_fragment_that_names_nothing_stays_pending_only_while_the_document_parses() {
+    js::on_tab_thread(|| {
+        let mut page = offline(TALL);
+        page.render();
+        // The document has loaded: the fragment is looked for once.
+        run(&mut page, "location.hash = 'x'");
+        run(
+            &mut page,
+            "document.body.insertAdjacentHTML('beforeend', \
+             '<p id=x>x</p><div style=height:3000px></div>')",
+        );
+        page.render();
+        assert_eq!(page.scroll_position().y, 0.0);
+        assert_eq!(
+            eval(&mut page, "String(document.querySelector(':target'))"),
+            "null"
+        );
+        // The same from a listener, which runs before the next layout.
+        run(
+            &mut page,
+            "onhashchange = function () { document.body.insertAdjacentHTML('beforeend', \
+             '<p id=y>y</p><div style=height:3000px></div>'); }; location.hash = 'y'",
+        );
+        page.render();
+        assert_eq!(page.scroll_position().y, 0.0);
+        assert_eq!(
+            eval(&mut page, "String(document.querySelector(':target'))"),
+            "null"
+        );
+    });
+}
+
 const TALL: &str = "<!doctype html><style>body { margin: 0 }</style>\
                     <div id=v style='height:5000px'></div>";
 
@@ -1888,4 +2100,109 @@ fn an_encoding_restart_keeps_what_the_request_inherits() {
         page.render();
         assert_eq!(page.scroll_position().y, 500.0);
     });
+}
+
+#[test]
+fn an_encoding_restart_does_not_cancel_the_navigation_the_user_started() {
+    // `/p` has no charset, and its declaration comes after a script that
+    // is still loading when the user navigates away: the document is
+    // committed again (new bytes), and the user's navigation goes on.
+    let body = format!(
+        "<!doctype html><title>p</title><script src=/slow.js></script><!--{}-->\
+         <meta charset=iso-8859-2>",
+        "x".repeat(1100)
+    );
+    let server = Server::start(move |req| match req.path.as_str() {
+        "/p" => Resp::new(200, "text/html", body.clone()),
+        "/slow.js" => Resp::new(200, "text/javascript", "1").delay(Duration::from_millis(300)),
+        "/dest" => {
+            Resp::html("<!doctype html><title>dest</title>").delay(Duration::from_millis(1200))
+        }
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = script_tab(&sink);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/p")
+    }));
+    sink.wait_for("the script's request", |_| server.count("/slow.js") == 1);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/dest")
+    }));
+    let events = sink.wait_for("the user's document", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Committed { url, .. } if url.ends_with("/dest")))
+    });
+    let committed: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            EngineEvent::Committed { url, .. } => Some((i, url.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        committed
+            .iter()
+            .map(|(_, u)| u.as_str())
+            .collect::<Vec<_>>(),
+        [server.url("/p"), server.url("/p"), server.url("/dest")],
+        "the restart commits the document again"
+    );
+    // After the restart's commit the UI hears about the pending navigation
+    // again, so the bar and the progress indicator are right.
+    let restart = committed[1].0;
+    assert!(
+        events[restart..].iter().any(|e| matches!(
+            e,
+            EngineEvent::NavigationStarted { url, browser_initiated: true } if url.ends_with("/dest")
+        )),
+        "{:?}",
+        common::summarize(&events)
+    );
+    assert_eq!(address_bar(&events), Some(server.url("/dest")));
+}
+
+#[test]
+fn a_same_document_step_updates_the_title_of_a_document_without_one() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/a" => Resp::html(
+            "<!doctype html><style>body { margin: 0; font: 20px/20px Ahem }</style>\
+             <a href=#x>x</a><script>setTimeout(function () {\
+               history.pushState(null, '', '/b'); }, 0);</script>",
+        ),
+        _ => Resp::not_found(),
+    });
+    let sink = FakeSink::new();
+    let t = script_tab(&sink);
+    assert!(t.send(EngineCommand::Navigate {
+        input: server.url("/a")
+    }));
+    sink.wait_for("the pushed state's title", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::TitleChanged(t) if *t == server.url("/b")))
+    });
+    sink.wait_for("a frame", |events| {
+        events.iter().any(|e| matches!(e, EngineEvent::Frame(_)))
+    });
+    // Back: the title is the URL again.
+    sink.clear();
+    assert!(t.send(EngineCommand::GoBack));
+    sink.wait_for("the traversal", |events| {
+        events.iter().any(|e| {
+            matches!(e, EngineEvent::DocumentUrlChanged { url, .. } if *url == server.url("/a"))
+        })
+    });
+    assert_eq!(sink.titles().last(), Some(&server.url("/a")));
+    // A clicked fragment link too.
+    sink.clear();
+    click(&t);
+    sink.wait_for("the fragment navigation", |events| {
+        events.iter().any(|e| {
+            matches!(e, EngineEvent::DocumentUrlChanged { url, .. } if *url == server.url("/a#x"))
+        })
+    });
+    assert_eq!(sink.titles().last(), Some(&server.url("/a#x")));
 }

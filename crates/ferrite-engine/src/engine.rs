@@ -95,6 +95,10 @@ pub(crate) struct DocExtras {
     /// the first commit's request inherited), not from what the aborted
     /// first run left in the session history.
     pub inherit: Option<HistoryEntry>,
+    /// The document is committed again for an encoding change: it replaces
+    /// the document, not the navigation that may be in flight, which goes
+    /// on.
+    pub restart: bool,
 }
 
 /// What the engine needs besides the event sink.
@@ -594,6 +598,7 @@ impl Engine {
             scripting: true,
             parser: Some(parser),
             inherit: self.inherited_entry.take(),
+            restart: true,
             ..DocExtras::default()
         };
         self.commit_page(req, doc, url, DocKind::Html, security, extras);
@@ -1108,9 +1113,7 @@ impl Engine {
         let mut acted = false;
         if let Some(runtime) = self.script.as_ref()
             && let Some(activation) =
-                crate::script::bindings::events::take_link_activation_unless_navigating(
-                    &runtime.host,
-                )
+                crate::script::bindings::events::take_local_link_activation(&runtime.host)
         {
             self.follow_activation(activation);
             acted = true;
@@ -1144,6 +1147,7 @@ impl Engine {
             button,
             activation.modifiers,
             activation.user_activated,
+            activation.gesture,
         );
     }
 
@@ -1324,12 +1328,13 @@ impl Engine {
         button: MouseButton,
         modifiers: Modifiers,
     ) {
-        self.follow_link_with(link, url, button, modifiers, true);
+        self.follow_link_with(link, url, button, modifiers, true, true);
     }
 
     /// HTML §4.6.4 "follow the hyperlink"; `user_activated`: the user
     /// clicked (HTML "user navigation involvement" is "activation"), not a
-    /// script.
+    /// script; `gesture`: that, or a script's activation while the document
+    /// has transient activation.
     fn follow_link_with(
         &mut self,
         link: ferrite_dom::NodeId,
@@ -1337,10 +1342,11 @@ impl Engine {
         button: MouseButton,
         modifiers: Modifiers,
         user_activated: bool,
+        gesture: bool,
     ) {
         // A page's own link activation (`a.click()` from a timer) is not
         // the user's: it cannot cancel what the user started.
-        if !user_activated && self.browser_navigation_in_flight() {
+        if !gesture && self.browser_navigation_in_flight() {
             return;
         }
         let link_target = self.page.borrow().link_target(link);

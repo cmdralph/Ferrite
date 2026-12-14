@@ -6,6 +6,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 use ferrite_css::Device;
 use ferrite_dom::events::EventTarget;
@@ -18,12 +19,13 @@ use url::Url;
 
 use super::super::wrap::node_object;
 use super::{
-    EventInit, Flags, KeyboardInit, MouseInit, attribute_changed, fire, set_root_scroll,
-    take_link_activation,
+    EventInit, Flags, KeyboardInit, MouseInit, attribute_changed, clear_transient_activation, fire,
+    has_transient_activation, set_root_scroll, take_link_activation,
 };
 use crate::loader::{Loader, Msg};
 use crate::messages::{Modifiers, SecurityState};
 use crate::page::{DocKind, Page, PageEnv, PageInit, PageRef};
+use crate::script::scheduler::Clock;
 use crate::script::{ConsoleLevel, ScriptHost, ScriptRuntime};
 
 const URL: &str = "https://example.test/dir/page.html";
@@ -716,5 +718,56 @@ fn unhandled_rejections_fire_and_can_be_canceled() {
         h.host().rejection_handled(&promise);
         h.eval("late.catch(() => {}); 0");
         assert!(h.eval("seen.join()").ends_with("handled:late"));
+    });
+}
+
+#[test]
+fn transient_activation_lasts_five_seconds_after_a_trusted_trigger() {
+    on_tab_thread(|| {
+        let mut h = Harness::new("<div id=d>x</div>");
+        let t0 = Instant::now();
+        let clock = Clock::virtual_at(t0);
+        h.runtime.set_clock(clock.clone());
+        let d = EventTarget::Node(h.node("d"));
+        let host = h.host();
+        let key = |key: &str| {
+            EventInit::KeyboardEvent(KeyboardInit {
+                key: key.to_string(),
+                ..KeyboardInit::default()
+            })
+        };
+        let mouse = || EventInit::MouseEvent(MouseInit::default());
+        // Not activation triggering: Escape, key releases, mouse movement,
+        // script's own events.
+        h.fire(d, "keydown", bubbling(), key("Escape"));
+        h.fire(d, "keyup", bubbling(), key("a"));
+        h.fire(d, "mousemove", bubbling(), mouse());
+        h.fire(d, "mouseup", bubbling(), mouse());
+        assert!(!has_transient_activation(&host));
+        // Triggering: other keys, mouse and pointer presses, clicks.
+        for (type_, init) in [
+            ("keydown", key("a")),
+            ("mousedown", mouse()),
+            ("pointerdown", EventInit::PointerEvent(MouseInit::default())),
+            ("pointerup", EventInit::PointerEvent(MouseInit::default())),
+            ("click", mouse()),
+        ] {
+            clear_transient_activation(&host);
+            h.fire(d, type_, bubbling(), init);
+            assert!(has_transient_activation(&host), "{type_}");
+        }
+        // For five seconds of the document's clock.
+        clock.advance_to(t0 + Duration::from_millis(4999));
+        assert!(has_transient_activation(&host));
+        clock.advance_to(t0 + Duration::from_secs(5));
+        assert!(!has_transient_activation(&host));
+        // A browser-initiated navigation consumes it.
+        h.fire(d, "click", bubbling(), mouse());
+        assert!(has_transient_activation(&host));
+        clear_transient_activation(&host);
+        assert!(!has_transient_activation(&host));
+        // A synthetic click is not a trigger.
+        h.eval("document.getElementById('d').dispatchEvent(new MouseEvent('click'))");
+        assert!(!has_transient_activation(&host));
     });
 }
