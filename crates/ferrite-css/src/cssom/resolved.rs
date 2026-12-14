@@ -917,15 +917,15 @@ fn rotation_text(m: &[f32; 16]) -> String {
         };
         // The square root magnifies the matrix's single precision noise.
         let mut a = d.map(|c| if c < 1e-3 { 0.0 } else { c });
-        for k in 0..3 {
-            if k != big && a[k] != 0.0 {
+        for (k, c) in a.iter_mut().enumerate() {
+            if k != big && *c != 0.0 {
                 let product = match (big.min(k), big.max(k)) {
                     (0, 1) => m[4] / 2.0,
                     (0, 2) => m[8] / 2.0,
                     _ => m[9] / 2.0,
                 };
                 if product < 0.0 {
-                    a[k] = -a[k];
+                    *c = -*c;
                 }
             }
         }
@@ -1046,7 +1046,7 @@ fn used_track_list(items: &[TrackListItem], sizes: &[f32]) -> String {
     let mut pending: Vec<std::sync::Arc<str>> = Vec::new();
     let mut made = 0usize;
     let fixed = track_count(items, false);
-    let mut push_track =
+    let push_track =
         |out: &mut String, pending: &mut Vec<std::sync::Arc<str>>, made: &mut usize| {
             if let Some(size) = sizes.get(*made) {
                 if !out.is_empty() {

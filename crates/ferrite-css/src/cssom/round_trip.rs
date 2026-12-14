@@ -11,6 +11,15 @@ fn cx() -> ParserContext {
     ParserContext::default()
 }
 
+/// A context with a base URL: relative `url()`s must still read back as
+/// the author wrote them.
+fn cx_with_base() -> ParserContext {
+    ParserContext {
+        base_url: Some(Arc::from("https://h/p/")),
+        ..ParserContext::default()
+    }
+}
+
 /// How an entry's value is compared: its text, or for a longhand that has
 /// no text of its own the shorthand declaration that set it.
 fn value_key(e: &Entry) -> String {
@@ -78,10 +87,10 @@ fn winners(d: &StyleDeclaration) -> BTreeMap<String, String> {
     best.into_iter().map(|(k, (_, v))| (k, v)).collect()
 }
 
-fn check(css: &str) -> Result<(), String> {
-    let a = StyleDeclaration::parse(css, &cx());
+fn check(css: &str, cx: &ParserContext) -> Result<(), String> {
+    let a = StyleDeclaration::parse(css, cx);
     let text = a.css_text();
-    let b = StyleDeclaration::parse(&text, &cx());
+    let b = StyleDeclaration::parse(&text, cx);
     let (wa, wb) = (winners(&a), winners(&b));
     if wa != wb {
         let diff: Vec<String> = wa
@@ -268,17 +277,53 @@ const TABLE: &[&str] = &[
     "--A: 1; --a: 2",
     "--x: 1 !important; --y: 2",
     "--x: var(--y, fallback); color: var(--x)",
+    // Values that rely on the end of the input to be closed.
+    "--x: \"abc",
+    "--x: (a",
+    "--x: url(a",
+    "--x: a\\",
+    "--x: a /* c",
+    "--x: {a: b",
+    "color: red; --x: f(1, 2",
+    // Relative URLs, in values and in custom properties.
+    "background: url(a.png) no-repeat; --u: url(b.png)",
+    "background-image: url(\"a b.png\"), linear-gradient(red, blue)",
+    "list-style: url(i.png) inside; cursor: url(c.cur), auto",
+    "border-image: url(b.png) 30 round",
+    "content: url(x.svg); mask: url(m.svg#id) no-repeat",
+    // Resolved by the author's own parser after other declarations.
+    "rotate: atan2(1em, 10px); opacity: cos(atan2(1em, 2px))",
+    "border-top-left-radius: calc(infinity * 1em)",
+    "flex: 1 1 content; place-self: center end",
 ];
 
 #[test]
-#[ignore = "pending: enabled when the last finding lands"]
 fn css_text_parses_back_to_the_same_declarations() {
-    let failures: Vec<String> = TABLE.iter().filter_map(|css| check(css).err()).collect();
-    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    for cx in [cx(), cx_with_base()] {
+        let failures: Vec<String> = TABLE
+            .iter()
+            .filter_map(|css| check(css, &cx).err())
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+}
+
+/// The one documented exception to the rule: a longhand removed from a
+/// shorthand that holds a `var()` has no text of its own, so it stays gone
+/// (CSSOM 6.7.2 cannot write the shorthand) where parsing would give it
+/// back its share of the `var()`.
+#[test]
+fn removing_a_longhand_of_a_pending_shorthand_does_not_bring_it_back() {
+    let c = cx();
+    let mut d = StyleDeclaration::parse("margin: var(--m); color: red", &c);
+    assert!(d.remove_property("margin-top"));
+    let text = d.css_text();
+    assert_eq!(text, "color: rgb(255, 0, 0);");
+    assert_eq!(d.property_value("margin-top"), "");
+    assert_eq!(StyleDeclaration::parse(&text, &c).css_text(), text);
 }
 
 #[test]
-#[ignore = "pending: enabled when the last finding lands"]
 fn set_property_states_round_trip() {
     let c = cx();
     let mut d = StyleDeclaration::parse("margin-left: 1px; margin-inline-start: 2px", &c);

@@ -1237,6 +1237,8 @@ fn cssom_core_12_text_that_needs_the_end_of_input_is_closed() {
         assert_eq!(b.len(), 2, "{css}: {text}");
     }
 }
+
+#[test]
 fn css_wide_keywords() {
     let d = block("margin: inherit; color: INITIAL; width: unset; --x: revert");
     assert_eq!(d.property_value("margin"), "inherit");
