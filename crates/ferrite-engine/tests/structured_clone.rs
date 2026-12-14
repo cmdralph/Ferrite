@@ -712,23 +712,24 @@ fn resizable_buffers_and_length_tracking_views_survive() {
 fn snapshots_of_shared_strings_count_against_the_limit() {
     js::on_tab_thread(|| {
         let mut p = page();
-        // One 4 MiB string shared by many entries, nested keys or values is
-        // refused once the copies the serializer holds pass 256 MiB (the
-        // page itself holds the string once).
+        // One 4 MiB string shared by many Map entries or nested keys: the copies
+        // the serializer holds pass 256 MiB long before the value has been
+        // visited, so it is refused up front. A getter at the end of the
+        // walk (a tripwire) must never run: a serializer that copies every
+        // string first and charges them as it visits only fails after
+        // reaching it, with the getter's error and the copies alive.
         assert_eq!(
             run(
                 &mut p,
-                "const s = 'x'.repeat(4 << 20), m = new Map(); \
+                "const trip = { get g() { throw new Error('ran'); } }; \
+                 const s = 'x'.repeat(4 << 20), m = new Map([[trip, 0]]); \
                  for (let i = 0; i < 100; i++) m.set(i, s); \
-                 const set = new Set(); \
-                 for (let i = 0; i < 100; i++) set.add(new Map([[1, s]])); \
-                 const K = 'k'.repeat(4 << 20); let o = {}; \
+                 const K = 'k'.repeat(4 << 20); let o = trip; \
                  for (let i = 0; i < 100; i++) o = { a: o, [K]: 0 }; \
-                 return [fails(() => structuredClone(m)), fails(() => structuredClone(set)), \
-                         fails(() => structuredClone(o)), \
+                 return [fails(() => structuredClone(m)), fails(() => structuredClone(o)), \
                          fails(() => history.pushState(o, ''))].join()"
             ),
-            "DataCloneError:25,DataCloneError:25,DataCloneError:25,DataCloneError:25"
+            "DataCloneError:25,DataCloneError:25,DataCloneError:25"
         );
     });
 }

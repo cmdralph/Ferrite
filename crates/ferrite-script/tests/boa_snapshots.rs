@@ -74,8 +74,8 @@ fn set_values_stop_at_the_budget() {
 #[test]
 fn key_names_stop_at_the_budget() {
     let mut realm = realm();
-    // 300 objects deep, each with the same 1 MiB key (property names are
-    // shared strings too): the keys of one object are 1 MiB.
+    // An object with a 1 MiB key (a page shares the name of a property as
+    // it does any string): reading its keys copies the name.
     eval(
         realm.as_mut(),
         "var K = 'k'.repeat(1 << 20); var o = { [K]: 0, a: 1 };",
