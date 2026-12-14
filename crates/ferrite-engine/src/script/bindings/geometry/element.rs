@@ -94,6 +94,8 @@ pub(super) struct ContainerInfo {
     /// The scrollport (padding box), bounding box in page coordinates at
     /// zero offsets of the containers around it.
     port: Rect,
+    /// Inside a fixed-position box (the root scroll does not move it).
+    fixed: bool,
     pub(super) max: Point,
 }
 
@@ -300,6 +302,7 @@ impl Index {
                 parent: ctx.container,
                 linear: [m.a, m.b, m.c, m.d],
                 port: finite_rect(m.outer_rect(&pb)),
+                fixed,
                 max: Point::new(
                     (overflow.max_x() - pb.max_x()).max(0.0),
                     (overflow.max_y() - pb.max_y()).max(0.0),
@@ -402,9 +405,14 @@ impl Index {
     /// rectangle of the viewport, given where scrolling the containers
     /// around it moved it (`outer`, see [`Index::scroll_shift`]).
     pub(super) fn port_rect(&self, c: &ContainerInfo, outer: (f64, f64), view: &View) -> [f64; 4] {
+        let (rx, ry) = if c.fixed {
+            (0.0, 0.0)
+        } else {
+            (view.scroll_x, view.scroll_y)
+        };
         [
-            f64::from(c.port.x()) + outer.0 - view.scroll_x,
-            f64::from(c.port.y()) + outer.1 - view.scroll_y,
+            f64::from(c.port.x()) + outer.0 - rx,
+            f64::from(c.port.y()) + outer.1 - ry,
             f64::from(c.port.width()),
             f64::from(c.port.height()),
         ]

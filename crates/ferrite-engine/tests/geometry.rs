@@ -1014,6 +1014,34 @@ fn scroll_into_view_horizontal_and_root() {
     });
 }
 
+/// r2-dom-css-2: a scroll container inside a fixed box is compared with
+/// the target in viewport coordinates, which the page scroll does not move.
+#[test]
+fn scroll_into_view_in_a_fixed_scroller_ignores_the_page_scroll() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<div id=panel style='position:fixed;top:0;left:0;width:200px;height:300px;overflow:auto'>\
+             <div style='height:500px'></div><div id=t style='height:20px'></div>\
+             <div style='height:3000px'></div></div><div style='height:5000px'></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "scrollTo(0, 1000); t.scrollIntoView(); [panel.scrollTop, scrollY].join()"
+            ),
+            "500,1000"
+        );
+        // Already visible: stays.
+        assert_eq!(
+            eval(
+                &mut p,
+                "panel.scrollTop = 400; t.scrollIntoView({ block: 'nearest' }); panel.scrollTop"
+            ),
+            "400"
+        );
+    });
+}
+
 #[test]
 fn check_visibility() {
     js::on_tab_thread(|| {
