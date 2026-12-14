@@ -394,22 +394,19 @@ impl StyleDeclaration {
     /// A shorthand that could not be recomposed (`var()`, an unsplit
     /// shorthand) is written as the author wrote it, at the first
     /// declaration of a longhand it covers and before anything that
-    /// overrides one of its longhands. When one of its longhands has been
-    /// removed from the block no text expresses what is left, and the
-    /// longhands it still sets are left out.
+    /// overrides one of its longhands. A longhand removed from the block
+    /// afterwards is written as `<longhand>: revert-layer` right behind it,
+    /// with the shorthand's importance: the style attribute is a cascade
+    /// layer of its own, so that rolls it back to what it was before the
+    /// attribute, which is what removing it means. A block parsed from that
+    /// text holds the `revert-layer` declaration where the removed longhand
+    /// read `""`.
     pub fn css_text(&self) -> String {
         let mut w = CssTextWriter {
             out: String::new(),
             done: HashSet::new(),
             live: self.live_sources(),
         };
-        for l in w.live.iter().filter(|l| !l.complete) {
-            for (name, bare) in &l.members {
-                if *bare {
-                    w.done.insert(name);
-                }
-            }
-        }
         let all_n = all_longhands().count();
         let mut all_failed = self.entries.len() < all_n;
         for e in &self.entries {
@@ -509,7 +506,7 @@ impl StyleDeclaration {
                         important: e.important,
                         members: Vec::new(),
                         owned: Vec::new(),
-                        complete: false,
+                        removed: Vec::new(),
                         written: false,
                         active: false,
                     });
@@ -525,19 +522,17 @@ impl StyleDeclaration {
             if let Some(k) = by_ptr.get(&Arc::as_ptr(src))
                 && let Some(l) = live.get_mut(*k)
             {
-                l.members.push((
-                    &e.name,
-                    matches!(e.stored, Stored::Pending | Stored::Opaque) && e.text.is_empty(),
-                ));
+                l.members.push(&e.name);
                 if let Name::Longhand(lh) = e.name {
                     l.owned.push(lh);
                 }
             }
         }
         for l in &mut live {
-            l.complete = longhands_of(l.src.shorthand)
-                .iter()
-                .all(|lh| self.get(&Name::Longhand(*lh)).is_some());
+            l.removed = longhands_of(l.src.shorthand)
+                .into_iter()
+                .filter(|lh| self.get(&Name::Longhand(*lh)).is_none())
+                .collect();
         }
         live
     }
@@ -711,13 +706,12 @@ fn push_declaration(out: &mut String, name: &str, value: &str, important: bool) 
 struct LiveSource<'a> {
     src: Arc<Source>,
     important: bool,
-    /// Every entry that carries the source, and whether it has no text of
-    /// its own (and so is left out when the source cannot be written).
-    members: Vec<(&'a Name, bool)>,
+    /// Every entry that carries the source.
+    members: Vec<&'a Name>,
     /// The longhands of those entries.
     owned: Vec<L>,
-    /// Whether every longhand of the shorthand is still in the block.
-    complete: bool,
+    /// The longhands of the shorthand that are no longer in the block.
+    removed: Vec<L>,
     written: bool,
     /// On the stack of [`CssTextWriter::flush`].
     active: bool,
@@ -725,7 +719,7 @@ struct LiveSource<'a> {
 
 impl LiveSource<'_> {
     fn pending(&self) -> bool {
-        self.complete && !self.written
+        !self.written
     }
 
     fn covers(&self, l: L) -> bool {
@@ -903,8 +897,11 @@ impl<'a> CssTextWriter<'a> {
                 _ => "all",
             };
             push_declaration(&mut self.out, sname, &cur.src.text, cur.important);
-            for (name, _) in &cur.members {
+            for name in &cur.members {
                 self.done.insert(name);
+            }
+            for l in &cur.removed {
+                push_declaration(&mut self.out, l.name(), "revert-layer", cur.important);
             }
             stack.pop();
         }

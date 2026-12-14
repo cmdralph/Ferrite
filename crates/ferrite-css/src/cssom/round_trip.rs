@@ -319,18 +319,40 @@ fn css_text_parses_back_to_the_same_declarations() {
 }
 
 /// The one documented exception to the rule: a longhand removed from a
-/// shorthand that holds a `var()` has no text of its own, so it stays gone
-/// (CSSOM 6.7.2 cannot write the shorthand) where parsing would give it
-/// back its share of the `var()`.
+/// shorthand that holds a `var()` has no text of its own. The text keeps the
+/// shorthand, so the longhands that remain keep their share of the `var()`,
+/// and rolls the removed one back with `revert-layer` (the style attribute
+/// is a cascade layer of its own). Parsing that text shows the
+/// `revert-layer` declaration where the removed longhand read `""`.
 #[test]
-fn removing_a_longhand_of_a_pending_shorthand_does_not_bring_it_back() {
+fn removing_a_longhand_of_a_pending_shorthand_keeps_the_others() {
     let c = cx();
     let mut d = StyleDeclaration::parse("margin: var(--m); color: red", &c);
     assert!(d.remove_property("margin-top"));
     let text = d.css_text();
-    assert_eq!(text, "color: red;");
+    assert_eq!(
+        text,
+        "margin: var(--m); margin-top: revert-layer; color: red;"
+    );
     assert_eq!(d.property_value("margin-top"), "");
-    assert_eq!(StyleDeclaration::parse(&text, &c).css_text(), text);
+    assert_eq!(d.property_value("margin-right"), "");
+    assert_eq!(d.len(), 4);
+    let back = StyleDeclaration::parse(&text, &c);
+    assert_eq!(back.property_value("margin-top"), "revert-layer");
+    assert_eq!(back.css_text(), text);
+}
+
+#[test]
+fn removed_longhands_of_a_pending_shorthand_inherit_its_importance() {
+    let c = cx();
+    let mut d = StyleDeclaration::parse("padding: var(--p) !important", &c);
+    assert!(d.remove_property("padding-top"));
+    assert!(d.remove_property("padding-left"));
+    assert_eq!(
+        d.css_text(),
+        "padding: var(--p) !important; padding-top: revert-layer !important; \
+         padding-left: revert-layer !important;"
+    );
 }
 
 #[test]
