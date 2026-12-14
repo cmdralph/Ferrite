@@ -199,8 +199,9 @@ impl ScriptRuntime {
 
     /// Whether [`ScriptRuntime::run_turn`] would run something right now.
     pub(crate) fn has_runnable_work(&self) -> bool {
-        let now = self.now();
-        self.next_wakeup().is_some_and(|t| t <= now)
+        // The clock is read after the wakeup, which is "now" for queued
+        // tasks: read before, it would be earlier and deny them.
+        self.next_wakeup().is_some_and(|t| t <= self.now())
     }
 
     /// One bounded turn of the event loop: queued tasks and due timers

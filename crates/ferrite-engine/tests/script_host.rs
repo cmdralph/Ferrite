@@ -310,3 +310,20 @@ fn rejectionhandled_precedes_a_later_unhandledrejection() {
         );
     });
 }
+
+/// Waiting for the page runs every queued task, also when they take many
+/// event loop turns (each is bounded in runs and time).
+#[test]
+fn waiting_for_the_page_runs_all_queued_tasks() {
+    js::on_tab_thread(|| {
+        let mut page = page();
+        js::run_clean(
+            &mut page,
+            "globalThis.read = 0; const blob = new Blob(['x']); \
+             for (let i = 0; i < 4000; i++) { \
+               const r = new FileReader(); r.onload = () => { read++; }; r.readAsText(blob); }",
+        );
+        assert_eq!(page.pending_tasks(), 0);
+        assert_eq!(js::eval(&mut page, "String(read)"), "4000");
+    });
+}
