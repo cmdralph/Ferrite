@@ -15,6 +15,11 @@
 //! level. A query that does not match the grammar becomes `not all`
 //! (§3.2) without affecting the other queries of the list.
 //!
+//! [`MediaList::text`] is the CSSOM serialization of the list; every part
+//! of a query that is not evaluated (unknown features, `<general-enclosed>`)
+//! keeps its text in the parsed form so that the serialization parses back
+//! to an equal list.
+//!
 //! Environment values that the [`Device`] does not carry are fixed for a
 //! desktop browser without scripting (Milestone 2): `hover: hover`,
 //! `pointer: fine`, `color: 8`, `color-gamut: srgb`, `scripting: none`,
@@ -27,28 +32,46 @@ use ferrite_gfx::compat::{self, CompatArea};
 
 use crate::parser::{parse_component_values, split_on_commas};
 use crate::stylist::Device;
-use crate::syntax::{BlockKind, ComponentValue, Numeric, Token, serialize_component_values};
+use crate::syntax::{
+    BlockKind, ComponentValue, Numeric, Token, serialize_component_values, serialize_ident,
+    serialize_token,
+};
 
 /// A parsed `<media-query-list>`. An empty list matches every device.
 /// Cheap to clone.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaList {
     queries: Arc<[MediaQuery]>,
-    /// The source text, for devtools and CSSOM.
+    /// The serialized list (CSSOM "serialize a media query list"), for
+    /// `MediaQueryList.media` and devtools.
     text: Arc<str>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct MediaQuery {
-    /// `None` = the query did not parse (`not all`).
-    parsed: Option<ParsedQuery>,
+    /// A query that did not parse is `not all` (MQ4 §3.2).
+    parsed: ParsedQuery,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct ParsedQuery {
     negated: bool,
+    /// The `only` keyword (ignored when evaluating; kept for serializing).
+    only: bool,
     media_type: MediaType,
     condition: Option<Condition>,
+}
+
+impl ParsedQuery {
+    /// What an invalid query stands for (MQ4 §3.2).
+    fn not_all() -> ParsedQuery {
+        ParsedQuery {
+            negated: true,
+            only: false,
+            media_type: MediaType::All,
+            condition: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,8 +79,9 @@ enum MediaType {
     All,
     Screen,
     Print,
-    /// Valid but matching nothing (`tv`, `handheld`, unknown types).
-    Other,
+    /// Valid but matching nothing (`tv`, `handheld`, unknown types): the
+    /// name in ASCII lowercase.
+    Other(Box<str>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,9 +89,10 @@ enum Condition {
     Not(Box<Condition>),
     And(Vec<Condition>),
     Or(Vec<Condition>),
-    Feature(FeatureQuery),
-    /// `<general-enclosed>`: unknown.
-    Unknown,
+    /// A known feature with its serialization, parentheses included.
+    Feature(FeatureQuery, Box<str>),
+    /// `<general-enclosed>`: unknown. The text is its serialization.
+    Unknown(Box<str>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +105,17 @@ enum Cmp {
 }
 
 impl Cmp {
+    /// The `<mf-comparison>` delimiter(s).
+    fn symbol(self) -> &'static str {
+        match self {
+            Cmp::Lt => "<",
+            Cmp::Le => "<=",
+            Cmp::Gt => ">",
+            Cmp::Ge => ">=",
+            Cmp::Eq => "=",
+        }
+    }
+
     fn flip(self) -> Cmp {
         match self {
             Cmp::Lt => Cmp::Gt,
@@ -265,7 +301,6 @@ impl MediaList {
 
     /// Parse from component values.
     pub fn parse_values(values: &[ComponentValue]) -> MediaList {
-        let text: Arc<str> = Arc::from(serialize_component_values(values).trim());
         let groups = split_on_commas(values);
         let mut queries = Vec::new();
         if groups
@@ -276,14 +311,15 @@ impl MediaList {
             // Empty list: matches all.
             return MediaList {
                 queries: Arc::from(queries),
-                text,
+                text: Arc::from(""),
             };
         }
         for g in groups {
             queries.push(MediaQuery {
-                parsed: parse_query(g),
+                parsed: parse_query(g).unwrap_or_else(ParsedQuery::not_all),
             });
         }
+        let text: Arc<str> = Arc::from(serialize_list(&queries));
         MediaList {
             queries: Arc::from(queries),
             text,
@@ -301,16 +337,95 @@ impl MediaList {
         if self.queries.is_empty() {
             return true;
         }
-        self.queries.iter().any(|q| {
-            q.parsed
-                .as_ref()
-                .is_some_and(|p| eval_query(p, device) == Tri::True)
-        })
+        self.queries
+            .iter()
+            .any(|q| eval_query(&q.parsed, device) == Tri::True)
     }
 
-    /// The source text.
+    /// The serialized list (CSSOM "serialize a media query list"): queries
+    /// joined with `, `, types and keywords in ASCII lowercase, features
+    /// as `(name: value)` or `(a <= name < b)`, an invalid query as
+    /// `not all`, the empty list as `""`. Parsing it gives an equal list.
     pub fn text(&self) -> &str {
         &self.text
+    }
+}
+
+/// CSSOM "serialize a media query list": the queries joined with `, `.
+fn serialize_list(queries: &[MediaQuery]) -> String {
+    let mut out = String::new();
+    for (i, q) in queries.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        serialize_query(&q.parsed, &mut out);
+    }
+    out
+}
+
+/// CSSOM "serialize a media query": `not` or `only`, the media type, and
+/// the condition. A plain condition has no media type, and neither does
+/// `all and <condition>` (they parse to the same query).
+fn serialize_query(q: &ParsedQuery, out: &mut String) {
+    if q.negated {
+        out.push_str("not ");
+    } else if q.only {
+        out.push_str("only ");
+    }
+    let bare = !q.negated && !q.only && q.media_type == MediaType::All && q.condition.is_some();
+    if !bare {
+        match &q.media_type {
+            MediaType::All => out.push_str("all"),
+            MediaType::Screen => out.push_str("screen"),
+            MediaType::Print => out.push_str("print"),
+            MediaType::Other(name) => serialize_ident(name, out),
+        }
+        if q.condition.is_some() {
+            out.push_str(" and ");
+        }
+    }
+    match &q.condition {
+        // After a media type only `<media-condition-without-or>` is valid.
+        Some(c @ Condition::Or(_)) if !bare => serialize_in_parens(c, out),
+        Some(c) => serialize_condition(c, out),
+        None => {}
+    }
+}
+
+/// A `<media-condition>`: the nesting depth is bounded by the parser's
+/// [`crate::parser::MAX_NESTING_DEPTH`].
+fn serialize_condition(c: &Condition, out: &mut String) {
+    match c {
+        Condition::Not(inner) => {
+            out.push_str("not ");
+            serialize_in_parens(inner, out);
+        }
+        Condition::And(items) | Condition::Or(items) => {
+            let word = if matches!(c, Condition::And(_)) {
+                " and "
+            } else {
+                " or "
+            };
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(word);
+                }
+                serialize_in_parens(item, out);
+            }
+        }
+        Condition::Feature(_, text) | Condition::Unknown(text) => out.push_str(text),
+    }
+}
+
+/// A `<media-in-parens>`: features and `<general-enclosed>` carry their
+/// own parentheses, a nested condition gets them here.
+fn serialize_in_parens(c: &Condition, out: &mut String) {
+    if matches!(c, Condition::Feature(..) | Condition::Unknown(_)) {
+        serialize_condition(c, out);
+    } else {
+        out.push('(');
+        serialize_condition(c, out);
+        out.push(')');
     }
 }
 
@@ -347,16 +462,19 @@ fn parse_query(values: &[ComponentValue]) -> Option<ParsedQuery> {
         let condition = parse_condition(&parts, true)?;
         return Some(ParsedQuery {
             negated: false,
+            only: false,
             media_type: MediaType::All,
             condition: Some(condition),
         });
     }
     let mut i = 0;
     let mut negated = false;
+    let mut only = false;
     if is_kw(parts.first(), "not") {
         negated = true;
         i = 1;
     } else if is_kw(parts.first(), "only") {
+        only = true;
         i = 1;
     }
     let ty = ident(parts.get(i))?;
@@ -366,7 +484,7 @@ fn parse_query(values: &[ComponentValue]) -> Option<ParsedQuery> {
         "print" => MediaType::Print,
         // Reserved words are not media types (MQ4 §2.3).
         "only" | "not" | "and" | "or" | "layer" => return None,
-        _ => MediaType::Other,
+        other => MediaType::Other(other.into()),
     };
     i += 1;
     let condition = if i < parts.len() {
@@ -379,17 +497,59 @@ fn parse_query(values: &[ComponentValue]) -> Option<ParsedQuery> {
     };
     Some(ParsedQuery {
         negated,
+        only,
         media_type,
         condition,
     })
 }
 
+/// Whether `parts` alternate `<media-in-parens>` and a single kind of
+/// `and` (or `or`, when allowed), or are `not <media-in-parens>`, without
+/// looking inside the blocks.
+fn is_condition_shape(parts: &[&ComponentValue], allow_or: bool) -> bool {
+    let in_parens = |v: Option<&&ComponentValue>| {
+        matches!(
+            v,
+            Some(
+                ComponentValue::Block {
+                    kind: BlockKind::Paren,
+                    ..
+                } | ComponentValue::Function { .. }
+            )
+        )
+    };
+    if is_kw(parts.first(), "not") {
+        return parts.len() == 2 && in_parens(parts.get(1));
+    }
+    if parts.len().is_multiple_of(2) || !in_parens(parts.first()) {
+        return false;
+    }
+    let mut op: Option<bool> = None; // Some(true) = and, Some(false) = or
+    for i in (1..parts.len()).step_by(2) {
+        let is_and = if is_kw(parts.get(i), "and") {
+            true
+        } else if allow_or && is_kw(parts.get(i), "or") {
+            false
+        } else {
+            return false;
+        };
+        if op.is_some_and(|o| o != is_and) || !in_parens(parts.get(i + 1)) {
+            return false;
+        }
+        op = Some(is_and);
+    }
+    true
+}
+
 /// `<media-condition>` (or `-without-or`) over significant parts.
 fn parse_condition(parts: &[&ComponentValue], allow_or: bool) -> Option<Condition> {
+    // Check the shape first: a parent that cannot be a condition must not
+    // parse (and serialize) the blocks inside it, or every level of a deep
+    // failing nest would repeat the work of the levels below.
+    if !is_condition_shape(parts, allow_or) {
+        return None;
+    }
     if is_kw(parts.first(), "not") {
-        if parts.len() != 2 {
-            return None;
-        }
         return Some(Condition::Not(Box::new(parse_in_parens(parts.get(1)?)?)));
     }
     let first = parse_in_parens(parts.first()?)?;
@@ -433,19 +593,28 @@ fn parse_in_parens(v: &ComponentValue) -> Option<Condition> {
                 return Some(c);
             }
             Some(match parse_feature(contents) {
-                Some(f) => Condition::Feature(f),
-                None => Condition::Unknown,
+                Some((f, text)) if !matches!(f, FeatureQuery::Unknown) => {
+                    Condition::Feature(f, text)
+                }
+                _ => general_enclosed(v),
             })
         }
-        ComponentValue::Function { .. } => Some(Condition::Unknown),
+        ComponentValue::Function { .. } => Some(general_enclosed(v)),
         _ => None,
     }
+}
+
+/// `<general-enclosed>`: unknown, kept as written (whitespace collapsed,
+/// comments dropped) so that it serializes back to itself.
+fn general_enclosed(v: &ComponentValue) -> Condition {
+    Condition::Unknown(serialize_component_values(std::slice::from_ref(v)).into())
 }
 
 #[derive(Debug)]
 enum Item {
     Name(Box<str>),
-    Value(Value),
+    /// A value with its serialization.
+    Value(Value, String),
     Op(Cmp),
 }
 
@@ -488,25 +657,45 @@ fn lex_feature(contents: &[ComponentValue]) -> Option<Vec<Item>> {
                     let Some(ComponentValue::Token(Token::Number(d))) = get(k) else {
                         return None;
                     };
-                    items.push(Item::Value(Value::Ratio(n.value, d.value)));
+                    let text = format!(
+                        "{} / {}",
+                        token_text(&Token::Number(*n)),
+                        token_text(&Token::Number(*d))
+                    );
+                    items.push(Item::Value(Value::Ratio(n.value, d.value), text));
                     i = k + 1;
                 } else {
-                    items.push(Item::Value(Value::Number(n.value)));
+                    let text = token_text(&Token::Number(*n));
+                    items.push(Item::Value(Value::Number(n.value), text));
                     i += 1;
                 }
             }
             ComponentValue::Token(Token::Dimension(n, unit)) => {
-                items.push(Item::Value(dimension(n, unit)?));
+                let value = dimension(n, unit)?;
+                let text = token_text(&Token::Dimension(*n, unit.to_ascii_lowercase().into()));
+                items.push(Item::Value(value, text));
                 i += 1;
             }
             ComponentValue::Function { name, args } => {
-                items.push(Item::Value(math_function(name, args)?));
+                let value = math_function(name, args)?;
+                let mut text = String::new();
+                serialize_ident(&name.to_ascii_lowercase(), &mut text);
+                text.push('(');
+                text.push_str(serialize_component_values(args).trim());
+                text.push(')');
+                items.push(Item::Value(value, text));
                 i += 1;
             }
             _ => return None,
         }
     }
     Some(items)
+}
+
+fn token_text(t: &Token) -> String {
+    let mut s = String::new();
+    serialize_token(t, &mut s);
+    s
 }
 
 const BASE_FONT_SIZE: f64 = 16.0;
@@ -667,7 +856,12 @@ fn calc_product(items: &[&ComponentValue], depth: usize) -> Option<(f64, u8)> {
     acc
 }
 
-fn parse_feature(contents: &[ComponentValue]) -> Option<FeatureQuery> {
+/// A `<media-feature>`'s contents, with the feature's serialization
+/// including parentheses (empty for an unknown one, which is handled as
+/// `<general-enclosed>`): `(name)`, `(name: value)` or a range in the
+/// order written, with names, units and keywords in ASCII lowercase.
+fn parse_feature(contents: &[ComponentValue]) -> Option<(FeatureQuery, Box<str>)> {
+    let unknown = || Some((FeatureQuery::Unknown, Box::from("")));
     // `name: value` (plain).
     let sig = significant(contents);
     if let (
@@ -680,60 +874,81 @@ fn parse_feature(contents: &[ComponentValue]) -> Option<FeatureQuery> {
             .position(|v| matches!(v, ComponentValue::Token(Token::Colon)))?;
         let items = lex_feature(contents.get(colon + 1..)?)?;
         let [value] = items.as_slice() else {
-            return Some(FeatureQuery::Unknown);
+            return unknown();
         };
-        let value = match value {
-            Item::Value(v) => v.clone(),
-            Item::Name(n) => Value::Ident(n.clone()),
+        let (value, value_text) = match value {
+            Item::Value(v, t) => (v.clone(), t.clone()),
+            Item::Name(n) => (Value::Ident(n.to_ascii_lowercase().into()), ident_text(n)),
             Item::Op(_) => return None,
         };
         let Some((feature, prefix)) = Feature::from_name(name) else {
             report_unknown(name);
-            return Some(FeatureQuery::Unknown);
+            return unknown();
         };
         if !value_fits(feature, &value) {
-            return Some(FeatureQuery::Unknown);
+            return unknown();
         }
-        return Some(FeatureQuery::Range(
-            feature,
-            vec![(prefix.unwrap_or(Cmp::Eq), value)],
+        let text = format!("({}: {value_text})", ident_text(name));
+        return Some((
+            FeatureQuery::Range(feature, vec![(prefix.unwrap_or(Cmp::Eq), value)]),
+            text.into(),
         ));
     }
     let items = lex_feature(contents)?;
-    match items.as_slice() {
+    let query = match items.as_slice() {
         [Item::Name(name)] => match Feature::from_name(name) {
-            Some((f, None)) => Some(FeatureQuery::Boolean(f)),
-            Some((_, Some(_))) => Some(FeatureQuery::Unknown),
+            Some((f, None)) => FeatureQuery::Boolean(f),
+            Some((_, Some(_))) => FeatureQuery::Unknown,
             None => {
                 report_unknown(name);
-                Some(FeatureQuery::Unknown)
+                FeatureQuery::Unknown
             }
         },
-        [Item::Name(name), Item::Op(op), Item::Value(v)] => {
-            Some(range_query(name, vec![(*op, v.clone())]))
+        [Item::Name(name), Item::Op(op), Item::Value(v, _)] => {
+            range_query(name, vec![(*op, v.clone())])
         }
-        [Item::Value(v), Item::Op(op), Item::Name(name)] => {
-            Some(range_query(name, vec![(op.flip(), v.clone())]))
+        [Item::Value(v, _), Item::Op(op), Item::Name(name)] => {
+            range_query(name, vec![(op.flip(), v.clone())])
         }
         [
-            Item::Value(a),
+            Item::Value(a, _),
             Item::Op(op1),
             Item::Name(name),
             Item::Op(op2),
-            Item::Value(b),
+            Item::Value(b, _),
         ] => {
             let lt = |o: &Cmp| matches!(o, Cmp::Lt | Cmp::Le);
             let gt = |o: &Cmp| matches!(o, Cmp::Gt | Cmp::Ge);
             if !(lt(op1) && lt(op2) || gt(op1) && gt(op2)) {
                 return None;
             }
-            Some(range_query(
-                name,
-                vec![(op1.flip(), a.clone()), (*op2, b.clone())],
-            ))
+            range_query(name, vec![(op1.flip(), a.clone()), (*op2, b.clone())])
         }
-        _ => None,
+        _ => return None,
+    };
+    if matches!(query, FeatureQuery::Unknown) {
+        return unknown();
     }
+    let mut text = String::from("(");
+    for (n, item) in items.iter().enumerate() {
+        if n > 0 {
+            text.push(' ');
+        }
+        match item {
+            Item::Name(name) => text.push_str(&ident_text(name)),
+            Item::Op(op) => text.push_str(op.symbol()),
+            Item::Value(_, t) => text.push_str(t),
+        }
+    }
+    text.push(')');
+    Some((query, text.into()))
+}
+
+/// An identifier in ASCII lowercase, escaped as needed.
+fn ident_text(name: &str) -> String {
+    let mut s = String::with_capacity(name.len());
+    serialize_ident(&name.to_ascii_lowercase(), &mut s);
+    s
 }
 
 fn report_unknown(name: &str) {
@@ -784,7 +999,7 @@ fn eval_query(q: &ParsedQuery, device: &Device) -> Tri {
         MediaType::All => true,
         MediaType::Screen => !device.media_type_print,
         MediaType::Print => device.media_type_print,
-        MediaType::Other => false,
+        MediaType::Other(_) => false,
     };
     let mut r = if type_ok { Tri::True } else { Tri::False };
     if r == Tri::True
@@ -820,8 +1035,8 @@ fn eval_condition(c: &Condition, device: &Device) -> Tri {
             }
             r
         }
-        Condition::Feature(f) => eval_feature(f, device),
-        Condition::Unknown => Tri::Unknown,
+        Condition::Feature(f, _) => eval_feature(f, device),
+        Condition::Unknown(_) => Tri::Unknown,
     }
 }
 
@@ -1205,5 +1420,241 @@ mod tests {
             &format!("(min-width: {}1px{})", "calc(".repeat(300), ")".repeat(300)),
             &d,
         );
+    }
+
+    /// CSSOM "serialize a media query list" (as `MediaQueryList.media`
+    /// reads it).
+    #[test]
+    fn serialization() {
+        for (input, want) in [
+            ("", ""),
+            ("   ", ""),
+            ("all", "all"),
+            ("ALL", "all"),
+            ("(min-width:700px)", "(min-width: 700px)"),
+            ("( min-width :  700px )", "(min-width: 700px)"),
+            ("SCREEN and (Min-Width:1px)", "screen and (min-width: 1px)"),
+            ("(MIN-WIDTH: 40EM)", "(min-width: 40em)"),
+            ("(width: 1.50px)", "(width: 1.5px)"),
+            ("(min-width: 50VW)", "(min-width: 50vw)"),
+            ("(min-width: 0)", "(min-width: 0)"),
+            ("(color)", "(color)"),
+            ("(COLOR)", "(color)"),
+            ("(min-color: 8)", "(min-color: 8)"),
+            ("(grid: 1)", "(grid: 1)"),
+            ("(orientation:LANDSCAPE)", "(orientation: landscape)"),
+            (
+                "(prefers-color-scheme:Dark)",
+                "(prefers-color-scheme: dark)",
+            ),
+            (
+                "(-webkit-min-device-pixel-ratio:2)",
+                "(-webkit-min-device-pixel-ratio: 2)",
+            ),
+            // Invalid queries.
+            ("screen and", "not all"),
+            ("garbage ((", "not all"),
+            ("only", "not all"),
+            (
+                "(min-width: 1px) and (max-width: 2px) or (color)",
+                "not all",
+            ),
+            ("screen,", "screen, not all"),
+            (",screen", "not all, screen"),
+            // Types and keywords.
+            ("not print", "not print"),
+            ("NOT PRINT", "not print"),
+            ("only screen", "only screen"),
+            ("ONLY SCREEN AND (COLOR)", "only screen and (color)"),
+            ("not screen and (color)", "not screen and (color)"),
+            ("not all and (color)", "not all and (color)"),
+            ("all and (min-width:1px)", "(min-width: 1px)"),
+            ("all and not (color)", "not (color)"),
+            ("TV, Print", "tv, print"),
+            ("screen,(min-width:1px)", "screen, (min-width: 1px)"),
+            ("screen , print ,  (color)", "screen, print, (color)"),
+            // Ranges.
+            ("(400px <= width < 700px)", "(400px <= width < 700px)"),
+            ("(400px<width<=700px)", "(400px < width <= 700px)"),
+            ("(700px>=width>400px)", "(700px >= width > 400px)"),
+            ("(width>=600px)", "(width >= 600px)"),
+            ("(WIDTH = 600PX)", "(width = 600px)"),
+            ("(700px>width)", "(700px > width)"),
+            ("(height <= 30em)", "(height <= 30em)"),
+            // Logic and nesting.
+            ("not (color)", "not (color)"),
+            ("(color) and (monochrome)", "(color) and (monochrome)"),
+            (
+                "(COLOR) OR (monochrome) or (grid)",
+                "(color) or (monochrome) or (grid)",
+            ),
+            (
+                "((min-width:1px) and (max-width:2px)) or (color)",
+                "((min-width: 1px) and (max-width: 2px)) or (color)",
+            ),
+            (
+                "not ((color) or (monochrome))",
+                "not ((color) or (monochrome))",
+            ),
+            ("((((color))))", "(color)"),
+            ("((not (color)))", "not (color)"),
+            ("((not (color))) and (grid)", "(not (color)) and (grid)"),
+            (
+                "(color) and ((color) and (monochrome))",
+                "(color) and ((color) and (monochrome))",
+            ),
+            ("screen and not (color)", "screen and not (color)"),
+            (
+                "screen and ((color) and (grid))",
+                "screen and (color) and (grid)",
+            ),
+            // `<media-condition-without-or>`: a nested `or` keeps its parentheses.
+            (
+                "screen and ((color) or (grid))",
+                "screen and ((color) or (grid))",
+            ),
+            (
+                "NOT print and ((color) or (monochrome))",
+                "not print and ((color) or (monochrome))",
+            ),
+            (
+                "only screen and ((color) or (grid))",
+                "only screen and ((color) or (grid))",
+            ),
+            ("all and ((color) or (grid))", "(color) or (grid)"),
+            (
+                "screen and (color) and ((a) or (b))",
+                "screen and (color) and ((a) or (b))",
+            ),
+            // Media types are identifiers.
+            ("\\31 tv", "\\31 tv"),
+            ("\\31 tv and (color)", "\\31 tv and (color)"),
+            ("T\\56  and (color)", "tv and (color)"),
+            // Unknown features and `<general-enclosed>` stay as written.
+            ("(foo)", "(foo)"),
+            ("(Foo:Bar)", "(Foo:Bar)"),
+            ("( foo:   bar )", "( foo: bar )"),
+            ("(width: foo)", "(width: foo)"),
+            ("(min-orientation: portrait)", "(min-orientation: portrait)"),
+            ("(unknown) or (color)", "(unknown) or (color)"),
+            ("(400px < width > 300px)", "(400px < width > 300px)"),
+            ("foo(bar)", "foo(bar)"),
+            ("screen and foo(bar)", "screen and foo(bar)"),
+            ("not (unknown-feature)", "not (unknown-feature)"),
+            // Ratios.
+            ("(aspect-ratio:16/9)", "(aspect-ratio: 16 / 9)"),
+            ("(MIN-ASPECT-RATIO:  4  /3)", "(min-aspect-ratio: 4 / 3)"),
+            ("(aspect-ratio >= 1/1)", "(aspect-ratio >= 1 / 1)"),
+            (
+                "(device-aspect-ratio: 16/9)",
+                "(device-aspect-ratio: 16 / 9)",
+            ),
+            ("(aspect-ratio: 1.5)", "(aspect-ratio: 1.5)"),
+            // Resolutions.
+            ("(min-resolution:2DPPX)", "(min-resolution: 2dppx)"),
+            ("(resolution>=192dpi)", "(resolution >= 192dpi)"),
+            ("(min-resolution: 2x)", "(min-resolution: 2x)"),
+            ("(max-resolution: 1.5dppx)", "(max-resolution: 1.5dppx)"),
+            ("(resolution: infinite)", "(resolution: infinite)"),
+            ("(resolution: INFINITE)", "(resolution: infinite)"),
+            // calc() and the other math functions.
+            (
+                "(min-width:calc( 500px  +  20em ))",
+                "(min-width: calc(500px + 20em))",
+            ),
+            ("(min-width: CALC(1px*2))", "(min-width: calc(1px*2))"),
+            ("(width: min(10px,20px))", "(width: min(10px,20px))"),
+            (
+                "(width: clamp(1px, 5px, 9px))",
+                "(width: clamp(1px, 5px, 9px))",
+            ),
+            (
+                "(100px < width < calc(100px + 1em))",
+                "(100px < width < calc(100px + 1em))",
+            ),
+            (
+                "(min-resolution: calc(1dppx + 1dppx))",
+                "(min-resolution: calc(1dppx + 1dppx))",
+            ),
+            (
+                "(min-width: calc(1px + 2dppx))",
+                "(min-width: calc(1px + 2dppx))",
+            ),
+        ] {
+            let list = MediaList::parse(input);
+            assert_eq!(list.text(), want, "serializing {input:?}");
+        }
+    }
+
+    /// The serialization parses back to an equal list that serializes the
+    /// same way.
+    #[test]
+    fn serialization_round_trips() {
+        let d = dev(1000.0, 800.0);
+        for input in [
+            "",
+            "all",
+            "(min-width:700px)",
+            "SCREEN and (Min-Width:1px)",
+            "screen and",
+            "screen,",
+            ",",
+            "garbage ((",
+            "only screen and (color), not print, tv",
+            "(400px <= width < 700px), (700px>width)",
+            "(700px>=width>400px)",
+            "not ((color) or (monochrome))",
+            "((min-width:1px) and (max-width:2px)) or (color)",
+            "(color) and ((color) and (monochrome))",
+            "all and not (color)",
+            "(Foo:Bar), foo(bar), ( foo:   bar )",
+            "(min-width: 1e400px), (max-width: 1e400px)",
+            "(aspect-ratio:16/9), (min-aspect-ratio: 4 / 3), (aspect-ratio >= 1/1)",
+            "(min-resolution:2DPPX), (resolution>=192dpi), (resolution: infinite)",
+            "(min-width:calc( 500px  +  20em )), (width: min(10px,20px)), (min-width: 50vw)",
+            "(width: 1.50px), (grid: 1), (min-color: 8), (orientation:LANDSCAPE)",
+            "(-webkit-min-device-pixel-ratio:1), (min-width: 0)",
+            "(width: calc(1px + (2px * 3))), (width: calc((((1px)))))",
+            "(max-width: 25.4cm), (max-width: 27CM), (min-width: 3Q)",
+            "screen and ((color) or (grid)), not print and ((a) or (b))",
+            "\\31 tv, \\31 tv and (color), x\\ y",
+        ] {
+            let a = MediaList::parse(input);
+            let b = MediaList::parse(a.text());
+            assert_eq!(a, b, "{input:?} -> {:?}", a.text());
+            assert_eq!(a.text(), b.text(), "{input:?}");
+            assert_eq!(a.evaluate(&d), b.evaluate(&d), "{input:?}");
+        }
+    }
+
+    /// A block that fails to parse as a condition is kept as written once,
+    /// not once per enclosing level.
+    #[test]
+    fn failing_nesting_is_not_serialized_per_level() {
+        let payload = "x ".repeat(100_000);
+        let depth = 250;
+        let q = format!("{}({payload}){}", "(".repeat(depth), " and)".repeat(depth));
+        let start = std::time::Instant::now();
+        let a = MediaList::parse(&q);
+        let elapsed = start.elapsed();
+        assert_eq!(MediaList::parse(a.text()), a);
+        assert!(a.text().len() < 2 * q.len(), "{}", a.text().len());
+        assert!(elapsed.as_millis() < 500, "{elapsed:?}");
+    }
+
+    #[test]
+    fn serialization_of_hostile_nesting() {
+        // Beyond the parser's nesting limit the contents are dropped; the
+        // result still serializes and parses back.
+        for depth in [10, 200, 300, 5000] {
+            let deep = format!("{}(color){}", "(".repeat(depth), ")".repeat(depth));
+            let a = MediaList::parse(&deep);
+            assert_eq!(MediaList::parse(a.text()), a, "depth {depth}");
+            let nots = format!("{}(color){}", "not (".repeat(depth), ")".repeat(depth));
+            let a = MediaList::parse(&nots);
+            assert_eq!(MediaList::parse(a.text()), a, "depth {depth}");
+        }
+        let a = MediaList::parse(&format!("{}1px{}", "calc(".repeat(300), ")".repeat(300)));
+        assert_eq!(MediaList::parse(a.text()), a);
     }
 }

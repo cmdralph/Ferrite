@@ -33,11 +33,11 @@ fn style_attribute_is_read_through_the_declaration() {
                  [s.color, s.margin, s.marginLeft, s.width, s.getPropertyValue('--Gap'), \
                   s.getPropertyValue('--gap'), s.length, s.item(0), s[0], s[99], s.item(99) === ''].join('|')"
             ),
-            "rgb(255, 0, 0)|1px 2px|2px|10px|4px||7|color|color||true"
+            "red|1px 2px|2px|10px|4px||7|color|color||true"
         );
         assert_eq!(
             eval(&mut p, "s.cssText"),
-            "color: rgb(255, 0, 0); margin: 1px 2px; --Gap: 4px; width: 10px;"
+            "color: red; margin: 1px 2px; --Gap: 4px; width: 10px;"
         );
         assert_eq!(
             eval(
@@ -61,17 +61,14 @@ fn writes_update_the_attribute_and_attribute_writes_are_seen() {
             &mut p,
             "var a = document.getElementById('a'); a.style.color = 'blue'; 1",
         );
-        assert_eq!(
-            eval(&mut p, "a.getAttribute('style')"),
-            "color: rgb(0, 0, 255);"
-        );
+        assert_eq!(eval(&mut p, "a.getAttribute('style')"), "color: blue;");
         eval(
             &mut p,
             "a.style.backgroundColor = '#ff0000'; a.style['font-size'] = '12px'; 1",
         );
         assert_eq!(
             eval(&mut p, "a.getAttribute('style')"),
-            "color: rgb(0, 0, 255); background-color: rgb(255, 0, 0); font-size: 12px;"
+            "color: blue; background-color: rgb(255, 0, 0); font-size: 12px;"
         );
         // The attribute changes underneath the object.
         eval(&mut p, "a.setAttribute('style', 'color: green'); 1");
@@ -80,7 +77,7 @@ fn writes_update_the_attribute_and_attribute_writes_are_seen() {
                 &mut p,
                 "[a.style.color, a.style.fontSize, a.style.length].join()"
             ),
-            "rgb(0, 128, 0),,1"
+            "green,,1"
         );
         eval(&mut p, "a.removeAttribute('style'); 1");
         assert_eq!(
@@ -134,10 +131,7 @@ fn nothing_is_written_when_nothing_changed() {
         // A real change writes the attribute (and normalizes it).
         eval(&mut p, "a.style.color = 'blue'; 1");
         assert!(p.document().generation() > generation);
-        assert_eq!(
-            eval(&mut p, "a.getAttribute('style')"),
-            "color: rgb(0, 0, 255);"
-        );
+        assert_eq!(eval(&mut p, "a.getAttribute('style')"), "color: blue;");
         // So does the attribute's own setter, which the declaration sees.
         let generation = p.document().generation();
         eval(
@@ -161,13 +155,13 @@ fn important_priority() {
                 &mut p,
                 "[s.getPropertyPriority('color'), s.getPropertyPriority('width'), s.cssText].join('|')"
             ),
-            "important||color: rgb(255, 0, 0) !important;"
+            "important||color: red !important;"
         );
         // Another priority ignores the call; the property attribute clears it.
         eval(&mut p, "s.setProperty('color', 'blue', 'bogus'); 1");
         assert_eq!(
             eval(&mut p, "s.color + s.getPropertyPriority('color')"),
-            "rgb(255, 0, 0)important"
+            "redimportant"
         );
         eval(&mut p, "s.setProperty('margin', '1px', 'important'); 1");
         assert_eq!(
@@ -230,7 +224,7 @@ fn shorthands_expand_and_collapse() {
                 &mut p,
                 "[s.borderTopWidth, s.borderLeftStyle, s.borderBottomColor, s.border].join('|')"
             ),
-            "2px|solid|rgb(255, 0, 0)|2px solid rgb(255, 0, 0)"
+            "2px|solid|red|2px solid red"
         );
         // A shorthand resets the longhands it leaves out.
         eval(&mut p, "s.background = 'url(x.png) no-repeat'; 1");
@@ -323,10 +317,7 @@ fn invalid_values_are_ignored() {
              s.setProperty('no-such-property', 'x'); s.setProperty('color', 'red; width: 1px'); \
              s.display = 'inline-flexx'; s.zzz = 'q'; 1",
         );
-        assert_eq!(
-            eval(&mut p, "s.cssText"),
-            "color: rgb(255, 0, 0); width: 10px;"
-        );
+        assert_eq!(eval(&mut p, "s.cssText"), "color: red; width: 10px;");
         // An expando is not a property.
         assert_eq!(
             eval(&mut p, "s.zzz + '|' + s.getPropertyValue('zzz')"),
@@ -423,7 +414,7 @@ fn interface_surface_and_unimplemented_parts() {
                 "['v', 'm'].map(id => { const e = document.getElementById(id); \
                    e.style.color = 'red'; return e.getAttribute('style') + e.style.color }).join()"
             ),
-            "color: rgb(255, 0, 0);rgb(255, 0, 0),color: rgb(255, 0, 0);rgb(255, 0, 0)"
+            "color: red;red,color: red;red"
         );
         assert_eq!(
             eval(
@@ -494,7 +485,7 @@ fn setting_style_in_a_loop_is_linear() {
              for (let i = 0; i < 4000; i++) { s.setProperty('--p' + (i % 400), String(i)); s.width = (i % 50) + 'px'; s.color = i % 2 ? 'red' : 'blue'; } 1",
         );
         assert_eq!(eval(&mut p, "s.length"), "402");
-        assert_eq!(eval(&mut p, "s.width + s.color"), "49pxrgb(255, 0, 0)");
+        assert_eq!(eval(&mut p, "s.width + s.color"), "49pxred");
         // One element with many declarations, set repeatedly: each write is
         // linear in the element's declarations at worst.
         eval(
@@ -1045,6 +1036,36 @@ fn computed_transform_uses_the_border_box() {
     });
 }
 
+/// CSS Color 4 "serializing <color> values": a keyword color reads back as
+/// the keyword in lowercase, other forms as `rgb()`; computed values stay
+/// `rgb()`.
+#[test]
+fn keyword_colors_read_back_as_the_keyword() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=a>x</div>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "var s = document.getElementById('a').style; var out = []; \
+                 for (const v of ['Red', 'TRANSPARENT', 'CurrentColor', 'ButtonFace', '#F00', 'rgb(1 2 3)']) { \
+                   s.color = v; out.push(s.color); } \
+                 s.border = '1px Solid RED'; out.push(s.border, s.borderTopColor); \
+                 s.background = 'linear-gradient(Red, #00f)'; out.push(s.background); \
+                 s.boxShadow = '1px 1px Blue'; out.push(s.boxShadow); out.join('|')"
+            ),
+            "red|transparent|currentcolor|buttonface|rgb(255, 0, 0)|rgb(1, 2, 3)|\
+             1px solid red|red|linear-gradient(red, rgb(0, 0, 255))|blue 1px 1px"
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "s.color = 'Red'; getComputedStyle(document.getElementById('a')).color"
+            ),
+            "rgb(255, 0, 0)"
+        );
+    });
+}
+
 // ----------------------------------------------------------------------
 // matchMedia
 // ----------------------------------------------------------------------
@@ -1141,6 +1162,46 @@ fn media_changes_follow_the_resize_event() {
         );
         p.set_viewport(Size::new(400.0, 600.0));
         assert_eq!(eval(&mut p, "log.join()"), "change");
+    });
+}
+
+/// CSSOM View 4.2: `media` is the serialized media query list, on the list
+/// and on its change events.
+#[test]
+fn match_media_media_is_the_serialized_list() {
+    js::on_tab_thread(|| {
+        let mut p = page("<p>x</p>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "['(min-width:700px)', 'SCREEN and (Min-Width:1px)', 'screen and', '', \
+                  '(400px <= width < 700px)', 'not ((color) or (monochrome))', 'ONLY screen', \
+                  '(foo:bar), TV', '(aspect-ratio:16/9)', '(min-resolution:2DPPX)', \
+                  '(min-width:calc( 500px  +  20em ))', 'all and (color)'] \
+                 .map(q => matchMedia(q).media).join('|')"
+            ),
+            "(min-width: 700px)|screen and (min-width: 1px)|not all||\
+             (400px <= width < 700px)|not ((color) or (monochrome))|only screen|\
+             (foo:bar), tv|(aspect-ratio: 16 / 9)|(min-resolution: 2dppx)|\
+             (min-width: calc(500px + 20em))|(color)"
+        );
+        // The serialization names the same list.
+        assert_eq!(
+            eval(
+                &mut p,
+                "const m = matchMedia('SCREEN and (Min-Width:700px)'); \
+                 const n = matchMedia(m.media); \
+                 [n.media === m.media, n.matches === m.matches, m.matches].join()"
+            ),
+            "true,true,true"
+        );
+        eval(
+            &mut p,
+            "var log = []; var w = matchMedia('(Min-Width:600px)'); \
+             w.addEventListener('change', e => log.push(e.media + ':' + e.matches)); 1",
+        );
+        p.set_viewport(Size::new(400.0, 600.0));
+        assert_eq!(eval(&mut p, "log.join()"), "(min-width: 600px):false");
     });
 }
 

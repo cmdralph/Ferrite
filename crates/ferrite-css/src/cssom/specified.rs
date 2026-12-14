@@ -472,6 +472,7 @@ pub(crate) fn push_rgb(out: &mut String, c: Color) {
 pub(crate) fn push_color(out: &mut String, c: &SpecColor) {
     match c {
         SpecColor::Abs(c) => push_rgb(out, *c),
+        SpecColor::Keyword(_, k) => out.push_str(k.name()),
         SpecColor::CurrentColor => out.push_str("currentcolor"),
         SpecColor::LightDark(l, d) => {
             out.push_str("light-dark(");
