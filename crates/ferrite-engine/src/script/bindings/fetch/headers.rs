@@ -17,10 +17,12 @@ use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 use ferrite_net::{HeaderMap, HeaderName, HeaderValue};
-use ferrite_script::{CallArgs, HostData, InterfaceDef, MethodDef, Object, Realm, Throw, Value};
+use ferrite_script::{
+    CallArgs, ErrorKind, HostData, InterfaceDef, MethodDef, Object, Realm, Throw, Value,
+};
 
 use super::super::iterable::{PairIterable, define_pair_iterable};
-use super::super::webidl::{dom_string, require_args, sequence, this_data};
+use super::super::webidl::{RecordErrors, dom_string, record, require_args, sequence, this_data};
 use super::{is_iterable, latin1, latin1_bytes, new_object, type_error};
 
 /// Most entries in one header list. [`HeaderMap`] panics beyond 24,576
@@ -536,16 +538,18 @@ pub(crate) fn fill(
             pairs.push((name, value));
         }
     } else {
-        let keys = realm.own_keys(object)?;
-        if keys.len() > MAX_HEADERS {
-            return Err(type_error(realm, "Too many headers."));
-        }
-        for key in keys {
-            let name = byte_string(realm, &Value::String(key.clone()))?;
-            let value = realm.get(object, &key)?;
-            let value = byte_string(realm, &value)?;
-            pairs.push((name, value));
-        }
+        let errors = RecordErrors {
+            too_many: (ErrorKind::TypeError, "Too many headers."),
+            symbol: "A Symbol cannot be converted to a header name.",
+        };
+        pairs = record(
+            realm,
+            object,
+            MAX_HEADERS,
+            &errors,
+            |realm, key| byte_string(realm, &Value::String(key.to_string())),
+            byte_string,
+        )?;
     }
     for (name, value) in pairs {
         headers

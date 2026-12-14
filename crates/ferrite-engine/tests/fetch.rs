@@ -482,6 +482,49 @@ fn headers_validate_names_and_values() {
 }
 
 #[test]
+fn headers_record_init_follows_webidl_record_conversion() {
+    js::on_tab_thread(|| {
+        let mut page = js::page("<!doctype html>");
+        // A key a getter deleted or hid is skipped (the key must still be an
+        // own enumerable property before each [[Get]]); getters run in order.
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "var order = [];
+                 var g = { a: '1', get b() { order.push('b'); delete this.c;
+                   Object.defineProperty(this, 'd', { enumerable: false }); return '2'; },
+                   c: '3', d: '4', e: '5' };
+                 JSON.stringify([...new Headers(g)]) + '|' + order.join()"
+            ),
+            "[[\"a\",\"1\"],[\"b\",\"2\"],[\"e\",\"5\"]]|b"
+        );
+        // An enumerable symbol key cannot be converted to a ByteString; a
+        // hidden one is ignored.
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "function t(f) { try { f(); return 'ok'; } catch (e) { return e.constructor.name; } }
+                 var r = { a: '1' }; r[Symbol('s')] = 'x';
+                 var q = { a: '1' }; Object.defineProperty(q, Symbol('s'), { value: 'x' });
+                 [t(() => new Headers(r)), t(() => new Headers(q))].join()"
+            ),
+            "TypeError,ok"
+        );
+        // The key is converted to a ByteString before its value is read.
+        assert_eq!(
+            js::eval(
+                &mut page,
+                "var log = [];
+                 var r = { get ['\\u0100']() { log.push('get'); return 'x'; } };
+                 try { new Headers(r); } catch (e) { log.push(e.constructor.name); }
+                 log.join()"
+            ),
+            "TypeError"
+        );
+    });
+}
+
+#[test]
 fn request_guards_and_response_guards() {
     js::on_tab_thread(|| {
         let mut page = js::page("<!doctype html>");
