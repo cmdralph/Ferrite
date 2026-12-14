@@ -987,6 +987,46 @@ fn match_media_evaluates_against_the_viewport() {
     });
 }
 
+/// CSSOM View 4.2: `media` is the serialized media query list, on the list
+/// and on its change events.
+#[test]
+fn match_media_media_is_the_serialized_list() {
+    js::on_tab_thread(|| {
+        let mut p = page("<p>x</p>");
+        assert_eq!(
+            eval(
+                &mut p,
+                "['(min-width:700px)', 'SCREEN and (Min-Width:1px)', 'screen and', '', \
+                  '(400px <= width < 700px)', 'not ((color) or (monochrome))', 'ONLY screen', \
+                  '(foo:bar), TV', '(aspect-ratio:16/9)', '(min-resolution:2DPPX)', \
+                  '(min-width:calc( 500px  +  20em ))', 'all and (color)'] \
+                 .map(q => matchMedia(q).media).join('|')"
+            ),
+            "(min-width: 700px)|screen and (min-width: 1px)|not all||\
+             (400px <= width < 700px)|not ((color) or (monochrome))|only screen|\
+             (foo:bar), tv|(aspect-ratio: 16 / 9)|(min-resolution: 2dppx)|\
+             (min-width: calc(500px + 20em))|(color)"
+        );
+        // The serialization names the same list.
+        assert_eq!(
+            eval(
+                &mut p,
+                "const m = matchMedia('SCREEN and (Min-Width:700px)'); \
+                 const n = matchMedia(m.media); \
+                 [n.media === m.media, n.matches === m.matches, m.matches].join()"
+            ),
+            "true,true,true"
+        );
+        eval(
+            &mut p,
+            "var log = []; var w = matchMedia('(Min-Width:600px)'); \
+             w.addEventListener('change', e => log.push(e.media + ':' + e.matches)); 1",
+        );
+        p.set_viewport(Size::new(400.0, 600.0));
+        assert_eq!(eval(&mut p, "log.join()"), "(min-width: 600px):false");
+    });
+}
+
 #[test]
 fn media_query_lists_report_changes() {
     js::on_tab_thread(|| {
