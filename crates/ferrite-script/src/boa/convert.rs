@@ -5,10 +5,11 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use boa_engine::error::{EngineError, RuntimeLimitError};
+use boa_engine::string::CodePoint;
 use boa_engine::value::JsVariant;
 use boa_engine::{Context, JsError, JsNativeError, JsObject, JsString, JsValue};
 
-use crate::api::{ErrorKind, Handle, Object, Opaque, Throw, Value};
+use crate::api::{ErrorKind, Handle, Object, Opaque, SNAPSHOT_ITEM_BYTES, Throw, Value};
 
 use super::state::shared;
 use super::{errors, guard};
@@ -89,6 +90,55 @@ pub(crate) fn js_string(s: &str) -> JsString {
 /// §3.2.11 USVString conversion).
 pub(crate) fn rust_string(s: &JsString) -> String {
     s.to_std_string_lossy()
+}
+
+/// How many bytes [`rust_string`] of `s` takes (UTF-8), counted without
+/// building it.
+pub(crate) fn rust_len(s: &JsString) -> usize {
+    s.code_points()
+        .map(|c| match c {
+            CodePoint::Unicode(c) => c.len_utf8(),
+            // U+FFFD.
+            CodePoint::UnpairedSurrogate(_) => 3,
+        })
+        .sum()
+}
+
+/// [`rust_string`], unless the result would take more than `*budget`
+/// bytes: `None` then, with nothing copied. The result's length comes off
+/// the budget.
+///
+/// A string's UTF-8 form is never shorter than its length in UTF-16 code
+/// units and at most three times that, so the exact count (a pass over the
+/// string, without building it) is only needed in between.
+pub(crate) fn rust_string_within(s: &JsString, budget: &mut usize) -> Option<String> {
+    let units = s.len();
+    if units > *budget {
+        return None;
+    }
+    let len = if units.saturating_mul(3) <= *budget {
+        None
+    } else {
+        let len = rust_len(s);
+        if len > *budget {
+            return None;
+        }
+        Some(len)
+    };
+    let text = rust_string(s);
+    *budget -= len.unwrap_or(text.len());
+    Some(text)
+}
+
+/// [`to_value`] of a value held in a snapshot of a container: it counts
+/// [`SNAPSHOT_ITEM_BYTES`] and, for a string, its length against `*budget`;
+/// `None` when that is more than is left (no string is copied then).
+pub(crate) fn to_value_within(v: &JsValue, budget: &mut usize) -> Option<Value> {
+    *budget = budget.checked_sub(SNAPSHOT_ITEM_BYTES)?;
+    match v.as_string() {
+        Some(s) => rust_string_within(&s, budget).map(Value::String),
+        None => Some(to_value(v)),
+    }
 }
 
 /// Boa value → contract value.

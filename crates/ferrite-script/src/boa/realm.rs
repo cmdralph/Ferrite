@@ -20,9 +20,9 @@ use boa_engine::{
 };
 
 use crate::api::{
-    Builtin, Deferred, ErrorKind, ErrorReport, HostData, InterfaceDef, LegacyHooks, Microtask,
-    NativeFn, Object, Opaque, OwnProperty, PropertyDef, Realm, ScriptOrigin, Throw, Value,
-    ViewKind,
+    Builtin, Deferred, ErrorKind, ErrorMessage, ErrorReport, HostData, InterfaceDef, LegacyHooks,
+    Microtask, NativeFn, Object, Opaque, OwnProperty, PropertyDef, Realm, SNAPSHOT_ITEM_BYTES,
+    ScriptOrigin, Throw, Value, ViewKind,
 };
 
 use super::convert::{
@@ -517,11 +517,12 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
         }))
     }
 
-    fn own_keys_bounded(
+    fn own_keys_within(
         &mut self,
         obj: &Object,
         max: usize,
-    ) -> Result<(Vec<String>, usize), Throw> {
+        budget: usize,
+    ) -> Result<Option<(Vec<String>, usize)>, Throw> {
         let context = self.cx();
         let target = expect_object(obj, context)?;
         if legacy::is_legacy(&target, context) {
@@ -530,9 +531,15 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
             let mut keys = self.own_keys(obj)?;
             let total = keys.len();
             keys.truncate(max);
-            return Ok((keys, total));
+            let held = keys
+                .iter()
+                .try_fold(0usize, |sum, key| {
+                    sum.checked_add(SNAPSHOT_ITEM_BYTES)?.checked_add(key.len())
+                })
+                .filter(|&held| held <= budget);
+            return Ok(held.map(|_| (keys, total)));
         }
-        Ok(props::own_keys_bounded(&target, max, context).unwrap_or_default())
+        Ok(props::own_keys_within(&target, max, budget, context).unwrap_or(Some((Vec::new(), 0))))
     }
 
     fn to_string_tag(&mut self, obj: &Object) -> String {
@@ -752,6 +759,16 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
             .map(|buffer| object(buffer.into()))
     }
 
+    fn new_resizable_array_buffer(
+        &mut self,
+        bytes: Vec<u8>,
+        max_byte_length: u64,
+    ) -> Result<Object, Throw> {
+        attempt(self.cx(), |cx| {
+            structured::new_resizable_array_buffer(bytes, max_byte_length, cx)
+        })
+    }
+
     fn new_uint8_array(&mut self, bytes: Vec<u8>) -> Result<Object, Throw> {
         let block = AlignedVec::from_slice(0, &bytes);
         drop(bytes);
@@ -794,25 +811,42 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
 
     // ----- built-in objects -----
 
-    fn builtin(&mut self, obj: &Object) -> Builtin {
+    fn builtin(&mut self, obj: &Object, budget: usize) -> Builtin {
         let context = self.cx();
         match js_object(obj) {
-            Some(target) => structured::builtin(&target, context),
+            Some(target) => structured::builtin(&target, budget, context),
             None => Builtin::Other,
         }
     }
 
-    fn map_entries(&mut self, obj: &Object) -> Vec<(Value, Value)> {
-        js_object(obj).map_or_else(Vec::new, |target| structured::map_entries(&target))
+    fn map_entries(&mut self, obj: &Object, budget: usize) -> Option<Vec<(Value, Value)>> {
+        js_object(obj).map_or_else(
+            || Some(Vec::new()),
+            |target| structured::map_entries(&target, budget),
+        )
     }
 
-    fn set_values(&mut self, obj: &Object) -> Vec<Value> {
-        js_object(obj).map_or_else(Vec::new, |target| structured::set_values(&target))
+    fn set_values(&mut self, obj: &Object, budget: usize) -> Option<Vec<Value>> {
+        js_object(obj).map_or_else(
+            || Some(Vec::new()),
+            |target| structured::set_values(&target, budget),
+        )
+    }
+
+    fn bigint_bits(&self, v: &Opaque) -> Option<u64> {
+        let handle = v.0.as_any().downcast_ref::<PrimitiveHandle>()?;
+        structured::bigint_bits(&handle.0)
     }
 
     fn bigint_digits(&self, v: &Opaque) -> Option<String> {
         let handle = v.0.as_any().downcast_ref::<PrimitiveHandle>()?;
         structured::bigint_digits(&handle.0)
+    }
+
+    fn error_message(&mut self, obj: &Object, budget: usize) -> Result<ErrorMessage, Throw> {
+        let context = self.cx();
+        let target = expect_object(obj, context)?;
+        structured::error_message(&target, budget, context)
     }
 
     fn new_bigint(&mut self, digits: &str) -> Result<Value, Throw> {
@@ -836,7 +870,7 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
         kind: ViewKind,
         buffer: &Object,
         byte_offset: u64,
-        byte_length: u64,
+        byte_length: Option<u64>,
     ) -> Result<Object, Throw> {
         structured::new_view(kind, buffer, byte_offset, byte_length, self.cx())
     }
