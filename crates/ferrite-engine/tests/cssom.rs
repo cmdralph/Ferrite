@@ -1449,3 +1449,17 @@ fn removing_a_longhand_of_a_var_shorthand_keeps_the_others_rendering() {
         );
     });
 }
+
+/// r2-dom-css-6: a `var()` `border` set after a logical border wins.
+#[test]
+fn a_var_border_written_after_a_logical_border_still_wins() {
+    js::on_tab_thread(|| {
+        let mut p = page("<div id=d>x</div>");
+        eval(
+            &mut p,
+            "const d = document.getElementById('d'); \
+             d.style.cssText = '--b: 5px solid blue; border-image: none; border-inline-start: 1px solid red; border: var(--b)';",
+        );
+        assert_eq!(eval(&mut p, "getComputedStyle(d).borderLeftWidth"), "5px");
+    });
+}

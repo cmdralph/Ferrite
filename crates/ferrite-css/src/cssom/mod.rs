@@ -402,15 +402,22 @@ impl StyleDeclaration {
     /// text holds the `revert-layer` declaration where the removed longhand
     /// read `""`.
     pub fn css_text(&self) -> String {
+        let live = self.live_sources();
         let mut w = CssTextWriter {
             out: String::new(),
             done: HashSet::new(),
-            live: self.live_sources(),
+            deferred: live
+                .iter()
+                .filter_map(|l| l.anchor.map(|a| (a, l)))
+                .flat_map(|(a, l)| l.members.iter().filter(move |m| **m != a))
+                .copied()
+                .collect(),
+            live,
         };
         let all_n = all_longhands().count();
         let mut all_failed = self.entries.len() < all_n;
         for e in &self.entries {
-            if w.done.contains(&e.name) {
+            if w.done.contains(&e.name) || w.deferred.contains(&e.name) {
                 continue;
             }
             let l = match &e.name {
@@ -473,6 +480,10 @@ impl StyleDeclaration {
                 w.done.insert(&e.name);
             }
         }
+        // A source whose anchor was never reached is not lost.
+        for k in 0..w.live.len() {
+            w.write_sources(&mut vec![k]);
+        }
         w.out
     }
 
@@ -507,6 +518,7 @@ impl StyleDeclaration {
                         members: Vec::new(),
                         owned: Vec::new(),
                         removed: Vec::new(),
+                        anchor: None,
                         written: false,
                         active: false,
                     });
@@ -525,6 +537,14 @@ impl StyleDeclaration {
                 l.members.push(&e.name);
                 if let Name::Longhand(lh) = e.name {
                     l.owned.push(lh);
+                    // A counterpart declared before this member would lose
+                    // to it: the source goes after that counterpart.
+                    if counterparts(lh).iter().any(|c| {
+                        !longhands_of_contains(l.src.shorthand, *c)
+                            && self.get(&Name::Longhand(*c)).is_some_and(|x| x.seq < e.seq)
+                    }) {
+                        l.anchor = Some(&e.name);
+                    }
                 }
             }
         }
@@ -712,6 +732,11 @@ struct LiveSource<'a> {
     owned: Vec<L>,
     /// The longhands of the shorthand that are no longer in the block.
     removed: Vec<L>,
+    /// The last member that has a logical or physical counterpart declared
+    /// before it (and not part of the shorthand): where the source is
+    /// written, so that it comes after that counterpart (CSSOM 6.7.2, CSS
+    /// Logical 1 §4). Without one, the source goes at its first member.
+    anchor: Option<&'a Name>,
     written: bool,
     /// On the stack of [`CssTextWriter::flush`].
     active: bool,
@@ -841,6 +866,9 @@ struct CssTextWriter<'a> {
     out: String,
     /// Longhands whose declaration is already part of the text.
     done: HashSet<&'a Name>,
+    /// Members of a source that waits for its anchor: skipped until the
+    /// source is written, which puts them in `done`.
+    deferred: HashSet<&'a Name>,
     live: Vec<LiveSource<'a>>,
 }
 

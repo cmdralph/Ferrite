@@ -305,6 +305,7 @@ const TABLE: &[&str] = &[
     "background: radial-gradient(circle, Red, Blue), conic-gradient(from 10deg, Lime, Teal)",
     "color: Red !important; color: blue; border: 1px solid GREEN; border-top-color: Black",
     "color: var(--c); border-color: Red; background: var(--b) Red",
+    "border-image: none; border-inline-start: 1px solid red; border: var(--b)",
 ];
 
 #[test]
