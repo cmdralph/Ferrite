@@ -286,11 +286,13 @@ pub(crate) fn clear_transient_activation(host: &ScriptHost) {
 }
 
 /// Whether the listener running now handles a trusted event the user's
-/// input caused (a click, a key press, a touch or a submission): the
-/// approximation of HTML "history-action activation" / transient user
-/// activation for navigations a script starts from an event handler. Trusted
-/// events the user agent fires on its own (`load`, `popstate`, ...) do not
-/// count.
+/// input caused (a click, a key press, a touch or a submission): what
+/// `Location`'s "not completely loaded, so replace unless the user acted"
+/// rule asks (an approximation of HTML "history-action activation").
+/// Whether a script's navigation counts as the user's against one the
+/// browser started is [`has_transient_activation`]'s question instead.
+/// Trusted events the user agent fires on its own (`load`, `popstate`, ...)
+/// do not count.
 pub(crate) fn handling_user_input_event(realm: &dyn Realm, host: &ScriptHost) -> bool {
     const INPUT: &[&str] = &[
         "click",
