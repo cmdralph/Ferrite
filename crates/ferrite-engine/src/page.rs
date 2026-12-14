@@ -2255,12 +2255,14 @@ impl Page {
 
     /// The topmost box at `point` (page coordinates, see
     /// [`crate::messages`]), honouring the scroll offsets of nested scroll
-    /// containers.
-    pub(crate) fn hit_test(&self, point: Point) -> Option<HitTestResult> {
+    /// containers and the root scroll offset `root_scroll` (boxes fixed to
+    /// the viewport are at `point - root_scroll`).
+    pub(crate) fn hit_test(&self, point: Point, root_scroll: Point) -> Option<HitTestResult> {
         if !point.x.is_finite() || !point.y.is_finite() {
             return None;
         }
-        self.layout.hit_test_scrolled(point, &self.scroll_offsets)
+        self.layout
+            .hit_test_scrolled(point, root_scroll, &self.scroll_offsets)
     }
 
     /// The element for a hit (text hits report their parent element).

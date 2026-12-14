@@ -312,7 +312,7 @@ impl Index {
             container,
             fixed,
             parent_node: if b.pseudo.is_none() { b.node } else { None },
-            root_child: is_root,
+            root_child: is_root && ferrite_layout::hit::root_pins_fixed(b),
         };
         for c in b.children.iter().rev() {
             stack.push((c, child));
@@ -333,30 +333,57 @@ impl Index {
         self.pieces(node).next()
     }
 
+    /// Where scrolling container `c` itself (by its offset in `offsets`)
+    /// moved the boxes inside it, in page coordinates.
+    pub(super) fn container_shift(
+        &self,
+        c: &ContainerInfo,
+        offsets: &HashMap<u64, Point>,
+    ) -> (f64, f64) {
+        match offsets.get(&c.id) {
+            Some(o) => self.shift_by(c, f64::from(o.x), f64::from(o.y)),
+            None => (0.0, 0.0),
+        }
+    }
+
+    /// Where scrolling `c` by `(ox, oy)` moves the boxes inside it.
+    pub(super) fn shift_by(&self, c: &ContainerInfo, ox: f64, oy: f64) -> (f64, f64) {
+        let [a, b, cc, d] = c.linear.map(f64::from);
+        (-(a * ox + cc * oy), -(b * ox + d * oy))
+    }
+
     /// Where scrolling the containers around a box (starting at
     /// `container`) moved it, in page coordinates.
     fn scroll_shift(&self, mut container: u32, offsets: &HashMap<u64, Point>) -> (f64, f64) {
         let (mut dx, mut dy) = (0.0f64, 0.0f64);
         while let Some(c) = self.containers.get(container as usize) {
-            if let Some(o) = offsets.get(&c.id) {
-                let [a, b, cc, d] = c.linear.map(f64::from);
-                let (ox, oy) = (f64::from(o.x), f64::from(o.y));
-                dx -= a * ox + cc * oy;
-                dy -= b * ox + d * oy;
-            }
+            let (x, y) = self.container_shift(c, offsets);
+            dx += x;
+            dy += y;
             container = c.parent;
         }
         (dx, dy)
     }
 
     /// `piece` as a `[x, y, width, height]` rectangle of the viewport.
+    /// `shift` remembers the shift of the last container asked about, so
+    /// that the pieces of one element (all in one container) walk the
+    /// containers around it once.
     fn viewport_rect(
         &self,
         piece: &BoxInfo,
         offsets: &HashMap<u64, Point>,
         view: &View,
+        shift: &mut Option<(u32, (f64, f64))>,
     ) -> [f64; 4] {
-        let (dx, dy) = self.scroll_shift(piece.container, offsets);
+        let (dx, dy) = match *shift {
+            Some((container, s)) if container == piece.container => s,
+            _ => {
+                let s = self.scroll_shift(piece.container, offsets);
+                *shift = Some((piece.container, s));
+                s
+            }
+        };
         let r = piece.client0;
         let (rx, ry) = if piece.fixed {
             (0.0, 0.0)
@@ -372,17 +399,12 @@ impl Index {
     }
 
     /// The scrollport of container `c` as a `[x, y, width, height]`
-    /// rectangle of the viewport.
-    pub(super) fn port_rect(
-        &self,
-        c: &ContainerInfo,
-        offsets: &HashMap<u64, Point>,
-        view: &View,
-    ) -> [f64; 4] {
-        let (dx, dy) = self.scroll_shift(c.parent, offsets);
+    /// rectangle of the viewport, given where scrolling the containers
+    /// around it moved it (`outer`, see [`Index::scroll_shift`]).
+    pub(super) fn port_rect(&self, c: &ContainerInfo, outer: (f64, f64), view: &View) -> [f64; 4] {
         [
-            f64::from(c.port.x()) + dx - view.scroll_x,
-            f64::from(c.port.y()) + dy - view.scroll_y,
+            f64::from(c.port.x()) + outer.0 - view.scroll_x,
+            f64::from(c.port.y()) + outer.1 - view.scroll_y,
             f64::from(c.port.width()),
             f64::from(c.port.height()),
         ]
@@ -395,8 +417,9 @@ impl Index {
         offsets: &HashMap<u64, Point>,
         view: &View,
     ) -> Vec<[f64; 4]> {
+        let mut shift = None;
         self.pieces(node)
-            .map(|p| self.viewport_rect(p, offsets, view))
+            .map(|p| self.viewport_rect(p, offsets, view, &mut shift))
             .collect()
     }
 
@@ -947,6 +970,12 @@ fn viewport_point(view: &View, x: f64, y: f64) -> Option<Point> {
     ))
 }
 
+/// The root scroll position of `view`, for hit testing (boxes fixed to the
+/// viewport stay where they are).
+fn root_scroll(view: &View) -> Point {
+    Point::new(view.scroll_x as f32, view.scroll_y as f32)
+}
+
 /// `elementFromPoint(x, y)`: the topmost element at the viewport point,
 /// the root element when the point is inside the viewport but over
 /// nothing, null outside the viewport. The arguments are `double`s:
@@ -961,7 +990,10 @@ fn element_from_point(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Valu
     }
     let found = measure(realm, |page, _, view| {
         let point = viewport_point(view, x, y)?;
-        let hit = page.hit_test(point).and_then(|h| page.hit_element(&h));
+        let root_scroll = root_scroll(view);
+        let hit = page
+            .hit_test(point, root_scroll)
+            .and_then(|h| page.hit_element(&h));
         hit.or_else(|| page.doc.document_element())
     })?;
     node_value(realm, found)
@@ -979,9 +1011,9 @@ fn elements_from_point(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Val
             let Some(point) = viewport_point(view, x, y) else {
                 return Vec::new();
             };
-            let stack = page
-                .layout_tree()
-                .hit_test_stack(point, &page.scroll_offsets);
+            let stack =
+                page.layout_tree()
+                    .hit_test_stack(point, root_scroll(view), &page.scroll_offsets);
             let mut seen = std::collections::HashSet::new();
             let mut elements: Vec<NodeId> = stack
                 .iter()

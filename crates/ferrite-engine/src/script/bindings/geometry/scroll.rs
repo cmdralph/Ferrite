@@ -676,11 +676,28 @@ fn scroll_node_into_view(
             return (Vec::new(), None);
         };
         let fixed = index.is_fixed(node);
-        let mut moved = Vec::new();
+        // The containers around the element, innermost first, and for each
+        // where scrolling the ones around *it* moved it. Containers scroll
+        // innermost first, so those shifts are still current when their
+        // turn comes. Work is the pieces once (the rectangle), plus the
+        // containers.
+        let mut chain = Vec::new();
         let mut container = first.container;
         while let Some(c) = index.containers.get(container as usize) {
-            let rect = index.bounding_rect(node, &page.scroll_offsets, view);
-            let port = index.port_rect(c, &page.scroll_offsets, view);
+            chain.push(c);
+            container = c.parent;
+        }
+        let mut outer = vec![(0.0f64, 0.0f64); chain.len()];
+        let mut above = (0.0f64, 0.0f64);
+        for (c, slot) in chain.iter().zip(outer.iter_mut()).rev() {
+            *slot = above;
+            let (x, y) = index.container_shift(c, &page.scroll_offsets);
+            above = (above.0 + x, above.1 + y);
+        }
+        let mut rect = index.bounding_rect(node, &page.scroll_offsets, view);
+        let mut moved = Vec::new();
+        for (c, outer) in chain.into_iter().zip(outer) {
+            let port = index.port_rect(c, outer, view);
             let (dx, dy) = deltas(rect, port, block, inline);
             let current = page
                 .scroll_offsets
@@ -696,10 +713,22 @@ fn scroll_node_into_view(
             ) {
                 moved.push(c.id);
             }
-            container = c.parent;
+            // Scrolling the container moved the element by what it moved
+            // the contents of the container by.
+            let now = page
+                .scroll_offsets
+                .get(&c.id)
+                .copied()
+                .unwrap_or(Point::ZERO);
+            let (sx, sy) = index.shift_by(
+                c,
+                f64::from(now.x) - f64::from(current.x),
+                f64::from(now.y) - f64::from(current.y),
+            );
+            rect[0] += sx;
+            rect[1] += sy;
         }
         let root = (!fixed).then(|| {
-            let rect = index.bounding_rect(node, &page.scroll_offsets, view);
             let port = [0.0, 0.0, view.width, view.height];
             let (dx, dy) = deltas(rect, port, block, inline);
             page.clamp_scroll(Point::new(

@@ -1071,7 +1071,7 @@ impl Engine {
     /// The element under `position` (text hits report their parent).
     fn hit_element_at(&self, position: Point) -> Option<ferrite_dom::NodeId> {
         let page = self.page.borrow();
-        let hit = page.hit_test(position)?;
+        let hit = page.hit_test(position, self.scroll)?;
         page.hit_element(&hit)
     }
 
@@ -1131,7 +1131,7 @@ impl Engine {
     }
 
     fn mouse_move(&mut self, position: Point, modifiers: Modifiers) {
-        let hit = self.page.borrow().hit_test(position);
+        let hit = self.page.borrow().hit_test(position, self.scroll);
         let element = hit.as_ref().and_then(|h| self.page.borrow().hit_element(h));
         let chain = self.page.borrow().element_chain(element);
         if chain != self.hover {
