@@ -81,7 +81,10 @@ pub(crate) enum Msg {
     },
     /// Another tab changed `localStorage` (HTML §12.2.4): fire `storage`
     /// events at this tab's same-origin document.
-    Storage(std::sync::Arc<crate::web_storage::StorageNotice>),
+    Storage(crate::web_storage::Delivery),
+    /// Notices for this tab's document were dropped because too many wait
+    /// (see `WebStorage::broadcast`); sent once per document.
+    StorageOverflow,
 }
 
 /// One step of a script-initiated fetch, in order: the head, then any

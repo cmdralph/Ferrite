@@ -395,11 +395,12 @@ impl Engine {
                 self.page.borrow_mut().decoded(token, output);
             }
             Msg::Script { token, event } => self.script_fetch_event(token, event),
-            Msg::Storage(notice) => {
+            Msg::Storage(delivery) => {
                 if let Some(runtime) = &self.script {
-                    crate::script::bindings::storage::receive(&runtime.host, &notice);
+                    crate::script::bindings::storage::receive(&runtime.host, delivery);
                 }
             }
+            Msg::StorageOverflow => crate::script::bindings::storage::report_overflow(),
         }
     }
 
@@ -755,6 +756,18 @@ impl Engine {
             crate::script::bindings::storage::attach(&runtime.host, storage);
         }
         self.sync_script_view();
+    }
+
+    /// Tell the storage service the origin of the current document, so
+    /// that only tabs whose document can see a `localStorage` change are
+    /// sent its notice: none without scripting or with an opaque origin
+    /// (the conditions of `storage::receive`).
+    pub(crate) fn publish_storage_origin(&self) {
+        let origin = self.script.as_ref().and_then(|_| {
+            let origin = self.page.borrow().url.origin();
+            origin.is_tuple().then(|| origin.ascii_serialization())
+        });
+        self.setup.storage.set_origin(self.tab, origin);
     }
 
     /// Settle the `img.decode()` promises whose image finished loading
@@ -1489,6 +1502,7 @@ impl Engine {
         };
         self.script = None;
         self.page = PageRef::new(Page::new(init, self.env.clone()));
+        self.publish_storage_origin();
         self.reset_document_state();
         self.history.retain_doc(self.page.borrow().id);
         self.send(EngineEvent::TitleChanged(self.display_title()));
@@ -1510,6 +1524,7 @@ impl Engine {
         let mut engine = Self::new(self.tab, self.setup.clone(), self.sink.clone(), tx);
         engine.clock = self.clock.clone();
         engine.session = self.session.clone();
+        engine.publish_storage_origin();
         engine
     }
 }
