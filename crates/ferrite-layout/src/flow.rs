@@ -515,7 +515,7 @@ static NEXT_PASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// Recursion cap for layout (box depth is already capped by the builder;
 /// this protects against pathological anonymous nesting).
-const MAX_LAYOUT_DEPTH: usize = 1100;
+pub(crate) const MAX_LAYOUT_DEPTH: usize = 1100;
 
 impl<'a> Layouter<'a> {
     pub(crate) fn new(
