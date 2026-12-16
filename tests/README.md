@@ -256,13 +256,18 @@ the passed count does not fall). `wpt run` exits 1 on regressions after one
 re-run of the regressed tests; `wpt update-baselines --type testharness`
 (`--last-run` to reuse the last full run) rewrites it.
 
-**Flakiness.** Results must not depend on the machine's speed, and a full
-run three times in a row gives identical results (statuses, harness
-statuses, subtest names and statuses). Sources of variation are removed by
-construction: the clock is virtual and paced against replies from other
-threads, and nothing in the report depends on timing. A test whose subtest
-names contain a date or random value would vary between runs; none of the
-vendored ones do.
+**Flakiness.** The page's clock is virtual and paced against replies from
+other threads, and nothing in a report depends on timing, so results do not
+depend on the machine: four full runs (on a machine under a load of 65+)
+gave identical statuses, harness statuses, subtest names, subtest statuses
+and messages for every test, except `dom/nodes/name-validation.html`. It is
+CPU-bound in the script engine (3 s on a quiet machine, 7-9 s under that
+load) and timed out at the pool's 10 s once. No test names its subtests
+after a date or a random value, so no generic exclusion rule was needed;
+the rule is the wall-clock one: a test that does not finish within the
+budget is TIMEOUT, `wpt run` re-runs regressed tests once on one worker (a
+slow test passes then), and a baseline that records such a test as TIMEOUT
+is replaced by `wpt update-baselines` when it passes.
 
 **Report.** Per directory: tests fully passing / total and subtests passed /
 total, the NOTRUN reasons and the most frequent causes of failing subtests
