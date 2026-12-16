@@ -2724,7 +2724,7 @@ fn cssom_core_24_used_track_sizes_keep_the_line_names() {
         line_names(&["end"]),
     ]);
     let used = UsedValues {
-        grid_template_columns: Some(vec![100.0, 300.0]),
+        grid_template_columns: Some(UsedGridAxis::from_sizes(vec![100.0, 300.0])),
         ..UsedValues::default()
     };
     assert_eq!(
@@ -2741,7 +2741,7 @@ fn cssom_core_24_used_track_sizes_keep_the_line_names() {
         line_names(&["z"]),
     ]);
     let used = UsedValues {
-        grid_template_columns: Some(vec![50.0, 50.0, 50.0]),
+        grid_template_columns: Some(UsedGridAxis::from_sizes(vec![50.0, 50.0, 50.0])),
         ..UsedValues::default()
     };
     assert_eq!(
@@ -2752,7 +2752,7 @@ fn cssom_core_24_used_track_sizes_keep_the_line_names() {
     Arc::make_mut(&mut s.flex_grid).grid_template_rows =
         GridTemplate::Tracks(vec![px_track(10.0), px_track(20.0)]);
     let used = UsedValues {
-        grid_template_rows: Some(vec![10.0, 20.0]),
+        grid_template_rows: Some(UsedGridAxis::from_sizes(vec![10.0, 20.0])),
         ..UsedValues::default()
     };
     assert_eq!(
@@ -2761,12 +2761,67 @@ fn cssom_core_24_used_track_sizes_keep_the_line_names() {
     );
     // Sizes with a different count than the template: sizes only.
     let used = UsedValues {
-        grid_template_rows: Some(vec![10.0, 20.0, 30.0]),
+        grid_template_rows: Some(UsedGridAxis::from_sizes(vec![10.0, 20.0, 30.0])),
         ..UsedValues::default()
     };
     assert_eq!(
         resolved_value(&s, "grid-template-rows", &used).as_deref(),
         Some("10px 20px 30px")
+    );
+}
+
+/// Grid 2 §7.2.6: implicit tracks before the explicit grid come first, the
+/// auto repeat makes as many repetitions as layout says (not as many as
+/// there are tracks left), a `none` list on a grid container lists its
+/// implicit tracks, and a subgrid axis is `subgrid` with its line names.
+#[test]
+fn used_grid_axes_with_implicit_tracks_and_subgrids() {
+    let mut s = style();
+    Arc::make_mut(&mut s.flex_grid).grid_template_columns = GridTemplate::Tracks(vec![
+        line_names(&["a"]),
+        TrackListItem::Repeat(
+            RepeatCount::AutoFit,
+            vec![line_names(&["b"]), px_track(10.0)],
+        ),
+        line_names(&["z"]),
+    ]);
+    // One implicit track before the explicit grid, two repetitions, and
+    // one implicit track after it.
+    let used = UsedValues {
+        grid_template_columns: Some(UsedGridAxis {
+            sizes: vec![7.0, 10.0, 0.0, 9.0],
+            leading_implicit: 1,
+            auto_repeats: Some(2),
+            subgrid_lines: None,
+        }),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-columns", &used).as_deref(),
+        Some("7px [a b] 10px [b] 0px [z] 9px")
+    );
+    Arc::make_mut(&mut s.flex_grid).grid_template_rows = GridTemplate::None;
+    let used = UsedValues {
+        grid_template_rows: Some(UsedGridAxis::from_sizes(vec![5.0, 6.0])),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-rows", &used).as_deref(),
+        Some("5px 6px")
+    );
+    Arc::make_mut(&mut s.flex_grid).grid_template_columns =
+        GridTemplate::Subgrid(vec![SubgridLineNames::Names(vec![Arc::from("x")])]);
+    let used = UsedValues {
+        grid_template_columns: Some(UsedGridAxis {
+            sizes: vec![1.0, 1.0],
+            subgrid_lines: Some(vec![vec![Arc::from("x")], vec![], vec![]]),
+            ..UsedGridAxis::default()
+        }),
+        ..UsedValues::default()
+    };
+    assert_eq!(
+        resolved_value(&s, "grid-template-columns", &used).as_deref(),
+        Some("subgrid [x] [] []")
     );
 }
 

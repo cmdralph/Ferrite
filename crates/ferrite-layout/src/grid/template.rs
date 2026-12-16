@@ -52,6 +52,9 @@ pub(super) struct AxisTemplate {
     names: HashMap<Arc<str>, Vec<i32>>,
     /// `grid-auto-rows`/`-columns`.
     auto: Arc<[TrackSize]>,
+    /// Repetitions of the `auto-fill` / `auto-fit` `repeat()` of the
+    /// track list, if it has one (§7.2.3.2).
+    auto_reps: Option<usize>,
     /// The `auto-fit` repetition's explicit track range (its empty tracks
     /// collapse after placement, §7.2.3.2).
     pub auto_fit: Option<(i32, i32)>,
@@ -90,6 +93,15 @@ impl AxisTemplate {
         let mut line_names: Vec<Vec<Arc<str>>> = vec![Vec::new()];
         if let GridTemplate::Tracks(items) = template {
             let reps = auto_repetitions(items, space);
+            t.auto_reps = items
+                .iter()
+                .any(|it| {
+                    matches!(
+                        it,
+                        TrackListItem::Repeat(RepeatCount::AutoFill | RepeatCount::AutoFit, _)
+                    )
+                })
+                .then_some(reps);
             expand(items, reps, &mut t.tracks, &mut line_names, &mut t.auto_fit);
         }
         t.count = i32::try_from(t.tracks.len().max(area_tracks.min(MAX_EXPLICIT_TRACKS)))
@@ -158,6 +170,11 @@ impl AxisTemplate {
             }
         }
         out
+    }
+
+    /// Repetitions of the track list's auto repeat, if it has one.
+    pub(super) fn auto_repeats(&self) -> Option<usize> {
+        self.auto_reps
     }
 
     /// Number of explicit tracks.
