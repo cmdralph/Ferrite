@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::id_matches;
+use crate::manifest;
 use crate::runner::{Status, TestResult};
 
 /// Start marker of the generated section in `TESTING.md`.
@@ -61,7 +61,9 @@ impl Counts {
 /// `html/syntax`), one fewer elsewhere (`dom`, `ferrite`). Depth 2 groups
 /// by suite.
 pub fn group_of(id: &str, depth: usize) -> String {
-    let dirs: Vec<&str> = id.split('/').collect();
+    // A variant's query (which may contain `/`) is not a directory.
+    let path = id.split(['?', '#']).next().unwrap_or(id);
+    let dirs: Vec<&str> = path.split('/').collect();
     let depth = if matches!(dirs.first(), Some(&("css" | "html"))) {
         depth
     } else {
@@ -207,6 +209,16 @@ pub struct BaselineDiff {
     pub new_passes: Vec<String>,
 }
 
+impl BaselineDiff {
+    /// Whether `wpt run` exits non-zero: a baseline PASS regressed, or a
+    /// baselined test is gone from the run (a test that cannot run any more
+    /// is a regression, and one that vanished from discovery is not
+    /// discovered, so its coverage is lost the same way).
+    pub fn fails(&self) -> bool {
+        !self.regressions.is_empty() || !self.missing.is_empty()
+    }
+}
+
 /// Compare `results` (a run over `filters`) with `baseline`.
 pub fn compare_baseline(
     baseline: &BTreeSet<String>,
@@ -214,7 +226,7 @@ pub fn compare_baseline(
     filters: &[String],
 ) -> BaselineDiff {
     let by_id: HashMap<&str, &TestResult> = results.iter().map(|r| (r.id.as_str(), r)).collect();
-    let in_scope = |id: &str| filters.is_empty() || filters.iter().any(|f| id_matches(id, f));
+    let in_scope = |id: &str| manifest::in_scope(id, filters);
     let mut d = BaselineDiff::default();
     for id in baseline.iter().filter(|id| in_scope(id)) {
         match by_id.get(id.as_str()) {
@@ -238,7 +250,7 @@ pub fn updated_baseline(
     results: &[TestResult],
     filters: &[String],
 ) -> BTreeSet<String> {
-    let in_scope = |id: &str| filters.is_empty() || filters.iter().any(|f| id_matches(id, f));
+    let in_scope = |id: &str| manifest::in_scope(id, filters);
     let mut out: BTreeSet<String> = baseline
         .iter()
         .filter(|id| !in_scope(id))
@@ -250,6 +262,63 @@ pub fn updated_baseline(
             .filter(|r| r.status == Status::Pass)
             .map(|r| r.id.clone()),
     );
+    out
+}
+
+/// A test that regressed on its first run and did not on the re-run: its
+/// first result, which the re-run replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Flaky {
+    pub id: String,
+    pub status: Status,
+    pub message: Option<String>,
+}
+
+/// Longest part of a first message kept in a note or printed.
+const FLAKY_MESSAGE_CHARS: usize = 300;
+
+impl Flaky {
+    /// `<id>: first run <STATUS>[: <first line of its message>]`.
+    pub fn line(&self) -> String {
+        let message = self
+            .message
+            .as_deref()
+            .and_then(|m| m.lines().next())
+            .filter(|m| !m.is_empty())
+            .map(|m| m.chars().take(FLAKY_MESSAGE_CHARS).collect::<String>());
+        match message {
+            Some(m) => format!("{}: first run {}: {m}", self.id, self.status.as_str()),
+            None => format!("{}: first run {}", self.id, self.status.as_str()),
+        }
+    }
+}
+
+/// Replace the results of `results` by those of `reruns` for which
+/// `replace` holds (the re-run no longer regresses). The replaced result's
+/// status and message go into a `flaky:` note of the new one and are
+/// returned, so that nothing a run found disappears silently.
+pub fn replace_flaky(
+    results: &mut [TestResult],
+    reruns: Vec<TestResult>,
+    replace: impl Fn(&TestResult) -> bool,
+) -> Vec<Flaky> {
+    let mut out = Vec::new();
+    for again in reruns {
+        if !replace(&again) {
+            continue;
+        }
+        let Some(slot) = results.iter_mut().find(|x| x.id == again.id) else {
+            continue;
+        };
+        let first = std::mem::replace(slot, again);
+        let flaky = Flaky {
+            id: first.id,
+            status: first.status,
+            message: first.message,
+        };
+        slot.notes.push(format!("flaky: {}", flaky.line()));
+        out.push(flaky);
+    }
     out
 }
 
@@ -462,6 +531,8 @@ mod tests {
         assert_eq!(group_of("dom/nodes/a.html", 2), "dom");
         assert_eq!(group_of("dom/nodes/a.html", 3), "dom/nodes");
         assert_eq!(group_of("a.html", 2), "a.html");
+        assert_eq!(group_of("dom/x/a.html?file=b/c/d", 3), "dom/x");
+        assert_eq!(group_of("html/syntax/a.html?file=b/c", 3), "html/syntax");
         assert_eq!(group_of("ferrite/block/a.html", 2), "ferrite");
         assert_eq!(group_of("ferrite/block/a.html", 3), "ferrite/block");
         let results = vec![
@@ -495,6 +566,18 @@ mod tests {
             vec![("a/2.html".to_string(), Status::Timeout)]
         );
         assert_eq!(d.missing, vec!["a/gone.html".to_string()]);
+        assert!(d.fails());
+        // Each alone fails the run.
+        let only_missing = compare_baseline(&baseline, &results[..1], &["a/1.html".into()]);
+        assert!(!only_missing.fails());
+        let gone = compare_baseline(&baseline, &[], &["a/gone.html".into()]);
+        assert!(gone.regressions.is_empty() && gone.fails(), "{gone:?}");
+        let notrun = [r("a/1.html", Status::NotRun, false)];
+        let now_notrun = compare_baseline(&baseline, &notrun, &["a/1.html".into()]);
+        assert!(
+            now_notrun.fails() && now_notrun.regressions.len() == 1,
+            "{now_notrun:?}"
+        );
         assert_eq!(d.new_passes, vec!["a/3.html".to_string()]);
         let u = updated_baseline(&baseline, &results, &["a".into()]);
         let expect: BTreeSet<String> = ["a/1.html", "a/3.html", "b/1.html"]
@@ -502,6 +585,75 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(u, expect);
+    }
+
+    /// The WPT root directory (the empty filter) does not select Ferrite's
+    /// own reftests, which discovery does not list for it: they stay in the
+    /// baseline instead of being dropped as "in scope without a result".
+    #[test]
+    fn the_wpt_root_keeps_the_ferrite_entries() {
+        let baseline: BTreeSet<String> = ["css/a.html", "ferrite/acid/a.html"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let results = vec![r("css/a.html", Status::Pass, false)];
+        let root = [String::new()];
+        let u = updated_baseline(&baseline, &results, &root);
+        assert!(u.contains("ferrite/acid/a.html"), "{u:?}");
+        let d = compare_baseline(&baseline, &results, &root);
+        assert!(d.missing.is_empty(), "{:?}", d.missing);
+        // The filter `ferrite` does select them.
+        let d = compare_baseline(&baseline, &[], &["ferrite".to_string()]);
+        assert_eq!(d.missing, ["ferrite/acid/a.html"]);
+    }
+
+    /// A regression that the re-run does not repeat replaces the first
+    /// result, and what the first run found is kept: in a note and in the
+    /// returned list that `wpt run` prints.
+    #[test]
+    fn a_replaced_result_is_not_lost() {
+        let mut crashed = r("a/1.html", Status::Crash, false);
+        crashed.message = Some("panic: index out of bounds\nsecond line".into());
+        let mut results = vec![crashed, r("a/2.html", Status::Fail, false)];
+        let reruns = vec![
+            r("a/1.html", Status::Pass, false),
+            r("a/2.html", Status::Fail, false),
+            r("a/gone.html", Status::Pass, false),
+        ];
+        let flaky = replace_flaky(&mut results, reruns, |x| x.status == Status::Pass);
+        assert_eq!(
+            flaky,
+            [Flaky {
+                id: "a/1.html".into(),
+                status: Status::Crash,
+                message: Some("panic: index out of bounds\nsecond line".into()),
+            }]
+        );
+        assert_eq!(
+            flaky[0].line(),
+            "a/1.html: first run CRASH: panic: index out of bounds"
+        );
+        assert_eq!(results[0].status, Status::Pass);
+        assert_eq!(
+            results[0].notes,
+            ["flaky: a/1.html: first run CRASH: panic: index out of bounds"]
+        );
+        assert_eq!(results[1].status, Status::Fail, "kept: it still regresses");
+        assert!(results[1].notes.is_empty());
+        let long = Flaky {
+            id: "x".into(),
+            status: Status::Timeout,
+            message: Some("m".repeat(1000)),
+        };
+        assert_eq!(
+            long.line().chars().count(),
+            "x: first run TIMEOUT: ".len() + 300
+        );
+        let silent = Flaky {
+            message: None,
+            ..long
+        };
+        assert_eq!(silent.line(), "x: first run TIMEOUT");
     }
 
     #[test]
