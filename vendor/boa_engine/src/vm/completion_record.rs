@@ -31,6 +31,7 @@ unsafe impl Trace for CompletionRecord {
 
 // ---- `CompletionRecord` methods ----
 impl CompletionRecord {
+    #[allow(dead_code)] // FERRITE: its only caller, an assertion, is gone.
     pub(crate) const fn is_throw_completion(&self) -> bool {
         matches!(self, Self::Throw(_))
     }

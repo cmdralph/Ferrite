@@ -698,7 +698,8 @@ impl BuiltInFunctionObject {
         // 1. Let func be the this value.
         // 2. If IsCallable(func) is false, throw a TypeError exception.
         let func = this.as_callable().ok_or_else(|| {
-            JsNativeError::typ().with_message(format!("{} is not a function", this.display()))
+            // FERRITE: not `this.display()`, which recurses over the object graph.
+            JsNativeError::typ().with_message(format!("{} is not a function", this.type_of()))
         })?;
 
         let this_arg = args.get_or_undefined(0);
@@ -818,7 +819,8 @@ impl BuiltInFunctionObject {
         // 1. Let func be the this value.
         // 2. If IsCallable(func) is false, throw a TypeError exception.
         let func = this.as_callable().ok_or_else(|| {
-            JsNativeError::typ().with_message(format!("{} is not a function", this.display()))
+            // FERRITE: not `this.display()`, which recurses over the object graph.
+            JsNativeError::typ().with_message(format!("{} is not a function", this.type_of()))
         })?;
         let this_arg = args.get_or_undefined(0);
 
@@ -988,7 +990,11 @@ pub(crate) fn function_call(
     )]
     context: &mut InternalMethodCallContext<'_>,
 ) -> JsResult<CallValue> {
-    context.check_runtime_limits()?;
+    // FERRITE: a script can catch the error, so the operands must not stay on the stack.
+    if let Err(err) = context.check_runtime_limits() {
+        context.vm.stack.pop_operands(argument_count + 2);
+        return Err(err);
+    }
 
     let function = function_object
         .downcast_ref::<OrdinaryFunction>()
@@ -1105,7 +1111,11 @@ fn function_construct(
     argument_count: usize,
     context: &mut InternalMethodCallContext<'_>,
 ) -> JsResult<CallValue> {
-    context.check_runtime_limits()?;
+    // FERRITE: see `function_call`. The new target is an operand too.
+    if let Err(err) = context.check_runtime_limits() {
+        context.vm.stack.pop_operands(argument_count + 3);
+        return Err(err);
+    }
 
     let function = this_function_object
         .downcast_ref::<OrdinaryFunction>()

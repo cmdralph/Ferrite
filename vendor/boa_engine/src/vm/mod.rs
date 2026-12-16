@@ -35,6 +35,7 @@ pub(crate) use {
 };
 
 pub use runtime_limits::RuntimeLimits;
+pub(crate) use runtime_limits::initial_capacity;
 pub use {
     call_frame::{CallFrame, GeneratorResumeKind},
     code_block::CodeBlock,
@@ -228,6 +229,21 @@ impl Stack {
     ) -> Vec<JsValue> {
         let index = self.stack.len() - argument_count;
         self.stack.split_off(index)
+    }
+
+    /// FERRITE: the number of values on the stack.
+    pub(crate) fn len(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// FERRITE: drop the values above the first `len`.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.stack.truncate(len);
+    }
+
+    /// FERRITE: drop the last `count` values, the operands of a call that is refused.
+    pub(crate) fn pop_operands(&mut self, count: usize) {
+        self.truncate(self.len().saturating_sub(count));
     }
 
     /// Push the function arguments according to the calling convention.
@@ -925,6 +941,9 @@ impl Context {
             let exit_early = self.vm.frame().exit_early();
 
             if self.vm.handle_exception_at(pc) {
+                // FERRITE: drop the values of the frames that the exception left. They stay on
+                // the stack otherwise, and a loop that catches exceptions fills it.
+                self.vm.stack.truncate_to_frame(&frame);
                 return ControlFlow::Continue(());
             }
 
@@ -1013,8 +1032,35 @@ impl Context {
         CompletionRecord::Throw(JsError::from_native(JsNativeError::error()))
     }
 
+    /// FERRITE: the native stack left to scripts above
+    /// [`RuntimeLimits::native_stack_limit`], in bytes (`usize::MAX` without a limit).
+    #[must_use]
+    #[inline]
+    pub fn remaining_native_stack(&self) -> usize {
+        match self.vm.runtime_limits.native_stack_limit() {
+            0 => usize::MAX,
+            limit => native_stack_address().saturating_sub(limit),
+        }
+    }
+
+    /// FERRITE: checks that the native stack has not grown below
+    /// [`RuntimeLimits::native_stack_limit`].
+    ///
+    /// Every native recursion whose depth a script chooses must run this check at each level.
+    #[inline(always)]
+    pub(crate) fn check_native_stack(&self) -> JsResult<()> {
+        if native_stack_address() < self.vm.runtime_limits.native_stack_limit() {
+            return Err(JsError::stack_overflow());
+        }
+        Ok(())
+    }
+
     /// Checks if we haven't exceeded the defined runtime limits.
     pub(crate) fn check_runtime_limits(&self) -> JsResult<()> {
+        // FERRITE: the recursion limit below counts frames, not bytes, and does not see natives
+        // that call natives.
+        self.check_native_stack()?;
+
         // Must throw if the number of recursive calls exceeds the defined limit.
         //
         // `host_call_depth` accounts for nested host calls that re-enter the VM by invoking
@@ -1022,7 +1068,9 @@ impl Context {
         // Subtract 1 to exclude the dummy frame at index 0.
         let recursion_depth = (self.vm.frames.len() - 1).saturating_add(self.vm.host_call_depth);
         if self.vm.runtime_limits.recursion_limit() <= recursion_depth {
-            return Err(RuntimeLimitError::Recursion.into());
+            // FERRITE: a RangeError, as in browsers (upstream: the uncatchable
+            // `RuntimeLimitError::Recursion`).
+            return Err(JsError::stack_overflow());
         }
         // Must throw if the stack size exceeds the defined maximum length.
         if self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len() {
@@ -1031,6 +1079,13 @@ impl Context {
 
         Ok(())
     }
+}
+
+/// FERRITE: an address in the current frame of the native stack.
+#[inline(always)]
+fn native_stack_address() -> usize {
+    let local = 0u8;
+    std::ptr::from_ref(&local).addr()
 }
 
 /// Yields once to the executor.

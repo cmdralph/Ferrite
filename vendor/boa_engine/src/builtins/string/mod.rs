@@ -230,7 +230,35 @@ impl String {
     ///
     /// The resulting string can also not be larger than the maximum string size,
     /// which can differ in JavaScript engines. In Boa it is `2^32 - 1`
-    pub(crate) const MAX_STRING_LENGTH: usize = u32::MAX as usize;
+    ///
+    /// FERRITE: `2^29 - 24`, as in V8, so that the buffers built for a string stay within what
+    /// an allocator can serve: a failed allocation aborts the process.
+    pub(crate) const MAX_STRING_LENGTH: usize = (1 << 29) - 24;
+
+    /// FERRITE: throws a `RangeError` if a string of `len` code units is too long.
+    #[inline]
+    pub(crate) fn check_length(len: usize) -> JsResult<()> {
+        #[cold]
+        fn too_long() -> crate::JsError {
+            JsNativeError::range()
+                .with_message("Invalid string length")
+                .into()
+        }
+        if len > Self::MAX_STRING_LENGTH {
+            return Err(too_long());
+        }
+        Ok(())
+    }
+
+    /// FERRITE: the concatenation of `strings`, or a `RangeError` if it is too long.
+    #[inline]
+    pub(crate) fn concat_checked(strings: &[JsStr<'_>]) -> JsResult<JsString> {
+        let len = strings
+            .iter()
+            .fold(0_usize, |len, string| len.saturating_add(string.len()));
+        Self::check_length(len)?;
+        Ok(JsString::concat_array(strings))
+    }
 
     /// Abstract function `StringCreate( value, prototype )`.
     ///
@@ -398,6 +426,7 @@ impl String {
             let next_seg = raw.get(next_key, context)?.to_string(context)?;
 
             // c. Append the code unit elements of nextSeg to the end of stringElements.
+            Self::check_length(string_elements.len().saturating_add(next_seg.len()))?; // FERRITE
             string_elements.extend(next_seg.iter());
 
             // d. If nextIndex + 1 = literalSegments, then
@@ -660,7 +689,7 @@ impl String {
         for arg in args {
             // a. Let nextString be ? ToString(next).
             // b. Set R to the string-concatenation of R and nextString.
-            string = js_string!(&string, &arg.to_string(context)?);
+            string = Self::concat_checked(&[string.as_str(), arg.to_string(context)?.as_str()])?;
         }
 
         // 5. Return R.
@@ -726,7 +755,7 @@ impl String {
             return Err(JsNativeError::range()
                 .with_message(
                     "repeat count must be a positive finite number \
-                        that doesn't overflow the maximum string length (2^32 - 1)",
+                        that doesn't overflow the maximum string length",
                 )
                 .into());
         }
@@ -734,13 +763,23 @@ impl String {
         let n = n as usize;
 
         // Charge each repetition against the VM loop-iteration limit.
-        let mut result = Vec::with_capacity(n);
         for _ in 0..n {
             crate::vm::opcode::IncrementLoopIteration::operation((), context)?;
-            result.push(string.as_str());
         }
 
         // 6. Return the String value that is made from n copies of S appended together.
+        // FERRITE: in chunks, because a list of n slices takes 16 bytes for each copy.
+        const CHUNK: usize = 4096;
+        let mut result = Vec::new();
+        let chunk = if n > CHUNK {
+            JsString::concat_array(&[string.as_str(); CHUNK])
+        } else {
+            js_string!()
+        };
+        if n > CHUNK {
+            result.resize(n / CHUNK, chunk.as_str());
+        }
+        result.resize(result.len() + if n > CHUNK { n % CHUNK } else { n }, string.as_str());
         Ok(JsString::concat_array(&result).into())
     }
 
@@ -1239,12 +1278,12 @@ impl String {
                     &JsValue::undefined(),
                     replace_str,
                     context,
-                )
-                .js_expect("GetSubstitution should never fail here.")?,
+                )?, // FERRITE: fails if the result is too long.
             };
 
             // d. Set result to the string-concatenation of result, preserved, and replacement.
             result.extend(preserved.iter());
+            Self::check_length(result.len().saturating_add(replacement.len()))?; // FERRITE
             result.extend(replacement.iter());
 
             // e. Set endOfLastMatch to p + searchLength.
@@ -2675,6 +2714,7 @@ pub(crate) fn get_substitution(
     let mut chars = replacement.code_points().peekable();
 
     while let Some(first) = chars.next() {
+        String::check_length(result.len())?; // FERRITE: `$&` repeats strings.
         if first == CodePoint::Unicode('$') {
             let second = chars.next();
             let second_is_digit = second

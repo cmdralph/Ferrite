@@ -76,7 +76,7 @@ impl Array {
                 AsyncFromSyncIterator::create(
                     async_items.get_iterator_from_method(&method, context)?,
                     context,
-                )
+                )?
             }
             // i. Else,
             else {

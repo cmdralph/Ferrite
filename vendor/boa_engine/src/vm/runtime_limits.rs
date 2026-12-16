@@ -12,6 +12,13 @@ pub struct RuntimeLimits {
 
     /// Max function recursion limit
     recursion: usize,
+
+    // FERRITE: the native stack limit and what depends on it.
+    /// Lowest native stack address scripts may reach.
+    native_stack: usize,
+
+    /// Max number of alternatives (`|`) in a regular expression.
+    regexp_alternatives: usize,
 }
 
 impl Default for RuntimeLimits {
@@ -22,6 +29,8 @@ impl Default for RuntimeLimits {
             recursion: 512,
             backtrace_limit: 50,
             stack_size: 1024 * 10,
+            native_stack: 0,
+            regexp_alternatives: usize::MAX,
         }
     }
 }
@@ -94,4 +103,50 @@ impl RuntimeLimits {
     pub fn set_recursion_limit(&mut self, value: usize) {
         self.recursion = value;
     }
+
+    // FERRITE: the accessors below.
+
+    /// Get the native stack limit: the lowest address of the native stack that scripts may
+    /// reach, or 0 if there is no limit.
+    #[inline]
+    #[must_use]
+    pub const fn native_stack_limit(&self) -> usize {
+        self.native_stack
+    }
+
+    /// Set the native stack limit: an address in the stack of the thread that runs scripts.
+    ///
+    /// Scripts that need more native stack than that, through calls, getters, proxies,
+    /// prototype chains or built-ins that recurse over a structure, get a `RangeError`. Enough
+    /// stack must remain below the address for everything that runs unchecked: parsing and
+    /// compiling source text, regular expressions, the garbage collector and the embedder's own
+    /// functions.
+    ///
+    /// The stack is assumed to grow down. 0, the default, turns the limit off.
+    #[inline]
+    pub fn set_native_stack_limit(&mut self, address: usize) {
+        self.native_stack = address;
+    }
+
+    /// Get the limit on the alternatives in a regular expression.
+    #[inline]
+    #[must_use]
+    pub const fn regexp_alternatives_limit(&self) -> usize {
+        self.regexp_alternatives
+    }
+
+    /// Set how many `|`s the pattern of a regular expression may hold before compiling it is
+    /// refused with a `RangeError`: the regular expression compiler recurses once per
+    /// alternative.
+    #[inline]
+    pub fn set_regexp_alternatives_limit(&mut self, value: usize) {
+        self.regexp_alternatives = value;
+    }
+}
+
+/// FERRITE: the capacity to start a vector with that will hold `len` elements, where a script
+/// chooses `len`: an allocation that fails aborts the process.
+#[inline]
+pub(crate) fn initial_capacity(len: u64) -> usize {
+    len.min(1024) as usize
 }

@@ -52,6 +52,9 @@ impl BuiltInObject for Eval {
     const NAME: JsString = StaticJsStrings::EVAL;
 }
 
+/// FERRITE: how many scopes may enclose the code of a direct eval.
+const MAX_SCOPE_DEPTH: usize = 1_000;
+
 impl Eval {
     /// `19.2.1 eval ( x )`
     ///
@@ -94,6 +97,10 @@ impl Eval {
             Truncate(usize),
             Restore(SavedEnvironments),
         }
+
+        // FERRITE: a direct eval is neither a [[Call]] nor a property access, so nothing else
+        // checks the limits on a recursion through it.
+        context.check_runtime_limits()?;
 
         // 1. Assert: If direct is false, then strictCaller is also false.
         debug_assert!(direct || !strict);
@@ -252,6 +259,19 @@ impl Eval {
             };
 
         let lexical_scope = lexical_scope.unwrap_or(context.realm().scope().clone());
+
+        // FERRITE: a function that a direct eval returned can call eval again, which nests one
+        // more scope without nesting source text or calls. The scope analysis and the drop of
+        // the chain (in a garbage collection, at any stack depth) recurse down it.
+        let mut outer = lexical_scope.outer();
+        for _ in 0..MAX_SCOPE_DEPTH {
+            outer = outer.and_then(Scope::outer);
+        }
+        if outer.is_some() {
+            return Err(JsNativeError::range()
+                .with_message("too many nested scopes in eval")
+                .into());
+        }
         let lexical_scope = Scope::new(lexical_scope, strict);
 
         let mut annex_b_function_names = Vec::new();

@@ -348,6 +348,15 @@ impl RegExp {
             Ok(result) => result,
         };
 
+        // FERRITE: the compiler of `regress` recurses once per alternative (it limits the other
+        // nesting itself). Escaped `|`s and those in classes count too, which needs no parser.
+        let alternatives = p.iter().filter(|&unit| unit == u16::from(b'|')).count();
+        if alternatives > context.runtime_limits().regexp_alternatives_limit() {
+            return Err(JsNativeError::range()
+                .with_message("too many alternatives in a regular expression")
+                .into());
+        }
+
         // 13. Let parseResult be ParsePattern(patternText, u, v).
         // 14. If parseResult is a non-empty List of SyntaxError objects, throw a SyntaxError exception.
 
@@ -1799,6 +1808,10 @@ impl RegExp {
 
                 // ii. Set accumulatedResult to the string-concatenation of accumulatedResult, the substring of S from nextSourcePosition to position, and replacement.
                 accumulated_result.extend(s.get_expect(next_source_position..position).iter());
+                // FERRITE: a short string can ask for many long replacements.
+                string::String::check_length(
+                    accumulated_result.len().saturating_add(replacement.len()),
+                )?;
                 accumulated_result.extend(replacement.iter());
 
                 // iii. Set nextSourcePosition to position + matchLength.

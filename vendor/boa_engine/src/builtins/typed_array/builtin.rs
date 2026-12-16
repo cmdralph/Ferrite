@@ -1210,7 +1210,8 @@ impl BuiltinTypedArray {
         };
 
         // 6. Let R be the empty String.
-        let mut r = Vec::with_capacity(len as usize);
+        // FERRITE: a script chooses the length.
+        let mut r = Vec::with_capacity(crate::vm::initial_capacity(len));
 
         // 7. Let k be 0.
         // 8. Repeat, while k < len,
@@ -1218,6 +1219,7 @@ impl BuiltinTypedArray {
         for k in 0..len {
             // a. If k > 0, set R to the string-concatenation of R and sep.
             if k > 0 {
+                crate::builtins::String::check_length(r.len().saturating_add(sep.len()))?; // FERRITE
                 r.extend(sep.iter());
             }
 
@@ -2535,10 +2537,12 @@ impl BuiltinTypedArray {
             }
         };
 
-        let mut r = Vec::with_capacity((len + len.saturating_sub(1)) as usize);
+        // FERRITE: a script chooses the length.
+        let mut r = Vec::with_capacity(crate::vm::initial_capacity(len));
 
         for k in 0..len {
             if k > 0 {
+                crate::builtins::String::check_length(r.len().saturating_add(separator.len()))?; // FERRITE
                 r.extend(separator.iter());
             }
 
@@ -2555,6 +2559,7 @@ impl BuiltinTypedArray {
                     )?
                     .to_string(context)?;
 
+                crate::builtins::String::check_length(r.len().saturating_add(s.len()))?; // FERRITE
                 r.extend(s.iter());
             }
         }

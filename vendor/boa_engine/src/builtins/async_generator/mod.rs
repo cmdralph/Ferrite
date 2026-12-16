@@ -258,7 +258,10 @@ impl AsyncGenerator {
             generator.borrow_mut().data_mut().state = AsyncGeneratorState::DrainingQueue;
 
             // b. Perform ! AsyncGeneratorAwaitReturn(generator).
-            Self::await_return(generator, return_value, context)?;
+            // FERRITE: with the step that `await_return` leaves to its callers.
+            if !Self::await_return(generator, return_value, context)? {
+                Self::drain_queue(generator, context)?;
+            }
         }
         // 9. Else if state is suspended-yield, then
         else if state == AsyncGeneratorState::SuspendedYield {
@@ -516,7 +519,10 @@ impl AsyncGenerator {
         generator.borrow_mut().data_mut().context = Some(generator_context);
 
         // 8. Assert: result is never an abrupt completion.
-        assert!(!result.is_throw_completion());
+        // FERRITE: not an assertion. A runtime limit ends the generator this way.
+        if let CompletionRecord::Throw(err) = result {
+            return Err(err);
+        }
 
         // 9. Assert: When we return here, genContext has already been removed from the execution context stack and
         //    callerContext is the currently running execution context.
@@ -533,12 +539,16 @@ impl AsyncGenerator {
     ///
     /// Returns `EngineError::Panic` if `generator` is not in the `DrainingQueue` state.
     ///
+    /// FERRITE: returns whether the generator now waits for a promise. If not, the step is
+    /// complete and the caller has to drain the rest of the queue (upstream: `drain_queue` is
+    /// called here, and recurses once per queued request whose value fails to resolve).
+    ///
     /// [spec]: https://tc39.es/ecma262/#sec-asyncgeneratorawaitreturn
     pub(crate) fn await_return(
         generator: &JsObject<AsyncGenerator>,
         value: JsValue,
         context: &mut Context,
-    ) -> JsResult<()> {
+    ) -> JsResult<bool> {
         // 1. Assert: generator.[[AsyncGeneratorState]] is draining-queue.
         assert_eq!(
             generator.borrow().data().state,
@@ -568,9 +578,8 @@ impl AsyncGenerator {
                 // a. Perform AsyncGeneratorCompleteStep(generator, promiseCompletion, true).
                 Self::complete_step(generator, Err(e), true, None, context)?;
                 // b. Perform AsyncGeneratorDrainQueue(generator).
-                Self::drain_queue(generator, context)?;
                 // c. Return unused.
-                return Ok(());
+                return Ok(false);
             }
         };
 
@@ -648,7 +657,7 @@ impl AsyncGenerator {
         );
 
         // 16. Return unused.
-        Ok(())
+        Ok(true)
     }
 
     /// `AsyncGeneratorDrainQueue ( generator )`
@@ -699,10 +708,11 @@ impl AsyncGenerator {
                 // c. If completion is a return completion, then
                 CompletionRecord::Return(val) => {
                     // i. Perform AsyncGeneratorAwaitReturn(generator).
-                    Self::await_return(generator, val, context)?;
-
                     // ii. Set done to true.
-                    break;
+                    // FERRITE: with the rest of the queue as more rounds of this loop.
+                    if Self::await_return(generator, val, context)? {
+                        break;
+                    }
                 }
                 // d. Else,
                 completion => {
@@ -712,16 +722,16 @@ impl AsyncGenerator {
 
                     // ii. Perform AsyncGeneratorCompleteStep(generator, completion, true).
                     Self::complete_step(generator, completion, true, None, context)?;
-
-                    // iii. If queue is empty, then
-                    if generator.borrow().data().queue.is_empty() {
-                        // 1. Set generator.[[AsyncGeneratorState]] to completed.
-                        generator.borrow_mut().data_mut().state = AsyncGeneratorState::Completed;
-                        generator.borrow_mut().data_mut().context = None;
-                        // 2. Set done to true.
-                        break;
-                    }
                 }
+            }
+
+            // iii. If queue is empty, then
+            if generator.borrow().data().queue.is_empty() {
+                // 1. Set generator.[[AsyncGeneratorState]] to completed.
+                generator.borrow_mut().data_mut().state = AsyncGeneratorState::Completed;
+                generator.borrow_mut().data_mut().context = None;
+                // 2. Set done to true.
+                break;
             }
         }
 

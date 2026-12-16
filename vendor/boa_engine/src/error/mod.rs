@@ -301,6 +301,9 @@ pub enum TryNativeError {
     },
 }
 
+/// FERRITE: the message of [`JsError::stack_overflow`].
+const STACK_OVERFLOW_MESSAGE: &str = "Maximum call stack size exceeded";
+
 /// Runtime limit related errors.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Error, Trace, Finalize)]
 #[boa_gc(empty_trace)]
@@ -352,6 +355,13 @@ impl PanicError {
 
 impl From<PanicError> for JsError {
     fn from(err: PanicError) -> Self {
+        // FERRITE: near the native stack limit, operations that "cannot fail" fail. That is no
+        // engine bug, so the RangeError goes on instead of an uncatchable engine error.
+        if let Some(source) = &err.source
+            && source.is_stack_overflow()
+        {
+            return source.as_ref().clone();
+        }
         EngineError::from(err).into()
     }
 }
@@ -617,7 +627,8 @@ impl JsError {
                                         source: e,
                                     }
                                 })?;
-                                error_list.reserve(length as usize);
+                                // FERRITE: a script chooses the length.
+                                error_list.reserve(crate::vm::initial_capacity(length));
                                 for i in 0..length {
                                     error_list.push(Self::from_opaque(
                                         errors.get(i, context).map_err(|e| {
@@ -813,6 +824,22 @@ impl JsError {
             _ => {}
         }
         self
+    }
+
+    /// FERRITE: the error for exceeding the recursion limit or the native stack limit.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stack_overflow() -> Self {
+        JsNativeError::range()
+            .with_message(STACK_OVERFLOW_MESSAGE)
+            .into()
+    }
+
+    /// FERRITE: whether this is a [`JsError::stack_overflow`] that no script has seen.
+    fn is_stack_overflow(&self) -> bool {
+        self.as_native().is_some_and(|err| {
+            matches!(err.kind, JsNativeErrorKind::Range) && err.message == STACK_OVERFLOW_MESSAGE
+        })
     }
 
     /// Is the [`JsError`] catchable in JavaScript.

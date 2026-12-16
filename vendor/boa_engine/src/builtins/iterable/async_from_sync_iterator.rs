@@ -59,7 +59,7 @@ impl AsyncFromSyncIterator {
     pub(crate) fn create(
         sync_iterator_record: IteratorRecord,
         context: &mut Context,
-    ) -> IteratorRecord {
+    ) -> JsResult<IteratorRecord> {
         // 1. Let asyncIterator be OrdinaryObjectCreate(%AsyncFromSyncIteratorPrototype%, « [[SyncIteratorRecord]] »).
         // 2. Set asyncIterator.[[SyncIteratorRecord]] to syncIteratorRecord.
         let async_iterator = JsObject::from_proto_and_data_with_shared_shape(
@@ -76,13 +76,12 @@ impl AsyncFromSyncIterator {
         .upcast();
 
         // 3. Let nextMethod be ! Get(asyncIterator, "next").
-        let next_method = async_iterator
-            .get(js_string!("next"), context)
-            .expect("async from sync iterator prototype must have next method");
+        // FERRITE: fails at the native stack limit.
+        let next_method = async_iterator.get(js_string!("next"), context)?;
 
         // 4. Let iteratorRecord be the Iterator Record { [[Iterator]]: asyncIterator, [[NextMethod]]: nextMethod, [[Done]]: false }.
         // 5. Return iteratorRecord.
-        IteratorRecord::new(async_iterator, next_method)
+        Ok(IteratorRecord::new(async_iterator, next_method))
     }
 
     /// `%AsyncFromSyncIteratorPrototype%.next ( [ value ] )`

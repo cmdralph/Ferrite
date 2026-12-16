@@ -1002,12 +1002,16 @@ impl Array {
         };
 
         // 5. Let R be the empty String.
-        let mut r = Vec::with_capacity(len as usize + len.saturating_sub(1) as usize);
+        // FERRITE: a script chooses the length; the separators alone may be too many.
+        let separators = len.saturating_sub(1).saturating_mul(separator.len() as u64);
+        crate::builtins::String::check_length(usize::try_from(separators).unwrap_or(usize::MAX))?;
+        let mut length = separators as usize;
+        let mut r = Vec::with_capacity(crate::vm::initial_capacity(len));
         // 6. Let k be 0.
         // 7. Repeat, while k < len,
         for k in 0..len {
             // a. If k > 0, set R to the string-concatenation of R and sep.
-            if k > 0 {
+            if k > 0 && !separator.is_empty() {
                 r.push(separator.clone());
             }
             // b. Let element be ? Get(O, ! ToString(𝔽(k))).
@@ -1019,7 +1023,12 @@ impl Array {
                 element.to_string(context)?
             };
             // d. Set R to the string-concatenation of R and next.
-            r.push(next.clone());
+            // FERRITE: nothing for an empty string, so that the list is not longer than the result.
+            length = length.saturating_add(next.len());
+            crate::builtins::String::check_length(length)?;
+            if !next.is_empty() {
+                r.push(next);
+            }
             // e. Set k to k + 1.
         }
         // 8. Return R.
@@ -2201,7 +2210,8 @@ impl Array {
         };
 
         // 4. Let R be the empty String.
-        let mut r = Vec::with_capacity(len as usize + len.saturating_sub(1) as usize);
+        // FERRITE: a script chooses the length.
+        let mut r = Vec::with_capacity(crate::vm::initial_capacity(len));
 
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
@@ -2209,6 +2219,7 @@ impl Array {
             // a. If k > 0, then
             if k > 0 {
                 // i. Set R to the string-concatenation of R and separator.
+                crate::builtins::String::check_length(r.len().saturating_add(separator.len()))?; // FERRITE
                 r.extend(separator.iter());
             }
 
@@ -2227,6 +2238,7 @@ impl Array {
                     .to_string(context)?;
 
                 // ii. Set R to the string-concatenation of R and S.
+                crate::builtins::String::check_length(r.len().saturating_add(s.len()))?; // FERRITE
                 r.extend(s.iter());
             }
             //     d. Increase k by 1.
@@ -2640,7 +2652,8 @@ impl Array {
     {
         // 1. Let items be a new empty List.
         // doesn't matter if it clamps since it's just a best-effort optimization
-        let mut items = Vec::with_capacity(len as usize);
+        // FERRITE: a script chooses the length.
+        let mut items = Vec::with_capacity(crate::vm::initial_capacity(len));
 
         // 2. Let k be 0.
         // 3. Repeat, while k < len,

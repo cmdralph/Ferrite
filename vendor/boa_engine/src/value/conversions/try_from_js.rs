@@ -132,7 +132,8 @@ where
                     .into());
             }
         };
-        let mut vec = Vec::with_capacity(length);
+        // FERRITE: a script chooses the length.
+        let mut vec = Vec::with_capacity(crate::vm::initial_capacity(length as u64));
         for i in 0..length {
             let value = object.get(i, context)?;
             vec.push(T::try_from_js(&value, context)?);

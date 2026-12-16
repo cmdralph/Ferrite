@@ -21,6 +21,37 @@ use crate::{
     property::{PropertyDescriptor, PropertyKey},
 };
 
+/// FERRITE: how deeply values may nest before they are collapsed. The time is exponential in it:
+/// an error displays both its `name` and its `message`, which can be the same object.
+const MAX_DISPLAY_DEPTH: u32 = 16;
+
+/// FERRITE: one level of nesting of the functions that display values. They recurse through
+/// each other and through the `Display` implementations of errors, so that the depth is kept per
+/// thread and not in an argument.
+pub(super) struct DisplayDepth(());
+
+thread_local! {
+    static DISPLAY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl DisplayDepth {
+    /// Goes one level down, unless the limit is reached.
+    pub(super) fn enter() -> Option<Self> {
+        DISPLAY_DEPTH.with(|depth| {
+            (depth.get() < MAX_DISPLAY_DEPTH).then(|| {
+                depth.set(depth.get() + 1);
+                Self(())
+            })
+        })
+    }
+}
+
+impl Drop for DisplayDepth {
+    fn drop(&mut self) {
+        DISPLAY_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 /// Maximum nesting depth before objects/arrays are collapsed
 pub(super) const COMPACT_DEPTH_LIMIT: u32 = 2;
 
@@ -30,6 +61,9 @@ pub(crate) fn log_value_to(
     print_internals: bool,
     print_children: bool,
 ) -> fmt::Result {
+    let Some(_depth) = DisplayDepth::enter() else {
+        return f.write_str("[...]"); // FERRITE
+    };
     match x.variant() {
         // We don't want to print private (compiler) or prototype properties
         JsVariant::Object(v) => {
@@ -187,6 +221,9 @@ pub(super) fn log_value_compact(
     print_internals: bool,
     encounters: &mut HashSet<usize>,
 ) -> fmt::Result {
+    let Some(_depth) = DisplayDepth::enter() else {
+        return f.write_str("[...]"); // FERRITE
+    };
     match x.variant() {
         JsVariant::Object(v) => {
             // Reuse the full formatter for cases that are identical in compact and non-compact modes.

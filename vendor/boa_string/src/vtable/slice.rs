@@ -30,6 +30,16 @@ impl SliceString {
     pub(crate) unsafe fn new(owned: &JsString, start: usize, end: usize) -> Self {
         // SAFETY: invariant stated for this whole function.
         let inner = unsafe { owned.as_str().get_unchecked(start..end) };
+        // FERRITE: keep the string the characters are in, not the slice they
+        // were taken through: a chain of slices of slices (`s = s.slice(1)`
+        // in a loop) is freed by recursing down it, which overflows the
+        // native stack. A slice's `owned` is never a slice itself this way.
+        let owned = if owned.kind() == JsStringKind::Slice {
+            // SAFETY: the kind says that this is a `SliceString`.
+            unsafe { owned.as_inner::<SliceString>() }.owned()
+        } else {
+            owned
+        };
         SliceString {
             vtable: JsStringVTable {
                 clone: slice_clone,

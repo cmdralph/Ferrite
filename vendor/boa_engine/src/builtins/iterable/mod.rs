@@ -285,7 +285,7 @@ impl JsValue {
                     let sync_iterator_record =
                         self.get_iterator_from_method(&sync_method, context)?;
                     // iv. Return CreateAsyncFromSyncIterator(syncIteratorRecord).
-                    return Ok(AsyncFromSyncIterator::create(sync_iterator_record, context));
+                    return AsyncFromSyncIterator::create(sync_iterator_record, context);
                 };
 
                 Some(method)

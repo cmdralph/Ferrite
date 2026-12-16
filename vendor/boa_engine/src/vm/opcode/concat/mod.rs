@@ -21,7 +21,8 @@ impl ConcatToString {
             let val = context.vm.get_register(value.into()).clone();
             strings.push(val.to_string(context)?);
         }
-        let s = JsString::concat_array(&strings.iter().map(JsString::as_str).collect::<Vec<_>>());
+        // FERRITE: checked
+        let s = crate::builtins::String::concat_checked(&strings.iter().map(JsString::as_str).collect::<Vec<_>>())?;
         context.vm.set_register(string.into(), s.into());
         Ok(())
     }

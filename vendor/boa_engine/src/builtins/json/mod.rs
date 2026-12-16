@@ -1012,6 +1012,7 @@ impl Json {
 
         // 7. Let partial be a new empty List.
         let mut partial = Vec::with_capacity(k.len());
+        let mut length = 0_usize; // FERRITE
 
         // 8. For each element P of K, do
         for p in &k {
@@ -1041,6 +1042,9 @@ impl Json {
                 }
 
                 // iv. Set member to the string-concatenation of member and strP.
+                // FERRITE: one long string can be in many places.
+                length = length.saturating_add(member.len()).saturating_add(str_p.len());
+                crate::builtins::String::check_length(length)?;
                 member.extend(str_p.iter());
 
                 // v. Append member to partial.
@@ -1145,7 +1149,9 @@ impl Json {
         };
 
         // 5. Let partial be a new empty List.
-        let mut partial = Vec::with_capacity(len as usize);
+        // FERRITE: a script chooses the length.
+        let mut partial = Vec::with_capacity(crate::vm::initial_capacity(len));
+        let mut length = 0_usize;
 
         // 7. Let index be 0.
         let mut index = 0;
@@ -1165,6 +1171,9 @@ impl Json {
 
             // b. If strP is undefined, then
             if let Some(str_p) = str_p {
+                // FERRITE: one long string can be in many places.
+                length = length.saturating_add(str_p.len());
+                crate::builtins::String::check_length(length)?;
                 // i. Append strP to partial.
                 partial.push(Cow::Owned(str_p.iter().collect::<_>()));
             // c. Else,

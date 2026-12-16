@@ -303,6 +303,7 @@ where
     let mut k = 0;
     // 4. Repeat,
     loop {
+        crate::builtins::String::check_length(r.len())?; // FERRITE: up to nine times the string.
         // a. If k = strLen, return R.
         if k == str_len {
             return Ok(js_string!(&r[..]));

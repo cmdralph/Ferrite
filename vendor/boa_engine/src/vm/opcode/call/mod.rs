@@ -574,8 +574,7 @@ impl ImportCall {
         let cap = PromiseCapability::new(
             &context.intrinsics().constructors().promise().constructor(),
             context,
-        )
-        .expect("operation cannot fail for the %Promise% intrinsic");
+        )?; // FERRITE: fails at the native stack limit.
         let promise = cap.promise().clone();
 
         // 6. Let specifierString be Completion(ToString(specifier)).

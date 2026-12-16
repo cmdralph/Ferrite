@@ -152,7 +152,8 @@ impl JsValue {
 
                 if obj.is_array() {
                     let len = obj.length_of_array_like(context)?;
-                    let mut arr = Vec::with_capacity(len as usize);
+                    // FERRITE: a script chooses the length.
+                    let mut arr = Vec::with_capacity(crate::vm::initial_capacity(len));
 
                     for k in 0..len as u32 {
                         let val = value_by_prop_key(k.into(), context)?;

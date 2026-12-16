@@ -233,6 +233,9 @@ impl JsObject {
         key: &PropertyKey,
         context: &mut InternalMethodPropertyContext<'_>,
     ) -> JsResult<bool> {
+        // FERRITE: prototype chains, proxies and the built-ins that walk structures recurse
+        // through the four methods with this check; each level passes through one of them.
+        context.check_native_stack()?;
         (self.vtable().__has_property__)(self, key, context)
     }
 
@@ -252,6 +255,8 @@ impl JsObject {
         receiver: JsValue,
         context: &mut InternalMethodPropertyContext<'_>,
     ) -> JsResult<Option<JsValue>> {
+        // FERRITE: see `__has_property__`.
+        context.check_native_stack()?;
         (self.vtable().__try_get__)(self, key, receiver, context)
     }
 
@@ -269,6 +274,8 @@ impl JsObject {
         receiver: JsValue,
         context: &mut InternalMethodPropertyContext<'_>,
     ) -> JsResult<JsValue> {
+        // FERRITE: see `__has_property__`.
+        context.check_native_stack()?;
         (self.vtable().__get__)(self, key, receiver, context)
     }
 
@@ -287,6 +294,8 @@ impl JsObject {
         receiver: JsValue,
         context: &mut InternalMethodPropertyContext<'_>,
     ) -> JsResult<bool> {
+        // FERRITE: see `__has_property__`.
+        context.check_native_stack()?;
         (self.vtable().__set__)(self, key, value, receiver, context)
     }
 

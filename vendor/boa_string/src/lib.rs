@@ -637,9 +637,14 @@ impl JsString {
         let mut latin1_encoding = true;
         let mut full_count = 0usize;
         for string in strings {
-            let Some(sum) = full_count.checked_add(string.len()) else {
+            // FERRITE: the bound (upstream: `usize` overflow). A request the
+            // allocator cannot serve aborts the process, where this panic
+            // unwinds. It is the backstop: `boa_engine` throws a RangeError
+            // well below it wherever a script chooses the length.
+            let sum = full_count.saturating_add(string.len());
+            if sum > u32::MAX as usize {
                 alloc_overflow()
-            };
+            }
             if !string.is_latin1() {
                 latin1_encoding = false;
             }

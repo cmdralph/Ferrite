@@ -17,6 +17,10 @@ use crate::{
     value::Type,
 };
 
+/// FERRITE: the most elements `CreateListFromArrayLike` takes from an object, for
+/// example for `Reflect.apply`. Browsers refuse far fewer.
+const MAX_LIST_LENGTH: u64 = 1 << 24;
+
 /// Object integrity level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrityLevel {
@@ -437,6 +441,7 @@ impl JsObject {
         // NOTE(HalidOdat): For object's that are not callable we implement a special __call__ internal method
         //                  that throws on call.
 
+        let operands = context.vm.stack.len(); // FERRITE: see below
         context.vm.stack.push(this.clone()); // this
         context.vm.stack.push(self.clone()); // func
         let argument_count = args.len();
@@ -444,7 +449,17 @@ impl JsObject {
 
         // 3. Return ? F.[[Call]](V, argumentsList).
         let frame_index = context.vm.frames.len();
-        if self.__call__(argument_count).resolve(context)? {
+        // FERRITE: a call that fails may leave its operands on the stack (before it has a frame)
+        // or those of other frames, where a native that handles the error and returns would hand
+        // them to its caller.
+        let complete = match self.__call__(argument_count).resolve(context) {
+            Ok(complete) => complete,
+            Err(err) => {
+                context.vm.stack.truncate(operands);
+                return Err(err);
+            }
+        };
+        if complete {
             return Ok(context.vm.stack.pop());
         }
 
@@ -459,6 +474,9 @@ impl JsObject {
         context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
 
         context.vm.pop_frame().js_expect("frame must exist")?;
+        if result.is_err() {
+            context.vm.stack.truncate(operands); // FERRITE: as above
+        }
 
         result
     }
@@ -486,6 +504,7 @@ impl JsObject {
         // 1. If newTarget is not present, set newTarget to F.
         let new_target = new_target.unwrap_or(self);
 
+        let operands = context.vm.stack.len(); // FERRITE: see `call`
         context.vm.stack.push(JsValue::undefined());
         context.vm.stack.push(self.clone()); // func
         let argument_count = args.len();
@@ -496,7 +515,14 @@ impl JsObject {
         // 3. Return ? F.[[Construct]](argumentsList, newTarget).
         let frame_index = context.vm.frames.len();
 
-        if self.__construct__(argument_count).resolve(context)? {
+        let complete = match self.__construct__(argument_count).resolve(context) {
+            Ok(complete) => complete,
+            Err(err) => {
+                context.vm.stack.truncate(operands);
+                return Err(err);
+            }
+        };
+        if complete {
             let result = context.vm.stack.pop();
             return Ok(result
                 .as_object()
@@ -515,6 +541,9 @@ impl JsObject {
         context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
 
         context.vm.pop_frame().js_expect("frame must exist")?;
+        if result.is_err() {
+            context.vm.stack.truncate(operands); // FERRITE: as in `call`
+        }
 
         Ok(result?
             .as_object()
@@ -835,48 +864,53 @@ impl JsObject {
         // Note: The spec specifies this function for JsValue.
         // It is implemented for JsObject for convenience.
 
-        // 2. If argument is an Array exotic object, return true.
-        if self.is_array() {
-            return Ok(true);
-        }
+        // FERRITE: a loop (upstream: recursion), since a script can nest proxies to any depth.
+        let mut argument = self.clone();
+        loop {
+            // 2. If argument is an Array exotic object, return true.
+            if argument.is_array() {
+                return Ok(true);
+            }
 
-        // 3. If argument is a Proxy exotic object, then
-        if let Some(proxy) = self.downcast_ref::<Proxy>() {
-            // a. If argument.[[ProxyHandler]] is null, throw a TypeError exception.
-            // b. Let target be argument.[[ProxyTarget]].
-            let (target, _) = proxy.try_data()?;
+            // 3. If argument is a Proxy exotic object, then
+            let target = match argument.downcast_ref::<Proxy>() {
+                // a. If argument.[[ProxyHandler]] is null, throw a TypeError exception.
+                // b. Let target be argument.[[ProxyTarget]].
+                Some(proxy) => proxy.try_data()?.0,
+                // 4. Return false.
+                None => return Ok(false),
+            };
 
             // c. Return ? IsArray(target).
-            return target.is_array_abstract();
+            argument = target;
         }
-
-        // 4. Return false.
-        Ok(false)
     }
 
     /// Abstract operation [`GetFunctionRealm`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-getfunctionrealm
     pub(crate) fn get_function_realm(&self, context: &mut Context) -> JsResult<Realm> {
-        if let Some(fun) = self.downcast_ref::<OrdinaryFunction>() {
-            return Ok(fun.realm().clone());
-        }
+        // FERRITE: a loop (upstream: recursion), since a script can nest bound functions and
+        // proxies to any depth.
+        let mut function = self.clone();
+        loop {
+            if let Some(fun) = function.downcast_ref::<OrdinaryFunction>() {
+                return Ok(fun.realm().clone());
+            }
 
-        if let Some(f) = self.downcast_ref::<NativeFunctionObject>() {
-            return Ok(f.realm.clone().unwrap_or_else(|| context.realm().clone()));
-        }
+            if let Some(f) = function.downcast_ref::<NativeFunctionObject>() {
+                return Ok(f.realm.clone().unwrap_or_else(|| context.realm().clone()));
+            }
 
-        if let Some(bound) = self.downcast_ref::<BoundFunction>() {
-            let fun = bound.target_function().clone();
-            return fun.get_function_realm(context);
+            let target = if let Some(bound) = function.downcast_ref::<BoundFunction>() {
+                bound.target_function().clone()
+            } else if let Some(proxy) = function.downcast_ref::<Proxy>() {
+                proxy.try_data()?.0
+            } else {
+                return Ok(context.realm().clone());
+            };
+            function = target;
         }
-
-        if let Some(proxy) = self.downcast_ref::<Proxy>() {
-            let (fun, _) = proxy.try_data()?;
-            return fun.get_function_realm(context);
-        }
-
-        Ok(context.realm().clone())
     }
 
     /// `7.3.26 CopyDataProperties ( target, source, excludedItems )`
@@ -1417,8 +1451,16 @@ impl JsValue {
         // 3. Let len be ? LengthOfArrayLike(obj).
         let len = obj.length_of_array_like(context)?;
 
+        // FERRITE: a script chooses the length, and can have a list of 2^53 - 1 `undefined`s by
+        // writing down the number.
+        if len > MAX_LIST_LENGTH {
+            return Err(JsNativeError::range()
+                .with_message("too many elements in an array-like object")
+                .into());
+        }
+
         // 4. Let list be a new empty List.
-        let mut list = Vec::with_capacity(len as usize);
+        let mut list = Vec::with_capacity(crate::vm::initial_capacity(len));
 
         // 5. Let index be 0.
         // 6. Repeat, while index < len,

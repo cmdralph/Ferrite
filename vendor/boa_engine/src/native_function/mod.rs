@@ -389,7 +389,11 @@ fn native_function_construct(
 ) -> JsResult<CallValue> {
     // We technically don't need this since native functions don't push any new frames to the
     // vm, but we'll eventually have to combine the native stack with the vm stack.
-    context.check_runtime_limits()?;
+    // FERRITE: see `function_call` for the operands.
+    if let Err(err) = context.check_runtime_limits() {
+        context.vm.stack.pop_operands(argument_count + 3);
+        return Err(err);
+    }
     let this_function_object = obj.clone();
 
     let NativeFunctionObject {

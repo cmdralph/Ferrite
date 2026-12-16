@@ -83,6 +83,9 @@ pub(super) fn log_object_to_internal(
     indent: usize,
     print_internals: bool,
 ) -> fmt::Result {
+    let Some(_depth) = super::value::DisplayDepth::enter() else {
+        return f.write_str("[...]"); // FERRITE
+    };
     if let Some(v) = data.as_object() {
         // The in-memory address of the current object
         let addr = std::ptr::from_ref(v.as_ref()).addr();

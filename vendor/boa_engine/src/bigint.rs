@@ -214,12 +214,23 @@ impl JsBigInt {
         Ok(Self::new(x.inner.as_ref().clone().pow(y)))
     }
 
+    /// FERRITE: `x << n`, or a `RangeError` for a result above the limit that `pow` has. A script
+    /// chooses `n`, and the result is allocated at once.
+    fn checked_shl(x: &Self, n: u32) -> JsResult<Self> {
+        if x.inner.bits().saturating_add(u64::from(n)) > 1_000_000_000 {
+            return Err(JsNativeError::range()
+                .with_message("Maximum BigInt size exceeded")
+                .into());
+        }
+        Ok(Self::new(x.inner.as_ref().clone().shl(n)))
+    }
+
     /// Performs the `>>` operation.
     #[inline]
     pub fn shift_right(x: &Self, y: &Self) -> JsResult<Self> {
         match y.inner.to_i32() {
             Some(n) if n > 0 => Ok(Self::new(x.inner.as_ref().clone().shr(n as usize))),
-            Some(n) => Ok(Self::new(x.inner.as_ref().clone().shl(n.unsigned_abs()))),
+            Some(n) => Self::checked_shl(x, n.unsigned_abs()),
             // y doesn't fit in i32.
             //
             // Best-effort safeguard: while the spec doesn't explicitly mandate a
@@ -244,7 +255,7 @@ impl JsBigInt {
     #[inline]
     pub fn shift_left(x: &Self, y: &Self) -> JsResult<Self> {
         match y.inner.to_i32() {
-            Some(n) if n > 0 => Ok(Self::new(x.inner.as_ref().clone().shl(n as usize))),
+            Some(n) if n > 0 => Self::checked_shl(x, n.unsigned_abs()),
             Some(n) => Ok(Self::new(x.inner.as_ref().clone().shr(n.unsigned_abs()))),
             // y doesn't fit in i32.
             //
