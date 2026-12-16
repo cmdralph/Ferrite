@@ -66,13 +66,22 @@ pub(crate) const STYLE: InterfaceDef = interface(
 
 fn style_disabled_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let element = this_element(realm, args, STYLE_I)?;
-    Ok(with_page(realm, |page| page.sheet_disabled(element))?.into())
+    // Script's own earlier changes (text, insertion) may not have been
+    // applied yet: the sheet must be the current one.
+    Ok(with_page(realm, |page| {
+        page.apply_mutations();
+        page.sheet_disabled(element)
+    })?
+    .into())
 }
 
 fn style_disabled_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let element = this_element(realm, args, STYLE_I)?;
     let disabled = webidl::boolean(args.arg(0));
-    with_page(realm, |page| page.set_sheet_disabled(element, disabled))?;
+    with_page(realm, |page| {
+        page.apply_mutations();
+        page.set_sheet_disabled(element, disabled);
+    })?;
     Ok(Value::Undefined)
 }
 

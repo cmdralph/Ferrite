@@ -241,6 +241,79 @@ fn image_elements_fire_load_and_error() {
     });
 }
 
+/// HTML §4.2.6 `HTMLStyleElement.disabled` is the disabled flag of the
+/// element's sheet (CSSOM §6.1.1): set for a titled sheet outside the
+/// preferred set (so a theme switcher can clear it), kept when `media`
+/// changes, and set on the sheet the script's own earlier changes made.
+#[test]
+fn style_disabled_is_the_flag_of_the_current_sheet() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><style id=s>p { color: rgb(255, 0, 0) }</style>\
+             <style id=a title=A>#p { padding-left: 10px }</style>\
+             <style id=b title=B>#p { padding-top: 20px }</style><p id=p>x</p>",
+        );
+        let top = "getComputedStyle(document.getElementById('p')).paddingTop";
+        let color = "getComputedStyle(document.getElementById('p')).color";
+        // Titled sheets outside the preferred set start disabled.
+        check(
+            &mut page,
+            &[
+                ("[s, a, b].map(e => e.disabled).join()", "false,false,true"),
+                (top, "0px"),
+            ],
+        );
+        js::run_clean(&mut page, "b.disabled = false;");
+        check(&mut page, &[("b.disabled", "false"), (top, "20px")]);
+        js::run_clean(&mut page, "b.disabled = true;");
+        check(&mut page, &[("b.disabled", "true"), (top, "0px")]);
+        // A new `title` or `media` is the same sheet: it stays as it was.
+        js::run_clean(&mut page, "a.title = 'Z';");
+        check(
+            &mut page,
+            &[
+                ("a.disabled", "false"),
+                (
+                    "getComputedStyle(document.getElementById('p')).paddingLeft",
+                    "10px",
+                ),
+            ],
+        );
+        check(&mut page, &[(color, "rgb(255, 0, 0)")]);
+        js::run_clean(
+            &mut page,
+            "s.disabled = true; s.media = 'screen'; b.title = 'C';",
+        );
+        check(
+            &mut page,
+            &[
+                ("s.disabled", "true"),
+                ("b.disabled", "true"),
+                (color, "rgb(0, 0, 0)"),
+            ],
+        );
+        // Script's own earlier changes to the element come first.
+        js::run_clean(
+            &mut page,
+            "const t = document.createElement('style');\
+             t.textContent = 'p { color: rgb(0, 0, 255) }';\
+             document.head.append(t);\
+             t.firstChild.data = 'p { color: rgb(0, 128, 0) }';\
+             globalThis.t = t; t.disabled = true;",
+        );
+        check(
+            &mut page,
+            &[("t.disabled", "true"), (color, "rgb(0, 0, 0)")],
+        );
+        js::run_clean(&mut page, "t.disabled = false;");
+        check(
+            &mut page,
+            &[("t.disabled", "false"), (color, "rgb(0, 128, 0)")],
+        );
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
 // ----------------------------------------------------------------------
 // With the `Document`, `Node` and `Element` bindings.
 // ----------------------------------------------------------------------

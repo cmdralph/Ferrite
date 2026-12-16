@@ -194,10 +194,11 @@ struct SheetSlot {
     /// ([`Stylesheet::set_media`]), so the stylist re-evaluates it on
     /// device changes.
     media: Option<MediaList>,
-    /// Not disabled, not an alternate or non-preferred titled sheet.
-    enabled: bool,
-    /// The sheet's disabled flag (CSSOM §6.1.1), set by
-    /// `HTMLStyleElement.disabled`. A reprocessed sheet is a new one.
+    /// The sheet's disabled flag (CSSOM §6.1.1): set when a titled sheet
+    /// is not in the preferred set (CSSOM §6.2 "add a CSS style sheet"),
+    /// and by `HTMLStyleElement.disabled`. A disabled sheet takes no part
+    /// in the cascade and blocks nothing. A sheet reprocessed for new text
+    /// is a new one; a changed `media`, `type` or `title` keeps the flag.
     disabled: bool,
     sheet: Option<Arc<Stylesheet>>,
 }
@@ -749,7 +750,7 @@ impl Page {
         self.sheets
             .iter()
             .filter(|s| {
-                s.enabled
+                !s.disabled
                     && s.sheet.is_some()
                     && s.media.as_ref().is_none_or(|m| m.evaluate(&self.device))
             })
@@ -927,10 +928,7 @@ impl Page {
         let type_ok = type_attr
             .as_deref()
             .is_none_or(|t| t.is_empty() || t == "text/css");
-        let mut enabled = true;
-        if !title.is_empty() && preferred_set.is_some_and(|p| p != title) {
-            enabled = false;
-        }
+        let disabled = !title.is_empty() && preferred_set.is_some_and(|p| p != title);
         let source = if is_link {
             let rel = el.get_attr(&atoms::REL).map(rel_tokens).unwrap_or_default();
             if !rel.iter().any(|t| t == "stylesheet") {
@@ -963,7 +961,7 @@ impl Page {
             }
             SheetSource::Inline
         };
-        self.register_sheet(node, source, media, enabled, blocking);
+        self.register_sheet(node, source, media, disabled, blocking);
     }
 
     /// CSSOM §6.3.2 "The xml-stylesheet processing instruction": a linked
@@ -985,7 +983,7 @@ impl Page {
             );
             return;
         }
-        let enabled = pi.title.is_empty() || preferred_set.is_none_or(|p| p == pi.title);
+        let disabled = !pi.title.is_empty() && preferred_set.is_some_and(|p| p != pi.title);
         let Some(url) = self.resolve(&pi.href) else {
             return;
         };
@@ -993,22 +991,22 @@ impl Page {
         let source = SheetSource::Linked {
             url: Arc::from(url.as_str()),
         };
-        self.register_sheet(node, source, media, enabled, blocking);
+        self.register_sheet(node, source, media, disabled, blocking);
     }
 
     /// Add a style sheet slot: parse an inline sheet, or start fetching a
-    /// linked one. Blocking applies only to sheets that are enabled and
+    /// linked one. Blocking applies only to sheets that are not disabled and
     /// match their media now.
     fn register_sheet(
         &mut self,
         node: NodeId,
         source: SheetSource,
         media: Option<MediaList>,
-        enabled: bool,
+        disabled: bool,
         blocking: SheetBlocking,
     ) {
         let media_matches = media.as_ref().is_none_or(|m| m.evaluate(&self.device));
-        let applies = media_matches && enabled;
+        let applies = media_matches && !disabled;
         let blocking = SheetBlocking {
             render: blocking.render && applies,
             scripts: blocking.scripts && applies,
@@ -1026,8 +1024,7 @@ impl Page {
                     node,
                     source,
                     media,
-                    enabled,
-                    disabled: false,
+                    disabled,
                     sheet: Some(sheet.clone()),
                 });
                 let encoding = self.encoding;
@@ -1040,8 +1037,7 @@ impl Page {
                     node,
                     source,
                     media,
-                    enabled,
-                    disabled: false,
+                    disabled,
                     sheet: None,
                 });
                 let Ok(parsed) = Url::parse(&url_str) else {
@@ -1103,11 +1099,30 @@ impl Page {
     /// Re-process the sheet of a `<style>`, `<link>` or `xml-stylesheet`
     /// processing instruction after its text or attributes changed (HTML
     /// §4.2.6 "update a style block", §4.2.4 "process the linked
-    /// resource"). Not parser-inserted any more: nothing blocks.
+    /// resource"). Not parser-inserted any more: nothing blocks. New text
+    /// makes a new sheet, with a fresh disabled flag.
     fn resync_sheet(&mut self, node: NodeId) {
         self.remove_sheet(node);
         if self.doc.is_connected(node) {
             self.add_sheet(node, SheetBlocking::default());
+        }
+    }
+
+    /// [`Self::resync_sheet`] after the `media`, `type` or `title` of a
+    /// `<style>` changed: CSSOM §6.1 updates the existing sheet's media and
+    /// title, so its disabled flag stays as script or the preferred set
+    /// left it (a sheet the change makes valid starts as a new one).
+    fn resync_style_attribute(&mut self, node: NodeId) {
+        let disabled = self
+            .sheets
+            .iter()
+            .find(|s| s.node == node)
+            .map(|s| s.disabled);
+        self.resync_sheet(node);
+        if let Some(disabled) = disabled
+            && let Some(slot) = self.sheets.iter_mut().find(|s| s.node == node)
+        {
+            slot.disabled = disabled;
         }
     }
 
@@ -1201,7 +1216,7 @@ impl Page {
         let active: Vec<Arc<Stylesheet>> = self
             .sheets
             .iter()
-            .filter(|s| s.enabled && !s.disabled)
+            .filter(|s| !s.disabled)
             .filter_map(|s| s.sheet.clone())
             .collect();
         let same = active.len() == self.active_sheets.len()

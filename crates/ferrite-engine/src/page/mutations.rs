@@ -573,7 +573,7 @@ impl Page {
                 && matches!(attr, "media" | "type" | "title")
                 && !found.sheets.contains(&element)
             {
-                self.resync_sheet(element);
+                self.resync_style_attribute(element);
             }
             return;
         }
@@ -612,7 +612,7 @@ impl Page {
             }
         } else if local == atoms::STYLE {
             if matches!(attr, "media" | "type" | "title") && !found.sheets.contains(&element) {
-                self.resync_sheet(element);
+                self.resync_style_attribute(element);
             }
         } else if local == atoms::BASE {
             if matches!(attr, "href" | "target") {
