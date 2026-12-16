@@ -674,3 +674,34 @@ fn subgrid_axes_record_the_names_of_their_lines() {
     assert_eq!(t.columns.sizes.len(), 2);
     assert!(t.rows.subgrid_lines.is_none());
 }
+
+#[test]
+fn used_tracks_stay_recorded_as_long_as_the_flex_item_layouts_they_belong_to() {
+    // A grid that is a flex item has its layouts cached by the flex
+    // container; a cache hit runs no grid layout. Each container width
+    // makes a measuring and a stretched layout, so the records of the
+    // first width must outlive the layouts of two more widths.
+    let mut l = grid(
+        "<style>#c { display: flex } #g { display: grid; flex: 1; grid-template-columns: 1fr 1fr }
+                #h { height: 30px }</style>
+         <div id=c><div id=g>x</div><div id=h></div></div>",
+    );
+    let c = l.id("c");
+    let set_width = |l: &mut Laid, w: f32| {
+        let mut s = (**l.styles.get(c).unwrap()).clone();
+        width(&mut s, w);
+        l.styles.set(c, Arc::new(s));
+        l.doc.mark_dirty(c, ferrite_dom::NodeFlags::LAYOUT_DIRTY);
+        l.relayout();
+    };
+    for w in [300.0, 400.0, 500.0, 300.0] {
+        set_width(&mut l, w);
+        let g = l.rect("g");
+        let t = l
+            .tree
+            .grid_tracks(l.id("g"), g.size)
+            .unwrap_or_else(|| panic!("no tracks for the grid at container width {w}"));
+        assert_eq!(t.columns.sizes.len(), 2);
+        assert!((t.columns.sizes[0] - t.columns.sizes[1]).abs() < 0.01);
+    }
+}

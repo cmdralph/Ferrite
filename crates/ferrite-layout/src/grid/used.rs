@@ -12,8 +12,13 @@ use std::sync::Arc;
 
 use super::AxisLayout;
 
-/// Records kept per container (as many as its cached layouts).
-const RECORDS: usize = 4;
+/// Records kept per container: one for every layout that can stay cached
+/// for the box. A cache hit runs no grid layout and so records nothing; a
+/// record evicted before its layout would leave `grid_tracks` without
+/// tracks for a fragment that is still reused. A flex item keeps
+/// [`crate::flex::LAYOUT_CACHE_SIZE`] layouts, and its in-flow and
+/// independent layouts are cached besides.
+const RECORDS: usize = crate::flex::LAYOUT_CACHE_SIZE + 2;
 
 /// Content boxes this close (px) are the same box.
 const SAME_SIZE: f32 = 0.01;
