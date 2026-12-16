@@ -54,7 +54,7 @@ use crate::matching::{MatchCaches, MatchingContext, matches_complex};
 use crate::media::MediaList;
 use crate::properties::{self, ApplicableDeclaration, ComputeContext, Origin, PropertyDeclaration};
 use crate::rules::{self, CssRule, DeclarationBlock};
-use crate::values::{Content, Display, DisplayInside};
+use crate::values::{Align, Content, Display, DisplayInside};
 
 /// Media-query evaluation environment (Media Queries 4).
 #[derive(Clone, Debug, PartialEq)]
@@ -914,6 +914,10 @@ struct Frame {
     /// them through `inherit` ([`ComputedStyle::inherits_reset`]) are
     /// restyled, and so on down the chain.
     reset_changed: bool,
+    /// The node's `align-items` or `justify-items` changed: children whose
+    /// `align-self`/`justify-self` is `auto` are restyled
+    /// ([`depends_on_parent_items`]).
+    items_changed: bool,
     pushed: bool,
 }
 
@@ -1131,6 +1135,29 @@ fn reset_values_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || group_change(&old.content, &new.content)
 }
 
+/// Whether the `align-items` or `justify-items` children copy into an
+/// `auto` `align-self`/`justify-self` differ (Box Alignment 3 §6.1, §6.2).
+fn parent_items_changed_by(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    let (o, n) = (&old.flex_grid, &new.flex_grid);
+    !Arc::ptr_eq(o, n)
+        && (o.align_items != n.align_items
+            || o.align_items_safe != n.align_items_safe
+            || o.justify_items != n.justify_items
+            || o.justify_items_safe != n.justify_items_safe)
+}
+
+/// Whether the style takes its `align-self` or `justify-self` from the
+/// parent's `align-items`/`justify-items`: either replaced already
+/// (`*_self_auto`), or still `auto` because the parent's value is `normal`
+/// (a later `align-items` change then reaches it too).
+fn depends_on_parent_items(style: &ComputedStyle) -> bool {
+    let fg = &style.flex_grid;
+    fg.align_self_auto
+        || fg.justify_self_auto
+        || fg.align_self == Align::Auto
+        || fg.justify_self == Align::Auto
+}
+
 /// Whether the box type may have changed (box tree rebuild for the parent).
 fn box_type_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
     old.box_.display != new.box_.display
@@ -1149,6 +1176,7 @@ impl<'a> RestylePass<'a> {
             force: if full { Force::Subtree } else { Force::None },
             flex_parent: false,
             reset_changed: false,
+            items_changed: false,
             pushed: false,
         }];
         while let Some(top) = stack.last_mut() {
@@ -1166,6 +1194,7 @@ impl<'a> RestylePass<'a> {
             let parent_force = top.force;
             let flex_parent = top.flex_parent;
             let parent_reset_changed = top.reset_changed;
+            let parent_items_changed = top.items_changed;
             let parent_style = top.style.clone();
             let node = doc.node(child);
             let flags = node.flags;
@@ -1178,9 +1207,10 @@ impl<'a> RestylePass<'a> {
             let old = styles.get(child).cloned();
             let needs_style = parent_force != Force::None
                 || flags.contains(NodeFlags::STYLE_DIRTY)
-                || old
-                    .as_ref()
-                    .is_none_or(|o| parent_reset_changed && o.inherits_reset);
+                || old.as_ref().is_none_or(|o| {
+                    (parent_reset_changed && o.inherits_reset)
+                        || (parent_items_changed && depends_on_parent_items(o))
+                });
             if !needs_style && !flags.contains(NodeFlags::DESCENDANT_STYLE_DIRTY) {
                 continue;
             }
@@ -1191,6 +1221,7 @@ impl<'a> RestylePass<'a> {
                 Force::None
             };
             let mut reset_changed = false;
+            let mut items_changed = false;
             let style = if needs_style {
                 let new = self.style_element(
                     child,
@@ -1207,6 +1238,7 @@ impl<'a> RestylePass<'a> {
                     Some(o) => {
                         if !Arc::ptr_eq(o, &new) {
                             reset_changed = reset_values_changed(o, &new);
+                            items_changed = parent_items_changed_by(o, &new);
                             if group_change(&o.font, &new.font)
                                 || group_change(&o.inherited, &new.inherited)
                                 || group_change(&o.custom, &new.custom)
@@ -1241,6 +1273,7 @@ impl<'a> RestylePass<'a> {
             };
             if (child_force != Force::None
                 || reset_changed
+                || items_changed
                 || flags.contains(NodeFlags::DESCENDANT_STYLE_DIRTY))
                 && doc.first_child(child).is_some()
             {
@@ -1257,6 +1290,7 @@ impl<'a> RestylePass<'a> {
                     force: child_force,
                     flex_parent: child_flex,
                     reset_changed,
+                    items_changed,
                     pushed: true,
                 });
             }

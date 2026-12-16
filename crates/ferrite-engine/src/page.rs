@@ -68,8 +68,6 @@ pub(crate) const RENDER_BLOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CSS_USERS: usize = 4096;
 /// Failed subresources remembered per document.
 const MAX_FAILED: usize = 512;
-/// `<img>` `load` and `error` events waiting to be queued as tasks.
-const MAX_IMG_EVENTS: usize = 4096;
 /// Bound on ancestor chains (hover, active, links).
 const MAX_CHAIN: usize = 4096;
 
@@ -194,10 +192,11 @@ struct SheetSlot {
     /// ([`Stylesheet::set_media`]), so the stylist re-evaluates it on
     /// device changes.
     media: Option<MediaList>,
-    /// Not disabled, not an alternate or non-preferred titled sheet.
-    enabled: bool,
-    /// The sheet's disabled flag (CSSOM §6.1.1), set by
-    /// `HTMLStyleElement.disabled`. A reprocessed sheet is a new one.
+    /// The sheet's disabled flag (CSSOM §6.1.1): set when a titled sheet
+    /// is not in the preferred set (CSSOM §6.2 "add a CSS style sheet"),
+    /// and by `HTMLStyleElement.disabled`. A disabled sheet takes no part
+    /// in the cascade and blocks nothing. A sheet reprocessed for new text
+    /// is a new one; a changed `media`, `type` or `title` keeps the flag.
     disabled: bool,
     sheet: Option<Arc<Stylesheet>>,
 }
@@ -214,18 +213,42 @@ enum ImageState {
 struct ImageEntry {
     key: ImageKey,
     state: ImageState,
-    /// `<img>` elements currently bound to this URL.
-    imgs: Vec<NodeId>,
+    /// `<img>` elements waiting for this request to finish, each with the
+    /// id of the request it made ([`ImgBinding::request`]). Emptied when
+    /// the request finishes: a finished request needs nobody.
+    imgs: HashMap<NodeId, u64>,
     /// Elements whose computed style references the URL, and whether the
     /// use affects layout (`list-style-image`, `content`) or only paint.
     css_users: Vec<(NodeId, bool)>,
     css: bool,
 }
 
+/// An `<img>`'s current request (HTML §4.8.4.3 "current request"). It
+/// outlives the element's time in the document: leaving the document is not
+/// a relevant mutation, so a pending request still finishes and fires its
+/// event, and inserting the element again starts nothing while the source
+/// is unchanged. Bindings are only made for elements that were in the
+/// document, so they are bounded by the document's nodes.
 #[derive(Clone, Debug)]
 struct ImgBinding {
-    url: Arc<str>,
+    /// The selected source: the resolved URL, or the selected text when it
+    /// is empty or does not parse (an `error` was queued for it).
+    source: Arc<str>,
+    /// `source` is a URL requested through [`Page::images`], and the
+    /// element is in its [`ImageEntry::imgs`] until it finishes.
+    requested: bool,
     density: f32,
+    /// Unique per request. A queued event whose request is not the
+    /// element's current one is dropped (HTML §4.8.4.3 "update the image
+    /// data" step 10: abort the previous request).
+    request: u64,
+}
+
+/// The `load` (`ok`) or `error` event due at an `<img>` for one request.
+#[derive(Clone, Copy, Debug)]
+struct ImgEvent {
+    request: u64,
+    ok: bool,
 }
 
 /// How a pending style sheet blocks the document.
@@ -392,11 +415,16 @@ pub(crate) struct Page {
     img_elements: Vec<NodeId>,
     img_set: HashSet<NodeId>,
     img_bindings: HashMap<NodeId, ImgBinding>,
-    /// `<img>` elements whose current request finished, with its URL and
-    /// whether it loaded (`load`) or failed (`error`): HTML §4.8.4.3
-    /// "update the image data" steps 12-13 and "wait for the image" queue
-    /// an element task for each. Taken by [`Page::take_img_events`].
-    img_events: Vec<(NodeId, Arc<str>, bool)>,
+    next_img_request: u64,
+    /// The `load` or `error` event due at each `<img>` whose current
+    /// request finished or failed (one per element at most: a newer
+    /// request supersedes it): HTML §4.8.4.3 "update the image data" and
+    /// "wait for the image" queue an element task for each. Taken by
+    /// [`Page::take_img_events`]. Only kept with scripting enabled (nothing
+    /// else can observe the events).
+    img_events: HashMap<NodeId, ImgEvent>,
+    /// Event tasks queued from `img_events` that have not run yet.
+    img_event_tasks: usize,
     /// What each `<object>` represents (HTML §4.8.7, [`objects`]).
     objects: HashMap<NodeId, ObjectState>,
     decoded: BTreeMap<ImageKey, Arc<ImageData>>,
@@ -637,7 +665,9 @@ impl Page {
             img_elements: Vec::new(),
             img_set: HashSet::new(),
             img_bindings: HashMap::new(),
-            img_events: Vec::new(),
+            next_img_request: 0,
+            img_events: HashMap::new(),
+            img_event_tasks: 0,
             objects: HashMap::new(),
             decoded: BTreeMap::new(),
             resources: ImageResources::default(),
@@ -749,7 +779,7 @@ impl Page {
         self.sheets
             .iter()
             .filter(|s| {
-                s.enabled
+                !s.disabled
                     && s.sheet.is_some()
                     && s.media.as_ref().is_none_or(|m| m.evaluate(&self.device))
             })
@@ -927,10 +957,7 @@ impl Page {
         let type_ok = type_attr
             .as_deref()
             .is_none_or(|t| t.is_empty() || t == "text/css");
-        let mut enabled = true;
-        if !title.is_empty() && preferred_set.is_some_and(|p| p != title) {
-            enabled = false;
-        }
+        let disabled = !title.is_empty() && preferred_set.is_some_and(|p| p != title);
         let source = if is_link {
             let rel = el.get_attr(&atoms::REL).map(rel_tokens).unwrap_or_default();
             if !rel.iter().any(|t| t == "stylesheet") {
@@ -963,7 +990,7 @@ impl Page {
             }
             SheetSource::Inline
         };
-        self.register_sheet(node, source, media, enabled, blocking);
+        self.register_sheet(node, source, media, disabled, blocking);
     }
 
     /// CSSOM §6.3.2 "The xml-stylesheet processing instruction": a linked
@@ -985,7 +1012,7 @@ impl Page {
             );
             return;
         }
-        let enabled = pi.title.is_empty() || preferred_set.is_none_or(|p| p == pi.title);
+        let disabled = !pi.title.is_empty() && preferred_set.is_some_and(|p| p != pi.title);
         let Some(url) = self.resolve(&pi.href) else {
             return;
         };
@@ -993,22 +1020,22 @@ impl Page {
         let source = SheetSource::Linked {
             url: Arc::from(url.as_str()),
         };
-        self.register_sheet(node, source, media, enabled, blocking);
+        self.register_sheet(node, source, media, disabled, blocking);
     }
 
     /// Add a style sheet slot: parse an inline sheet, or start fetching a
-    /// linked one. Blocking applies only to sheets that are enabled and
+    /// linked one. Blocking applies only to sheets that are not disabled and
     /// match their media now.
     fn register_sheet(
         &mut self,
         node: NodeId,
         source: SheetSource,
         media: Option<MediaList>,
-        enabled: bool,
+        disabled: bool,
         blocking: SheetBlocking,
     ) {
         let media_matches = media.as_ref().is_none_or(|m| m.evaluate(&self.device));
-        let applies = media_matches && enabled;
+        let applies = media_matches && !disabled;
         let blocking = SheetBlocking {
             render: blocking.render && applies,
             scripts: blocking.scripts && applies,
@@ -1026,8 +1053,7 @@ impl Page {
                     node,
                     source,
                     media,
-                    enabled,
-                    disabled: false,
+                    disabled,
                     sheet: Some(sheet.clone()),
                 });
                 let encoding = self.encoding;
@@ -1040,8 +1066,7 @@ impl Page {
                     node,
                     source,
                     media,
-                    enabled,
-                    disabled: false,
+                    disabled,
                     sheet: None,
                 });
                 let Ok(parsed) = Url::parse(&url_str) else {
@@ -1103,11 +1128,30 @@ impl Page {
     /// Re-process the sheet of a `<style>`, `<link>` or `xml-stylesheet`
     /// processing instruction after its text or attributes changed (HTML
     /// §4.2.6 "update a style block", §4.2.4 "process the linked
-    /// resource"). Not parser-inserted any more: nothing blocks.
+    /// resource"). Not parser-inserted any more: nothing blocks. New text
+    /// makes a new sheet, with a fresh disabled flag.
     fn resync_sheet(&mut self, node: NodeId) {
         self.remove_sheet(node);
         if self.doc.is_connected(node) {
             self.add_sheet(node, SheetBlocking::default());
+        }
+    }
+
+    /// [`Self::resync_sheet`] after the `media`, `type` or `title` of a
+    /// `<style>` changed: CSSOM §6.1 updates the existing sheet's media and
+    /// title, so its disabled flag stays as script or the preferred set
+    /// left it (a sheet the change makes valid starts as a new one).
+    fn resync_style_attribute(&mut self, node: NodeId) {
+        let disabled = self
+            .sheets
+            .iter()
+            .find(|s| s.node == node)
+            .map(|s| s.disabled);
+        self.resync_sheet(node);
+        if let Some(disabled) = disabled
+            && let Some(slot) = self.sheets.iter_mut().find(|s| s.node == node)
+        {
+            slot.disabled = disabled;
         }
     }
 
@@ -1201,7 +1245,7 @@ impl Page {
         let active: Vec<Arc<Stylesheet>> = self
             .sheets
             .iter()
-            .filter(|s| s.enabled && !s.disabled)
+            .filter(|s| !s.disabled)
             .filter_map(|s| s.sheet.clone())
             .collect();
         let same = active.len() == self.active_sheets.len()
@@ -1319,16 +1363,52 @@ impl Page {
         key
     }
 
-    /// Select the source of an `<img>` and bind the element to its image.
+    /// Whether an `<img>` without a usable source still has one in the
+    /// sense of HTML §4.8.4.3 "update the image data" step 9: a `src` or
+    /// `srcset` attribute, or a `<picture>` parent.
+    fn img_has_source(&self, img: NodeId) -> bool {
+        self.doc
+            .element(img)
+            .is_some_and(|e| e.has_attr(&atoms::SRC) || e.has_attr(&atoms::SRCSET))
+            || self
+                .doc
+                .parent(img)
+                .is_some_and(|p| self.doc.is_html_element(p, &atoms::PICTURE))
+    }
+
+    /// HTML §4.8.4.3 "update the image data": select the source of an
+    /// `<img>` and make its request. A source that is unchanged since the
+    /// element's last request starts nothing (a rescan, a changed device
+    /// or an insertion after removal do not make a new request). An empty
+    /// or unparsable source, or an image the per-document limit refuses,
+    /// queues an `error` event.
     fn bind_img(&mut self, img: NodeId) {
-        let Some(selected) = select_image_source(&self.doc, img, &self.device) else {
-            self.unbind_img(img);
-            return;
+        let selected = select_image_source(&self.doc, img, &self.device);
+        let (source, url, density): (Arc<str>, Option<Arc<str>>, f32) = match selected {
+            Some(selected) => {
+                let text = selected.url.trim();
+                match self.resolve(text) {
+                    Some(url) => {
+                        let url: Arc<str> = Arc::from(url.as_str());
+                        (url.clone(), Some(url), selected.density)
+                    }
+                    None => (Arc::from(text), None, selected.density),
+                }
+            }
+            None if self.img_has_source(img) => (Arc::from(""), None, 1.0),
+            None => {
+                self.detach_img(img);
+                self.drop_img_layout(img);
+                return;
+            }
         };
-        let Some(url) = self.resolve(selected.url.trim()) else {
-            self.unbind_img(img);
+        if let Some(old) = self.img_bindings.get_mut(&img)
+            && old.source == source
+        {
+            old.density = density;
+            self.publish_img(img);
             return;
-        };
+        }
         if self
             .doc
             .element(img)
@@ -1337,93 +1417,123 @@ impl Page {
         {
             report(CompatArea::Html, "loading=lazy (images load eagerly)", "");
         }
-        let url: Arc<str> = Arc::from(url.as_str());
-        if let Some(old) = self.img_bindings.get(&img)
-            && old.url == url
-        {
-            let density = selected.density;
-            if let Some(b) = self.img_bindings.get_mut(&img) {
-                b.density = density;
-            }
-            self.publish_img(img);
-            return;
-        }
         // Switching sources (a new DPR or viewport selected another
         // candidate): keep showing the current image until the new one is
-        // ready (HTML §4.8.4.3.? "update the image data" keeps the current
+        // ready (HTML §4.8.4.3 "update the image data" keeps the current
         // request while the pending request loads).
-        if let Some(old) = self.img_bindings.remove(&img)
-            && let Some(entry) = self.images.get_mut(&old.url)
-        {
-            entry.imgs.retain(|&n| n != img);
-        }
+        self.detach_img(img);
+        let request = self.next_img_request;
+        self.next_img_request += 1;
+        let requested = match &url {
+            Some(url) => self.request_image(url),
+            None => false,
+        };
         self.img_bindings.insert(
             img,
             ImgBinding {
-                url: url.clone(),
-                density: selected.density,
+                source,
+                requested,
+                density,
+                request,
             },
         );
-        if self.request_image(&url) {
-            let settled = self.images.get_mut(&url).and_then(|entry| {
-                entry.imgs.push(img);
-                match entry.state {
-                    ImageState::Ready { .. } => Some(true),
-                    ImageState::Failed => Some(false),
-                    ImageState::Fetching | ImageState::Decoding => None,
-                }
-            });
-            self.publish_img(img);
-            // An image that is already known settles at once; the others
-            // when their request finishes.
-            if let Some(ok) = settled {
-                self.queue_img_event(img, &url, ok);
+        let Some(url) = url.filter(|_| requested) else {
+            self.drop_img_layout(img);
+            self.queue_img_event(img, request, false);
+            return;
+        };
+        let settled = self.images.get_mut(&url).and_then(|entry| {
+            let settled = match entry.state {
+                ImageState::Ready { .. } => Some(true),
+                ImageState::Failed => Some(false),
+                ImageState::Fetching | ImageState::Decoding => None,
+            };
+            if settled.is_none() {
+                entry.imgs.insert(img, request);
             }
+            settled
+        });
+        self.publish_img(img);
+        // An image that is already known settles at once; the others when
+        // their request finishes.
+        if let Some(ok) = settled {
+            if !ok {
+                self.drop_img_layout(img);
+            }
+            self.queue_img_event(img, request, ok);
         }
     }
 
-    fn queue_img_event(&mut self, img: NodeId, url: &Arc<str>, ok: bool) {
-        if self.img_events.len() < MAX_IMG_EVENTS {
-            self.img_events.push((img, url.clone(), ok));
+    /// Queue the `load` (`ok`) or `error` event of `img`'s `request`. It
+    /// delays the document's load event until its task has run.
+    fn queue_img_event(&mut self, img: NodeId, request: u64, ok: bool) {
+        if self.scripts.enabled() {
+            self.img_events.insert(img, ImgEvent { request, ok });
         }
     }
 
     /// The `load` (true) and `error` (false) events due at `<img>`
-    /// elements whose current request finished. A request replaced since
-    /// (the element's source changed, or it left the document) fires
-    /// nothing (HTML §4.8.4.3 "update the image data" step 10: abort the
-    /// previous request).
+    /// elements whose current request finished, in the order the requests
+    /// were made. The caller queues a task for each and tells
+    /// [`Self::img_event_tasks_queued`] how many it queued; each task
+    /// ends with [`Self::img_event_fired`].
     pub(crate) fn take_img_events(&mut self) -> Vec<(NodeId, bool)> {
-        std::mem::take(&mut self.img_events)
-            .into_iter()
-            .filter(|(img, url, _)| self.img_bindings.get(img).is_some_and(|b| b.url == *url))
-            .map(|(img, _, ok)| (img, ok))
-            .collect()
+        let mut due: Vec<(NodeId, ImgEvent)> = self
+            .img_events
+            .drain()
+            .filter(|(img, e)| {
+                self.img_bindings
+                    .get(img)
+                    .is_some_and(|b| b.request == e.request)
+            })
+            .collect();
+        due.sort_by_key(|(_, e)| e.request);
+        due.into_iter().map(|(img, e)| (img, e.ok)).collect()
     }
 
-    fn unbind_img(&mut self, img: NodeId) {
-        if let Some(old) = self.img_bindings.remove(&img) {
-            if let Some(entry) = self.images.get_mut(&old.url) {
-                entry.imgs.retain(|&n| n != img);
-            }
-            if self.resources.by_node.remove(&img).is_some() {
-                self.doc.mark_dirty(img, NodeFlags::LAYOUT_DIRTY);
-            }
+    /// `count` event tasks were queued for events from
+    /// [`Self::take_img_events`] (HTML §4.8.4.3: the image delays the load
+    /// event until its task has fired the event).
+    pub(crate) fn img_event_tasks_queued(&mut self, count: usize) {
+        self.img_event_tasks = self.img_event_tasks.saturating_add(count);
+    }
+
+    /// An `<img>` event task has run.
+    pub(crate) fn img_event_fired(&mut self) {
+        self.img_event_tasks = self.img_event_tasks.saturating_sub(1);
+    }
+
+    /// Forget `img`'s request: it no longer waits for its image, and its
+    /// queued event is dropped.
+    fn detach_img(&mut self, img: NodeId) {
+        if let Some(old) = self.img_bindings.remove(&img)
+            && old.requested
+            && let Some(entry) = self.images.get_mut(&old.source)
+        {
+            entry.imgs.remove(&img);
+        }
+        self.img_events.remove(&img);
+    }
+
+    /// The image of `img` is gone for layout.
+    fn drop_img_layout(&mut self, img: NodeId) {
+        if self.resources.by_node.remove(&img).is_some() {
+            self.doc.mark_dirty(img, NodeFlags::LAYOUT_DIRTY);
         }
     }
 
-    /// Publish a bound `<img>`'s image to layout once it is decoded, with
-    /// its density-corrected natural size (HTML §4.8.4.3 "density-corrected
-    /// natural width and height").
-    fn publish_img(&mut self, img: NodeId) {
-        let Some(binding) = self.img_bindings.get(&img) else {
-            return;
-        };
-        let Some(entry) = self.images.get(&binding.url) else {
-            return;
-        };
+    /// The decoded image of `img`'s current request with its
+    /// density-corrected natural size (HTML §4.8.4.3 "density-corrected
+    /// natural width and height"), whether or not the element is in the
+    /// document; `None` while the request is unfinished or failed.
+    pub(crate) fn img_loaded(&self, img: NodeId) -> Option<LoadedImage> {
+        let binding = self.img_bindings.get(&img)?;
+        if !binding.requested {
+            return None;
+        }
+        let entry = self.images.get(&binding.source)?;
         let ImageState::Ready { width, height } = entry.state else {
-            return;
+            return None;
         };
         let density = if binding.density.is_finite() && binding.density > 0.0 {
             binding.density
@@ -1431,10 +1541,22 @@ impl Page {
             1.0
         };
         let corrected = |v: u32| ((v as f32 / density).round() as u32).max(1);
-        let loaded = LoadedImage {
+        Some(LoadedImage {
             key: entry.key,
             width: corrected(width),
             height: corrected(height),
+        })
+    }
+
+    /// Publish a bound `<img>`'s image to layout once it is decoded, with
+    /// its density-corrected natural size.
+    fn publish_img(&mut self, img: NodeId) {
+        // Only elements in the document take part in layout.
+        if !self.img_set.contains(&img) {
+            return;
+        }
+        let Some(loaded) = self.img_loaded(img) else {
+            return;
         };
         if self.resources.by_node.insert(img, loaded) != Some(loaded) {
             self.doc.mark_dirty(img, NodeFlags::LAYOUT_DIRTY);
@@ -1483,7 +1605,7 @@ impl Page {
             ImageEntry {
                 key,
                 state,
-                imgs: Vec::new(),
+                imgs: HashMap::new(),
                 css_users: Vec::new(),
                 css: false,
             },
@@ -1795,12 +1917,10 @@ impl Page {
             return;
         };
         entry.state = ImageState::Failed;
-        let imgs = entry.imgs.clone();
-        for img in imgs {
-            if self.resources.by_node.remove(&img).is_some() {
-                self.doc.mark_dirty(img, NodeFlags::LAYOUT_DIRTY);
-            }
-            self.queue_img_event(img, url, false);
+        let waiting = std::mem::take(&mut entry.imgs);
+        for (img, request) in waiting {
+            self.drop_img_layout(img);
+            self.queue_img_event(img, request, false);
         }
     }
 
@@ -1901,13 +2021,13 @@ impl Page {
         };
         entry.state = ImageState::Ready { width, height };
         let key = entry.key;
-        let imgs = entry.imgs.clone();
+        let waiting = std::mem::take(&mut entry.imgs);
         let css = entry.css;
         let users = entry.css_users.clone();
         self.decoded.insert(key, Arc::new(decoded.data));
-        for img in imgs {
+        for (img, request) in waiting {
             self.publish_img(img);
-            self.queue_img_event(img, url, true);
+            self.queue_img_event(img, request, true);
         }
         if css {
             self.resources
@@ -1932,11 +2052,21 @@ impl Page {
     // ------------------------------------------------------------------
 
     /// Subresources still loading (style sheets, imports, images,
-    /// scripts), or the document has not reached the load point of HTML
+    /// scripts), images whose `load` or `error` event has not fired, or
+    /// the document has not reached the load point of HTML
     /// §13.2.7 "the end" (still parsing, or deferred or async scripts not
     /// yet run).
     pub(crate) fn is_loading(&self) -> bool {
-        self.loads_done < self.loads_total || self.phase < LoadPhase::Load
+        self.loads_done < self.loads_total
+            || self.phase < LoadPhase::Load
+            || self.img_event_pending()
+    }
+
+    /// An `<img>` event is due or queued but has not fired: the image
+    /// still delays the document's load event (HTML §4.8.4.3 "update the
+    /// image data": the request delays it until its task has run).
+    pub(crate) fn img_event_pending(&self) -> bool {
+        !self.img_events.is_empty() || self.img_event_tasks > 0
     }
 
     /// Whether any fetch or decode is outstanding (favicon included).

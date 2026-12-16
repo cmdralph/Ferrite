@@ -834,3 +834,44 @@ fn first_letter_and_first_line_appearing_or_disappearing_mark_children_dirty() {
         "{flags:?}"
     );
 }
+
+/// An `auto` `align-self`/`justify-self` takes the parent's
+/// `align-items`/`justify-items` (Box Alignment 3 §6.1, §6.2), so a change
+/// of the parent's value restyles its children: both when they hold a
+/// copy of the old value and when the parent's value was `normal` and
+/// nothing was copied. Children with their own value, and children of a
+/// parent whose other properties change, are not restyled.
+#[test]
+fn items_changes_reach_children_with_auto_self_alignment() {
+    use ferrite_css::values::Align;
+    let html = "<div id=p class=f><div id=a></div><div id=b class=own></div></div>";
+    let css = ".f { display: flex } .own { align-self: start; justify-self: end } \
+              .c { align-items: center; justify-items: center } \
+              .e { align-items: flex-end; justify-items: start } \
+              .bg { background: red }";
+    let mut p = Page::new(html, css);
+    let fg = |p: &Page, id: &str| p.styles.get(p.id(id)).unwrap().flex_grid.clone();
+    // Normal to another value: nothing was copied before.
+    assert_eq!(fg(&p, "a").align_self, Align::Auto);
+    p.set_class("p", "f c");
+    p.restyle();
+    assert_eq!(fg(&p, "a").align_self, Align::Center);
+    assert_eq!(fg(&p, "a").justify_self, Align::Center);
+    // One value to another: the copy is replaced.
+    p.set_class("p", "f e");
+    p.restyle();
+    assert_eq!(fg(&p, "a").align_self, Align::FlexEnd);
+    assert_eq!(fg(&p, "a").justify_self, Align::Start);
+    // Back to `normal`.
+    p.set_class("p", "f");
+    p.restyle();
+    assert_eq!(fg(&p, "a").align_self, Align::Auto);
+    assert_eq!(fg(&p, "a").justify_self, Align::Auto);
+    // The child with its own values keeps them throughout.
+    assert_eq!(fg(&p, "b").align_self, Align::Start);
+    assert_eq!(fg(&p, "b").justify_self, Align::End);
+    // A parent change that is not the items does not restyle children.
+    p.set_class("p", "f bg");
+    let stats = p.restyle();
+    assert_eq!(stats.elements_styled + stats.elements_reused, 1);
+}
