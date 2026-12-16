@@ -132,3 +132,10 @@ path = "fuzz_targets/layout_flex_grid.rs"
 test = false
 doc = false
 bench = false
+
+# The same patched Boa as the workspace ([patch] tables do not reach across
+# workspaces; see ../vendor/README.md). No fuzz target depends on
+# ferrite-script yet, so cargo warns that the patch is unused.
+[patch.crates-io]
+boa_engine = { path = "../vendor/boa_engine" }
+boa_string = { path = "../vendor/boa_string" }
