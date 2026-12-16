@@ -75,8 +75,8 @@ impl CollectingSink {
 /// paint. Deterministic: the same input renders the same display list.
 ///
 /// It runs on the calling thread, which should have a stack of at least
-/// [`crate::TAB_STACK_SIZE`] (as tab threads do): layout recursion follows
-/// the box tree, up to 1000 levels.
+/// [`crate::TAB_STACK_SIZE`] (as tab threads do): scripts may use half of
+/// it, and layout recursion follows the box tree, up to 1000 levels.
 pub struct HeadlessPage {
     engine: Engine,
     rx: Mutex<Receiver<Msg>>,
@@ -1234,7 +1234,8 @@ mod tests {
     /// Layout recurses once per box-tree level (capped at 1000 levels by
     /// the layout crate); everything else is iterative or bounded. Every
     /// pattern at 1000 elements and at 3000 (beyond the cap) must run on a
-    /// thread with [`crate::TAB_STACK_SIZE`] in a debug build.
+    /// thread with half of [`crate::TAB_STACK_SIZE`] in a debug build: a
+    /// script that used the other half may ask for a layout.
     /// `FERRITE_DEEP_STACK=<bytes>` overrides the stack size, to measure
     /// the real need.
     #[test]
@@ -1242,7 +1243,7 @@ mod tests {
         let stack = std::env::var("FERRITE_DEEP_STACK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(crate::TAB_STACK_SIZE);
+            .unwrap_or(crate::TAB_STACK_SIZE / 2);
         std::thread::Builder::new()
             .stack_size(stack)
             .spawn(|| {
