@@ -144,6 +144,29 @@ fn handled_exceptions_leave_no_operands() {
     });
 }
 
+/// The same for `return()` while a generator waits in an argument.
+#[test]
+fn returned_generators_leave_no_operands() {
+    on_tab_thread(|| {
+        for waits in ["yield 1", "yield* [1, 2]"] {
+            let mut realm = small_stack_realm();
+            let r = realm.as_mut();
+            assert_eq!(
+                eval_num(
+                    r,
+                    &format!(
+                        "function f() {{}} let n = 0;\n\
+                         const it = (function* () {{ for (;;) try {{ f(1, {waits}); }} finally {{ f(); n++; continue; }} }})();\n\
+                         it.next(); for (let i = 0; i < 5000; i++) it.return(); n"
+                    )
+                ),
+                5000.0,
+                "{waits}"
+            );
+        }
+    });
+}
+
 /// What is dropped when an exception is caught is never a value in use: the
 /// value of a `return` outlives the `finally` blocks it passes, whatever
 /// they catch, and so do the operands of suspended and outer calls.
@@ -217,6 +240,11 @@ fn handlers_keep_the_values_in_use() {
                 "(function () {{ const it = (function* () {{ try {{ join('a', yield* (function* () {{ try {{ yield 1; }} finally {{ {THROWN} }} }})()); }} finally {{ {THROWN} }} }})(); it.next(); return it.return('r').value; }})()"
             ),
             "r",
+        ),
+        (
+            "return() through yield*, loops, patterns and catch",
+            "(function () { const log = [], it = (function* () { try { for (const x of closing(() => { log.push('loop'); return {}; })) try { const [p = join('a', yield* closing(() => { log.push('inner'); return { done: true, value: 'v' }; }))] = []; } catch { log.push('catch'); } finally { log.push('finally'); } } finally { log.push('end'); } })(); it.next(); const r = it.return('r'); return join(...log, r.value, r.done); })()".to_string(),
+            "inner-loop-finally-end-v-true",
         ),
         (
             "throw() into a pending call",
