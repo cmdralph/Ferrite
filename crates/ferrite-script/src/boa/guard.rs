@@ -187,7 +187,7 @@ pub(crate) fn guarded<T: 'static>(
             // The residual case: refused before `run`, so the work is still
             // the innermost pending one.
             drop(state.pop_guarded());
-            Err(entered.err().unwrap_or_else(|| stack_overflow()))
+            Err(entered.err().unwrap_or_else(stack_overflow))
         }
     }
 }

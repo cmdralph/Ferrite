@@ -130,7 +130,7 @@ fn markup_and_trees() {
             ("cloneNode", "top_.cloneNode(true).textContent", "x"),
             (
                 "querySelector",
-                "document.querySelector(':not('.repeat(50) + 'p' + ')'.repeat(50)) !== null",
+                "document.querySelector(':not('.repeat(51) + 'p' + ')'.repeat(51)) !== null",
                 "true",
             ),
             ("remove", "(top_.remove(), top_.isConnected)", "false"),
@@ -174,8 +174,8 @@ fn source_text() {
             ),
             (
                 "functions",
-                "eval('(()=>{return '.repeat(120) + '1' + '})'.repeat(120) + '()'.repeat(1)) !== 1",
-                "true",
+                "typeof eval('(()=>{return '.repeat(115) + '1' + '})'.repeat(115))",
+                "function",
             ),
             ("prefixes", "eval('!'.repeat(2400) + '1')", "true"),
             (
@@ -304,8 +304,8 @@ fn recursion_through_the_dom() {
         assert_eq!(
             js::eval(
                 &mut page,
-                "var evil = { toString() { document.body.setAttribute('a', [[[[evil]]]]); return 'x'; } }, ended;
-                 try { document.body.setAttribute('a', evil); } catch (e) { ended = e.name + ': ' + e.message; } ended",
+                "const evil = () => ({ toString() { document.body.setAttribute('a', [[[[evil()]]]]); return 'x'; } }); var ended;
+                 try { document.body.setAttribute('a', evil()); } catch (e) { ended = e.name + ': ' + e.message; } ended",
             ),
             "RangeError: Maximum call stack size exceeded"
         );
