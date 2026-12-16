@@ -1965,8 +1965,16 @@ impl<'a> Layouter<'a> {
         let first_baseline = kids.first_baseline.map(|v| v - origin.y);
         let last_baseline = kids.last_baseline.map(|v| v - origin.y);
         let mut lines: Vec<LineFragment> = Vec::new();
-        if let Some(t) = kids.ifc_top {
-            let dy = t - origin.y;
+        // Without a resolved top the lines are the zero-height ones that
+        // keep positioned inline boxes of an otherwise empty block (CSS 2.1
+        // §10.1, `inline::layout`): at the block's content top, which the
+        // collapsed margins do not move.
+        let dy = match kids.ifc_top {
+            Some(t) => Some(t - origin.y),
+            None if !kids.lines.is_empty() => Some(content_top),
+            None => None,
+        };
+        if let Some(dy) = dy {
             lines.reserve(kids.lines.len());
             for mut l in kids.lines {
                 l.rect.origin.x += content_left;

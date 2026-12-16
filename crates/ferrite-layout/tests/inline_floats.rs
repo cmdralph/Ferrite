@@ -245,3 +245,58 @@ fn an_empty_relative_inline_is_the_containing_block_of_its_abspos_child() {
     assert_eq!(p.rect("c").height(), 100.0);
     assert_eq!(p.rect("n").y(), 107.0);
 }
+
+#[test]
+fn a_list_item_holding_only_a_relative_inline_with_an_abspos_child_keeps_its_marker_line() {
+    // CSS Lists 3 §3.1: the marker needs a line box. The zero-height line
+    // that keeps the relative inline (§9.4.2, §10.1) is not that line.
+    let p = page(&format!(
+        "<style>{BASE} li{{width:200px}} #r{{position:relative}} #a{{position:absolute}}</style>
+         <ul style='margin:0;padding:0 0 0 40px'><li id=l><a id=r><b id=a>x</b></a></li></ul><div id=n>X</div>"
+    ));
+    assert_eq!(p.rect("l").height(), 20.0);
+    assert_eq!(p.rect("n").y(), 20.0);
+}
+
+#[test]
+fn an_empty_block_holding_a_relative_inline_with_an_abspos_child_collapses_through() {
+    // CSS 2.1 §9.4.2: the zero-height line box is treated as not existing
+    // for anything but positioning its contents, so the margins of the
+    // block still collapse through it (§8.3.1): A and B are 20px apart.
+    let p = page(&format!(
+        "<style>{BASE} p{{margin:0}} #m{{margin:20px 0}} #r{{position:relative}}
+         #a{{position:absolute;top:0;left:0;width:10px;height:10px}}</style>
+         <p id=pa>A</p><div id=m><span id=r><b id=a></b></span></div><p id=pb>B</p>"
+    ));
+    assert_eq!(p.rect("pb").y(), 40.0);
+    // The abspos box is still inside the relative inline's containing block.
+    assert_eq!(p.rect("a").width(), 10.0);
+}
+
+#[test]
+fn an_empty_leading_block_with_a_relative_abspos_holder_lets_margins_collapse_with_its_parent() {
+    // The holder block at the start of a parent does not stop the next
+    // heading's top margin from collapsing with the parent's.
+    let p = page(&format!(
+        "<style>{BASE} #w{{margin-top:0}} #h{{margin:30px 0 0}} #r{{position:relative}}
+         #a{{position:absolute}}</style>
+         <div id=w><span id=r><b id=a></b></span><h3 id=h style='font-size:20px'>H</h3></div>"
+    ));
+    // The wrapper's top edge is at the collapsed margin, not 0.
+    assert_eq!(p.rect("w").y(), 30.0);
+    assert_eq!(p.rect("h").y(), 30.0);
+}
+
+#[test]
+fn an_abspos_box_in_a_collapsed_through_holder_block_has_its_static_position_there() {
+    // The block is empty and zero-height, at the end of the collapsed
+    // margin (CSS 2.1 §8.3.1); the box's static position is its content top.
+    let p = page(&format!(
+        "<style>{BASE} p{{margin:0}} #m{{margin:20px 0}} #r{{position:relative}}
+         #a{{position:absolute;width:10px;height:10px}}</style>
+         <p>A</p><div id=m><span id=r><b id=a></b></span></div><p id=pb>B</p>"
+    ));
+    assert_eq!(p.rect("m"), r(0.0, 40.0, 200.0, 0.0));
+    assert_eq!(p.rect("a"), r(0.0, 40.0, 10.0, 10.0));
+    assert_eq!(p.rect("pb").y(), 40.0);
+}

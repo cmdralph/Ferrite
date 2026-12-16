@@ -652,34 +652,6 @@ fn line_holds_abspos_containing_block(p: &PreparedIfc, line: &Line) -> bool {
     })
 }
 
-/// [`line_holds_abspos_containing_block`] for any line of the IFC: an
-/// absolutely positioned box inside a relatively positioned inline box.
-fn ifc_holds_abspos_containing_block(p: &PreparedIfc) -> bool {
-    let mut open: Vec<u32> = Vec::new();
-    for it in &p.items {
-        match it {
-            Item::Start { ibox, .. } => open.push(*ibox),
-            Item::End { .. } => {
-                open.pop();
-            }
-            Item::Abspos { .. }
-                if open.iter().any(|&b| {
-                    p.boxes.get(b as usize).is_some_and(|ib| {
-                        matches!(
-                            ib.style.box_.position,
-                            Position::Relative | Position::Sticky
-                        )
-                    })
-                }) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 /// An inline box present on a line.
 pub(super) struct LBox {
     pub ibox: u32,
@@ -1186,11 +1158,12 @@ pub(crate) fn layout(
     // Blink and Gecko (CSS Lists 3 §3.1 places the marker against the
     // first line box).
     let marker_line = !p0.has_content && l.b(id).marker.is_some();
-    // Without content the block's margins collapse through it, unless a
+    // Without content the block's margins collapse through it, also when a
     // positioned inline box keeps a zero-height line for the boxes in it
-    // ([`holds_abspos_containing_block`]).
-    let holder = !p0.has_content && !marker_line && ifc_holds_abspos_containing_block(&p0);
-    let top = if p0.has_content || marker_line || holder {
+    // (that line box is treated as not existing for anything but
+    // positioning those boxes, CSS 2.1 §9.4.2; the lines are placed at the
+    // content top, see `layout_in_flow_block`'s `finish_ordered`).
+    let top = if p0.has_content || marker_line {
         Some(seq.resolve())
     } else {
         None
@@ -1445,8 +1418,10 @@ pub(crate) fn layout(
             break;
         }
     }
+    // (The zero-height lines of relative inlines holding abspos boxes are
+    // not the line box of the marker: they have no baseline.)
     if marker_line
-        && out.lines.is_empty()
+        && out.first_baseline.is_none()
         && let Some(strut) = p0.boxes.first()
     {
         let m = &strut.metrics;
