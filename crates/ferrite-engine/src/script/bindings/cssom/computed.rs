@@ -12,7 +12,9 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use ferrite_css::computed::PseudoElement;
-use ferrite_css::cssom::{UsedValues, needs_layout, resolved_property_names, resolved_value};
+use ferrite_css::cssom::{
+    UsedGridAxis, UsedValues, needs_layout, resolved_property_names, resolved_value,
+};
 use ferrite_css::values::{
     BoxSizing, Display, DisplayInside, LengthPercentageOrAuto, Position, Size as StyleSize,
 };
@@ -20,6 +22,7 @@ use ferrite_css::{ComputedStyle, Device};
 use ferrite_dom::NodeId;
 use ferrite_gfx::{Point, Rect, SideOffsets, Size};
 use ferrite_layout::fragment::{BoxFragment, BoxFragmentKind, Fragment, FragmentTree};
+use ferrite_layout::grid::GridAxisTracks;
 use ferrite_script::{CallArgs, ErrorKind, Realm, Throw, Value};
 
 use super::declaration;
@@ -421,10 +424,46 @@ impl super::CssomState {
             index.build(page.layout_tree().fragments());
             index.layout = Some(key);
         }
-        match index.boxes.get(&(element, pseudo)) {
-            Some(info) => used_from_box(info, style, page.device()),
-            None => UsedValues::default(),
+        let Some(info) = index.boxes.get(&(element, pseudo)) else {
+            return UsedValues::default();
+        };
+        let mut used = used_from_box(info, style, page.device());
+        if pseudo.is_none() && is_grid_container(style) {
+            // Grid 2 §7.2.6: the used track lists of the container's latest
+            // layout, found by its content box.
+            let (bb, border, padding) =
+                info.table_box
+                    .unwrap_or((info.border_box, info.border, info.padding));
+            let content = Size::new(
+                bb.width() - border.left - border.right - padding.left - padding.right,
+                bb.height() - border.top - border.bottom - padding.top - padding.bottom,
+            );
+            if let Some(tracks) = page.layout_tree().grid_tracks(element, content) {
+                used.grid_template_columns = Some(used_axis(&tracks.columns));
+                used.grid_template_rows = Some(used_axis(&tracks.rows));
+            }
         }
+        used
+    }
+}
+
+/// Is the box of an element with `style` a grid container?
+fn is_grid_container(style: &ComputedStyle) -> bool {
+    matches!(
+        style.display(),
+        Display::Normal {
+            inside: DisplayInside::Grid,
+            ..
+        }
+    )
+}
+
+fn used_axis(axis: &GridAxisTracks) -> UsedGridAxis {
+    UsedGridAxis {
+        sizes: axis.sizes.clone(),
+        leading_implicit: axis.leading_implicit,
+        auto_repeats: axis.auto_repeats,
+        subgrid_lines: axis.subgrid_lines.clone(),
     }
 }
 

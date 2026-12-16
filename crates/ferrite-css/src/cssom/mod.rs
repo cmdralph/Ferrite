@@ -51,7 +51,9 @@ use crate::properties::{
 use crate::syntax::{ComponentValue, RawDeclaration, Token};
 use crate::values::{Direction, WritingMode};
 
-pub use resolved::{UsedValues, needs_layout, resolved_property_names, resolved_value};
+pub use resolved::{
+    UsedGridAxis, UsedValues, needs_layout, resolved_property_names, resolved_value,
+};
 
 /// The name of a declared property.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

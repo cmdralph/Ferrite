@@ -44,12 +44,40 @@ pub struct UsedValues {
     /// `perspective-origin` percentages and of `translate()` percentages.
     pub border_box_width: Option<f32>,
     pub border_box_height: Option<f32>,
-    /// Used track sizes of a grid container, px.
-    pub grid_template_rows: Option<Vec<f32>>,
-    pub grid_template_columns: Option<Vec<f32>>,
+    /// The used track lists of a grid container (Grid 2 §7.2.6).
+    pub grid_template_rows: Option<UsedGridAxis>,
+    pub grid_template_columns: Option<UsedGridAxis>,
     /// The element is a flex or grid item: its automatic minimum size
     /// resolves to `auto` instead of `0px` (CSS Sizing 3 §5.1).
     pub flex_or_grid_item: bool,
+}
+
+/// The used track list of one axis of a grid container (Grid 2 §7.2.6),
+/// as layout made it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsedGridAxis {
+    /// The used size of every track in grid order, the implicit ones
+    /// included (collapsed `auto-fit` tracks are `0`), px.
+    pub sizes: Vec<f32>,
+    /// How many of `sizes` are implicit tracks before the explicit grid.
+    pub leading_implicit: usize,
+    /// The number of repetitions the template's `auto-fill` / `auto-fit`
+    /// `repeat()` made (`None`: inferred from the number of tracks).
+    pub auto_repeats: Option<usize>,
+    /// For a subgridded axis: the line names of the subgrid's own
+    /// `<line-name-list>`, one list for each of its lines (Grid 2 §9).
+    pub subgrid_lines: Option<Vec<Vec<std::sync::Arc<str>>>>,
+}
+
+impl UsedGridAxis {
+    /// An axis of `sizes` with the explicit grid starting at the first
+    /// track.
+    pub fn from_sizes(sizes: Vec<f32>) -> Self {
+        UsedGridAxis {
+            sizes,
+            ..UsedGridAxis::default()
+        }
+    }
 }
 
 /// Longhands whose resolved value depends on layout.
@@ -1014,7 +1042,9 @@ fn track_items(items: &[TrackListItem], depth: usize) -> String {
 /// names of the template placed before the tracks they precede, `repeat()`
 /// expanded to as many tracks as were made. Tracks beyond the template
 /// (implicit ones) follow with no names.
-fn used_track_list(items: &[TrackListItem], sizes: &[f32]) -> String {
+fn used_track_list(items: &[TrackListItem], axis: &UsedGridAxis) -> String {
+    let leading = axis.leading_implicit.min(axis.sizes.len());
+    let (implicit, sizes) = axis.sizes.split_at(leading);
     /// One level of the walk: the items, how far we are, and the number
     /// of times the whole list still is to be run.
     struct Frame<'a> {
@@ -1042,7 +1072,7 @@ fn used_track_list(items: &[TrackListItem], sizes: &[f32]) -> String {
         }
         n
     }
-    let mut out = String::new();
+    let mut out = join(implicit, " ", |size| px(*size));
     let mut pending: Vec<std::sync::Arc<str>> = Vec::new();
     let mut made = 0usize;
     let fixed = track_count(items, false);
@@ -1087,11 +1117,14 @@ fn used_track_list(items: &[TrackListItem], sizes: &[f32]) -> String {
                     RepeatCount::Count(c) => u64::from(*c),
                     // As many runs as are needed for the tracks the
                     // fixed part leaves over.
-                    RepeatCount::AutoFill | RepeatCount::AutoFit if per_run > 0 => {
-                        let left = (sizes.len() as u64).saturating_sub(fixed);
-                        left.div_ceil(per_run)
-                    }
-                    _ => 0,
+                    RepeatCount::AutoFill | RepeatCount::AutoFit => match axis.auto_repeats {
+                        Some(n) => n as u64,
+                        None if per_run > 0 => {
+                            let left = (sizes.len() as u64).saturating_sub(fixed);
+                            left.div_ceil(per_run)
+                        }
+                        None => 0,
+                    },
                 };
                 if per_run > 0 && runs > 0 && stack.len() <= MAX_EXPR_DEPTH {
                     stack.push(Frame {
@@ -1118,7 +1151,27 @@ fn used_track_list(items: &[TrackListItem], sizes: &[f32]) -> String {
     out
 }
 
-fn grid_template(t: &GridTemplate, used: &Option<Vec<f32>>) -> String {
+/// The resolved value of `grid-template-rows` / `-columns` (Grid 2
+/// §7.2.6): on a grid container the used track list, with every track
+/// listed in px (the implicit ones too) and, for a subgrid axis, the names
+/// of its lines; otherwise the computed value.
+fn grid_template(t: &GridTemplate, used: &Option<UsedGridAxis>) -> String {
+    if let Some(axis) = used {
+        if let Some(lines) = &axis.subgrid_lines {
+            let mut s = String::from("subgrid");
+            for l in lines {
+                s.push(' ');
+                s.push_str(&names(l));
+            }
+            return s;
+        }
+        if !axis.sizes.is_empty() {
+            return match t {
+                GridTemplate::Tracks(items) => used_track_list(items, axis),
+                _ => join(&axis.sizes, " ", |size| px(*size)),
+            };
+        }
+    }
     match t {
         GridTemplate::None => "none".to_string(),
         GridTemplate::Subgrid(n) => {
@@ -1134,10 +1187,7 @@ fn grid_template(t: &GridTemplate, used: &Option<Vec<f32>>) -> String {
             }
             s
         }
-        GridTemplate::Tracks(items) => match used {
-            Some(sizes) if !sizes.is_empty() => used_track_list(items, sizes),
-            _ => track_items(items, 0),
-        },
+        GridTemplate::Tracks(items) => track_items(items, 0),
     }
 }
 

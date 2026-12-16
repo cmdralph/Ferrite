@@ -1532,3 +1532,46 @@ fn a_var_border_written_after_a_logical_border_still_wins() {
         assert_eq!(eval(&mut p, "getComputedStyle(d).borderLeftWidth"), "5px");
     });
 }
+
+/// Grid 2 §7.2.6: the resolved value of `grid-template-columns` / `-rows`
+/// on a grid container is its used track list: implicit tracks included,
+/// `repeat()` expanded (collapsed `auto-fit` tracks are `0px`), a subgrid
+/// axis `subgrid` with the names of its lines.
+#[test]
+fn grid_template_resolves_to_the_used_track_list() {
+    js::on_tab_thread(|| {
+        let mut p = page(
+            "<style>body { margin: 0 } \
+             #fill { display: grid; width: 100px; grid-auto-rows: 10px; \
+                     grid-template-columns: [a] repeat(auto-fill, [b] 30px) [c] } \
+             #fit { display: grid; width: 100px; grid-template-columns: repeat(auto-fit, 20px) minmax(0, auto) } \
+             #sub { display: grid; grid-template-columns: [a] 10px 10px 10px 10px; width: 100px } \
+             #s { display: grid; grid-column: 2 / span 2; grid-template-columns: subgrid [x] } \
+             #plain { display: block }</style>\
+             <div id=fill><i></i><i></i><i></i><i></i></div>\
+             <div id=fit><i></i><i></i></div>\
+             <div id=sub><div id=s></div></div><div id=plain></div>",
+        );
+        assert_eq!(
+            eval(
+                &mut p,
+                "const g = id => getComputedStyle(document.getElementById(id)); \
+                 [g('fill').gridTemplateColumns, g('fill').gridTemplateRows, \
+                  g('fit').gridTemplateColumns, g('sub').gridTemplateColumns, \
+                  g('s').gridTemplateColumns, g('plain').gridTemplateColumns].join('|')"
+            ),
+            "[a b] 30px [b] 30px [b] 30px [c]|10px 10px|\
+             20px 20px 0px 0px 0px 60px|[a] 10px 10px 10px 10px|\
+             subgrid [x] [] []|none"
+        );
+        // The list follows the layout after a change.
+        eval(
+            &mut p,
+            "document.getElementById('fill').style.width = '70px'",
+        );
+        assert_eq!(
+            eval(&mut p, "g('fill').gridTemplateColumns"),
+            "[a b] 30px [b] 30px [c]"
+        );
+    });
+}

@@ -59,6 +59,7 @@ mod ratio;
 mod sizing;
 mod subgrid;
 mod template;
+mod used;
 
 use std::sync::Arc;
 
@@ -81,6 +82,8 @@ use crate::style::{
     pb_v, to_content,
 };
 
+pub use used::{GridAxisTracks, GridTracks};
+
 use placement::{Area, PlaceInput, Placement};
 use sizing::{Constraint, Contribution, MaxFn, MinFn, Params, Track};
 use template::{AxisTemplate, RepeatSpace};
@@ -92,6 +95,16 @@ pub(crate) struct ItemCache {
     entries: Vec<(ItemKey, BoxOutput)>,
     /// The parent's tracks when the item is a subgrid (§9).
     subgrid: Option<subgrid::SubgridInput>,
+    /// The tracks the box made when it was laid out as a grid container.
+    used: used::Records,
+}
+
+impl ItemCache {
+    /// The used track lists of the grid container whose last layout had a
+    /// content box of `content` (width, height), see [`used`].
+    pub(crate) fn tracks(&self, content: (f32, f32)) -> Option<Arc<GridTracks>> {
+        self.used.get(content)
+    }
 }
 
 type ItemKey = (u32, u64, (u8, u32), u64);
@@ -1099,6 +1112,10 @@ pub(crate) fn layout_grid_container(
         .as_ref()
         .and_then(|i| i.rows.clone())
         .filter(|_| sub_r);
+    let sub_counts = (
+        sub_cols.as_ref().map(|a| a.count),
+        sub_rows.as_ref().map(|a| a.count),
+    );
     let col_gap = match &sub_cols {
         Some(a) => subgrid::effective_gap(&fg.column_gap, a.parent_gap, Some(content_w)),
         None => gap(&fg.column_gap, Some(content_w)),
@@ -1555,6 +1572,37 @@ pub(crate) fn layout_grid_container(
         None if b.outer == Outer::Inline => BoxFragmentKind::AtomicInline,
         None => BoxFragmentKind::Block,
     };
+    let axis_used = |layout: &AxisLayout,
+                     origin: i32,
+                     t: &AxisTemplate,
+                     template: &GridTemplate,
+                     sub_count: Option<usize>| {
+        let lines = sub_count.map(|n| {
+            used::group_by_line(&subgrid::own_line_names(template, n), n.saturating_add(1))
+        });
+        used::axis_tracks(layout, origin, t.auto_repeats(), lines)
+    };
+    let tracks = GridTracks {
+        columns: axis_used(
+            &col_layout,
+            pl.col_origin,
+            &col_t,
+            &fg.grid_template_columns,
+            sub_counts.0,
+        ),
+        rows: axis_used(
+            &row_layout,
+            pl.row_origin,
+            &row_t,
+            &fg.grid_template_rows,
+            sub_counts.1,
+        ),
+    };
+    l.cache(id)
+        .grid_item
+        .get_or_insert_with(Default::default)
+        .used
+        .record((content_w, content_h), tracks);
     let frag = BoxFragment {
         node: b.node,
         pseudo: b.pseudo,

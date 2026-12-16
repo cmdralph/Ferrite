@@ -595,3 +595,58 @@ fn dump() {
         walk(&Fragment::Box(root.clone()), 0, (0.0, 0.0), &l);
     }
 }
+
+/// The used track lists (Grid 2 §7.2.6) of the latest layout, found by the
+/// content box of the container's fragment.
+#[test]
+fn used_track_lists_are_recorded_per_layout() {
+    let l = grid(
+        "<style>#g { display: grid; width: 100px; grid-template-columns: repeat(auto-fit, 30px);
+                     grid-template-rows: 10px; grid-auto-rows: 20px }
+                #a { grid-row: -3 } #b { grid-column: 2 }</style>
+         <div id=g><div id=a></div><div id=b></div></div>",
+    );
+    let g = l.rect("g");
+    let t = l
+        .tree
+        .grid_tracks(l.id("g"), g.size)
+        .expect("a grid container records its tracks");
+    // Three repetitions fit; the empty ones collapse (`auto-fit`).
+    assert_eq!(t.columns.sizes, [30.0, 30.0, 0.0]);
+    assert_eq!(t.columns.auto_repeats, Some(3));
+    assert_eq!(t.columns.leading_implicit, 0);
+    // `grid-row: -3` made an implicit row before the explicit one.
+    assert_eq!(t.rows.sizes, [20.0, 10.0]);
+    assert_eq!(t.rows.leading_implicit, 1);
+    assert_eq!(t.rows.auto_repeats, None);
+    assert!(t.rows.subgrid_lines.is_none());
+    // A content box no layout had gives no record, and neither does a
+    // box that is no grid container.
+    assert!(
+        l.tree
+            .grid_tracks(l.id("g"), ferrite_gfx::Size::new(1.0, 1.0))
+            .is_none()
+    );
+    assert!(l.tree.grid_tracks(l.id("a"), l.rect("a").size).is_none());
+}
+
+#[test]
+fn subgrid_axes_record_the_names_of_their_lines() {
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: [p] 10px 10px 10px }
+                #s { display: grid; grid-column: 2 / span 2;
+                     grid-template-columns: subgrid [x] [] [y] }</style>
+         <div id=g><div id=s></div></div>",
+    );
+    let s = l.rect("s");
+    let t = l.tree.grid_tracks(l.id("s"), s.size).unwrap();
+    let lines = t.columns.subgrid_lines.as_ref().unwrap();
+    let names: Vec<Vec<&str>> = lines
+        .iter()
+        .map(|n| n.iter().map(|n| &**n).collect())
+        .collect();
+    // Two tracks, three lines; the parent's names are not the subgrid's.
+    assert_eq!(names, [vec!["x"], vec![], vec!["y"]]);
+    assert_eq!(t.columns.sizes.len(), 2);
+    assert!(t.rows.subgrid_lines.is_none());
+}
