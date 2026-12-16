@@ -13,14 +13,11 @@
 //! [json]: https://www.json.org/json-en.html
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON
 
-use std::{borrow::Cow, iter::once};
-
 use rustc_hash::FxHashSet;
 
 use boa_ast::scope::Scope;
 use boa_gc::{Finalize, Gc, Trace};
 use boa_macros::utf16;
-use itertools::Itertools;
 
 use crate::JsExpect;
 use crate::{
@@ -1019,9 +1016,12 @@ impl Json {
             }
         };
 
+        // FERRITE: `partial` and `final` are one buffer, whose length is checked as it grows:
+        // upstream makes a list of the members, joins them and copies the result, and a separator
+        // has a line break and the indentation.
         // 7. Let partial be a new empty List.
-        let mut partial = Vec::with_capacity(k.len());
-        let mut length = 0_usize; // FERRITE
+        let indent = state.indent.to_vec();
+        let mut r#final = utf16!("{").to_vec();
 
         // 8. For each element P of K, do
         for p in &k {
@@ -1039,78 +1039,46 @@ impl Json {
             // b. If strP is not undefined, then
             if let Some(str_p) = str_p {
                 // i. Let member be QuoteJSONString(P).
-                let mut member = Self::quote_json_string(p)?.iter().collect::<Vec<_>>();
-
                 // ii. Set member to the string-concatenation of member and ":".
-                member.push(':' as u16);
-
                 // iii. If state.[[Gap]] is not the empty String, then
-                if !state.gap.is_empty() {
-                    // 1. Set member to the string-concatenation of member and the code unit 0x0020 (SPACE).
-                    member.push(' ' as u16);
-                }
-
+                //     1. Set member to the string-concatenation of member and the code unit 0x0020 (SPACE).
                 // iv. Set member to the string-concatenation of member and strP.
-                // FERRITE: one long string can be in many places.
-                length = length.saturating_add(member.len()).saturating_add(str_p.len());
-                crate::builtins::String::check_length(length)?;
-                member.extend(str_p.iter());
-
                 // v. Append member to partial.
-                partial.push(member);
+                let key = Self::quote_json_string(p)?;
+                crate::builtins::String::check_length(
+                    [indent.len(), key.len(), str_p.len(), 4]
+                        .iter()
+                        .fold(r#final.len(), |sum, len| sum.saturating_add(*len)),
+                )?;
+                if r#final.len() > 1 {
+                    r#final.push(u16::from(b','));
+                }
+                if !state.gap.is_empty() {
+                    r#final.push(u16::from(b'\n'));
+                    r#final.extend_from_slice(&indent);
+                }
+                r#final.extend(key.iter());
+                r#final.push(u16::from(b':'));
+                if !state.gap.is_empty() {
+                    r#final.push(u16::from(b' '));
+                }
+                r#final.extend(str_p.iter());
             }
         }
 
         // 9. If partial is empty, then
-        let r#final = if partial.is_empty() {
-            // a. Let final be "{}".
-            js_string!("{}")
+        //    a. Let final be "{}".
         // 10. Else,
-        } else {
-            // a. If state.[[Gap]] is the empty String, then
-            if state.gap.is_empty() {
-                // i. Let properties be the String value formed by concatenating all the element Strings of partial
-                //    with each adjacent pair of Strings separated with the code unit 0x002C (COMMA).
-                //    A comma is not inserted either before the first String or after the last String.
-                // ii. Let final be the string-concatenation of "{", properties, and "}".
-                let separator = utf16!(",");
-                let result = once(utf16!("{"))
-                    .chain(Itertools::intersperse(
-                        partial.iter().map(Vec::as_slice),
-                        separator,
-                    ))
-                    .chain(once(utf16!("}")))
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<_>>();
-                js_string!(&result[..])
-            // b. Else,
-            } else {
-                // i. Let separator be the string-concatenation of the code unit 0x002C (COMMA),
-                //    the code unit 0x000A (LINE FEED), and state.[[Indent]].
-                let mut separator = utf16!(",\n").to_vec();
-                separator.extend(state.indent.iter());
-                // ii. Let properties be the String value formed by concatenating all the element Strings of partial
-                //     with each adjacent pair of Strings separated with separator.
-                //     The separator String is not inserted either before the first String or after the last String.
-                // iii. Let final be the string-concatenation of "{", the code
-                //      unit 0x000A (LINE FEED), state.[[Indent]], properties,
-                //      the code unit 0x000A (LINE FEED), stepback, and "}".
-                let indent_vec = state.indent.to_vec();
-                let stepback_vec = stepback.to_vec();
-                let result = [utf16!("{\n"), &indent_vec[..]]
-                    .into_iter()
-                    .chain(Itertools::intersperse(
-                        partial.iter().map(Vec::as_slice),
-                        &separator,
-                    ))
-                    .chain([utf16!("\n"), &stepback_vec[..], utf16!("}")])
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<_>>();
-                js_string!(&result[..])
-            }
-        };
+        //    a. If state.[[Gap]] is the empty String, then
+        //       ii. Let final be the string-concatenation of "{", properties, and "}".
+        //    b. Else,
+        //       iii. Let final be the string-concatenation of "{", the code unit 0x000A (LINE FEED),
+        //            state.[[Indent]], properties, the code unit 0x000A (LINE FEED), stepback, and "}".
+        if r#final.len() > 1 && !state.gap.is_empty() {
+            r#final.push(u16::from(b'\n'));
+            r#final.extend(stepback.iter());
+        }
+        r#final.push(u16::from(b'}'));
 
         // 12. Set state.[[Indent]] to stepback.
         state.indent = stepback;
@@ -1120,7 +1088,7 @@ impl Json {
         debug_assert!(removed);
 
         // 13. Return final.
-        Ok(r#final)
+        Ok(js_string!(&r#final[..]))
     }
 
     /// `25.5.2.5 SerializeJSONArray ( state, value )`
@@ -1157,10 +1125,18 @@ impl Json {
             }
         };
 
+        // FERRITE: see `serialize_json_object` for the buffer. An element takes at least one code
+        // unit, so that a length that a script only writes down is refused at once, as in V8.
         // 5. Let partial be a new empty List.
-        // FERRITE: a script chooses the length.
-        let mut partial = Vec::with_capacity(crate::vm::initial_capacity(len));
-        let mut length = 0_usize;
+        let indent = state.indent.to_vec();
+        let separator = if state.gap.is_empty() { 1 } else { indent.len() + 2 };
+        crate::builtins::String::check_length(
+            usize::try_from(len)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(separator + 1)
+                .saturating_sub(separator),
+        )?;
+        let mut r#final = utf16!("[").to_vec();
 
         // 7. Let index be 0.
         let mut index = 0;
@@ -1179,70 +1155,42 @@ impl Json {
             };
 
             // b. If strP is undefined, then
-            if let Some(str_p) = str_p {
-                // FERRITE: one long string can be in many places.
-                length = length.saturating_add(str_p.len());
-                crate::builtins::String::check_length(length)?;
-                // i. Append strP to partial.
-                partial.push(Cow::Owned(str_p.iter().collect::<_>()));
+            //     i. Append "null" to partial.
             // c. Else,
-            } else {
-                // i. Append "null" to partial.
-                partial.push(Cow::Borrowed(utf16!("null")));
+            //     i. Append strP to partial.
+            let str_p = str_p.unwrap_or_else(|| js_string!("null"));
+            crate::builtins::String::check_length(
+                r#final
+                    .len()
+                    .saturating_add(separator)
+                    .saturating_add(str_p.len()),
+            )?;
+            if index > 0 {
+                r#final.push(u16::from(b','));
             }
+            if !state.gap.is_empty() {
+                r#final.push(u16::from(b'\n'));
+                r#final.extend_from_slice(&indent);
+            }
+            r#final.extend(str_p.iter());
 
             // d. Set index to index + 1.
             index += 1;
         }
 
         // 9. If partial is empty, then
-        let r#final = if partial.is_empty() {
-            // a. Let final be "[]".
-            js_string!("[]")
+        //    a. Let final be "[]".
         // 10. Else,
-        } else {
-            // a. If state.[[Gap]] is the empty String, then
-            if state.gap.is_empty() {
-                // i. Let properties be the String value formed by concatenating all the element Strings of partial
-                //    with each adjacent pair of Strings separated with the code unit 0x002C (COMMA).
-                //    A comma is not inserted either before the first String or after the last String.
-                // ii. Let final be the string-concatenation of "[", properties, and "]".
-                let separator = utf16!(",");
-                let result = once(utf16!("["))
-                    .chain(Itertools::intersperse(
-                        partial.iter().map(Cow::as_ref),
-                        separator,
-                    ))
-                    .chain(once(utf16!("]")))
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<_>>();
-                js_string!(&result[..])
-            // b. Else,
-            } else {
-                // i. Let separator be the string-concatenation of the code unit 0x002C (COMMA),
-                //    the code unit 0x000A (LINE FEED), and state.[[Indent]].
-                let mut separator = utf16!(",\n").to_vec();
-                separator.extend(state.indent.iter());
-                // ii. Let properties be the String value formed by concatenating all the element Strings of partial
-                //     with each adjacent pair of Strings separated with separator.
-                //     The separator String is not inserted either before the first String or after the last String.
-                // iii. Let final be the string-concatenation of "[", the code unit 0x000A (LINE FEED), state.[[Indent]], properties, the code unit 0x000A (LINE FEED), stepback, and "]".
-                let indent_vec = state.indent.to_vec();
-                let stepback_vec = stepback.to_vec();
-                let result = [utf16!("[\n"), &indent_vec[..]]
-                    .into_iter()
-                    .chain(Itertools::intersperse(
-                        partial.iter().map(Cow::as_ref),
-                        &separator,
-                    ))
-                    .chain([utf16!("\n"), &stepback_vec[..], utf16!("]")])
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<_>>();
-                js_string!(&result[..])
-            }
-        };
+        //    a. If state.[[Gap]] is the empty String, then
+        //       ii. Let final be the string-concatenation of "[", properties, and "]".
+        //    b. Else,
+        //       iii. Let final be the string-concatenation of "[", the code unit 0x000A (LINE FEED),
+        //            state.[[Indent]], properties, the code unit 0x000A (LINE FEED), stepback, and "]".
+        if len > 0 && !state.gap.is_empty() {
+            r#final.push(u16::from(b'\n'));
+            r#final.extend(stepback.iter());
+        }
+        r#final.push(u16::from(b']'));
 
         // 12. Set state.[[Indent]] to stepback.
         state.indent = stepback;
@@ -1252,7 +1200,7 @@ impl Json {
         debug_assert!(removed);
 
         // 13. Return final.
-        Ok(r#final)
+        Ok(js_string!(&r#final[..]))
     }
 }
 

@@ -332,7 +332,7 @@ fn parameters_do_not_hide_the_body() {
             "'a = ' + '('.repeat(1e5), ''",
             "'a /*', '*/ b = ' + '['.repeat(1e5), ''",
             "'a /' + '|'.repeat(3e5) + '/', ''",
-            // Bodies are scanned as a function's: Boa copies them.
+            // A body after parameters has the bound of any function's.
             "'a', 'a' + '+a'.repeat(4000)",
         ] {
             let call = format!("attempt(Function, {args})");

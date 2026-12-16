@@ -4,7 +4,7 @@ use boa_gc::{Finalize, Trace};
 use boa_string::JsString;
 use thin_vec::ThinVec;
 
-use super::source_info::{NativeSourceInfo, SourceInfo};
+use super::source_info::{NativeSourceInfo, SourceInfo, SourcePath};
 
 #[derive(Debug, Default, Clone, Trace, Finalize)]
 pub(crate) struct Backtrace {
@@ -71,6 +71,21 @@ impl ShadowEntry {
     }
 }
 
+/// FERRITE: a trace repeats the name of a function and the URL of its script in up to 50 frames.
+/// A script chooses both (the latter with a `data:` URL), so that they are cut to these lengths.
+const MAX_NAME_LENGTH: usize = 1 << 10;
+const MAX_PATH_LENGTH: usize = 1 << 16;
+
+/// FERRITE: writes a function's name (see [`MAX_NAME_LENGTH`]).
+fn write_name(f: &mut fmt::Formatter<'_>, name: &JsString) -> fmt::Result {
+    match name.get(..MAX_NAME_LENGTH) {
+        Some(start) if name.len() > MAX_NAME_LENGTH => {
+            write!(f, "{}…", start.to_std_string_escaped())
+        }
+        _ => write!(f, "{}", name.to_std_string_escaped()),
+    }
+}
+
 /// Helper struct to format a shadow entry for display.
 pub(crate) struct DisplayShadowEntry<'a> {
     entry: &'a ShadowEntry,
@@ -86,7 +101,7 @@ impl Display for DisplayShadowEntry<'_> {
             } => {
                 if self.show_function_name {
                     if let Some(function_name) = function_name {
-                        write!(f, "{}", function_name.to_std_string_escaped())?;
+                        write_name(f, function_name)?;
                     } else {
                         f.write_str("<anonymous>")?;
                     }
@@ -108,14 +123,21 @@ impl Display for DisplayShadowEntry<'_> {
                 if self.show_function_name {
                     let has_function_name = !source_info.function_name().is_empty();
                     if has_function_name {
-                        write!(f, "{}", source_info.function_name().to_std_string_escaped())?;
+                        write_name(f, source_info.function_name())?;
                     } else {
                         f.write_str("<main>")?;
                     }
                 }
                 f.write_str(" (")?;
 
-                source_info.map().path().fmt(f)?;
+                let path = source_info.map().path();
+                match path {
+                    SourcePath::Path(path) if path.as_os_str().len() > MAX_PATH_LENGTH => {
+                        let start = path.as_os_str().as_encoded_bytes().get(..MAX_PATH_LENGTH);
+                        write!(f, "{}…", String::from_utf8_lossy(start.unwrap_or_default()))?;
+                    }
+                    path => path.fmt(f)?,
+                }
 
                 if let Some(position) = source_info.map().find(*pc) {
                     write!(
