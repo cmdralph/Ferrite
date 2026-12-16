@@ -68,10 +68,18 @@ struct State<Position: PositionType> {
     groups: Vec<GroupData<Position>>,
 }
 
+/// FERRITE: the most entries the backtrack stacks of a match may hold (40 bytes each). A loop
+/// adds some in every iteration, without reading a character too, if its minimum asks for that.
+const MAX_BACKTRACKS: usize = 15_000_000;
+
 #[derive(Debug)]
 pub(crate) struct MatchAttempter<'a, Input: InputIndexer> {
     re: &'a CompiledRegex,
     bts: Vec<BacktrackInsn<Input>>,
+    /// FERRITE: the entries of the stacks that lookarounds have put aside.
+    outer_bts: usize,
+    /// FERRITE: a match has reached [`MAX_BACKTRACKS`]: nothing it returns counts.
+    exhausted: bool,
     s: State<Input::Position>,
 }
 
@@ -80,6 +88,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         Self {
             re,
             bts: vec![BacktrackInsn::Exhausted],
+            outer_bts: 0,
+            exhausted: false,
             s: State {
                 loops: vec![LoopData::new(entry); re.loops as usize],
                 groups: vec![GroupData::new(); re.groups as usize],
@@ -123,6 +133,13 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         pos: Input::Position,
         ip: IP,
     ) -> Option<IP> {
+        // FERRITE: between two calls of this function, a match adds no more entries than the
+        // program has instructions. Without its entries it fails at once.
+        if self.exhausted || self.outer_bts + self.bts.len() > MAX_BACKTRACKS {
+            self.exhausted = true;
+            self.bts.truncate(1);
+            return None;
+        }
         let loop_data = &mut self.s.loops[loop_fields.loop_id as usize];
         let iteration = loop_data.iters;
 
@@ -466,12 +483,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         // TODO: consider using a stack-allocated array.
         let mut saved_bts = vec![BacktrackInsn::Exhausted];
         core::mem::swap(&mut self.bts, &mut saved_bts);
+        self.outer_bts += saved_bts.len(); // FERRITE
 
         // Enter into the lookaround's instruction stream.
         let matched = self.try_at_pos(*input, ip, pos, Dir::new()).is_some();
 
         // Put back our bts.
         core::mem::swap(&mut self.bts, &mut saved_bts);
+        self.outer_bts -= self.bts.len(); // FERRITE
 
         // If we are a positive lookahead that successfully matched, retain the
         // capture groups (but we need to set up backtracking). Otherwise restore
@@ -1086,6 +1105,10 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                 }
                 return Some(self.successful_match(pos, end));
             }
+            // FERRITE: the search ends here.
+            if self.matcher.exhausted {
+                return None;
+            }
             // Didn't find it at this position, try the next one.
             pos = inp.next_right_pos(pos)?;
         }
@@ -1097,6 +1120,10 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
 
     fn initial_position(&self, offset: usize) -> Option<Self::Position> {
         self.input.try_move_right(self.input.left_end(), offset)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.matcher.exhausted
     }
 
     fn next_match(

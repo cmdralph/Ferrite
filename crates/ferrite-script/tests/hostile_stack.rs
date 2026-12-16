@@ -326,6 +326,11 @@ const ALLOCATIONS: &[(&str, End, &str)] = &[
         "let a = []; a.length = 2 ** 32 - 1; JSON.stringify(a)",
     ),
     (
+        "JSON.stringify: separators",
+        TooLarge,
+        "let a = []; a.length = 4.2e7; JSON.stringify(a, null, 10)",
+    ),
+    (
         "JSON.stringify: indentation in an array",
         TooLarge,
         "let a = Array(6e4); for (let i = 0; i < 1000; i++) a = [a]; JSON.stringify(a, null, 10)",
@@ -459,6 +464,37 @@ const ALLOCATIONS: &[(&str, End, &str)] = &[
         "encodeURI('\\u0800'.repeat(2 ** 28))",
     ),
     ("Array", TooLarge, "new Array(-1)"),
+    (
+        "regular expression: a group per character",
+        TooLarge,
+        "/(a)*b/.test('a'.repeat(2 ** 23) + 'b')",
+    ),
+    (
+        "regular expression: many groups per character",
+        TooLarge,
+        "new RegExp('(?:' + '()'.repeat(1000) + 'a)*b').test('a'.repeat(2 ** 14) + 'b')",
+    ),
+    (
+        "regular expression: a loop without characters",
+        TooLarge,
+        "/(?:()){4294967295}x/.test('')",
+    ),
+    (
+        "regular expression: lazy",
+        TooLarge,
+        "/(a)*?b/.test('a'.repeat(2 ** 23) + 'b')",
+    ),
+    // Each lookahead keeps a stack of its own.
+    (
+        "regular expression: nested lookaheads",
+        TooLarge,
+        "new RegExp('(?=(?:()){2000000}'.repeat(8) + ')'.repeat(8)).test('')",
+    ),
+    (
+        "regular expression: a negative lookahead",
+        TooLarge,
+        "/(?!(?:()){4294967295}x)/u.test('\\u0100')",
+    ),
 ];
 
 /// Whether the realm still works: operators, calls, natives that call back,
@@ -692,6 +728,14 @@ fn results_below_the_limits() {
             (
                 "JSON.stringify({ u: undefined }, null, 2) + JSON.stringify({ b: 1, a: 2, c: 3 }, ['a', 'b'], 1)",
                 "{}{\n \"a\": 2,\n \"b\": 1\n}",
+            ),
+            (
+                "/(a)*b/.exec('a'.repeat(2 ** 20) + 'b')[0].length + /(?=(a)*b)(?!(a)*c)/.exec('a'.repeat(1e6) + 'b')[1]",
+                "1048577a",
+            ),
+            (
+                "/[^]*a(?:b|c)$/.test('a'.repeat(2 ** 25) + 'b')",
+                "true",
             ),
             (
                 "RegExp.escape('a-1 /\\n\\u2028\\ud800\\u{1f600}é')",

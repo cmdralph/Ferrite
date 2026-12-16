@@ -22,6 +22,11 @@ pub trait MatchProducer: core::fmt::Debug {
         pos: Self::Position,
         next_start: &mut Option<Self::Position>,
     ) -> Option<Match>;
+
+    /// FERRITE: whether a match has reached the limit on the memory for backtracking.
+    fn exhausted(&self) -> bool {
+        false
+    }
 }
 
 /// A trait for executing a regex.
@@ -44,6 +49,16 @@ impl<Producer: MatchProducer> Matches<Producer> {
     pub fn new(mp: Producer, start: usize) -> Self {
         let position = mp.initial_position(start);
         Matches { mp, position }
+    }
+
+    /// FERRITE: the next match, or an error if finding it takes too much memory for backtracking
+    /// (`next` takes that for no match).
+    pub fn try_next(&mut self) -> Result<Option<Match>, ()> {
+        let found = self.next();
+        if self.mp.exhausted() {
+            return Err(());
+        }
+        Ok(found)
     }
 }
 
