@@ -532,12 +532,15 @@ impl EngineRenderer {
         };
         let (completed, gave_up, report, dropped) = match driven {
             Driven::Crashed(reason) => return Err(RenderError::Crash(reason)),
-            Driven::Completed(json) => match testharness::parse_report(&json) {
+            Driven::Completed(json) => match testharness::parse_report_in(&json, &self.locations) {
                 Ok((_, report, dropped)) => (true, None, report, dropped),
                 Err(e) => (true, None, unreadable(e), 0),
             },
             Driven::GaveUp { reason, partial } => {
-                let (report, dropped) = match partial.as_deref().map(testharness::parse_report) {
+                let (report, dropped) = match partial
+                    .as_deref()
+                    .map(|j| testharness::parse_report_in(j, &self.locations))
+                {
                     Some(Ok((_, report, dropped))) => (report, dropped),
                     Some(Err(e)) => (unreadable(e), 0),
                     None => (

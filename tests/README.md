@@ -55,8 +55,8 @@ regression. Paths are WPT paths
 disk, or `ferrite` (the WPT root directory selects the WPT tests only, not
 `ferrite`); a `.any.js` / `.window.js` / `.worker.js` path selects the test
 it makes, and a file with variants (below) selects all of them, or one with
-its query (`html/syntax/parsing/html5lib_url.html?file=svg`); they filter
-both kinds. `--type reftest|testharness|all`
+its query (`html/syntax/parsing/html5lib_url.html?file=svg`; a query that
+names no test is an error, not an empty run); they filter both kinds. `--type reftest|testharness|all`
 (default `all`) picks the kinds; `update-baselines`, `update-testing-md`,
 `show` and `list` handle both.
 
@@ -253,7 +253,11 @@ over 200 characters are cut to 200 and end in `…#` and a hash of the whole
 name (so names that differ only after the cut stay distinct; the report
 script itself cuts names at 1000 characters); messages are cut to 300. A
 test with more than 20,000 subtests is a harness ERROR (the rest are not
-looked at), never a PASS.
+looked at), never a PASS. Names, messages and notes never show where the
+checkout is: the WPT root (as a `file:` URL or a path) is written
+`file:///wpt/`, `tests/reftests` `file:///ferrite/` and `tests/resources`
+`file:///ferrite-resources/`, before a name is cut and hashed
+(`Locations::neutralize`), so baselines are the same in every checkout.
 
 **Canary.** Before the first testharness.js test, each worker runs a tiny
 document with one passing, one failing and one async test and checks that

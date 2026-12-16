@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use ferrite_engine::HeadlessPage;
 use serde::{Deserialize, Serialize};
 
+use crate::paths::Locations;
 use crate::runner::Status;
 
 /// The window property the report script keeps its object in.
@@ -328,6 +329,25 @@ struct RawTest {
 /// lost subtests this way is never reported as OK (so it is not a PASS and
 /// its baseline status is ERROR): subtests nobody looked at may fail.
 pub fn parse_report(json: &str) -> Result<(Option<HarnessStatus>, HarnessReport, usize), String> {
+    parse_report_with(json, &|s| s.to_string())
+}
+
+/// [`parse_report`] for a run in `locations`: names and messages are put
+/// through [`Locations::neutralize`] *before* a name is cut and hashed
+/// ([`cap_name`]), so that nothing a test reports depends on where the
+/// checkout is (`Check file:///home/x/tests/data/wpt/y.html` is
+/// `Check file:///wpt/y.html`).
+pub fn parse_report_in(
+    json: &str,
+    locations: &Locations,
+) -> Result<(Option<HarnessStatus>, HarnessReport, usize), String> {
+    parse_report_with(json, &|s| locations.neutralize(s))
+}
+
+fn parse_report_with(
+    json: &str,
+    neutral: &dyn Fn(&str) -> String,
+) -> Result<(Option<HarnessStatus>, HarnessReport, usize), String> {
     let raw: RawReport =
         serde_json::from_str(json).map_err(|e| format!("unreadable report: {e}"))?;
     let dropped = raw.tests.len().saturating_sub(MAX_SUBTESTS);
@@ -336,12 +356,12 @@ pub fn parse_report(json: &str) -> Result<(Option<HarnessStatus>, HarnessReport,
         .into_iter()
         .take(MAX_SUBTESTS)
         .map(|t| Subtest {
-            name: cap_name(&t.name),
+            name: cap_name(&neutral(&t.name)),
             status: SubtestStatus::from_code(t.status),
             message: t
                 .message
                 .filter(|m| !m.is_empty())
-                .map(|m| cap(&m, MAX_MESSAGE_CHARS)),
+                .map(|m| cap(&neutral(&m), MAX_MESSAGE_CHARS)),
         })
         .collect();
     let status = raw.status.map(HarnessStatus::from_code);
@@ -349,7 +369,7 @@ pub fn parse_report(json: &str) -> Result<(Option<HarnessStatus>, HarnessReport,
     let mut message = raw
         .message
         .filter(|m| !m.is_empty())
-        .map(|m| cap(&m, MAX_MESSAGE_CHARS));
+        .map(|m| cap(&neutral(&m), MAX_MESSAGE_CHARS));
     if dropped > 0 {
         if report_status == HarnessStatus::Ok {
             report_status = HarnessStatus::Error;
@@ -706,6 +726,43 @@ pub fn global_test(js_id: &str, global: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name or message that shows the checkout's location is reported
+    /// without it, and the name is cut and hashed after that: two checkouts
+    /// give the same names, also for names over the limit.
+    #[test]
+    fn names_and_messages_do_not_show_the_checkout() {
+        let a = Locations::from_env().unwrap();
+        let url = a.wpt_root_url().to_string();
+        let path = a.wpt_root.display().to_string();
+        let long = "n".repeat(MAX_NAME_CHARS);
+        let json = serde_json::json!({
+            "status": 0,
+            "message": format!("harness {path}/x.html"),
+            "tests": [
+                {"name": format!("Check {url}html/x.html"), "status": 1,
+                 "message": format!("assert_equals: {url}y.html")},
+                {"name": format!("{long} {url}html/x.html"), "status": 0, "message": null},
+            ]
+        })
+        .to_string();
+        let (_, report, _) = parse_report_in(&json, &a).unwrap();
+        assert_eq!(report.subtests[0].name, "Check file:///wpt/html/x.html");
+        assert_eq!(
+            report.subtests[0].message.as_deref(),
+            Some("assert_equals: file:///wpt/y.html")
+        );
+        assert_eq!(
+            report.message.as_deref(),
+            Some("harness file:///wpt/x.html")
+        );
+        // The hash is of the neutral name.
+        assert_eq!(
+            report.subtests[1].name,
+            cap_name(&format!("{long} file:///wpt/html/x.html"))
+        );
+        assert!(!format!("{report:?}").contains(&path));
+    }
 
     #[test]
     fn meta_header_ends_at_the_first_other_line() {

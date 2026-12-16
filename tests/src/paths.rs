@@ -74,6 +74,12 @@ pub const REPORT_SCRIPT_PATH: &str = "resources/testharnessreport.js";
 /// (`<link rel=match href=about:blank>`).
 pub const ABOUT_BLANK: &str = "about:blank";
 
+/// What the vendored WPT root, Ferrite's reftests and the harness's own
+/// resources are called in anything stored or compared ([`Locations::neutralize`]).
+const NEUTRAL_WPT: &str = "file:///wpt/";
+const NEUTRAL_REFTESTS: &str = "file:///ferrite/";
+const NEUTRAL_RESOURCES: &str = "file:///ferrite-resources/";
+
 /// The harness's directories.
 #[derive(Clone, Debug)]
 pub struct Locations {
@@ -95,6 +101,8 @@ pub struct Locations {
     pub testing_md: PathBuf,
     /// `file:` URL of `wpt_root`, ending in `/`.
     wpt_root_url: Url,
+    /// What [`Self::neutralize`] replaces, in order.
+    neutral: Vec<(String, &'static str)>,
 }
 
 impl Locations {
@@ -118,7 +126,24 @@ impl Locations {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        // The URL form first: the path form is part of it.
+        let mut neutral = Vec::new();
+        for (dir, stable) in [
+            (wpt_root.clone(), NEUTRAL_WPT),
+            (tests_dir.join("reftests"), NEUTRAL_REFTESTS),
+            (tests_dir.join("resources"), NEUTRAL_RESOURCES),
+        ] {
+            neutral.push((dir_url(&dir)?.to_string(), stable));
+        }
+        for (dir, stable) in [
+            (wpt_root.clone(), NEUTRAL_WPT),
+            (tests_dir.join("reftests"), NEUTRAL_REFTESTS),
+            (tests_dir.join("resources"), NEUTRAL_RESOURCES),
+        ] {
+            neutral.push((format!("{}/", dir.display()), stable));
+        }
         Ok(Self {
+            neutral,
             reftests_dir: tests_dir.join("reftests"),
             output_dir: tests_dir.join("output"),
             baseline_file: tests_dir.join("baselines").join("wpt-reftests.txt"),
@@ -129,6 +154,24 @@ impl Locations {
             wpt_root_url,
             tests_dir,
         })
+    }
+
+    /// `text` with the location of this checkout replaced by a stable name:
+    /// the URL (`file:///…/tests/data/wpt/`) and the plain path
+    /// (`/…/tests/data/wpt/`) of the WPT root become `file:///wpt/`, those of
+    /// `tests/reftests` become `file:///ferrite/` and those of
+    /// `tests/resources` `file:///ferrite-resources/`. Names and messages a
+    /// page produces can show where the page was loaded from; they are stored
+    /// and compared, so they must not depend on the checkout (nor show a
+    /// home directory).
+    pub fn neutralize(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (from, to) in &self.neutral {
+            if out.contains(from.as_str()) {
+                out = out.replace(from.as_str(), to);
+            }
+        }
+        out
     }
 
     /// The `file:` URL of the WPT root (ends in `/`).
@@ -413,6 +456,33 @@ mod tests {
                 .as_deref(),
             Some("dom/a.window.html?include=Node")
         );
+    }
+
+    /// The checkout's location never shows in names and messages: URL and
+    /// plain path of the WPT root alike, whatever the checkout.
+    #[test]
+    fn the_checkout_location_is_neutralized() {
+        let l = locations();
+        let root_url = l.wpt_root_url().to_string();
+        let root = format!("{}/", l.wpt_root.display());
+        assert!(root_url.starts_with("file:///") && root_url.len() > "file:///wpt/".len());
+        let n = |t: &str| l.neutralize(t);
+        assert_eq!(
+            n(&format!("Check {root_url}html/syntax/charset/a.html")),
+            "Check file:///wpt/html/syntax/charset/a.html"
+        );
+        assert_eq!(
+            n(&format!("x: {root}html/a.html:3:4 and {root_url}b.html")),
+            "x: file:///wpt/html/a.html:3:4 and file:///wpt/b.html"
+        );
+        let reftests = format!("{}/ferrite/a.html", l.reftests_dir.display());
+        assert_eq!(n(&reftests), "file:///ferrite/ferrite/a.html");
+        let script = dir_url(&l.resources_dir).unwrap().join("x.js").unwrap();
+        assert_eq!(n(script.as_str()), "file:///ferrite-resources/x.js");
+        // Other text is untouched, also a similar prefix.
+        assert_eq!(n("no path here"), "no path here");
+        let sibling = format!("{}x/a.html", root.trim_end_matches('/'));
+        assert_eq!(n(&sibling), sibling);
     }
 
     #[test]

@@ -802,3 +802,44 @@ fn variants_are_tests_with_their_own_query() {
     assert_eq!(closed.subtest_counts(), (2, 2));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// What a page reports about where it was loaded from does not show the
+/// checkout (the baseline would differ per checkout, and show a home
+/// directory): in subtest names, messages and notes.
+#[test]
+fn reports_do_not_show_the_checkout() {
+    let (dir, locations) = scratch("neutral");
+    let wpt = &locations.wpt_root;
+    let root = locations.wpt_root_url().to_string();
+    let path = locations.wpt_root.display().to_string();
+    write(
+        wpt,
+        "n/where.html",
+        &format!(
+            "<!DOCTYPE html>{SCRIPTS}<script>\
+             test(() => assert_unreached(location.href), 'Check ' + location.href);\
+             test(() => assert_equals(1, 2, '{path}/n/x'), 'plain {path}/n/x');\
+             test(() => {{}}, 'long ' + 'x'.repeat(190) + ' ' + location.href);\
+             </script>"
+        ),
+    );
+    let results = run_all(&locations);
+    let r = find(&results, "n/where.html");
+    assert_eq!(
+        r.subtests[0].name, "Check file:///wpt/n/where.html",
+        "{r:?}"
+    );
+    assert_eq!(r.subtests[1].name, "plain file:///wpt/n/x", "{r:?}");
+    let long = &r.subtests[2].name;
+    assert_eq!(long.chars().count(), MAX_NAME_CHARS, "{long}");
+    assert_eq!(
+        long,
+        &cap_name(&format!(
+            "long {} file:///wpt/n/where.html",
+            "x".repeat(190)
+        ))
+    );
+    let shown = format!("{r:?}");
+    assert!(!shown.contains(&root) && !shown.contains(&path), "{shown}");
+    let _ = std::fs::remove_dir_all(dir);
+}
