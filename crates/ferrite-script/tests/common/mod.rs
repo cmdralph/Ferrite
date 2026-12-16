@@ -7,10 +7,22 @@ use ferrite_script::{
 };
 
 /// The stack size of a tab's engine thread.
-pub const TAB_STACK: usize = 16 << 20;
+pub const TAB_STACK: usize = 32 << 20;
 
+/// What a tab lets scripts use of it.
+pub const TAB_NATIVE_STACK: usize = TAB_STACK / 2;
+
+/// The name of the threads of [`on_tab_thread`].
+const TAB_THREAD: &str = "tab";
+
+/// A realm with the limits of a tab on a tab's thread, and the default ones
+/// elsewhere (the test threads have 2 MiB of stack).
 pub fn realm() -> Box<dyn Realm> {
-    BoaEngine.new_realm(&RealmOptions::default())
+    let mut limits = Limits::default();
+    if std::thread::current().name() == Some(TAB_THREAD) {
+        limits.native_stack = TAB_NATIVE_STACK;
+    }
+    realm_with_limits(limits)
 }
 
 pub fn realm_with_limits(limits: Limits) -> Box<dyn Realm> {
@@ -63,6 +75,7 @@ pub fn eval_num(realm: &mut dyn Realm, src: &str) -> f64 {
 /// Run `f` on a thread with a tab thread's stack.
 pub fn on_tab_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
+        .name(TAB_THREAD.to_string())
         .stack_size(TAB_STACK)
         .spawn(f)
         .expect("spawn tab thread")

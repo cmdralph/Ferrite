@@ -48,7 +48,6 @@ use std::collections::HashSet;
 
 use boa_engine::builtins::object::OrdinaryObject;
 use boa_engine::builtins::proxy::Proxy;
-use boa_engine::error::RuntimeLimitError;
 use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
@@ -60,7 +59,7 @@ use boa_gc::{Finalize, Trace};
 
 use crate::api::{HostData, LegacyHooks};
 
-use super::convert::{js_string, throw_to_js, to_js, to_value};
+use super::convert::{js_string, stack_overflow, throw_to_js, to_js, to_value};
 use super::guard;
 use super::interfaces::enter_native;
 use super::realm::BoaRealm;
@@ -68,8 +67,8 @@ use super::state::{HostSlot, Originals, shared};
 
 /// How many prototypes the named property visibility algorithm visits
 /// before giving up (only a chain of page proxies reporting ever-new
-/// prototypes is this long). Exceeding it is the uncatchable
-/// recursion-limit error.
+/// prototypes is this long). Exceeding it is the error for too much
+/// recursion.
 const MAX_PROTOTYPE_CHAIN: usize = 10_000;
 
 /// The target of a legacy platform object's proxy.
@@ -399,7 +398,7 @@ impl Legacy {
         while let Some(p) = proto {
             visited += 1;
             if visited > MAX_PROTOTYPE_CHAIN {
-                return Err(RuntimeLimitError::Recursion.into());
+                return Err(stack_overflow());
             }
             if p.has_own_property(key.clone(), context)? {
                 return Ok(true);

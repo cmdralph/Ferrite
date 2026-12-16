@@ -220,10 +220,19 @@ pub(crate) fn new_error(kind: ErrorKind, message: &str, context: &mut Context) -
     }
 }
 
+/// The error for too much recursion, as Boa throws it at
+/// [`crate::Limits::recursion`] and [`crate::Limits::native_stack`]:
+/// scripts can catch it.
+pub(crate) fn stack_overflow() -> JsError {
+    JsNativeError::range()
+        .with_message("Maximum call stack size exceeded")
+        .into()
+}
+
 /// An abrupt completion from Boa → the thrown value.
 ///
-/// Boa's limit errors (loop iterations, recursion, stack size) are engine
-/// errors with no JavaScript value; they become RangeError objects that
+/// Boa's uncatchable limit errors (loop iterations, value stack size) are
+/// engine errors with no JavaScript value; they become RangeError objects that
 /// the realm remembers, so that a native returning one to JavaScript turns
 /// it back into the uncatchable engine error ([`throw_to_js`]). Where the
 /// value cannot carry its own position (primitives, limit errors), the
