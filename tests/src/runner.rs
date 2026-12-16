@@ -38,9 +38,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::compare::{Difference, diff_image, difference};
 use crate::fuzzy::Fuzzy;
-use crate::manifest::{Doc, RefNode, Relation, TestEntry};
+use crate::manifest::{Doc, RefNode, Relation, TestEntry, TestKind};
 use crate::paths::Locations;
 use crate::render::{RenderError, Rendered, Renderer};
+use crate::testharness::{HarnessStatus, Subtest};
 
 /// A test's outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -95,6 +96,8 @@ pub struct Comparison {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestResult {
     pub id: String,
+    #[serde(default)]
+    pub kind: TestKind,
     pub status: Status,
     pub message: Option<String>,
     /// Every document rendered for the test was blank.
@@ -107,12 +110,20 @@ pub struct TestResult {
     pub ms: u64,
     /// Where failure images were written.
     pub images: Option<String>,
+    /// testharness.js tests: the harness's own status (`None` for reftests
+    /// and for tests that never got to run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessStatus>,
+    /// testharness.js tests: the subtests, in the order the harness lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtests: Vec<Subtest>,
 }
 
 impl TestResult {
     pub fn new(id: &str, status: Status, message: Option<String>) -> Self {
         Self {
             id: id.to_string(),
+            kind: TestKind::Reftest,
             status,
             message,
             blank: false,
@@ -121,7 +132,27 @@ impl TestResult {
             notes: Vec::new(),
             ms: 0,
             images: None,
+            harness: None,
+            subtests: Vec::new(),
         }
+    }
+
+    /// A result for `entry`: its kind and discovery notes.
+    pub fn for_entry(entry: &TestEntry, status: Status, message: Option<String>) -> Self {
+        let mut r = Self::new(&entry.id, status, message);
+        r.kind = entry.kind;
+        r.notes = entry.notes.clone();
+        r
+    }
+
+    /// Subtests that passed, and all of them.
+    pub fn subtest_counts(&self) -> (usize, usize) {
+        let passed = self
+            .subtests
+            .iter()
+            .filter(|s| s.status == crate::testharness::SubtestStatus::Pass)
+            .count();
+        (passed, self.subtests.len())
     }
 }
 
@@ -248,9 +279,10 @@ impl<R: Renderer> Runner<R> {
     pub fn run(&mut self, entry: &TestEntry, write_images: bool) -> TestResult {
         let start = Instant::now();
         if let Some(reason) = &entry.notrun {
-            let mut r = TestResult::new(&entry.id, Status::NotRun, Some(reason.clone()));
-            r.notes = entry.notes.clone();
-            return r;
+            return TestResult::for_entry(entry, Status::NotRun, Some(reason.clone()));
+        }
+        if entry.kind == TestKind::Testharness {
+            return self.run_harness(entry);
         }
         let out_dir = self.locations.output_dir_for(&entry.id);
         if write_images {
@@ -340,6 +372,52 @@ impl<R: Renderer> Runner<R> {
         result
     }
 
+    /// Run one testharness.js test (see [`crate::testharness`]): PASS when
+    /// the harness is OK and every subtest passed, TIMEOUT when it never
+    /// completed or reports TIMEOUT, CRASH on an engine panic, FAIL
+    /// otherwise (a document that cannot be loaded included).
+    fn run_harness(&mut self, entry: &TestEntry) -> TestResult {
+        let start = Instant::now();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.renderer.run_testharness(&entry.doc)
+        }));
+        let mut result = TestResult::for_entry(entry, Status::Fail, None);
+        match outcome {
+            Err(payload) => {
+                result.status = Status::Crash;
+                result.message = Some(format!("panic: {}", panic_message(&payload)));
+            }
+            Ok(Err(e)) => {
+                result.status = match e {
+                    RenderError::Load(_) => Status::Fail,
+                    RenderError::Crash(_) => Status::Crash,
+                    RenderError::Timeout(_) => Status::Timeout,
+                };
+                result.message = Some(e.to_string());
+            }
+            Ok(Ok(run)) => {
+                result.status = run.status();
+                if result.status != Status::Pass {
+                    result.message = run.message();
+                }
+                result.notes.extend(
+                    run.script_errors
+                        .iter()
+                        .map(|e| format!("script error: {e}")),
+                );
+                result.notes.extend(run.notes.iter().cloned());
+                result.notes.push(format!("page time: {} ms", run.page_ms));
+                result.notes.sort();
+                result.notes.dedup();
+                result.compat = run.compat;
+                result.harness = Some(run.report.status);
+                result.subtests = run.report.subtests;
+            }
+        }
+        result.ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        result
+    }
+
     /// Render every document of `entry` and write all images (for
     /// `wpt show`). Returns the comparisons and the documents rendered.
     pub fn show(&mut self, entry: &TestEntry, dir: &Path) -> Result<TestResult, String> {
@@ -406,10 +484,29 @@ pub fn describe_comparison(c: &Comparison) -> String {
     )
 }
 
-fn result_text(r: &TestResult) -> String {
+pub fn result_text(r: &TestResult) -> String {
     let mut s = format!("{} {}\n", r.status.as_str(), r.id);
     if let Some(m) = &r.message {
         s.push_str(&format!("message: {m}\n"));
+    }
+    if let Some(h) = r.harness {
+        let (passed, total) = r.subtest_counts();
+        s.push_str(&format!(
+            "harness: {} ({passed}/{total} subtests pass)\n",
+            h.as_str()
+        ));
+    }
+    for t in &r.subtests {
+        let detail = t
+            .message
+            .as_deref()
+            .map(|m| format!(" -- {m}"))
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "subtest: {} {:?}{detail}\n",
+            t.status.as_str(),
+            t.name
+        ));
     }
     for c in &r.comparisons {
         s.push_str(&format!("comparison: {}\n", describe_comparison(c)));

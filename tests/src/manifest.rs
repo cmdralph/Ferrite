@@ -1,5 +1,6 @@
-//! Test discovery: which files are reftests, what they are compared with,
-//! with which fuzziness, and which ones cannot run yet.
+//! Test discovery: which files are reftests or testharness.js tests, what
+//! reftests are compared with, with which fuzziness, and which ones cannot
+//! run yet.
 //!
 //! WPT conventions implemented here (WPT "Test Types", "File Name
 //! Flags", "Reftests"; manifest `tools/manifest/sourcefile.py`):
@@ -12,7 +13,18 @@
 //!   top-level `common` directory, `css/common`, `css/CSS2/archive`; file
 //!   names starting with `.`; `crashtests` directories and `-crash`,
 //!   `-manual` and `-visual` files (other test types).
-//! - testharness.js tests are not reftests, even with reference links.
+//! - testharness.js tests are not reftests, even with reference links. They
+//!   are a second kind of test ([`TestKind::Testharness`]), reported and
+//!   baselined separately: HTML and XHTML documents with a `<script src>`
+//!   ending in `testharness.js`, and the window variant of every
+//!   `.any.js` / `.window.js` file, whose test id is the wrapper
+//!   document's (`dom/x.any.html`, `dom/x.window.html`; see
+//!   [`crate::testharness`]). Files whose `// META: global=` leaves out
+//!   `window` have no window variant and are not listed; `<meta
+//!   name=variant>` and `// META: variant=` are not expanded (the plain
+//!   test runs). The same NOTRUN rules apply as for reftests (`.sub.` etc.,
+//!   SVG documents, a root-relative script or `META: script=` include that
+//!   is not vendored: `/resources/testdriver.js`, `/common/*.js`, ...).
 //! - **NOTRUN** (discovered and counted, but not rendered): print reftests
 //!   (`-print` files or a `print` directory: they need paged rendering),
 //!   `<meta name=flags>` containing `paged`, `interact`, `userstyle` or
@@ -60,6 +72,7 @@ use serde::{Deserialize, Serialize};
 use crate::fuzzy::{Fuzzy, FuzzyAnnotation, parse_fuzzy};
 use crate::paths::{FERRITE_PREFIX, Locations};
 use crate::source::{self, SourceKind};
+use crate::testharness;
 
 /// Largest document the harness parses (hostile-input guard).
 pub const MAX_DOCUMENT_BYTES: u64 = 16 << 20;
@@ -101,6 +114,35 @@ pub enum Load {
     /// `HeadlessPage::load_bytes` with its XML content type (the engine's
     /// XML parser).
     PreprocessXhtml,
+    /// The wrapper document WPT's server builds for a `.any.js` /
+    /// `.window.js` file ([`crate::testharness::any_wrapper`]): the
+    /// document id names the wrapper (`dom/x.any.html`), the script is the
+    /// file with the same name ending in `.js`. Root-relative URLs mapped,
+    /// then `HeadlessPage::load_html` with the wrapper's `file:` URL.
+    Wrapper,
+}
+
+/// What a test is: a reftest (compared with its references) or a
+/// testharness.js test (its own pass/fail reports). The two are run,
+/// counted and baselined separately.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum TestKind {
+    #[default]
+    #[serde(rename = "reftest")]
+    Reftest,
+    #[serde(rename = "testharness")]
+    Testharness,
+}
+
+impl TestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TestKind::Reftest => "reftest",
+            TestKind::Testharness => "testharness",
+        }
+    }
 }
 
 /// A document of a test's reference tree.
@@ -121,16 +163,24 @@ pub struct RefNode {
     pub refs: Vec<RefNode>,
 }
 
-/// One discovered reftest.
+/// One discovered test (a reftest, or a testharness.js test, which has no
+/// references).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestEntry {
     pub id: String,
+    #[serde(default)]
+    pub kind: TestKind,
     pub doc: Doc,
     pub refs: Vec<RefNode>,
     /// Why the test is not run, if it is not.
     pub notrun: Option<String>,
     /// Discovery notes (reference chains, ignored annotations, ...).
     pub notes: Vec<String>,
+    /// `<meta name=timeout content=long>` (`// META: timeout=long`) on a
+    /// testharness.js test: WPT gives it six times the normal timeout
+    /// (60 s instead of 10 s), and so does the pool.
+    #[serde(default)]
+    pub long_timeout: bool,
 }
 
 impl TestEntry {
@@ -161,6 +211,8 @@ struct FileInfo {
     invalid_fuzzy: Vec<String>,
     flags: Vec<String>,
     testharness: bool,
+    /// `<meta name=timeout content=long>`.
+    timeout_long: bool,
     /// Root-relative script URLs that name no file of the served trees.
     missing_scripts: Vec<String>,
     needs_root_mapping: bool,
@@ -172,6 +224,16 @@ impl FileInfo {
             Some(SourceKind::Xhtml) if self.needs_root_mapping => Load::PreprocessXhtml,
             Some(SourceKind::Html) if self.needs_root_mapping => Load::PreprocessHtml,
             _ => Load::Url,
+        }
+    }
+
+    /// How a testharness.js document is loaded: always through the
+    /// harness's own mapping, so that `/resources/testharnessreport.js`
+    /// is the report script whatever way the document names it.
+    fn harness_load(&self) -> Load {
+        match self.kind {
+            Some(SourceKind::Xhtml) => Load::PreprocessXhtml,
+            _ => Load::PreprocessHtml,
         }
     }
 
@@ -288,7 +350,9 @@ fn collect(doc: &Document, base: &url::Url, locations: &Locations, info: &mut Fi
             "meta" => {
                 let n = e.get_attr(&name).unwrap_or("");
                 let c = e.get_attr(&content).unwrap_or("");
-                if n.eq_ignore_ascii_case("fuzzy") {
+                if n.eq_ignore_ascii_case("timeout") && c.trim().eq_ignore_ascii_case("long") {
+                    info.timeout_long = true;
+                } else if n.eq_ignore_ascii_case("fuzzy") {
                     match parse_fuzzy(c) {
                         Some(a) => raw_fuzzy.push(a),
                         None => info.invalid_fuzzy.push(c.chars().take(80).collect()),
@@ -305,10 +369,12 @@ fn collect(doc: &Document, base: &url::Url, locations: &Locations, info: &mut Fi
                 if url.ends_with("testharness.js") {
                     info.testharness = true;
                 }
+                // The file the URL names, also when the mapping serves it from
+                // outside the WPT tree (`/resources/testharnessreport.js`).
                 let found = || {
-                    resolve(url)
-                        .ok()
-                        .and_then(|id| locations.path_for_id(&id))
+                    locations
+                        .resolve(base, url)
+                        .and_then(|u| u.to_file_path().ok())
                         .is_some_and(|p| p.is_file())
                 };
                 if url.starts_with('/') && !found() {
@@ -395,6 +461,77 @@ impl<'a> Discoverer<'a> {
         info
     }
 
+    /// The entry of a testharness.js document.
+    fn harness_entry(&self, id: &str, info: &FileInfo, class: &NameClass) -> TestEntry {
+        let notrun = if let NameClass::NeedsServer(f) = class {
+            Some(format!("needs wptserve (.{f}.)"))
+        } else if info.too_large {
+            Some("document too large".into())
+        } else if info.svg {
+            Some("SVG document".into())
+        } else {
+            info.missing_scripts
+                .first()
+                .map(|url| format!("missing script {url}"))
+        };
+        TestEntry {
+            id: id.to_string(),
+            kind: TestKind::Testharness,
+            doc: Doc {
+                id: id.to_string(),
+                load: info.harness_load(),
+            },
+            refs: Vec::new(),
+            notrun,
+            notes: Vec::new(),
+            long_timeout: info.timeout_long,
+        }
+    }
+
+    /// The entry of the window variant of a `.any.js` / `.window.js`
+    /// file (`None` when its `// META: global=` leaves out `window`).
+    fn any_js_entry(&self, js_id: &str, class: &NameClass) -> Option<TestEntry> {
+        let id = testharness::wrapper_id(js_id)?;
+        let path = self.locations.path_for_id(js_id)?;
+        let too_large = std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_DOCUMENT_BYTES);
+        let bytes = if too_large {
+            Vec::new()
+        } else {
+            std::fs::read(&path).ok()?
+        };
+        let meta = testharness::parse_any_js(&String::from_utf8_lossy(&bytes));
+        if !meta.includes_window() {
+            return None;
+        }
+        let base = self.locations.url_for_id(js_id)?;
+        let missing = meta.scripts.iter().find(|s| {
+            !self
+                .locations
+                .resolve(&base, s)
+                .and_then(|u| u.to_file_path().ok())
+                .is_some_and(|p| p.is_file())
+        });
+        let notrun = if let NameClass::NeedsServer(f) = class {
+            Some(format!("needs wptserve (.{f}.)"))
+        } else if too_large {
+            Some("document too large".into())
+        } else {
+            missing.map(|s| format!("missing script {s}"))
+        };
+        Some(TestEntry {
+            id: id.clone(),
+            kind: TestKind::Testharness,
+            doc: Doc {
+                id,
+                load: Load::Wrapper,
+            },
+            refs: Vec::new(),
+            notrun,
+            notes: Vec::new(),
+            long_timeout: meta.timeout_long,
+        })
+    }
+
     /// Build the entry for `id` whose `info` has references.
     fn entry(&self, id: &str, info: &FileInfo, extra_refs: Vec<RefNode>) -> TestEntry {
         let mut problems: Vec<String> = Vec::new();
@@ -459,10 +596,12 @@ impl<'a> Discoverer<'a> {
         notes.dedup();
         TestEntry {
             id: id.to_string(),
+            kind: TestKind::Reftest,
             doc: entry_doc,
             refs,
             notrun,
             notes,
+            long_timeout: false,
         }
     }
 
@@ -532,15 +671,46 @@ impl<'a> Discoverer<'a> {
     }
 }
 
+/// What discovery found.
+#[derive(Debug, Default)]
+pub struct Discovered {
+    pub reftests: Vec<TestEntry>,
+    pub testharness: Vec<TestEntry>,
+}
+
 /// Every reftest under the WPT root (and Ferrite's own, from
 /// `tests/reftests/reftest.list`), sorted by id, restricted to ids under
 /// one of `filters` (id prefixes; empty = everything).
 pub fn discover(locations: &Locations, filters: &[String]) -> Result<Vec<TestEntry>, String> {
+    discover_kinds(locations, filters, true, false).map(|d| d.reftests)
+}
+
+/// Every testharness.js test under the WPT root, sorted by id, restricted
+/// like [`discover`].
+pub fn discover_testharness(
+    locations: &Locations,
+    filters: &[String],
+) -> Result<Vec<TestEntry>, String> {
+    discover_kinds(locations, filters, false, true).map(|d| d.testharness)
+}
+
+/// Discovery of the kinds asked for in one walk of the tree.
+pub fn discover_kinds(
+    locations: &Locations,
+    filters: &[String],
+    reftests: bool,
+    testharness: bool,
+) -> Result<Discovered, String> {
     let d = Discoverer {
         locations,
         cache: Mutex::new(HashMap::new()),
     };
-    let wanted = |id: &str| filters.is_empty() || filters.iter().any(|f| id_matches(id, f));
+    // A file is selected by the id of the test it makes (`x.any.js` makes
+    // `x.any.html`).
+    let test_id =
+        |file_id: &str| testharness::wrapper_id(file_id).unwrap_or_else(|| file_id.to_string());
+    let wanted =
+        |id: &str| filters.is_empty() || filters.iter().any(|f| id_matches(&test_id(id), f));
     let is_own = |f: &String| f.trim_matches('/') == "ferrite" || f.starts_with(FERRITE_PREFIX);
     // Walk only what the filters name.
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -549,17 +719,25 @@ pub fn discover(locations: &Locations, filters: &[String]) -> Result<Vec<TestEnt
     } else {
         for f in filters.iter().filter(|f| !is_own(f)) {
             let f = f.trim_matches('/');
+            // A wrapper id names its script.
+            let source = testharness::script_id(f);
             match locations.path_for_id(f) {
                 Some(p) if p.exists() => roots.push(p),
                 _ if f.is_empty() => roots.push(locations.wpt_root.clone()),
-                _ => {}
+                _ => {
+                    if let Some(p) = source.and_then(|s| locations.path_for_id(&s))
+                        && p.is_file()
+                    {
+                        roots.push(p);
+                    }
+                }
             }
         }
     }
     let mut files: Vec<String> = Vec::new();
     for root in &roots {
         let mut visit = |path: &Path| {
-            if source_kind(path).is_some()
+            if (source_kind(path).is_some() || is_any_js(path))
                 && let Some(id) = locations.id_for_path(path)
             {
                 files.push(id);
@@ -586,8 +764,18 @@ pub fn discover(locations: &Locations, filters: &[String]) -> Result<Vec<TestEnt
     let entries: Vec<Option<TestEntry>> = classes
         .par_iter()
         .map(|(id, class)| {
+            if testharness::wrapper_id(id).is_some() {
+                return if testharness {
+                    d.any_js_entry(id, class)
+                } else {
+                    None
+                };
+            }
             let info = d.info(id);
-            if info.refs.is_empty() || info.testharness {
+            if info.testharness {
+                return testharness.then(|| d.harness_entry(id, &info, class));
+            }
+            if info.refs.is_empty() || !reftests {
                 return None;
             }
             let mut e = d.entry(id, &info, Vec::new());
@@ -601,17 +789,32 @@ pub fn discover(locations: &Locations, filters: &[String]) -> Result<Vec<TestEnt
             Some(e)
         })
         .collect();
-    let mut out: Vec<TestEntry> = entries.into_iter().flatten().collect();
-    if filters.is_empty() || filters.iter().any(is_own) {
+    let mut found = Discovered::default();
+    for e in entries.into_iter().flatten() {
+        match e.kind {
+            TestKind::Reftest => found.reftests.push(e),
+            TestKind::Testharness => found.testharness.push(e),
+        }
+    }
+    if reftests && (filters.is_empty() || filters.iter().any(is_own)) {
         for e in own_reftests(locations, &d)? {
             if wanted(&e.id) {
-                out.push(e);
+                found.reftests.push(e);
             }
         }
     }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out.dedup_by(|a, b| a.id == b.id);
-    Ok(out)
+    for list in [&mut found.reftests, &mut found.testharness] {
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list.dedup_by(|a, b| a.id == b.id);
+    }
+    Ok(found)
+}
+
+/// A `.any.js` or `.window.js` file (the scripts WPT wraps in documents).
+fn is_any_js(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| testharness::wrapper_id(n).is_some())
 }
 
 /// Whether `id` is selected by `filter` (an id, or a directory prefix).
@@ -752,10 +955,15 @@ fn own_doc_id(path: &str) -> Option<String> {
     }
 }
 
-/// Load one entry by id (for `wpt show`): a WPT reftest or a Ferrite one.
+/// Load one entry by id (for `wpt show`): a WPT test of either kind or a
+/// Ferrite reftest.
 pub fn find_test(locations: &Locations, id: &str) -> Result<Option<TestEntry>, String> {
-    let all = discover(locations, &[id.to_string()])?;
-    Ok(all.into_iter().find(|e| e.id == id))
+    let all = discover_kinds(locations, &[id.to_string()], true, true)?;
+    Ok(all
+        .reftests
+        .into_iter()
+        .chain(all.testharness)
+        .find(|e| e.id == id))
 }
 
 #[cfg(test)]

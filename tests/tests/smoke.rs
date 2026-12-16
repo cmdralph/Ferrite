@@ -10,6 +10,10 @@
 //!    in-process through the real engine; every baseline PASS among them
 //!    must still pass.
 //!
+//! 4. Ten representative testharness.js documents (tests/tests/testharness.rs
+//!    has the rest of that path), run in-process through the real engine;
+//!    none may regress against `tests/baselines/wpt-testharness.txt`.
+//!
 //! The full suite is the `wpt` binary (see tests/README.md).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -22,7 +26,8 @@ use ferrite_compositor::software::Rgba8Image;
 use ferrite_gfx::{Color, CornerRadii, Rect};
 use ferrite_paint::{DisplayItem, DisplayList};
 use ferrite_tests::fuzzy::{Fuzzy, Range};
-use ferrite_tests::manifest::{self, Doc, Load, RefNode, Relation, TestEntry};
+use ferrite_tests::harness_report;
+use ferrite_tests::manifest::{self, Doc, Load, RefNode, Relation, TestEntry, TestKind};
 use ferrite_tests::paths::Locations;
 use ferrite_tests::pool::run_in_process;
 use ferrite_tests::render::{EngineRenderer, RenderError, Rendered, Renderer, VIEWPORT, rasterize};
@@ -101,10 +106,12 @@ fn reference(id: &str, relation: Relation) -> RefNode {
 fn entry(id: &str, refs: Vec<RefNode>) -> TestEntry {
     TestEntry {
         id: id.into(),
+        kind: TestKind::Reftest,
         doc: doc(id),
         refs,
         notrun: None,
         notes: Vec::new(),
+        long_timeout: false,
     }
 }
 
@@ -613,6 +620,84 @@ fn representative_reftests_keep_their_baseline() {
     for r in &outcome.results {
         if r.status == Status::Crash || r.status == Status::Timeout {
             println!("{} {}: {:?}", r.status.as_str(), r.id, r.message);
+        }
+    }
+}
+
+/// Representative testharness.js tests: `.any.js` and `.window.js`
+/// wrappers, plain and XHTML documents, a partly failing one, a harness
+/// ERROR, a harness TIMEOUT, a passing CSS one and a NOTRUN one.
+const REPRESENTATIVE_TESTHARNESS: &[&str] = &[
+    "dom/abort/event.any.html",
+    "dom/collections/HTMLCollection-live-mutations.window.html",
+    "dom/nodes/Node-nodeName.html",
+    "dom/nodes/Element-firstElementChild-xhtml.xhtml",
+    "dom/nodes/Node-appendChild.html",
+    "dom/nodes/moveBefore/dialog-moveBefore-shadow-root.html",
+    "dom/nodes/Document-contentType/contentType/contenttype_txt.html",
+    "html/syntax/parsing/math-parse01.html",
+    "css/css-flexbox/getcomputedstyle/flexbox_computedstyle_flex-flow-column.html",
+    // NOTRUN (a helper script is not vendored).
+    "css/css-grid/placement/grid-auto-flow-dynamic-change-001.html",
+];
+
+#[test]
+fn representative_testharness_tests_keep_their_baseline() {
+    let locations = Locations::from_env().unwrap();
+    let filters: Vec<String> = REPRESENTATIVE_TESTHARNESS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let entries = manifest::discover_testharness(&locations, &filters).unwrap();
+    assert_eq!(entries.len(), filters.len(), "{entries:?}");
+    let outcome = run_in_process(
+        &entries,
+        &locations,
+        Duration::from_secs(120),
+        EngineRenderer::new,
+    )
+    .unwrap();
+    let by_id: HashMap<&str, &ferrite_tests::runner::TestResult> =
+        outcome.results.iter().map(|r| (r.id.as_str(), r)).collect();
+    let status = |id: &str| by_id[id].status;
+    assert_eq!(status("dom/abort/event.any.html"), Status::Pass);
+    assert_eq!(
+        status("dom/collections/HTMLCollection-live-mutations.window.html"),
+        Status::Pass
+    );
+    assert_eq!(status("dom/nodes/Node-nodeName.html"), Status::Pass);
+    assert_eq!(
+        status("dom/nodes/Element-firstElementChild-xhtml.xhtml"),
+        Status::Pass
+    );
+    // Tests that fail today (a partly failing document, a harness ERROR,
+    // a harness TIMEOUT) are only checked against the baseline below, so
+    // that fixing the engine never breaks this test.
+    for r in outcome
+        .results
+        .iter()
+        .filter(|r| r.status != Status::NotRun)
+    {
+        assert!(r.harness.is_some(), "no harness status: {r:?}");
+    }
+    assert_eq!(
+        by_id["css/css-grid/placement/grid-auto-flow-dynamic-change-001.html"]
+            .message
+            .as_deref(),
+        Some("missing script /resources/check-layout-th.js")
+    );
+    let baseline = harness_report::read_baseline(&locations.harness_baseline_file).unwrap();
+    let diff = harness_report::compare_baseline(&baseline, &outcome.results, &filters);
+    println!("{}", harness_report::console_summary(&outcome.results, 2));
+    assert!(
+        diff.regressions.is_empty(),
+        "testharness.js baseline regressions: {:?}",
+        diff.regressions
+    );
+    assert!(diff.missing.is_empty(), "{:?}", diff.missing);
+    for r in &outcome.results {
+        if r.status == Status::Crash {
+            println!("CRASH {}: {:?}", r.id, r.message);
         }
     }
 }
