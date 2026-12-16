@@ -4,12 +4,15 @@
 //! implemented, so `play()` and friends are absent), `track`, `map`, and
 //! `canvas` (its dimensions; rendering contexts are absent).
 
+use ferrite_dom::events::EventTarget;
 use ferrite_dom::{NodeId, atoms};
 use ferrite_script::{CallArgs, ConstantDef, InterfaceDef, Realm, Throw, Value};
 
 use super::super::collections::{self, Filter};
 use super::super::dom_exception::dom_exception;
-use super::super::{host, webidl, with_doc, with_page, wrap};
+use super::super::events::{EventInit, Flags};
+use super::super::interaction::fire_event;
+use super::super::{Task, host, webidl, with_doc, with_page, wrap};
 use super::reflect::{
     self, CROSS_ORIGIN, Enumerated, FETCH_PRIORITY, LOADING, REFERRER_POLICY, SANDBOX_SUPPORTED,
     this_element,
@@ -17,6 +20,7 @@ use super::reflect::{
 use super::text::null_frame_get;
 use super::{Factory, PendingDecode, factory, forms, interface, interface_with_constants};
 use crate::page::Page;
+use crate::script::event_loop::TaskSource;
 
 const IMG: &str = "HTMLImageElement";
 
@@ -595,6 +599,31 @@ fn decode(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
         }
     }
     Ok(promise)
+}
+
+/// HTML §4.8.4.3 "update the image data": queue an element task on the DOM
+/// manipulation task source to fire `load` at each `<img>` whose current
+/// request finished, or `error` at each whose request failed.
+pub(crate) fn queue_image_events(realm: &mut dyn Realm) -> Result<(), Throw> {
+    let host = host(realm)?;
+    for (node, ok) in with_page(realm, Page::take_img_events)? {
+        let type_ = if ok { "load" } else { "error" };
+        let task: Task = Box::new(move |realm, host| {
+            fire_event(
+                realm,
+                host,
+                EventTarget::Node(node),
+                type_,
+                Flags::default(),
+                EventInit::Plain,
+            );
+        });
+        host.bindings
+            .event_loop
+            .borrow_mut()
+            .queue_task(TaskSource::DomManipulation, task);
+    }
+    Ok(())
 }
 
 /// Settle pending `decode()` promises (see

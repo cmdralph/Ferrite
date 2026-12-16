@@ -68,6 +68,8 @@ pub(crate) const RENDER_BLOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CSS_USERS: usize = 4096;
 /// Failed subresources remembered per document.
 const MAX_FAILED: usize = 512;
+/// `<img>` `load` and `error` events waiting to be queued as tasks.
+const MAX_IMG_EVENTS: usize = 4096;
 /// Bound on ancestor chains (hover, active, links).
 const MAX_CHAIN: usize = 4096;
 
@@ -390,6 +392,11 @@ pub(crate) struct Page {
     img_elements: Vec<NodeId>,
     img_set: HashSet<NodeId>,
     img_bindings: HashMap<NodeId, ImgBinding>,
+    /// `<img>` elements whose current request finished, with its URL and
+    /// whether it loaded (`load`) or failed (`error`): HTML §4.8.4.3
+    /// "update the image data" steps 12-13 and "wait for the image" queue
+    /// an element task for each. Taken by [`Page::take_img_events`].
+    img_events: Vec<(NodeId, Arc<str>, bool)>,
     /// What each `<object>` represents (HTML §4.8.7, [`objects`]).
     objects: HashMap<NodeId, ObjectState>,
     decoded: BTreeMap<ImageKey, Arc<ImageData>>,
@@ -630,6 +637,7 @@ impl Page {
             img_elements: Vec::new(),
             img_set: HashSet::new(),
             img_bindings: HashMap::new(),
+            img_events: Vec::new(),
             objects: HashMap::new(),
             decoded: BTreeMap::new(),
             resources: ImageResources::default(),
@@ -1357,11 +1365,40 @@ impl Page {
             },
         );
         if self.request_image(&url) {
-            if let Some(entry) = self.images.get_mut(&url) {
+            let settled = self.images.get_mut(&url).and_then(|entry| {
                 entry.imgs.push(img);
-            }
+                match entry.state {
+                    ImageState::Ready { .. } => Some(true),
+                    ImageState::Failed => Some(false),
+                    ImageState::Fetching | ImageState::Decoding => None,
+                }
+            });
             self.publish_img(img);
+            // An image that is already known settles at once; the others
+            // when their request finishes.
+            if let Some(ok) = settled {
+                self.queue_img_event(img, &url, ok);
+            }
         }
+    }
+
+    fn queue_img_event(&mut self, img: NodeId, url: &Arc<str>, ok: bool) {
+        if self.img_events.len() < MAX_IMG_EVENTS {
+            self.img_events.push((img, url.clone(), ok));
+        }
+    }
+
+    /// The `load` (true) and `error` (false) events due at `<img>`
+    /// elements whose current request finished. A request replaced since
+    /// (the element's source changed, or it left the document) fires
+    /// nothing (HTML §4.8.4.3 "update the image data" step 10: abort the
+    /// previous request).
+    pub(crate) fn take_img_events(&mut self) -> Vec<(NodeId, bool)> {
+        std::mem::take(&mut self.img_events)
+            .into_iter()
+            .filter(|(img, url, _)| self.img_bindings.get(img).is_some_and(|b| b.url == *url))
+            .map(|(img, _, ok)| (img, ok))
+            .collect()
     }
 
     fn unbind_img(&mut self, img: NodeId) {
@@ -1763,6 +1800,7 @@ impl Page {
             if self.resources.by_node.remove(&img).is_some() {
                 self.doc.mark_dirty(img, NodeFlags::LAYOUT_DIRTY);
             }
+            self.queue_img_event(img, url, false);
         }
     }
 
@@ -1869,6 +1907,7 @@ impl Page {
         self.decoded.insert(key, Arc::new(decoded.data));
         for img in imgs {
             self.publish_img(img);
+            self.queue_img_event(img, url, true);
         }
         if css {
             self.resources
