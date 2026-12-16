@@ -409,6 +409,8 @@ impl StyleEq {
             flex_grid,
             content,
             pseudo,
+            // Not a computed value: it only schedules restyles.
+            inherits_reset: _,
         } = a;
         *pseudo == b.pseudo
             && self.group(0, font, &b.font)

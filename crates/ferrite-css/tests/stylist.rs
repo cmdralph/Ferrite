@@ -788,3 +788,23 @@ fn hostile_document_shapes() {
         1 + 50_000 + 1 + 1 + 20_000
     );
 }
+
+/// A non-inherited value copied with `inherit` follows its source down a
+/// chain of elements, though only the chain's first element was
+/// invalidated (Cascade 4 §7.3.1).
+#[test]
+fn inherit_of_a_reset_property_follows_the_parent_down_a_chain() {
+    let html = "<div id=a><div id=b><div id=c><i id=d></i></div></div><div id=e></div></div>";
+    let mut p = Page::new(
+        html,
+        "#a { position: relative } #b, #c { position: relative; top: inherit } .on { top: 20px }",
+    );
+    let top = |p: &Page, id: &str| p.styles.get(p.id(id)).unwrap().box_.inset[0].clone();
+    let before = top(&p, "c");
+    p.set_class("a", "on");
+    p.restyle();
+    assert_ne!(top(&p, "b"), before);
+    assert_eq!(top(&p, "c"), top(&p, "a"));
+    assert!(p.styles.get(p.id("c")).unwrap().inherits_reset);
+    assert!(!p.styles.get(p.id("e")).unwrap().inherits_reset);
+}
