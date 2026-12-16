@@ -492,9 +492,10 @@ impl<'a> Discoverer<'a> {
                 variants.len()
             ));
         }
+        let mut seen: HashSet<String> = HashSet::new();
         for v in variants.iter().take(MAX_VARIANTS) {
             match self.locations.variant_id(file_id, v) {
-                Some(id) if !ids.contains(&id) => ids.push(id),
+                Some(id) if seen.insert(id.clone()) => ids.push(id),
                 Some(_) => {}
                 None => notes.push(format!(
                     "ignored variant {:?} (it must start with ? or #)",

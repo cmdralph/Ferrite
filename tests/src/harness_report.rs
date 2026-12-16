@@ -633,9 +633,10 @@ pub fn testing_md_section(record: &RunRecord, baseline_len: usize) -> String {
     let _ = writeln!(
         s,
         "Baseline: `tests/baselines/wpt-testharness.txt` ({baseline_len} tests, with every failing \
-         subtest). `wpt run` exits non-zero when a test regresses: it crashes or times out, its \
-         harness status stops being OK, fewer subtests pass, or a subtest fails that the baseline \
-         does not list.\n"
+         subtest). `wpt run` exits non-zero when a test regresses: it is now NOTRUN, crashes or times out, \
+         its harness status stops being OK, fewer subtests pass, a subtest fails that the baseline \
+         does not list, or (for a test whose harness was not OK) a listed passing subtest stops \
+         passing; and when a baselined test is not found any more.\n"
     );
     s.push_str(
         "How to run (release build recommended; see `tests/README.md`):\n\n\
