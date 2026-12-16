@@ -38,6 +38,11 @@
 //!   document goes through `HeadlessPage::load_url`, so the engine's own
 //!   byte decoding, encoding sniffing and parser choice are exercised.
 //!
+//! One root-relative path is mapped elsewhere: `/resources/testharnessreport.js`
+//! (WPT's vendor hook for testharness.js tests) is served from
+//! `tests/resources/testharnessreport.js`, our own report script; the files
+//! under `tests/data/wpt` are never modified.
+//!
 //! `/fonts/…` references alone do not trigger preprocessing: every font is
 //! the Ahem test font in reftests ([`ferrite_gfx::test_font::AhemFont`]), so
 //! `/fonts/ahem.css` cannot change a rendering.
@@ -52,6 +57,11 @@ use url::Url;
 
 /// Prefix of the ids of Ferrite's own reftests.
 pub const FERRITE_PREFIX: &str = "ferrite/";
+
+/// The root-relative path (without the leading `/`) of WPT's
+/// testharness.js report script, which [`Locations::map_root_relative`]
+/// serves from `tests/resources` instead of the vendored stub.
+pub const REPORT_SCRIPT_PATH: &str = "resources/testharnessreport.js";
 
 /// The id (and URL) of the empty document, a valid reference
 /// (`<link rel=match href=about:blank>`).
@@ -68,8 +78,12 @@ pub struct Locations {
     pub reftests_dir: PathBuf,
     /// Failure images and run results (`tests/output`, gitignored).
     pub output_dir: PathBuf,
-    /// The baseline of passing tests.
+    /// The baseline of passing reftests.
     pub baseline_file: PathBuf,
+    /// The baseline of testharness.js results (`tests/baselines/wpt-testharness.txt`).
+    pub harness_baseline_file: PathBuf,
+    /// Files the harness serves in place of WPT's own (`tests/resources`).
+    pub resources_dir: PathBuf,
     /// `TESTING.md` at the repository root.
     pub testing_md: PathBuf,
     /// `file:` URL of `wpt_root`, ending in `/`.
@@ -101,6 +115,8 @@ impl Locations {
             reftests_dir: tests_dir.join("reftests"),
             output_dir: tests_dir.join("output"),
             baseline_file: tests_dir.join("baselines").join("wpt-reftests.txt"),
+            harness_baseline_file: tests_dir.join("baselines").join("wpt-testharness.txt"),
+            resources_dir: tests_dir.join("resources"),
             testing_md: repo_root.join("TESTING.md"),
             wpt_root,
             wpt_root_url,
@@ -182,6 +198,11 @@ impl Locations {
         let rest = r.strip_prefix('/')?;
         if rest.starts_with('/') || rest.starts_with('\\') {
             return None;
+        }
+        if rest == REPORT_SCRIPT_PATH {
+            // WPT's `testharnessreport.js` is a stub for vendors to fill in;
+            // ours reports the results to the runner (`tests/resources`).
+            return Url::from_file_path(self.resources_dir.join("testharnessreport.js")).ok();
         }
         self.wpt_root_url.join(rest).ok()
     }

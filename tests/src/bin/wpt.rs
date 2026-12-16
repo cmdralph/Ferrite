@@ -1,13 +1,16 @@
-//! `wpt`: run Ferrite's reftests (the vendored WPT subset and
-//! `tests/reftests`) in worker processes and track the PASS baseline.
+//! `wpt`: run Ferrite's reftests and testharness.js tests (the vendored WPT
+//! subset and `tests/reftests`) in worker processes and track their baselines.
 //!
 //! ```text
 //! wpt run [PATHS...]             run, report per directory, fail on baseline regressions
-//! wpt update-baselines [PATHS...] run, then rewrite tests/baselines/wpt-reftests.txt
-//! wpt update-testing-md [--run]  regenerate the reftest section of TESTING.md
-//! wpt show TEST                  render one test and its references to tests/output/show/
+//! wpt update-baselines [PATHS...] run, then rewrite the baselines in tests/baselines/
+//! wpt update-testing-md [--run]  regenerate the sections of TESTING.md
+//! wpt show TEST                  run one test (reftests: render it and its references)
 //! wpt list [PATHS...]            discovery only: counts and NOTRUN reasons
 //! ```
+//!
+//! `--type reftest|testharness|all` (default all) picks the kinds of tests;
+//! the two are reported, counted and baselined separately.
 //!
 //! See `tests/README.md` and `wpt help`.
 
@@ -16,34 +19,41 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use ferrite_tests::manifest::{self, Load, TestEntry};
+use ferrite_tests::harness_report;
+use ferrite_tests::manifest::{self, Load, TestEntry, TestKind};
 use ferrite_tests::paths::Locations;
 use ferrite_tests::pool::{self, PoolOptions, RunOutcome};
 use ferrite_tests::render::{EngineRenderer, Renderer};
 use ferrite_tests::report::{self, RunRecord};
-use ferrite_tests::runner::{Runner, STALE_NOTE, Status, TestResult, describe_comparison};
+use ferrite_tests::runner::{self, Runner, STALE_NOTE, Status, TestResult, describe_comparison};
 use ferrite_tests::source::{self, SourceKind};
+use ferrite_tests::testharness;
 
 const HELP: &str = "\
-wpt: Ferrite reftest runner (WPT subset in tests/data/wpt + tests/reftests)
+wpt: Ferrite test runner: reftests and testharness.js tests (WPT subset in
+tests/data/wpt + tests/reftests)
 
 USAGE:
-    wpt run [PATHS...] [OPTIONS]            run tests; exit 1 if a baseline PASS regressed
+    wpt run [PATHS...] [OPTIONS]            run tests; exit 1 if a baseline entry regressed
     wpt update-baselines [PATHS...] [OPTIONS]
-                                            run, then rewrite tests/baselines/wpt-reftests.txt
-                                            (entries outside PATHS are kept; --last-run reuses
-                                            the last full run instead of running again)
-    wpt update-testing-md [--run] [OPTIONS] regenerate the reftest section of TESTING.md from
-                                            the last full run (tests/output/results.json)
-    wpt show TEST                           render TEST and its references into
-                                            tests/output/show/TEST/ and explain the verdict
+                                            run, then rewrite tests/baselines/wpt-reftests.txt and
+                                            wpt-testharness.txt (entries outside PATHS are kept;
+                                            --last-run reuses the last full run instead)
+    wpt update-testing-md [--run] [OPTIONS] regenerate the sections of TESTING.md from the last
+                                            full runs (tests/output/results*.json)
+    wpt show TEST                           run TEST: reftests render it and its references into
+                                            tests/output/show/TEST/; testharness.js tests list their
+                                            subtests
     wpt list [PATHS...] [--ids]             discovery only
     wpt worker                              (internal) worker process
 
-PATHS are WPT paths (css/CSS2/borders, css/css-flexbox/align-content-001.htm), files or
-directories on disk, or `ferrite` for tests/reftests. Default: everything.
+PATHS are WPT paths (css/CSS2/borders, css/css-flexbox/align-content-001.htm, dom/abort/event.any.html),
+files or directories on disk, or `ferrite` for tests/reftests. Default: everything.
 
 OPTIONS:
+    --type reftest|testharness|all
+                          which tests (default all; PATHS apply to both). Reftests and testharness.js
+                          tests are run, reported and baselined separately.
     -j, --jobs N          worker processes (default: available cores - 1; use 3 on a shared machine)
     --timeout SECS        per-test timeout (default 10, 30 in debug builds)
     --images N|all        failure image sets to write to tests/output (default 200)
@@ -52,8 +62,27 @@ OPTIONS:
     -v, --verbose         print every non-PASS result and the workers' stderr
 ";
 
+/// Which kinds of tests a command works on (`--type`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kinds {
+    Reftest,
+    Testharness,
+    All,
+}
+
+impl Kinds {
+    fn reftests(self) -> bool {
+        self != Kinds::Testharness
+    }
+
+    fn testharness(self) -> bool {
+        self != Kinds::Reftest
+    }
+}
+
 struct Options {
     command: String,
+    kinds: Kinds,
     paths: Vec<String>,
     jobs: usize,
     timeout: Duration,
@@ -69,6 +98,7 @@ struct Options {
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut o = Options {
         command: String::new(),
+        kinds: Kinds::All,
         paths: Vec::new(),
         jobs: PoolOptions::default_jobs(),
         timeout: Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 10 }),
@@ -102,6 +132,14 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--restart-after" => {
                 o.restart_after = number(it.next(), "--restart-after")?.max(1) as usize
             }
+            "--type" => {
+                o.kinds = match it.next().map(String::as_str) {
+                    Some("reftest") => Kinds::Reftest,
+                    Some("testharness") => Kinds::Testharness,
+                    Some("all") => Kinds::All,
+                    _ => return Err("--type needs reftest, testharness or all".into()),
+                }
+            }
             "--no-retry" => o.retry = false,
             "-v" | "--verbose" => o.verbose = true,
             "--run" => o.run_first = true,
@@ -130,7 +168,8 @@ fn filters(locations: &Locations, paths: &[String]) -> Result<Vec<String>, Strin
             && (abs.starts_with(&locations.wpt_root) || abs.starts_with(&locations.reftests_dir))
         {
             match locations.id_for_path(&abs) {
-                Some(id) => out.push(id),
+                // A `.any.js` / `.window.js` file selects the test it makes.
+                Some(id) => out.push(testharness::wrapper_id(&id).unwrap_or(id)),
                 None if abs == locations.wpt_root => out.push(String::new()),
                 None if abs == locations.reftests_dir => out.push("ferrite".into()),
                 None => return Err(format!("{p}: not inside the test trees")),
@@ -138,7 +177,9 @@ fn filters(locations: &Locations, paths: &[String]) -> Result<Vec<String>, Strin
             continue;
         }
         let id = trimmed.trim_start_matches('/').to_string();
-        if locations.path_for_id(&id).is_some_and(|p| p.exists()) {
+        let exists = |id: &str| locations.path_for_id(id).is_some_and(|p| p.exists());
+        // A wrapper id (`dom/x.any.html`) names a script that makes it.
+        if exists(&id) || testharness::script_id(&id).is_some_and(|s| exists(&s)) {
             out.push(id);
         } else {
             return Err(format!("{p}: no such test or directory"));
@@ -147,17 +188,31 @@ fn filters(locations: &Locations, paths: &[String]) -> Result<Vec<String>, Strin
     Ok(out)
 }
 
-fn discover(locations: &Locations, filters: &[String]) -> Result<Vec<TestEntry>, String> {
+fn discover(
+    locations: &Locations,
+    filters: &[String],
+    kinds: Kinds,
+) -> Result<manifest::Discovered, String> {
     let t = Instant::now();
-    let entries = manifest::discover(locations, filters)?;
-    let notrun = entries.iter().filter(|e| e.notrun.is_some()).count();
-    eprintln!(
-        "discovered {} reftests ({} NOTRUN) in {:.2} s",
-        entries.len(),
-        notrun,
-        t.elapsed().as_secs_f64()
-    );
-    Ok(entries)
+    let found =
+        manifest::discover_kinds(locations, filters, kinds.reftests(), kinds.testharness())?;
+    let notrun = |v: &[TestEntry]| v.iter().filter(|e| e.notrun.is_some()).count();
+    if kinds.reftests() {
+        eprintln!(
+            "discovered {} reftests ({} NOTRUN)",
+            found.reftests.len(),
+            notrun(&found.reftests)
+        );
+    }
+    if kinds.testharness() {
+        eprintln!(
+            "discovered {} testharness.js tests ({} NOTRUN)",
+            found.testharness.len(),
+            notrun(&found.testharness)
+        );
+    }
+    eprintln!("discovery took {:.2} s", t.elapsed().as_secs_f64());
+    Ok(found)
 }
 
 fn pool_options(o: &Options) -> Result<PoolOptions, String> {
@@ -207,41 +262,67 @@ fn run_entries(
         }
     };
     eprintln!(
-        "running with {} worker(s), timeout {} s",
+        "running {total} test(s) with {} worker(s), timeout {} s",
         popts.jobs,
         popts.timeout.as_secs()
     );
     pool::run_pool(entries, locations, &popts, &mut progress)
 }
 
-/// Run, retry regressions once, save the record. Returns the record and
-/// the baseline comparison.
-fn run_and_record(
+fn record_of(
     locations: &Locations,
     o: &Options,
-) -> Result<(RunRecord, report::BaselineDiff, Vec<String>), String> {
-    let filters = filters(locations, &o.paths)?;
-    let entries = discover(locations, &filters)?;
-    let mut outcome = run_entries(&entries, locations, o)?;
+    filters: &[String],
+    outcome: RunOutcome,
+) -> RunRecord {
+    RunRecord {
+        date: report::today(),
+        paths: filters.to_vec(),
+        jobs: o.jobs,
+        wall_seconds: outcome.wall.as_secs_f64(),
+        engine_paints: outcome.engine_paints,
+        commit: report::git_commit(&locations.tests_dir),
+        release_build: !cfg!(debug_assertions),
+        results: outcome.results,
+    }
+}
+
+/// The options of the single-worker re-run of regressed tests.
+fn retry_options(o: &Options) -> Options {
+    Options {
+        jobs: 1,
+        verbose: false,
+        ..clone_options(o)
+    }
+}
+
+/// The entries of `entries` named by `ids`.
+fn entries_named(entries: &[TestEntry], ids: &BTreeSet<&str>) -> Vec<TestEntry> {
+    entries
+        .iter()
+        .filter(|e| ids.contains(e.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Run reftests, retry regressions once, save the record.
+fn run_reftests(
+    entries: &[TestEntry],
+    locations: &Locations,
+    o: &Options,
+    filters: &[String],
+) -> Result<(RunRecord, report::BaselineDiff), String> {
+    let mut outcome = run_entries(entries, locations, o)?;
     let baseline = report::read_baseline(&locations.baseline_file)?;
-    let mut diff = report::compare_baseline(&baseline, &outcome.results, &filters);
+    let mut diff = report::compare_baseline(&baseline, &outcome.results, filters);
     if o.retry && !diff.regressions.is_empty() && diff.regressions.len() <= 200 {
         eprintln!(
-            "re-running {} regressed test(s) once",
+            "re-running {} regressed reftest(s) once",
             diff.regressions.len()
         );
         let ids: BTreeSet<&str> = diff.regressions.iter().map(|(id, _)| id.as_str()).collect();
-        let retry: Vec<TestEntry> = entries
-            .iter()
-            .filter(|e| ids.contains(e.id.as_str()))
-            .cloned()
-            .collect();
-        let retry_opts = Options {
-            jobs: 1,
-            verbose: false,
-            ..clone_options(o)
-        };
-        let again = run_entries(&retry, locations, &retry_opts)?;
+        let retry = entries_named(entries, &ids);
+        let again = run_entries(&retry, locations, &retry_options(o))?;
         for r in again.results {
             if r.status == Status::Pass
                 && let Some(slot) = outcome.results.iter_mut().find(|x| x.id == r.id)
@@ -252,27 +333,96 @@ fn run_and_record(
                     .push(format!("flaky: {} on the first run", first.as_str()));
             }
         }
-        diff = report::compare_baseline(&baseline, &outcome.results, &filters);
+        diff = report::compare_baseline(&baseline, &outcome.results, filters);
     }
-    let record = RunRecord {
-        date: report::today(),
-        paths: filters.clone(),
-        jobs: o.jobs,
-        wall_seconds: outcome.wall.as_secs_f64(),
-        engine_paints: outcome.engine_paints,
-        commit: report::git_commit(&locations.tests_dir),
-        release_build: !cfg!(debug_assertions),
-        results: outcome.results,
-    };
-    let path = results_path(locations, &filters);
+    let record = record_of(locations, o, filters, outcome);
+    let path = results_path(locations, filters, TestKind::Reftest);
     report::write_record(&path, &record)?;
     eprintln!("results written to {}", path.display());
-    Ok((record, diff, filters))
+    Ok((record, diff))
+}
+
+/// Run testharness.js tests, retry regressions once, save the record.
+fn run_harness_tests(
+    entries: &[TestEntry],
+    locations: &Locations,
+    o: &Options,
+    filters: &[String],
+) -> Result<(RunRecord, harness_report::HarnessDiff), String> {
+    let mut outcome = run_entries(entries, locations, o)?;
+    let baseline = harness_report::read_baseline(&locations.harness_baseline_file)?;
+    let mut diff = harness_report::compare_baseline(&baseline, &outcome.results, filters);
+    if o.retry && !diff.regressions.is_empty() && diff.regressions.len() <= 200 {
+        eprintln!(
+            "re-running {} regressed testharness.js test(s) once",
+            diff.regressions.len()
+        );
+        let ids: BTreeSet<&str> = diff.regressions.iter().map(|(id, _)| id.as_str()).collect();
+        let retry = entries_named(entries, &ids);
+        let again = run_entries(&retry, locations, &retry_options(o))?;
+        for r in again.results {
+            // The re-run replaces the first result when it no longer regresses.
+            let clean = harness_report::compare_baseline(
+                &baseline,
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&r.id),
+            )
+            .regressions
+            .is_empty();
+            if clean && let Some(slot) = outcome.results.iter_mut().find(|x| x.id == r.id) {
+                let first = slot.status;
+                *slot = r;
+                slot.notes
+                    .push(format!("flaky: {} on the first run", first.as_str()));
+            }
+        }
+        diff = harness_report::compare_baseline(&baseline, &outcome.results, filters);
+    }
+    let record = record_of(locations, o, filters, outcome);
+    let path = results_path(locations, filters, TestKind::Testharness);
+    report::write_record(&path, &record)?;
+    eprintln!("results written to {}", path.display());
+    Ok((record, diff))
+}
+
+/// What a run produced, per kind.
+struct Run {
+    filters: Vec<String>,
+    reftests: Option<(RunRecord, report::BaselineDiff)>,
+    harness: Option<(RunRecord, harness_report::HarnessDiff)>,
+}
+
+/// Discover, run the kinds asked for (reftests first), retry regressions
+/// once, save the records.
+fn run_and_record(locations: &Locations, o: &Options) -> Result<Run, String> {
+    let filters = filters(locations, &o.paths)?;
+    let found = discover(locations, &filters, o.kinds)?;
+    let reftests = if o.kinds.reftests() {
+        Some(run_reftests(&found.reftests, locations, o, &filters)?)
+    } else {
+        None
+    };
+    let harness = if o.kinds.testharness() {
+        Some(run_harness_tests(
+            &found.testharness,
+            locations,
+            o,
+            &filters,
+        )?)
+    } else {
+        None
+    };
+    Ok(Run {
+        filters,
+        reftests,
+        harness,
+    })
 }
 
 fn clone_options(o: &Options) -> Options {
     Options {
         command: o.command.clone(),
+        kinds: o.kinds,
         paths: o.paths.clone(),
         jobs: o.jobs,
         timeout: o.timeout,
@@ -286,14 +436,16 @@ fn clone_options(o: &Options) -> Options {
     }
 }
 
-/// Full runs go to `results.json` (what `update-testing-md` reads);
-/// partial runs to `results-partial.json`.
-fn results_path(locations: &Locations, filters: &[String]) -> PathBuf {
-    if filters.is_empty() {
-        locations.output_dir.join("results.json")
-    } else {
-        locations.output_dir.join("results-partial.json")
-    }
+/// Full runs go to `results.json` (reftests) and `results-testharness.json`
+/// (what `update-testing-md` reads); partial runs to the `-partial` files.
+fn results_path(locations: &Locations, filters: &[String], kind: TestKind) -> PathBuf {
+    let name = match (kind, filters.is_empty()) {
+        (TestKind::Reftest, true) => "results.json",
+        (TestKind::Reftest, false) => "results-partial.json",
+        (TestKind::Testharness, true) => "results-testharness.json",
+        (TestKind::Testharness, false) => "results-testharness-partial.json",
+    };
+    locations.output_dir.join(name)
 }
 
 fn print_report(record: &RunRecord, diff: &report::BaselineDiff) {
@@ -349,27 +501,7 @@ fn print_report(record: &RunRecord, diff: &report::BaselineDiff) {
             parts.join(", ")
         );
     }
-    let mut slow: Vec<&TestResult> = record
-        .results
-        .iter()
-        .filter(|r| r.status != Status::NotRun)
-        .collect();
-    slow.sort_by_key(|r| std::cmp::Reverse(r.ms));
-    if let Some(s) = slow.first().filter(|s| s.ms > 0) {
-        let parts: Vec<String> = slow
-            .iter()
-            .take(5)
-            .map(|r| format!("{} {} ms", r.id, r.ms))
-            .collect();
-        let run: Vec<u64> = slow.iter().map(|r| r.ms).collect();
-        let sum: u64 = run.iter().sum();
-        println!(
-            "per test: mean {:.1} ms, slowest {} ms; slowest: {}",
-            sum as f64 / run.len().max(1) as f64,
-            s.ms,
-            parts.join(", ")
-        );
-    }
+    print_slowest(&record.results);
     if !diff.new_passes.is_empty() {
         println!(
             "{} new PASS not in the baseline (run `wpt update-baselines`)",
@@ -402,38 +534,165 @@ fn print_report(record: &RunRecord, diff: &report::BaselineDiff) {
     }
 }
 
+fn print_slowest(results: &[TestResult]) {
+    let mut slow: Vec<&TestResult> = results
+        .iter()
+        .filter(|r| r.status != Status::NotRun)
+        .collect();
+    slow.sort_by_key(|r| std::cmp::Reverse(r.ms));
+    if let Some(s) = slow.first().filter(|s| s.ms > 0) {
+        let parts: Vec<String> = slow
+            .iter()
+            .take(5)
+            .map(|r| format!("{} {} ms", r.id, r.ms))
+            .collect();
+        let run: Vec<u64> = slow.iter().map(|r| r.ms).collect();
+        let sum: u64 = run.iter().sum();
+        println!(
+            "per test: mean {:.1} ms, slowest {} ms; slowest: {}",
+            sum as f64 / run.len().max(1) as f64,
+            s.ms,
+            parts.join(", ")
+        );
+    }
+}
+
+fn print_harness_report(record: &RunRecord, diff: &harness_report::HarnessDiff) {
+    println!("testharness.js tests:");
+    println!("{}", harness_report::console_summary(&record.results, 3));
+    let (_, total) = harness_report::summarize(&record.results, 1);
+    println!(
+        "{} tests ({} run) in {:.1} s ({} worker(s), {} build)",
+        total.tests.total(),
+        total.tests.run(),
+        record.wall_seconds,
+        record.jobs,
+        if record.release_build {
+            "release"
+        } else {
+            "debug"
+        }
+    );
+    let reasons = report::notrun_reasons(&record.results);
+    if !reasons.is_empty() {
+        let parts: Vec<String> = reasons.iter().map(|(r, n)| format!("{r} {n}")).collect();
+        println!("NOTRUN: {}", parts.join(", "));
+    }
+    let causes = harness_report::failure_causes(&record.results, 10);
+    if !causes.is_empty() {
+        println!("top causes of failing subtests:");
+        for (cause, n, example) in &causes {
+            println!("  {n:>6}  {cause}   (e.g. {example})");
+        }
+    }
+    print_slowest(&record.results);
+    if !diff.new_tests.is_empty() {
+        println!(
+            "{} test(s) not in the baseline (run `wpt update-baselines`)",
+            diff.new_tests.len()
+        );
+    }
+    if diff.improved > 0 {
+        println!(
+            "{} test(s) pass more subtests than the baseline says (run `wpt update-baselines`)",
+            diff.improved
+        );
+    }
+    if !diff.missing.is_empty() {
+        println!(
+            "{} baseline entries were not found (removed tests?):",
+            diff.missing.len()
+        );
+        for id in diff.missing.iter().take(20) {
+            println!("  {id}");
+        }
+    }
+    if !diff.regressions.is_empty() {
+        println!(
+            "REGRESSIONS: {} testharness.js test(s) are worse than the baseline:",
+            diff.regressions.len()
+        );
+        for (id, why) in &diff.regressions {
+            println!("  {id}: {why}");
+        }
+    }
+}
+
 fn cmd_run(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
-    let (record, diff, _) = run_and_record(locations, o)?;
-    print_report(&record, &diff);
-    Ok(if diff.regressions.is_empty() {
-        ExitCode::SUCCESS
-    } else {
+    let run = run_and_record(locations, o)?;
+    let mut regressed = false;
+    if let Some((record, diff)) = &run.reftests {
+        print_report(record, diff);
+        regressed |= !diff.regressions.is_empty();
+    }
+    if let Some((record, diff)) = &run.harness {
+        print_harness_report(record, diff);
+        regressed |= !diff.regressions.is_empty();
+    }
+    Ok(if regressed {
         ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     })
 }
 
 fn cmd_update_baselines(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
-    let (record, filters) = if o.last_run {
-        // Reuse the last full run instead of running again.
-        let record = report::read_record(&results_path(locations, &[]))
-            .map_err(|e| format!("{e} (no full run recorded; drop --last-run)"))?;
-        let filters = record.paths.clone();
-        (record, filters)
+    // The records to take the baselines from, per kind, and their scope.
+    let mut reftests: Option<(RunRecord, Vec<String>)> = None;
+    let mut harness: Option<(RunRecord, Vec<String>)> = None;
+    if o.last_run {
+        // Reuse the last full runs instead of running again.
+        let read = |kind: TestKind| {
+            report::read_record(&results_path(locations, &[], kind))
+                .map_err(|e| format!("{e} (no full run recorded; drop --last-run)"))
+        };
+        if o.kinds.reftests() {
+            let record = read(TestKind::Reftest)?;
+            let scope = record.paths.clone();
+            reftests = Some((record, scope));
+        }
+        if o.kinds.testharness() {
+            let record = read(TestKind::Testharness)?;
+            let scope = record.paths.clone();
+            harness = Some((record, scope));
+        }
     } else {
-        let (record, diff, filters) = run_and_record(locations, o)?;
-        print_report(&record, &diff);
-        (record, filters)
-    };
-    let baseline = report::read_baseline(&locations.baseline_file)?;
-    let updated = report::updated_baseline(&baseline, &record.results, &filters);
-    report::write_baseline(&locations.baseline_file, &updated)?;
-    let added = updated.difference(&baseline).count();
-    let removed = baseline.difference(&updated).count();
-    println!(
-        "{}: {} PASS (+{added}, -{removed})",
-        locations.baseline_file.display(),
-        updated.len()
-    );
+        let run = run_and_record(locations, o)?;
+        if let Some((record, diff)) = run.reftests {
+            print_report(&record, &diff);
+            reftests = Some((record, run.filters.clone()));
+        }
+        if let Some((record, diff)) = run.harness {
+            print_harness_report(&record, &diff);
+            harness = Some((record, run.filters.clone()));
+        }
+    }
+    if let Some((record, filters)) = reftests {
+        let baseline = report::read_baseline(&locations.baseline_file)?;
+        let updated = report::updated_baseline(&baseline, &record.results, &filters);
+        report::write_baseline(&locations.baseline_file, &updated)?;
+        let added = updated.difference(&baseline).count();
+        let removed = baseline.difference(&updated).count();
+        println!(
+            "{}: {} PASS (+{added}, -{removed})",
+            locations.baseline_file.display(),
+            updated.len()
+        );
+    }
+    if let Some((record, filters)) = harness {
+        let baseline = harness_report::read_baseline(&locations.harness_baseline_file)?;
+        let updated = harness_report::updated_baseline(&baseline, &record.results, &filters);
+        harness_report::write_baseline(&locations.harness_baseline_file, &updated)?;
+        let passing = |b: &harness_report::Baseline| b.values().map(|e| e.passed).sum::<usize>();
+        println!(
+            "{}: {} tests, {} passing subtests (was {} tests, {})",
+            locations.harness_baseline_file.display(),
+            updated.len(),
+            passing(&updated),
+            baseline.len(),
+            passing(&baseline)
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -441,17 +700,51 @@ fn cmd_update_testing_md(locations: &Locations, o: &Options) -> Result<ExitCode,
     if o.run_first {
         let mut full = clone_options(o);
         full.paths.clear();
-        let (record, diff, _) = run_and_record(locations, &full)?;
-        print_report(&record, &diff);
+        let run = run_and_record(locations, &full)?;
+        if let Some((record, diff)) = &run.reftests {
+            print_report(record, diff);
+        }
+        if let Some((record, diff)) = &run.harness {
+            print_harness_report(record, diff);
+        }
     }
-    let record = report::read_record(&results_path(locations, &[]))
-        .map_err(|e| format!("{e} (run `wpt run` over everything first, or pass --run)"))?;
-    let baseline = report::read_baseline(&locations.baseline_file)?;
-    let section = report::testing_md_section(&record, baseline.len());
-    let doc = std::fs::read_to_string(&locations.testing_md)
+    let mut doc = std::fs::read_to_string(&locations.testing_md)
         .map_err(|e| format!("{}: {e}", locations.testing_md.display()))?;
-    let new = report::replace_section(&doc, &section)?;
-    std::fs::write(&locations.testing_md, new)
+    let mut updated = 0usize;
+    let hint = "(run `wpt run` over everything first, or pass --run)";
+    if o.kinds.reftests() {
+        match report::read_record(&results_path(locations, &[], TestKind::Reftest)) {
+            Ok(record) => {
+                let baseline = report::read_baseline(&locations.baseline_file)?;
+                let section = report::testing_md_section(&record, baseline.len());
+                doc = report::replace_section(&doc, &section)?;
+                updated += 1;
+            }
+            Err(e) if o.kinds == Kinds::Reftest => return Err(format!("{e} {hint}")),
+            Err(e) => eprintln!("reftest section not updated: {e}"),
+        }
+    }
+    if o.kinds.testharness() {
+        match report::read_record(&results_path(locations, &[], TestKind::Testharness)) {
+            Ok(record) => {
+                let baseline = harness_report::read_baseline(&locations.harness_baseline_file)?;
+                let section = harness_report::testing_md_section(&record, baseline.len());
+                doc = report::replace_section_between(
+                    &doc,
+                    &section,
+                    harness_report::BEGIN_MARKER,
+                    harness_report::END_MARKER,
+                )?;
+                updated += 1;
+            }
+            Err(e) if o.kinds == Kinds::Testharness => return Err(format!("{e} {hint}")),
+            Err(e) => eprintln!("testharness section not updated: {e}"),
+        }
+    }
+    if updated == 0 {
+        return Err(format!("no full run recorded {hint}"));
+    }
+    std::fs::write(&locations.testing_md, doc)
         .map_err(|e| format!("{}: {e}", locations.testing_md.display()))?;
     println!("updated {}", locations.testing_md.display());
     Ok(ExitCode::SUCCESS)
@@ -463,10 +756,10 @@ fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     };
     let ids = filters(locations, std::slice::from_ref(path))?;
     let id = ids.first().cloned().unwrap_or_default();
-    let entry =
-        manifest::find_test(locations, &id)?.ok_or_else(|| format!("{id} is not a reftest"))?;
+    let entry = manifest::find_test(locations, &id)?
+        .ok_or_else(|| format!("{id} is not a reftest or a testharness.js test"))?;
     if let Some(reason) = &entry.notrun {
-        println!("note: normally NOTRUN ({reason}); rendering anyway");
+        println!("note: normally NOTRUN ({reason}); running anyway");
     }
     let dir = locations.output_dir.join("show").join(&id);
     let _ = std::fs::remove_dir_all(&dir);
@@ -479,18 +772,22 @@ fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
             "BLANK"
         }
     );
+    if entry.kind == TestKind::Testharness {
+        return show_testharness(locations, renderer, &entry, &dir);
+    }
     for (i, doc) in entry.documents().iter().enumerate() {
         let kind = match doc.load {
             Load::Url => "loaded by URL",
             Load::PreprocessHtml => "preprocessed HTML",
             Load::PreprocessXhtml => "XML with root-relative URLs mapped",
+            Load::Wrapper => "wrapper document",
         };
         let items = renderer
             .display_list(doc)
             .map(|(l, _)| l.items.len().to_string())
             .unwrap_or_else(|e| format!("error: {e}"));
         println!("document {i}: {} ({kind}, {items} display items)", doc.id);
-        if doc.load != Load::Url
+        if matches!(doc.load, Load::PreprocessHtml | Load::PreprocessXhtml)
             && let Some(p) = locations.path_for_id(&doc.id)
             && let Ok(bytes) = std::fs::read(&p)
         {
@@ -533,23 +830,86 @@ fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `wpt show` for a testharness.js test: run it, list its subtests, write
+/// the result and the source the engine was given.
+fn show_testharness(
+    locations: &Locations,
+    renderer: EngineRenderer,
+    entry: &TestEntry,
+    dir: &Path,
+) -> Result<ExitCode, String> {
+    let mut entry = entry.clone();
+    entry.notrun = None;
+    let mut runner = Runner::new(renderer, locations.clone());
+    let result = runner.run(&entry, false);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(dir.join("result.txt"), runner::result_text(&result))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    println!("{} {}", result.status.as_str(), result.id);
+    if let Some(h) = result.harness {
+        let (passed, total) = result.subtest_counts();
+        println!("  harness {}: {passed}/{total} subtests pass", h.as_str());
+    }
+    if let Some(m) = &result.message {
+        println!("  {m}");
+    }
+    for t in &result.subtests {
+        let detail = t
+            .message
+            .as_deref()
+            .map(|m| format!(" -- {m}"))
+            .unwrap_or_default();
+        println!("  {:<7} {}{detail}", t.status.as_str(), t.name);
+    }
+    for n in &result.notes {
+        println!("  note: {n}");
+    }
+    for c in &result.compat {
+        println!("  compat: {c}");
+    }
+    println!("result: {}", dir.join("result.txt").display());
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_list(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     let filters = filters(locations, &o.paths)?;
-    let entries = discover(locations, &filters)?;
+    let found = discover(locations, &filters, o.kinds)?;
+    let lists: Vec<(&str, &Vec<TestEntry>)> = [
+        (o.kinds.reftests(), "reftests", &found.reftests),
+        (
+            o.kinds.testharness(),
+            "testharness.js tests",
+            &found.testharness,
+        ),
+    ]
+    .into_iter()
+    .filter(|(wanted, _, _)| *wanted)
+    .map(|(_, name, list)| (name, list))
+    .collect();
     if o.ids {
-        for e in &entries {
-            match &e.notrun {
-                Some(r) => println!("{} NOTRUN {r}", e.id),
-                None => println!("{}", e.id),
+        for (_, entries) in &lists {
+            for e in *entries {
+                match &e.notrun {
+                    Some(r) => println!("{} NOTRUN {r}", e.id),
+                    None => println!("{}", e.id),
+                }
             }
         }
         return Ok(ExitCode::SUCCESS);
     }
+    for (name, entries) in lists {
+        println!("== {name}");
+        list_summary(entries, name == "reftests");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn list_summary(entries: &[TestEntry], reftests: bool) {
     let results: Vec<TestResult> = entries
         .iter()
         .map(|e| match &e.notrun {
-            Some(r) => TestResult::new(&e.id, Status::NotRun, Some(r.clone())),
-            None => TestResult::new(&e.id, Status::Fail, None),
+            Some(r) => TestResult::for_entry(e, Status::NotRun, Some(r.clone())),
+            None => TestResult::for_entry(e, Status::Fail, None),
         })
         .collect();
     let (groups, total) = report::summarize(&results, 3);
@@ -564,6 +924,14 @@ fn cmd_list(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     );
     for (r, n) in report::notrun_reasons(&results) {
         println!("NOTRUN {r}: {n}");
+    }
+    if !reftests {
+        let wrappers = entries
+            .iter()
+            .filter(|e| e.doc.load == Load::Wrapper)
+            .count();
+        println!(".any.js / .window.js wrapper documents: {wrappers}");
+        return;
     }
     let count = |p: &dyn Fn(&TestEntry) -> bool| entries.iter().filter(|e| p(e)).count();
     println!(
@@ -595,7 +963,6 @@ fn cmd_list(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
             .any(|n| n.starts_with("ignored malformed fuzzy"))
     });
     println!("with malformed fuzzy annotations: {malformed}");
-    Ok(ExitCode::SUCCESS)
 }
 
 /// Everything runs on a thread with a tab's stack, which

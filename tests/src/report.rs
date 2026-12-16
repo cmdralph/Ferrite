@@ -422,14 +422,25 @@ pub fn testing_md_section(record: &RunRecord, baseline_len: usize) -> String {
 
 /// Replace the generated section of `doc` (between the markers).
 pub fn replace_section(doc: &str, section: &str) -> Result<String, String> {
-    let begin = doc
-        .find(BEGIN_MARKER)
-        .ok_or("TESTING.md has no reftest section start marker")?;
-    let end_rel = doc[begin..]
-        .find(END_MARKER)
-        .ok_or("TESTING.md has no reftest section end marker")?;
-    let end = begin + end_rel + END_MARKER.len();
-    Ok(format!("{}{}{}", &doc[..begin], section, &doc[end..]))
+    replace_section_between(doc, section, BEGIN_MARKER, END_MARKER)
+}
+
+/// Replace the part of `doc` from `begin` through `end` (a generated
+/// section and its markers) with `section`.
+pub fn replace_section_between(
+    doc: &str,
+    section: &str,
+    begin: &str,
+    end: &str,
+) -> Result<String, String> {
+    let start = doc
+        .find(begin)
+        .ok_or_else(|| format!("TESTING.md has no section start marker `{begin}`"))?;
+    let end_rel = doc[start..]
+        .find(end)
+        .ok_or_else(|| format!("TESTING.md has no section end marker `{end}`"))?;
+    let stop = start + end_rel + end.len();
+    Ok(format!("{}{}{}", &doc[..start], section, &doc[stop..]))
 }
 
 #[cfg(test)]

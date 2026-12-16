@@ -22,7 +22,7 @@ use ferrite_compositor::software::Rgba8Image;
 use ferrite_gfx::{Color, CornerRadii, Rect};
 use ferrite_paint::{DisplayItem, DisplayList};
 use ferrite_tests::fuzzy::{Fuzzy, Range};
-use ferrite_tests::manifest::{self, Doc, Load, RefNode, Relation, TestEntry};
+use ferrite_tests::manifest::{self, Doc, Load, RefNode, Relation, TestEntry, TestKind};
 use ferrite_tests::paths::Locations;
 use ferrite_tests::pool::run_in_process;
 use ferrite_tests::render::{EngineRenderer, RenderError, Rendered, Renderer, VIEWPORT, rasterize};
@@ -101,6 +101,7 @@ fn reference(id: &str, relation: Relation) -> RefNode {
 fn entry(id: &str, refs: Vec<RefNode>) -> TestEntry {
     TestEntry {
         id: id.into(),
+        kind: TestKind::Reftest,
         doc: doc(id),
         refs,
         notrun: None,

@@ -32,7 +32,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ferrite_compositor::FrameParams;
 use ferrite_compositor::software::{self, Rgba8Image};
@@ -49,6 +49,7 @@ use crate::compare::{difference, is_blank};
 use crate::manifest::{Doc, Load};
 use crate::paths::{ABOUT_BLANK, Locations};
 use crate::source::{self, SourceKind};
+use crate::testharness::{self, Driven, HarnessReport, HarnessRun, HarnessStatus};
 
 /// The reftest viewport (WPT: 800×600).
 pub const VIEWPORT: Size = Size {
@@ -141,6 +142,15 @@ pub trait Renderer {
     /// must draw a box, did not come out blank. Renders that are blank on
     /// both sides of a comparison are only trusted when this holds.
     fn engine_paints(&self) -> bool;
+
+    /// Run one testharness.js document to the end of its harness (see
+    /// [`crate::testharness`]) and return its results.
+    fn run_testharness(&mut self, doc: &Doc) -> Result<HarnessRun, RenderError> {
+        let _ = doc;
+        Err(RenderError::Load(
+            "this renderer cannot run testharness.js tests".into(),
+        ))
+    }
 }
 
 /// The frame parameters for a reftest render of `list`.
@@ -221,6 +231,8 @@ pub struct EngineRenderer {
     font: Arc<AhemFont>,
     script: Arc<dyn ScriptEngine>,
     paints: bool,
+    /// The testharness.js canary's verdict, once a testharness test ran.
+    harness_canary: Option<Result<(), String>>,
 }
 
 impl EngineRenderer {
@@ -239,6 +251,7 @@ impl EngineRenderer {
             font: Arc::new(AhemFont),
             script: Arc::new(BoaEngine),
             paints: false,
+            harness_canary: None,
         };
         r.paints = r.canary(CANARY_HTML).is_ok_and(|i| !is_blank(&i));
         if r.paints {
@@ -277,14 +290,14 @@ impl EngineRenderer {
         self.load_and_paint(doc).map(|p| (p.list, p.note))
     }
 
-    /// Load one document, wait until it is ready for its screenshot (see
-    /// the module docs) and paint it: the display list (the whole canvas),
-    /// the root scroll position its navigation left (a `#fragment` in the
-    /// id scrolls), and a note on preprocessing.
-    pub fn load_and_paint(&mut self, doc: &Doc) -> Result<Painted, RenderError> {
+    /// Hand `doc` to `page` as its `Load` says; a note on preprocessing.
+    fn load_document(
+        &self,
+        page: &mut HeadlessPage,
+        doc: &Doc,
+    ) -> Result<Option<String>, RenderError> {
         let bad_id = || RenderError::Load(format!("bad document id {}", doc.id));
         let url = self.locations.url_for_id(&doc.id).ok_or_else(bad_id)?;
-        let mut page = self.page();
         let mut note = None;
         match doc.load {
             Load::Url if doc.id == ABOUT_BLANK => page.load_html("", ABOUT_BLANK),
@@ -294,6 +307,16 @@ impl EngineRenderer {
                         .crash_reason()
                         .map_or(RenderError::Load(e), RenderError::Crash));
                 }
+            }
+            Load::Wrapper => {
+                let html = self.wrapper_html(doc)?;
+                let p = source::preprocess(&html, SourceKind::Html, Some(&self.locations));
+                note = Some(format!(
+                    "wrapper document for {}: {} root-relative URLs mapped",
+                    testharness::script_id(&doc.id).unwrap_or_default(),
+                    p.mapped_urls
+                ));
+                page.load_html(&p.html, url.as_str());
             }
             Load::PreprocessHtml | Load::PreprocessXhtml => {
                 let path = self.locations.path_for_id(&doc.id).ok_or_else(bad_id)?;
@@ -317,6 +340,35 @@ impl EngineRenderer {
                 }
             }
         }
+        Ok(note)
+    }
+
+    /// The wrapper document of a `.any.js` / `.window.js` test.
+    fn wrapper_html(&self, doc: &Doc) -> Result<String, RenderError> {
+        let script = testharness::script_id(&doc.id)
+            .ok_or_else(|| RenderError::Load(format!("{} is not a wrapper id", doc.id)))?;
+        let path = self
+            .locations
+            .path_for_id(&script)
+            .ok_or_else(|| RenderError::Load(format!("bad document id {script}")))?;
+        let bytes = std::fs::read(&path)
+            .map_err(|e| RenderError::Load(format!("{}: {e}", path.display())))?;
+        let meta = testharness::parse_any_js(&String::from_utf8_lossy(&bytes));
+        let name = script.rsplit('/').next().unwrap_or(&script);
+        Ok(testharness::any_wrapper(
+            name,
+            &meta,
+            script.ends_with(".any.js"),
+        ))
+    }
+
+    /// Load one document, wait until it is ready for its screenshot (see
+    /// the module docs) and paint it: the display list (the whole canvas),
+    /// the root scroll position its navigation left (a `#fragment` in the
+    /// id scrolls), and a note on preprocessing.
+    pub fn load_and_paint(&mut self, doc: &Doc) -> Result<Painted, RenderError> {
+        let mut page = self.page();
+        let note = self.load_document(&mut page, doc)?;
         let list = settle(&mut page)?;
         let scroll = page.scroll_position();
         // The engine records its reports in the page's own log (each
@@ -335,6 +387,153 @@ impl EngineRenderer {
             scroll,
             script_errors: script_errors(&page),
             note,
+        })
+    }
+}
+
+/// The testharness.js canary: one passing, one failing and one async test.
+/// A broken engine would otherwise fail every testharness test for a reason
+/// their results do not show.
+pub const HARNESS_CANARY_HTML: &str = "<!DOCTYPE html><script src=\"/resources/testharness.js\"></script>\
+<script src=\"/resources/testharnessreport.js\"></script>\
+<script>\
+test(() => {}, 'passes');\
+test(() => { assert_true(false, 'boom'); }, 'fails');\
+async_test(t => { setTimeout(t.step_func_done(() => { assert_true(true); }), 50); }, 'async passes');\
+</script>";
+
+/// Whether `run` is exactly what [`HARNESS_CANARY_HTML`] must report.
+pub fn check_harness_canary(run: &HarnessRun) -> Result<(), String> {
+    use crate::testharness::SubtestStatus::{Fail, Pass};
+    let got: Vec<(&str, _)> = run
+        .report
+        .subtests
+        .iter()
+        .map(|s| (s.name.as_str(), s.status))
+        .collect();
+    let failure_message = run
+        .report
+        .subtests
+        .iter()
+        .find(|s| s.status == Fail)
+        .and_then(|s| s.message.as_deref())
+        .unwrap_or("");
+    if run.completed
+        && run.report.status == HarnessStatus::Ok
+        && got == [("passes", Pass), ("fails", Fail), ("async passes", Pass)]
+        && failure_message.contains("boom")
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "reported {:?} {:?} {:?} {:?}",
+            run.report.status, got, failure_message, run.gave_up
+        ))
+    }
+}
+
+impl EngineRenderer {
+    /// Run the canary page ([`HARNESS_CANARY_HTML`]).
+    pub fn harness_canary(&mut self) -> Result<HarnessRun, RenderError> {
+        let started = Instant::now();
+        let mut page = self.page();
+        let html = source::preprocess(HARNESS_CANARY_HTML, SourceKind::Html, Some(&self.locations));
+        let base = self
+            .locations
+            .wpt_root_url()
+            .join("ferrite-harness-canary.html");
+        let base = base.map_err(|e| RenderError::Load(e.to_string()))?;
+        page.load_html(&html.html, base.as_str());
+        self.finish_harness(page, started, Vec::new())
+    }
+
+    /// The canary's verdict, computed once per renderer.
+    fn ensure_harness_canary(&mut self) -> Result<(), RenderError> {
+        if self.harness_canary.is_none() {
+            let verdict = match self.harness_canary() {
+                Ok(run) => check_harness_canary(&run),
+                Err(e) => Err(e.to_string()),
+            };
+            self.harness_canary = Some(verdict);
+        }
+        match &self.harness_canary {
+            Some(Err(why)) => Err(RenderError::Load(format!(
+                "the testharness.js canary failed: {why}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Load `doc` and run it to the end of its harness.
+    fn harness_run(&mut self, doc: &Doc) -> Result<HarnessRun, RenderError> {
+        let started = Instant::now();
+        let mut page = self.page();
+        let note = self.load_document(&mut page, doc)?;
+        self.finish_harness(page, started, note.into_iter().collect())
+    }
+
+    /// Drive a loaded page until its harness reports, and read the report.
+    fn finish_harness(
+        &self,
+        mut page: HeadlessPage,
+        started: Instant,
+        mut notes: Vec<String>,
+    ) -> Result<HarnessRun, RenderError> {
+        let (driven, page_ms) = testharness::drive(&mut page, started, testharness::WALL_BUDGET);
+        // See `load_and_paint`: the engine's own reports join the run's.
+        for entry in page.compat().entries() {
+            compat::report(entry.area, &entry.feature, &entry.detail);
+        }
+        let errors = script_errors(&page);
+        let unreadable = |e: String| HarnessReport {
+            status: HarnessStatus::Error,
+            message: Some(e),
+            subtests: Vec::new(),
+        };
+        let (completed, gave_up, report, dropped) = match driven {
+            Driven::Crashed(reason) => return Err(RenderError::Crash(reason)),
+            Driven::Completed(json) => match testharness::parse_report(&json) {
+                Ok((_, report, dropped)) => (true, None, report, dropped),
+                Err(e) => (true, None, unreadable(e), 0),
+            },
+            Driven::GaveUp { reason, partial } => {
+                let (report, dropped) = match partial.as_deref().map(testharness::parse_report) {
+                    Some(Ok((_, report, dropped))) => (report, dropped),
+                    Some(Err(e)) => (unreadable(e), 0),
+                    None => (
+                        HarnessReport {
+                            status: HarnessStatus::Timeout,
+                            message: None,
+                            subtests: Vec::new(),
+                        },
+                        0,
+                    ),
+                };
+                let mut why = if partial.is_none() {
+                    format!("{reason}; the page has no report (testharnessreport.js not loaded?)")
+                } else {
+                    reason
+                };
+                if let Some(e) = errors.first() {
+                    why.push_str(&format!(" (script error: {e})"));
+                }
+                (false, Some(why), report, dropped)
+            }
+        };
+        if dropped > 0 {
+            notes.push(format!(
+                "{dropped} subtests beyond the first {} were dropped",
+                testharness::MAX_SUBTESTS
+            ));
+        }
+        Ok(HarnessRun {
+            report,
+            completed,
+            gave_up,
+            page_ms,
+            script_errors: errors,
+            compat: Vec::new(),
+            notes,
         })
     }
 }
@@ -474,6 +673,22 @@ impl Renderer for EngineRenderer {
 
     fn engine_paints(&self) -> bool {
         self.paints
+    }
+
+    fn run_testharness(&mut self, doc: &Doc) -> Result<HarnessRun, RenderError> {
+        self.ensure_harness_canary()?;
+        let log = CompatLog::new();
+        let scope_url: Arc<str> = Arc::from(doc.id.as_str());
+        let mut run = log.scope(Some(scope_url), || self.harness_run(doc))?;
+        let mut compat: Vec<String> = log
+            .entries()
+            .iter()
+            .map(|e| format!("{}: {}", e.area.as_str(), e.feature))
+            .collect();
+        compat.sort();
+        compat.dedup();
+        run.compat = compat;
+        Ok(run)
     }
 }
 

@@ -300,8 +300,7 @@ pub fn run_pool(
     let mut queue: VecDeque<usize> = VecDeque::new();
     for (i, e) in entries.iter().enumerate() {
         if let Some(reason) = &e.notrun {
-            let mut r = TestResult::new(&e.id, Status::NotRun, Some(reason.clone()));
-            r.notes = e.notes.clone();
+            let r = TestResult::for_entry(e, Status::NotRun, Some(reason.clone()));
             progress(&r);
             results[i] = Some(r);
         } else {
@@ -411,15 +410,14 @@ pub fn run_pool(
                             .iter()
                             .cloned()
                             .collect();
-                        let mut r = TestResult::new(
-                            &entries[i].id,
+                        let r = TestResult::for_entry(
+                            &entries[i],
                             Status::Crash,
                             Some(truncate(
                                 format!("worker {how}: {}", tail.join(" | ")),
                                 2000,
                             )),
                         );
-                        r.notes = entries[i].notes.clone();
                         progress(&r);
                         results[i] = Some(r);
                         outcome.worker_restarts += 1;
@@ -458,12 +456,11 @@ pub fn run_pool(
                 Some((i, _, t)) if now.duration_since(t) > opts.timeout => {
                     let _ = slot.child.kill();
                     let _ = slot.child.wait();
-                    let mut r = TestResult::new(
-                        &entries[i].id,
+                    let mut r = TestResult::for_entry(
+                        &entries[i],
                         Status::Timeout,
                         Some(format!("no result after {} s", opts.timeout.as_secs_f32())),
                     );
-                    r.notes = entries[i].notes.clone();
                     r.ms = u64::try_from(now.duration_since(t).as_millis()).unwrap_or(u64::MAX);
                     progress(&r);
                     results[i] = Some(r);
@@ -536,7 +533,7 @@ pub fn run_pool(
         .enumerate()
         .map(|(i, r)| {
             r.unwrap_or_else(|| {
-                TestResult::new(&entries[i].id, Status::Crash, Some("no result".into()))
+                TestResult::for_entry(&entries[i], Status::Crash, Some("no result".into()))
             })
         })
         .collect();
@@ -607,8 +604,8 @@ where
                 }
                 Ok(Err(e)) => return Err(e),
                 Err(RecvTimeoutError::Timeout) => {
-                    let mut r = TestResult::new(
-                        &entry.id,
+                    let mut r = TestResult::for_entry(
+                        entry,
                         Status::Timeout,
                         Some(format!("no result after {} s", timeout.as_secs_f32())),
                     );
@@ -618,8 +615,8 @@ where
                     abandoned = true;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    results.push(TestResult::new(
-                        &entry.id,
+                    results.push(TestResult::for_entry(
+                        entry,
                         Status::Crash,
                         Some("runner thread died".into()),
                     ));
