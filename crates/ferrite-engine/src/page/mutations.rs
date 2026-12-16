@@ -654,12 +654,16 @@ impl Page {
         self.bind_img(img);
     }
 
-    /// Stop tracking an `<img>` that left the document.
+    /// Stop tracking an `<img>` that left the document. Its image leaves
+    /// layout, but its request goes on (HTML §4.8.4.3: leaving the
+    /// document is not a relevant mutation): a pending one still fires its
+    /// event, and inserting the element again with the same source makes
+    /// no new request.
     fn remove_img(&mut self, img: NodeId) {
         if self.img_set.remove(&img) {
             self.img_elements.retain(|&n| n != img);
         }
-        self.unbind_img(img);
+        self.drop_img_layout(img);
     }
 
     /// Forget an `<object>`'s state (it left the document, or its

@@ -6,6 +6,7 @@
 
 use ferrite_dom::events::EventTarget;
 use ferrite_dom::{NodeId, atoms};
+use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_script::{CallArgs, ConstantDef, InterfaceDef, Realm, Throw, Value};
 
 use super::super::collections::{self, Filter};
@@ -603,9 +604,12 @@ fn decode(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
 
 /// HTML §4.8.4.3 "update the image data": queue an element task on the DOM
 /// manipulation task source to fire `load` at each `<img>` whose current
-/// request finished, or `error` at each whose request failed.
+/// request finished, or `error` at each whose request failed. The image
+/// delays the document's load event until its task has run
+/// ([`Page::img_event_fired`]); a task the queue refuses does not.
 pub(crate) fn queue_image_events(realm: &mut dyn Realm) -> Result<(), Throw> {
     let host = host(realm)?;
+    let mut queued = 0;
     for (node, ok) in with_page(realm, Page::take_img_events)? {
         let type_ = if ok { "load" } else { "error" };
         let task: Task = Box::new(move |realm, host| {
@@ -617,13 +621,29 @@ pub(crate) fn queue_image_events(realm: &mut dyn Realm) -> Result<(), Throw> {
                 Flags::default(),
                 EventInit::Plain,
             );
+            if let Some(mut page) = host.page().try_borrow_mut() {
+                // The handler's own changes (a new `src`) start their
+                // requests before this one stops delaying the load event.
+                page.apply_mutations();
+                page.img_event_fired();
+            }
         });
-        host.bindings
+        let accepted = host
+            .bindings
             .event_loop
             .borrow_mut()
             .queue_task(TaskSource::DomManipulation, task);
+        if accepted {
+            queued += 1;
+        } else {
+            report(
+                CompatArea::Script,
+                "task queue full (img load/error event dropped)",
+                "",
+            );
+        }
     }
-    Ok(())
+    with_page(realm, |page| page.img_event_tasks_queued(queued))
 }
 
 /// Settle pending `decode()` promises (see
