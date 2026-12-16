@@ -194,6 +194,9 @@ struct SheetSlot {
     media: Option<MediaList>,
     /// Not disabled, not an alternate or non-preferred titled sheet.
     enabled: bool,
+    /// The sheet's disabled flag (CSSOM §6.1.1), set by
+    /// `HTMLStyleElement.disabled`. A reprocessed sheet is a new one.
+    disabled: bool,
     sheet: Option<Arc<Stylesheet>>,
 }
 
@@ -1016,6 +1019,7 @@ impl Page {
                     source,
                     media,
                     enabled,
+                    disabled: false,
                     sheet: Some(sheet.clone()),
                 });
                 let encoding = self.encoding;
@@ -1029,6 +1033,7 @@ impl Page {
                     source,
                     media,
                     enabled,
+                    disabled: false,
                     sheet: None,
                 });
                 let Ok(parsed) = Url::parse(&url_str) else {
@@ -1098,6 +1103,31 @@ impl Page {
         }
     }
 
+    /// HTML §4.2.6 `HTMLStyleElement.disabled` getter: the disabled flag
+    /// of the element's sheet; false if it has none.
+    pub(crate) fn sheet_disabled(&self, node: NodeId) -> bool {
+        self.sheets
+            .iter()
+            .any(|s| s.node == node && s.sheet.is_some() && s.disabled)
+    }
+
+    /// HTML §4.2.6 `HTMLStyleElement.disabled` setter: set the disabled
+    /// flag of the element's sheet (CSSOM §6.1.1: a disabled sheet takes no
+    /// part in the cascade); nothing without a sheet.
+    pub(crate) fn set_sheet_disabled(&mut self, node: NodeId, disabled: bool) {
+        let Some(slot) = self
+            .sheets
+            .iter_mut()
+            .find(|s| s.node == node && s.sheet.is_some())
+        else {
+            return;
+        };
+        if slot.disabled != disabled {
+            slot.disabled = disabled;
+            self.refresh_author_sheets();
+        }
+    }
+
     /// Fetch the `@import`s of `sheet` (CSS Cascade 5 §2 "@import":
     /// fetched relative to the sheet's URL, recursively), with cycle and
     /// depth limits.
@@ -1163,7 +1193,7 @@ impl Page {
         let active: Vec<Arc<Stylesheet>> = self
             .sheets
             .iter()
-            .filter(|s| s.enabled)
+            .filter(|s| s.enabled && !s.disabled)
             .filter_map(|s| s.sheet.clone())
             .collect();
         let same = active.len() == self.active_sheets.len()
