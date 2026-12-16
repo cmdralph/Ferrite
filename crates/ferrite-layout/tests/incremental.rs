@@ -335,3 +335,116 @@ fn a_reused_leaf_resolves_the_position_of_its_ancestors() {
     }
     assert_eq!(l.rect("g").height(), 50.0);
 }
+
+const FIRST_LINE_HTML: &str =
+    "<body><div id=d><p id=p>aa bb cc dd</p></div><div id=e><p id=q>aa bb cc dd</p></div></body>";
+
+fn big_first_line(l: &Laid, n: ferrite_dom::NodeId) -> Arc<ferrite_css::ComputedStyle> {
+    let mut ps = ferrite_css::ComputedStyle::inherit_from(l.styles.get(n).unwrap());
+    ps.pseudo = Some(ferrite_css::PseudoElement::FirstLine);
+    font(&mut ps).size = 20.0;
+    Arc::new(ps)
+}
+
+#[test]
+fn a_first_line_style_that_appears_reaches_the_reused_first_block_child() {
+    // CSS Pseudo 4 §3.1: the ::first-line of #d applies to the first
+    // formatted line of its first in-flow block child #p. The stylist marks
+    // only #d; #p is clean and keeps its box, but not its cached lines.
+    let rules = [rule("div", |s| width(s, 100.0))];
+    let mut l = layout(FIRST_LINE_HTML, &rules);
+    assert_eq!(l.lines("p")[0].height(), 10.0);
+    let d = l.id("d");
+    let ps = big_first_line(&l, d);
+    l.styles
+        .set_pseudo(d, ferrite_css::PseudoElement::FirstLine, ps);
+    l.doc
+        .mark_dirty(d, NodeFlags::CHILDREN_DIRTY | NodeFlags::LAYOUT_DIRTY);
+    l.relayout();
+    assert_eq!(l.lines("p")[0].height(), 20.0);
+    assert_eq!(l.lines("p")[1].height(), 10.0);
+    // Another block's first line is unaffected.
+    assert_eq!(l.lines("q")[0].height(), 10.0);
+    let full = layout(
+        FIRST_LINE_HTML,
+        &[
+            rule("div", |s| width(s, 100.0)),
+            pseudo_rule("#d", ferrite_css::PseudoElement::FirstLine, |s| {
+                font(s).size = 20.0
+            }),
+        ],
+    );
+    assert_eq!(l.rect("p"), full.rect("p"));
+    assert_eq!(l.rect("e"), full.rect("e"));
+}
+
+#[test]
+fn a_first_line_style_that_goes_leaves_no_stale_first_line_in_the_reused_child() {
+    let rules = [
+        rule("div", |s| width(s, 100.0)),
+        pseudo_rule("#d", ferrite_css::PseudoElement::FirstLine, |s| {
+            font(s).size = 20.0
+        }),
+    ];
+    let mut l = layout(FIRST_LINE_HTML, &rules);
+    assert_eq!(l.lines("p")[0].height(), 20.0);
+    let d = l.id("d");
+    l.styles
+        .remove_pseudo(d, ferrite_css::PseudoElement::FirstLine);
+    l.doc
+        .mark_dirty(d, NodeFlags::CHILDREN_DIRTY | NodeFlags::LAYOUT_DIRTY);
+    l.relayout();
+    assert_eq!(l.lines("p")[0].height(), 10.0);
+    let full = layout(FIRST_LINE_HTML, &[rule("div", |s| width(s, 100.0))]);
+    assert_eq!(l.rect("p"), full.rect("p"));
+}
+
+#[test]
+fn a_block_that_stops_being_the_first_child_loses_the_first_line_style() {
+    // A new first child makes #p the second: the ::first-line of #d is no
+    // longer in it.
+    let rules = [
+        rule("div", |s| width(s, 100.0)),
+        pseudo_rule("#d", ferrite_css::PseudoElement::FirstLine, |s| {
+            font(s).size = 20.0
+        }),
+    ];
+    let mut l = layout(FIRST_LINE_HTML, &rules);
+    assert_eq!(l.lines("p")[0].height(), 20.0);
+    let d = l.id("d");
+    let p = l.id("p");
+    let new = l.doc.create_html_element("p", &[("id", "n")]);
+    l.doc.append_text(new, "x").unwrap();
+    l.doc.insert_before(d, new, Some(p)).unwrap();
+    let fresh = style(&l.doc, &rules);
+    let all: Vec<_> = l.doc.descendants(l.doc.root()).collect();
+    for n in all {
+        if l.styles.get(n).is_none()
+            && let Some(s) = fresh.get(n)
+        {
+            l.styles.set(n, s.clone());
+        }
+    }
+    l.relayout();
+    assert_eq!(l.lines("n")[0].height(), 20.0);
+    assert_eq!(l.lines("p")[0].height(), 10.0);
+}
+
+#[test]
+fn a_first_letter_style_that_goes_leaves_no_stale_letter_in_the_reused_child() {
+    let rules = [
+        rule("div", |s| width(s, 100.0)),
+        pseudo_rule("#d", ferrite_css::PseudoElement::FirstLetter, |s| {
+            font(s).size = 20.0
+        }),
+    ];
+    let mut l = layout(FIRST_LINE_HTML, &rules);
+    assert_eq!(l.lines("p")[0].height(), 20.0);
+    let d = l.id("d");
+    l.styles
+        .remove_pseudo(d, ferrite_css::PseudoElement::FirstLetter);
+    l.doc
+        .mark_dirty(d, NodeFlags::CHILDREN_DIRTY | NodeFlags::LAYOUT_DIRTY);
+    l.relayout();
+    assert_eq!(l.lines("p")[0].height(), 10.0);
+}

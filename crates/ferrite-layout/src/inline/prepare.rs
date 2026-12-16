@@ -32,7 +32,7 @@ use super::{
     F_BREAK_ALL, F_COLLAPSIBLE, F_HANG, F_KEEP_ALL, F_NOWRAP, F_OW_ANY, F_OW_BW, F_SEP, IBox, Item,
     PreparedIfc, Seg, Tab, TextItem, bidi,
 };
-use crate::box_tree::{BoxId, BoxKind, Outer};
+use crate::box_tree::{BoxId, BoxKind, LayoutBox, Outer};
 use crate::flow::Layouter;
 use crate::style::{border, clamp_len, margins_zero_auto, non_neg, padding};
 use crate::unicode::GeneralCategory;
@@ -252,6 +252,33 @@ fn first_letter_span(s: &str, pending: bool) -> FirstLetter {
     FirstLetter::Span(start, end)
 }
 
+/// Does the first formatted line of block `c` belong to its parent too?
+/// Atomic inlines, floats, abspos boxes and table cells do not pass their
+/// first line on to the ancestor.
+pub(crate) fn passes_first_line_up(c: &LayoutBox) -> bool {
+    c.outer == Outer::Block && matches!(c.kind, BoxKind::Block { .. })
+}
+
+/// Can `parent` hold its first formatted line in a child? Flex and grid
+/// containers have no first formatted line: their ::first-line and
+/// ::first-letter do not reach their items (CSS Grid 2 §5.1, CSS Flexbox 1
+/// §3).
+pub(crate) fn has_first_line_child(parent: &LayoutBox) -> bool {
+    matches!(parent.kind, BoxKind::Block { .. })
+        && !matches!(
+            crate::flow::inner_display(&parent.style),
+            Some(
+                ferrite_css::values::DisplayInside::Grid | ferrite_css::values::DisplayInside::Flex
+            )
+        )
+}
+
+/// Is `c` a child whose line can be its parent's first one (not a float,
+/// an abspos box or an outside marker)?
+pub(crate) fn is_first_line_candidate(c: &LayoutBox) -> bool {
+    !matches!(c.outer, Outer::Float | Outer::Abspos | Outer::OutsideMarker)
+}
+
 /// The block whose `::first-line` / `::first-letter` applies to the inline
 /// content of `id`: `id` itself, or an ancestor whose first formatted line
 /// is in `id` (`id` is its first in-flow child, recursively). Returns the
@@ -270,33 +297,19 @@ fn originating_pseudo(
         {
             return Some((n, s.clone()));
         }
-        // Atomic inlines, floats, abspos and table cells do not pass their
-        // first line on to the ancestor.
-        if b.outer != Outer::Block || !matches!(b.kind, BoxKind::Block { .. }) {
+        if !passes_first_line_up(b) {
             return None;
         }
         let parent = b.parent?;
         let pb = l.b(parent);
-        if !matches!(pb.kind, BoxKind::Block { .. }) {
+        if !has_first_line_child(pb) {
             return None;
         }
-        // Flex and grid containers have no first formatted line: their
-        // ::first-line/::first-letter do not reach their items (CSS Grid 2
-        // §5.1, CSS Flexbox 1 §3).
-        if matches!(
-            crate::flow::inner_display(&pb.style),
-            Some(
-                ferrite_css::values::DisplayInside::Grid | ferrite_css::values::DisplayInside::Flex
-            )
-        ) {
-            return None;
-        }
-        let first_in_flow = pb.children.iter().copied().find(|&c| {
-            !matches!(
-                l.b(c).outer,
-                Outer::Float | Outer::Abspos | Outer::OutsideMarker
-            )
-        });
+        let first_in_flow = pb
+            .children
+            .iter()
+            .copied()
+            .find(|&c| is_first_line_candidate(l.b(c)));
         if first_in_flow != Some(cur) {
             return None;
         }
@@ -311,7 +324,10 @@ pub(crate) fn prepared(l: &mut Layouter<'_>, id: BoxId) -> Arc<PreparedIfc> {
         return p.clone();
     }
     let mut p = prepare(l, id, &Variant::Normal);
-    if let Some((_, fl)) = originating_pseudo(l, id, PseudoElement::FirstLine) {
+    let first_line = originating_pseudo(l, id, PseudoElement::FirstLine);
+    p.pseudo_origin =
+        first_line.is_some() || originating_pseudo(l, id, PseudoElement::FirstLetter).is_some();
+    if let Some((_, fl)) = first_line {
         // Its background and decorations are painted by a box around the
         // first line's content (`fragments::emit`).
         let mut v = prepare(l, id, &Variant::FirstLine(fl));
