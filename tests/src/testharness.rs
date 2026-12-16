@@ -18,6 +18,10 @@
 //!   for them ([`parse_any_js`], [`any_wrapper`]); the runner builds the same
 //!   one. The test id is the wrapper's: `dom/x.any.html`, `dom/x.window.html`
 //!   (the id the WPT manifest gives the window variant).
+//! - **Variants**: `<meta name=variant content="?x">` and `// META:
+//!   variant=?x` make one test per variant, with the variant after the id
+//!   (`dom/x.html?x`); the page sees it in `location.search`
+//!   ([`crate::paths::Locations::variant_id`]).
 //! - **Results**: a harness status, the subtests ([`Subtest`]) and from
 //!   them the test's status ([`HarnessRun::status`]).
 
@@ -31,11 +35,13 @@ use crate::runner::Status;
 
 /// The window property the report script keeps its object in.
 pub const REPORT_KEY: &str = "__ferrite_wpt_report_6f1c2d__";
-/// Longest subtest name kept, in characters (longer ones are cut and end in `…`).
+/// Longest subtest name kept, in characters. Longer ones are cut and end in
+/// `…#` and a hash of the whole name ([`cap_name`]), within this length.
 pub const MAX_NAME_CHARS: usize = 200;
 /// Longest subtest message kept, in characters.
 pub const MAX_MESSAGE_CHARS: usize = 300;
-/// Most subtests kept per test (the rest are counted in a note).
+/// Most subtests kept per test. A test with more is a harness ERROR
+/// ([`parse_report`]): nothing past the limit is looked at.
 pub const MAX_SUBTESTS: usize = 20_000;
 /// The harness's default timeout, page time (testharness.js `harness_timeout.normal`).
 const TIMEOUT_NORMAL_MS: u64 = 10_000;
@@ -172,9 +178,30 @@ pub struct Subtest {
     pub message: Option<String>,
 }
 
-/// `name` cut to [`MAX_NAME_CHARS`] characters, ending in `…` when cut.
+/// Characters of a cut name's ending: `…#` and 16 hexadecimal digits.
+const HASH_SUFFIX_CHARS: usize = 2 + 16;
+
+/// `name` itself when it has at most [`MAX_NAME_CHARS`] characters; else its
+/// first characters, `…#` and the FNV-1a hash of the whole name (16
+/// hexadecimal digits), [`MAX_NAME_CHARS`] characters in all. The hash keeps
+/// names that differ only after the cut apart: testharness.js accepts them
+/// as distinct tests, and the baseline matches subtests by name. It is
+/// computed by hand (no dependency, and `RandomState` changes from run to
+/// run): a baseline written today must match tomorrow's names.
 pub fn cap_name(name: &str) -> String {
-    cap(name, MAX_NAME_CHARS)
+    if name.chars().nth(MAX_NAME_CHARS).is_none() {
+        return name.to_string();
+    }
+    let keep = MAX_NAME_CHARS - HASH_SUFFIX_CHARS;
+    let end = name.char_indices().nth(keep).map_or(name.len(), |(i, _)| i);
+    format!("{}…#{:016x}", &name[..end], fnv1a_64(name.as_bytes()))
+}
+
+/// FNV-1a, 64 bits (<http://www.isthe.com/chongo/tech/comp/fnv/>).
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 fn cap(s: &str, max: usize) -> String {
@@ -297,7 +324,9 @@ struct RawTest {
 
 /// Parse the report script's JSON. The harness status is `None` for a
 /// report of a test that did not complete. At most [`MAX_SUBTESTS`]
-/// subtests are kept; the second value is the number dropped.
+/// subtests are kept; the last value is the number dropped. A test that
+/// lost subtests this way is never reported as OK (so it is not a PASS and
+/// its baseline status is ERROR): subtests nobody looked at may fail.
 pub fn parse_report(json: &str) -> Result<(Option<HarnessStatus>, HarnessReport, usize), String> {
     let raw: RawReport =
         serde_json::from_str(json).map_err(|e| format!("unreadable report: {e}"))?;
@@ -316,14 +345,26 @@ pub fn parse_report(json: &str) -> Result<(Option<HarnessStatus>, HarnessReport,
         })
         .collect();
     let status = raw.status.map(HarnessStatus::from_code);
+    let mut report_status = status.unwrap_or(HarnessStatus::Timeout);
+    let mut message = raw
+        .message
+        .filter(|m| !m.is_empty())
+        .map(|m| cap(&m, MAX_MESSAGE_CHARS));
+    if dropped > 0 {
+        if report_status == HarnessStatus::Ok {
+            report_status = HarnessStatus::Error;
+        }
+        let lost = format!("{dropped} subtests beyond the first {MAX_SUBTESTS} were not looked at");
+        message = Some(match message {
+            Some(m) => format!("{m}; {lost}"),
+            None => lost,
+        });
+    }
     Ok((
         status,
         HarnessReport {
-            status: status.unwrap_or(HarnessStatus::Timeout),
-            message: raw
-                .message
-                .filter(|m| !m.is_empty())
-                .map(|m| cap(&m, MAX_MESSAGE_CHARS)),
+            status: report_status,
+            message,
             subtests,
         },
         dropped,
@@ -477,35 +518,53 @@ pub struct AnyMeta {
     pub title: Option<String>,
     /// `// META: script=…` includes, in order.
     pub scripts: Vec<String>,
+    /// `// META: variant=…` values, in order (not checked: see
+    /// [`crate::paths::Locations::variant_id`]).
+    pub variants: Vec<String>,
 }
 
 impl AnyMeta {
-    /// Whether the window global is among the file's globals. The default
-    /// set is `window` and `dedicatedworker`; `default` names it, a leading
-    /// `!` removes a global, and a list of removals alone starts from the
-    /// default.
-    pub fn includes_window(&self) -> bool {
+    /// The globals the file runs in. The default set is `window` and
+    /// `dedicatedworker`; `default` names it, `worker` stands for the three
+    /// worker globals, a leading `!` removes a global, and a list of
+    /// removals alone starts from the default.
+    pub fn globals(&self) -> BTreeSet<String> {
+        const DEFAULT: [&str; 2] = ["window", "dedicatedworker"];
+        const WORKERS: [&str; 3] = ["dedicatedworker", "sharedworker", "serviceworker"];
         let Some(value) = &self.global else {
-            return true;
+            return DEFAULT.iter().map(|g| (*g).to_string()).collect();
         };
-        let mut set: BTreeSet<&str> = BTreeSet::new();
+        let mut set: BTreeSet<String> = BTreeSet::new();
         let mut removed: Vec<&str> = Vec::new();
         let mut positive = false;
         for item in value.split(',').map(str::trim).filter(|i| !i.is_empty()) {
             if let Some(name) = item.strip_prefix('!') {
                 removed.push(name);
-            } else if item == "default" {
-                set.extend(["window", "dedicatedworker"]);
-                positive = true;
             } else {
-                set.insert(item);
                 positive = true;
+                match item {
+                    "default" => set.extend(DEFAULT.iter().map(|g| (*g).to_string())),
+                    "worker" => set.extend(WORKERS.iter().map(|g| (*g).to_string())),
+                    other => {
+                        set.insert(other.to_string());
+                    }
+                }
             }
         }
         if !positive {
-            set.extend(["window", "dedicatedworker"]);
+            set.extend(DEFAULT.iter().map(|g| (*g).to_string()));
         }
-        !removed.contains(&"window") && set.contains("window")
+        // `!worker` removes all three worker globals.
+        set.retain(|g| {
+            !removed.contains(&g.as_str())
+                && !(removed.contains(&"worker") && WORKERS.contains(&g.as_str()))
+        });
+        set
+    }
+
+    /// Whether the window global is among the file's globals.
+    pub fn includes_window(&self) -> bool {
+        self.globals().contains("window")
     }
 }
 
@@ -533,6 +592,7 @@ pub fn parse_any_js(source: &str) -> AnyMeta {
             "timeout" => meta.timeout_long = value == "long",
             "title" => meta.title = Some(value.to_string()),
             "script" => meta.scripts.push(value.to_string()),
+            "variant" => meta.variants.push(value.to_string()),
             _ => {}
         }
     }
@@ -587,17 +647,60 @@ pub fn any_wrapper(file_name: &str, meta: &AnyMeta, any: bool) -> String {
     html
 }
 
-/// The wrapper id of a `.any.js` / `.window.js` file id
-/// (`dom/x.any.js` → `dom/x.any.html`).
+/// The test id of a `.any.js` / `.window.js` / `.worker.js` file id
+/// (`dom/x.any.js` → `dom/x.any.html`), `None` for another file. The first
+/// two have a window variant that is run; a `.worker.js` file is a worker
+/// test (`dom/x.worker.html` in WPT's manifest), which is not.
 pub fn wrapper_id(js_id: &str) -> Option<String> {
     let stem = js_id.strip_suffix(".js")?;
-    (stem.ends_with(".any") || stem.ends_with(".window")).then(|| format!("{stem}.html"))
+    (stem.ends_with(".any") || stem.ends_with(".window") || stem.ends_with(".worker"))
+        .then(|| format!("{stem}.html"))
 }
 
-/// The script id of a wrapper id (`dom/x.any.html` → `dom/x.any.js`).
+/// The script id of a window wrapper id (`dom/x.any.html` →
+/// `dom/x.any.js`), without the id's query or fragment: the file the
+/// wrapper document is built from. `None` for anything else, in particular
+/// for the ids of worker tests, which have no wrapper to run.
 pub fn script_id(wrapper_id: &str) -> Option<String> {
-    let stem = wrapper_id.strip_suffix(".html")?;
+    let stem = crate::paths::file_part(wrapper_id).strip_suffix(".html")?;
     (stem.ends_with(".any") || stem.ends_with(".window")).then(|| format!("{stem}.js"))
+}
+
+/// The source file of any test id made from a script: [`script_id`], and
+/// the worker tests' ids (`dom/x.worker.html`, `dom/x.any.worker.html`,
+/// `dom/x.any.sharedworker.html`) too.
+pub fn source_id(test_id: &str) -> Option<String> {
+    if let Some(s) = script_id(test_id) {
+        return Some(s);
+    }
+    let stem = crate::paths::file_part(test_id).strip_suffix(".html")?;
+    if let Some((base, global)) = stem.rsplit_once('.')
+        && base.ends_with(".any")
+        && WORKER_SUFFIXES.contains(&global)
+    {
+        return Some(format!("{base}.js"));
+    }
+    stem.ends_with(".worker").then(|| format!("{stem}.js"))
+}
+
+/// The globals of `.any.js` files that are not windows, as the ids of their
+/// tests spell them (`x.any.worker.html` is the dedicated worker's).
+const WORKER_SUFFIXES: [&str; 3] = ["worker", "sharedworker", "serviceworker"];
+
+/// The id WPT's manifest gives the test of `.any.js` file `js_id` in the
+/// global `global`, and the NOTRUN reason for it (`None` for `window`,
+/// which is run).
+pub fn global_test(js_id: &str, global: &str) -> Option<(String, String)> {
+    if global == "window" {
+        return None;
+    }
+    let stem = js_id.strip_suffix(".js")?;
+    let (suffix, reason) = match global {
+        "dedicatedworker" => ("worker", "needs a worker global".to_string()),
+        "sharedworker" | "serviceworker" => (global, "needs a worker global".to_string()),
+        other => (other, format!("needs the {other} global")),
+    };
+    Some((format!("{stem}.{suffix}.html"), reason))
 }
 
 #[cfg(test)]
@@ -621,6 +724,78 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn variants_and_globals_of_a_header() {
+        let m = parse_any_js("// META: variant=?a=b\n// META: variant=#c\n// META: variant=\n");
+        assert_eq!(m.variants, ["?a=b", "#c", ""]);
+        let globals = |v: &str| {
+            AnyMeta {
+                global: Some(v.to_string()),
+                ..AnyMeta::default()
+            }
+            .globals()
+            .into_iter()
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            AnyMeta::default().globals().into_iter().collect::<Vec<_>>(),
+            ["dedicatedworker", "window"]
+        );
+        assert_eq!(
+            globals("worker"),
+            ["dedicatedworker", "serviceworker", "sharedworker"]
+        );
+        assert_eq!(globals("!window"), ["dedicatedworker"]);
+        assert_eq!(globals("default,!dedicatedworker"), ["window"]);
+        assert_eq!(globals("window,!worker"), ["window"]);
+        assert_eq!(globals("sharedworker,jsshell"), ["jsshell", "sharedworker"]);
+    }
+
+    #[test]
+    fn worker_tests_have_their_own_ids() {
+        assert_eq!(
+            global_test("dom/x.any.js", "dedicatedworker"),
+            Some((
+                "dom/x.any.worker.html".into(),
+                "needs a worker global".into()
+            ))
+        );
+        assert_eq!(
+            global_test("dom/x.any.js", "sharedworker").map(|t| t.0),
+            Some("dom/x.any.sharedworker.html".into())
+        );
+        assert_eq!(
+            global_test("dom/x.any.js", "jsshell"),
+            Some((
+                "dom/x.any.jsshell.html".into(),
+                "needs the jsshell global".into()
+            ))
+        );
+        assert_eq!(global_test("dom/x.any.js", "window"), None);
+        assert_eq!(
+            wrapper_id("dom/x.worker.js").as_deref(),
+            Some("dom/x.worker.html")
+        );
+        // The source of a test id, with a variant's query; and only window
+        // wrappers can be run.
+        for (id, source) in [
+            ("dom/x.any.html", "dom/x.any.js"),
+            ("dom/x.window.html?include=Node", "dom/x.window.js"),
+            ("dom/x.any.worker.html", "dom/x.any.js"),
+            ("dom/x.any.sharedworker.html?a", "dom/x.any.js"),
+            ("dom/x.worker.html", "dom/x.worker.js"),
+        ] {
+            assert_eq!(source_id(id).as_deref(), Some(source), "{id}");
+        }
+        assert_eq!(source_id("dom/x.html"), None);
+        assert_eq!(
+            script_id("dom/x.window.html?include=Node").as_deref(),
+            Some("dom/x.window.js")
+        );
+        assert_eq!(script_id("dom/x.any.worker.html"), None);
+        assert_eq!(script_id("dom/x.worker.html"), None);
     }
 
     #[test]
@@ -696,11 +871,38 @@ mod tests {
         assert_eq!(cap_name("short"), "short");
         let long = "é".repeat(MAX_NAME_CHARS + 5);
         let cut = cap_name(&long);
-        assert_eq!(cut.chars().count(), MAX_NAME_CHARS + 1);
-        assert!(cut.ends_with('…'));
+        assert_eq!(cut.chars().count(), MAX_NAME_CHARS);
+        assert!(cut.starts_with("éééé") && cut.contains("…#"));
         assert_eq!(
             cap_name(&"x".repeat(MAX_NAME_CHARS)),
             "x".repeat(MAX_NAME_CHARS)
+        );
+        assert_ne!(
+            cap_name(&"x".repeat(MAX_NAME_CHARS + 1)),
+            "x".repeat(MAX_NAME_CHARS + 1)
+        );
+    }
+
+    /// Names that differ only after the cut stay distinct (testharness.js
+    /// accepts them as different tests), and the hash does not change from
+    /// one run or one build to the next: a baseline written today has to
+    /// match tomorrow's names.
+    #[test]
+    fn cut_names_keep_their_differences() {
+        let prefix = "Compositing CSS Animations: property <grid-template-columns> ".repeat(4);
+        let a = cap_name(&format!("{prefix} at (0)"));
+        let b = cap_name(&format!("{prefix} at (0.5)"));
+        assert_ne!(a, b);
+        assert_eq!(a.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(b.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(a, cap_name(&format!("{prefix} at (0)")));
+        // FNV-1a of "a" and of the empty string (the published test vectors).
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        // A fixed input has a fixed result.
+        assert_eq!(
+            cap_name(&"n".repeat(MAX_NAME_CHARS * 2)),
+            format!("{}…#813e099b8800ee65", "n".repeat(MAX_NAME_CHARS - 18))
         );
     }
 
@@ -757,6 +959,56 @@ mod tests {
         assert_eq!(report.status, HarnessStatus::Timeout);
     }
 
+    /// A test with more subtests than are kept is never a PASS, even when
+    /// every kept subtest passed and the harness said OK; its harness status
+    /// is ERROR. A worse status stays.
+    #[test]
+    fn dropped_subtests_are_never_a_pass() {
+        let tests = |n: usize, status: i64| {
+            let t: Vec<String> = (0..n)
+                .map(|i| format!(r#"{{"name":"t{i}","status":0}}"#))
+                .collect();
+            format!(
+                r#"{{"status":{status},"message":"m","tests":[{}]}}"#,
+                t.join(",")
+            )
+        };
+        let run = |report: HarnessReport| HarnessRun {
+            report,
+            completed: true,
+            gave_up: None,
+            page_ms: 0,
+            script_errors: Vec::new(),
+            compat: Vec::new(),
+            notes: Vec::new(),
+        };
+        let (_, exact, dropped) = parse_report(&tests(MAX_SUBTESTS, 0)).unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(run(exact).status(), Status::Pass);
+        let (_, over, dropped) = parse_report(&tests(MAX_SUBTESTS + 1, 0)).unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(over.status, HarnessStatus::Error);
+        assert!(
+            over.message
+                .as_deref()
+                .unwrap()
+                .starts_with("m; 1 subtests")
+        );
+        assert_eq!(
+            over.subtests
+                .iter()
+                .filter(|s| s.status == SubtestStatus::Pass)
+                .count(),
+            MAX_SUBTESTS
+        );
+        let over = run(over);
+        assert_eq!(over.status(), Status::Fail);
+        assert!(over.message().unwrap().contains("not looked at"));
+        // A timeout stays a timeout.
+        let (_, slow, _) = parse_report(&tests(MAX_SUBTESTS + 1, 2)).unwrap();
+        assert_eq!(slow.status, HarnessStatus::Timeout);
+    }
+
     #[test]
     fn hostile_reports_are_bounded() {
         let tests: Vec<String> = (0..MAX_SUBTESTS + 3)
@@ -766,6 +1018,15 @@ mod tests {
         let (_, report, dropped) = parse_report(&json).unwrap();
         assert_eq!(report.subtests.len(), MAX_SUBTESTS);
         assert_eq!(dropped, 3);
+        // Subtests nobody looked at may fail: never OK.
+        assert_eq!(report.status, HarnessStatus::Error);
+        assert!(
+            report
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("3 subtests beyond")
+        );
         let long = "m".repeat(5000);
         let json = format!(r#"{{"status":1,"message":"{long}","tests":[]}}"#);
         let (_, report, _) = parse_report(&json).unwrap();
