@@ -38,6 +38,8 @@ pub const PROTOCOL_PREFIX: &str = "@@WPT ";
 const STDERR_TAIL_LINES: usize = 12;
 /// How long a worker may take to start (network service + canary).
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// WPT's multiplier for `<meta name=timeout content=long>` (60 s for 10 s).
+pub const LONG_TIMEOUT_FACTOR: u32 = 6;
 /// Consecutive worker start failures before the run is abandoned.
 const MAX_START_FAILURES: usize = 4;
 
@@ -80,6 +82,22 @@ impl PoolOptions {
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(1)
             .max(1)
+    }
+}
+
+impl PoolOptions {
+    /// The timeout of one test: a long-timeout test gets
+    /// [`LONG_TIMEOUT_FACTOR`] times the normal one.
+    pub fn timeout_for(&self, entry: &TestEntry) -> Duration {
+        timeout_for(self.timeout, entry)
+    }
+}
+
+fn timeout_for(timeout: Duration, entry: &TestEntry) -> Duration {
+    if entry.long_timeout {
+        timeout.saturating_mul(LONG_TIMEOUT_FACTOR)
+    } else {
+        timeout
     }
 }
 
@@ -349,7 +367,7 @@ pub fn run_pool(
             .iter()
             .flatten()
             .filter_map(|s| match s.current {
-                Some((_, _, t)) => Some(t + opts.timeout),
+                Some((i, _, t)) => Some(t + opts.timeout_for(&entries[i])),
                 None if !s.ready => Some(s.spawned + STARTUP_TIMEOUT),
                 None => None,
             })
@@ -453,13 +471,16 @@ pub fn run_pool(
         for (index, slot) in slots.iter_mut().enumerate() {
             let Some(slot) = slot else { continue };
             match slot.current {
-                Some((i, _, t)) if now.duration_since(t) > opts.timeout => {
+                Some((i, _, t)) if now.duration_since(t) > opts.timeout_for(&entries[i]) => {
                     let _ = slot.child.kill();
                     let _ = slot.child.wait();
                     let mut r = TestResult::for_entry(
                         &entries[i],
                         Status::Timeout,
-                        Some(format!("no result after {} s", opts.timeout.as_secs_f32())),
+                        Some(format!(
+                            "no result after {} s",
+                            opts.timeout_for(&entries[i]).as_secs_f32()
+                        )),
                     );
                     r.ms = u64::try_from(now.duration_since(t).as_millis()).unwrap_or(u64::MAX);
                     progress(&r);
@@ -597,6 +618,7 @@ where
                 return Err("runner thread died".into());
             }
             let t = Instant::now();
+            let timeout = timeout_for(timeout, entry);
             match res_rx.recv_timeout(timeout) {
                 Ok(Ok((paints, r))) => {
                     outcome.engine_paints = Some(paints);

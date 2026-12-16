@@ -176,6 +176,11 @@ pub struct TestEntry {
     pub notrun: Option<String>,
     /// Discovery notes (reference chains, ignored annotations, ...).
     pub notes: Vec<String>,
+    /// `<meta name=timeout content=long>` (`// META: timeout=long`) on a
+    /// testharness.js test: WPT gives it six times the normal timeout
+    /// (60 s instead of 10 s), and so does the pool.
+    #[serde(default)]
+    pub long_timeout: bool,
 }
 
 impl TestEntry {
@@ -206,6 +211,8 @@ struct FileInfo {
     invalid_fuzzy: Vec<String>,
     flags: Vec<String>,
     testharness: bool,
+    /// `<meta name=timeout content=long>`.
+    timeout_long: bool,
     /// Root-relative script URLs that name no file of the served trees.
     missing_scripts: Vec<String>,
     needs_root_mapping: bool,
@@ -343,7 +350,9 @@ fn collect(doc: &Document, base: &url::Url, locations: &Locations, info: &mut Fi
             "meta" => {
                 let n = e.get_attr(&name).unwrap_or("");
                 let c = e.get_attr(&content).unwrap_or("");
-                if n.eq_ignore_ascii_case("fuzzy") {
+                if n.eq_ignore_ascii_case("timeout") && c.trim().eq_ignore_ascii_case("long") {
+                    info.timeout_long = true;
+                } else if n.eq_ignore_ascii_case("fuzzy") {
                     match parse_fuzzy(c) {
                         Some(a) => raw_fuzzy.push(a),
                         None => info.invalid_fuzzy.push(c.chars().take(80).collect()),
@@ -475,6 +484,7 @@ impl<'a> Discoverer<'a> {
             refs: Vec::new(),
             notrun,
             notes: Vec::new(),
+            long_timeout: info.timeout_long,
         }
     }
 
@@ -518,6 +528,7 @@ impl<'a> Discoverer<'a> {
             refs: Vec::new(),
             notrun,
             notes: Vec::new(),
+            long_timeout: meta.timeout_long,
         })
     }
 
@@ -590,6 +601,7 @@ impl<'a> Discoverer<'a> {
             refs,
             notrun,
             notes,
+            long_timeout: false,
         }
     }
 

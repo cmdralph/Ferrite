@@ -328,6 +328,11 @@ fn discovery_rules() {
     );
     // Reference links do not make a reftest of a testharness.js test.
     write(wpt, "d/ref.html", &page("<link rel=match href=ok.html>"));
+    write(
+        wpt,
+        "d/long.html",
+        &page("<meta name=timeout content=long>"),
+    );
     write(wpt, "d/x.sub.html", &page(""));
     write(wpt, "d/x.https.html", &page(""));
     write(
@@ -380,6 +385,7 @@ fn discovery_rules() {
             ),
             ("d/f.sub.any.html", Some("needs wptserve (.sub.)")),
             ("d/h.any.html", None),
+            ("d/long.html", None),
             ("d/ok.html", None),
             ("d/ok.xhtml", None),
             ("d/ref.html", None),
@@ -413,7 +419,32 @@ fn discovery_rules() {
         ["d/b.window.html", "d/ok.html"]
     );
     assert_eq!(ids(&["d/a.any"]).len(), 0);
-    assert_eq!(ids(&["d"]).len(), 11);
+    assert_eq!(ids(&["d"]).len(), 12);
+    // Long timeouts come from the meta element and from `// META: timeout=long`;
+    // the pool gives those six times the time.
+    let long: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.long_timeout)
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(long, ["d/h.any.html", "d/long.html"]);
+    let opts = PoolOptions {
+        jobs: 1,
+        timeout: Duration::from_secs(10),
+        max_images: 0,
+        exe: PathBuf::new(),
+        restart_after: 3,
+        verbose: false,
+        env: Vec::new(),
+    };
+    assert_eq!(
+        opts.timeout_for(by_id("d/ok.html")),
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        opts.timeout_for(by_id("d/long.html")),
+        Duration::from_secs(60)
+    );
     assert!(
         manifest::find_test(&locations, "d/a.any.html")
             .unwrap()
@@ -475,6 +506,7 @@ fn runner_statuses_for_testharness_tests() {
         refs: Vec::new(),
         notrun: None,
         notes: vec!["discovery note".into()],
+        long_timeout: false,
     };
     let run = |how: &'static str| {
         let mut runner = Runner::new(Fake(how), locations.clone());

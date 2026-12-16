@@ -111,6 +111,7 @@ fn entry(id: &str, refs: Vec<RefNode>) -> TestEntry {
         refs,
         notrun: None,
         notes: Vec::new(),
+        long_timeout: false,
     }
 }
 
@@ -669,18 +670,16 @@ fn representative_testharness_tests_keep_their_baseline() {
         status("dom/nodes/Element-firstElementChild-xhtml.xhtml"),
         Status::Pass
     );
-    let partial = by_id["dom/nodes/Node-appendChild.html"];
-    assert_eq!(partial.status, Status::Fail);
-    let (passed, total) = partial.subtest_counts();
-    assert!(passed > 0 && passed < total, "{partial:?}");
-    assert_eq!(
-        status("dom/nodes/moveBefore/dialog-moveBefore-shadow-root.html"),
-        Status::Fail
-    );
-    assert_eq!(
-        status("dom/nodes/Document-contentType/contentType/contenttype_txt.html"),
-        Status::Timeout
-    );
+    // Tests that fail today (a partly failing document, a harness ERROR,
+    // a harness TIMEOUT) are only checked against the baseline below, so
+    // that fixing the engine never breaks this test.
+    for r in outcome
+        .results
+        .iter()
+        .filter(|r| r.status != Status::NotRun)
+    {
+        assert!(r.harness.is_some(), "no harness status: {r:?}");
+    }
     assert_eq!(
         by_id["css/css-grid/placement/grid-auto-flow-dynamic-change-001.html"]
             .message

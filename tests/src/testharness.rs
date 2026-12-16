@@ -62,9 +62,12 @@ const MAX_IDLE_STEPS: usize = 3;
 const PACE_FREE_MS: u64 = 200;
 /// See [`PACE_FREE_MS`].
 const PACE_RATIO: u64 = 20;
-/// Wall-clock budget of one test, from the start of its load; below the
-/// pool's per-test timeout so that the test reports what it reached.
-pub const WALL_BUDGET: Duration = Duration::from_secs(if cfg!(debug_assertions) { 24 } else { 8 });
+/// Wall-clock budget of one test, from the start of its load, times 6 for a
+/// long-timeout test. The load wait ([`crate::render`]'s `LOAD_TIMEOUT`: 4 s,
+/// 20 s in debug builds) can still run past the budget once, so the sum stays
+/// below the pool's per-test timeout (10 s, 30 s in debug builds) and the
+/// test reports what it reached instead of being killed.
+pub const WALL_BUDGET: Duration = Duration::from_secs(if cfg!(debug_assertions) { 8 } else { 5 });
 
 /// A subtest's status (testharness.js `Test.statuses`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -391,7 +394,10 @@ fn harness_timeout_ms(page: &HeadlessPage) -> u64 {
 /// the page's load wait timed out, or when `wall` has passed since
 /// `started`.
 pub fn drive(page: &mut HeadlessPage, started: Instant, wall: Duration) -> (Driven, u64) {
-    let bound = harness_timeout_ms(page) + TIMEOUT_MARGIN_MS;
+    let timeout_ms = harness_timeout_ms(page);
+    let bound = timeout_ms + TIMEOUT_MARGIN_MS;
+    // A long-timeout test gets the same factor of wall time.
+    let wall = wall.saturating_mul(u32::try_from(timeout_ms / TIMEOUT_NORMAL_MS).unwrap_or(1));
     let poll = poll_script();
     let driving = Instant::now();
     let mut elapsed_ms: u64 = 0;
