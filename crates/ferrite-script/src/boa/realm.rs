@@ -165,6 +165,9 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
     /// out document-relative and columns are unaffected.
     fn eval_script(&mut self, source: &str, origin: &ScriptOrigin) -> Result<Value, Throw> {
         let context = self.cx();
+        // The newlines that precede the source below change no reading of
+        // it: the scan takes its start for the start of a line, and after a
+        // newline a `#!` is a SyntaxError and not a comment.
         let utf16: Vec<u16> = source.encode_utf16().collect();
         if let Err(too_deep) = nesting::check(&utf16, shared(context).source_bounds()) {
             let thrown = new_error(ErrorKind::SyntaxError, nesting::too_deep_message(), context);
