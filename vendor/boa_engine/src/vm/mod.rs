@@ -671,6 +671,15 @@ impl Vm {
         // Go to handler location.
         frame.pc = u32::from(catch_address);
 
+        // FERRITE: drop what lies above the registers: the operands of the calls that the
+        // exception interrupted, and the values of the frames it left. They stay on the stack
+        // otherwise, where a loop that catches exceptions fills it. No handler needs any of
+        // them: `try`, `for`-`of` and function bodies are statements, which have no operands
+        // pending (see `ByteCompiler::return`), and the handlers inside expressions, those of
+        // array patterns, always throw again.
+        let registers_end = frame.rp as usize + frame.code_block.register_count as usize;
+        self.stack.truncate(registers_end);
+
         self.frame_mut()
             .environments
             .truncate(environment_sp as usize);
@@ -941,9 +950,6 @@ impl Context {
             let exit_early = self.vm.frame().exit_early();
 
             if self.vm.handle_exception_at(pc) {
-                // FERRITE: drop the values of the frames that the exception left. They stay on
-                // the stack otherwise, and a loop that catches exceptions fills it.
-                self.vm.stack.truncate_to_frame(&frame);
                 return ControlFlow::Continue(());
             }
 
