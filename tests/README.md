@@ -85,6 +85,14 @@ after a script has removed the class. A class that is still there after 10 s
 of page time, or when nothing is left to run, is TIMEOUT. Uncaught exceptions
 and `console.error` messages are in a result's notes (`wpt show TEST`).
 
+### Incremental updates
+
+A document with scripts is rendered twice: as its scripts left it, through
+the incremental style and layout updates, and once more with every style and
+box computed from scratch. The two images must be equal. `wpt run` lists the
+tests where they are not under **STALE**, and their notes give the number of
+pixels; this does not change a test's verdict, but each is an engine bug.
+
 ### Blank renders
 
 An engine that paints nothing would "pass" every `rel=match` test with two

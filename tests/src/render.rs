@@ -45,7 +45,7 @@ use ferrite_net::{NetConfig, NetService};
 use ferrite_paint::DisplayList;
 use ferrite_script::{BoaEngine, ScriptEngine};
 
-use crate::compare::is_blank;
+use crate::compare::{difference, is_blank};
 use crate::manifest::{Doc, Load};
 use crate::paths::{ABOUT_BLANK, Locations};
 use crate::source::{self, SourceKind};
@@ -106,6 +106,10 @@ pub struct Rendered {
     pub compat: Vec<String>,
     /// Uncaught exceptions and `console.error` messages (the first few).
     pub script_errors: Vec<String>,
+    /// Pixels that change when the settled document is styled and laid out
+    /// from scratch. Anything but 0 is a bug in the incremental updates,
+    /// whatever the test's own verdict.
+    pub stale_pixels: u64,
     /// Preprocessing applied by the harness, if any.
     pub preprocessed: Option<String>,
 }
@@ -118,6 +122,7 @@ impl Rendered {
             display_items,
             compat: Vec::new(),
             script_errors: Vec::new(),
+            stale_pixels: 0,
             preprocessed: None,
         }
     }
@@ -322,8 +327,11 @@ impl EngineRenderer {
         for entry in page.compat().entries() {
             compat::report(entry.area, &entry.feature, &entry.detail);
         }
+        // Without scripts nothing changed after the load.
+        let fresh = has_scripts(&page).then(|| page.render_from_scratch());
         Ok(Painted {
             list,
+            fresh,
             scroll,
             script_errors: script_errors(&page),
             note,
@@ -395,6 +403,14 @@ fn waits(page: &HeadlessPage) -> bool {
         .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == WAIT_CLASS))
 }
 
+fn has_scripts(page: &HeadlessPage) -> bool {
+    let doc = page.document();
+    doc.descendants(doc.root()).any(|n| {
+        doc.element(n)
+            .is_some_and(|e| e.local_name().as_str() == "script")
+    })
+}
+
 fn script_errors(page: &HeadlessPage) -> Vec<String> {
     page.console()
         .into_iter()
@@ -413,6 +429,9 @@ fn script_errors(page: &HeadlessPage) -> Vec<String> {
 /// A document loaded and painted by [`EngineRenderer::load_and_paint`].
 pub struct Painted {
     pub list: Arc<DisplayList>,
+    /// The same document styled and laid out from scratch, if it has
+    /// scripts.
+    pub fresh: Option<Arc<DisplayList>>,
     /// The root scroll position to composite the viewport at.
     pub scroll: Point,
     /// See [`Rendered::script_errors`].
@@ -427,11 +446,16 @@ impl Renderer for EngineRenderer {
         let scope_url: Arc<str> = Arc::from(doc.id.as_str());
         let Painted {
             list,
+            fresh,
             scroll,
             script_errors,
             note: preprocessed,
         } = log.scope(Some(scope_url), || self.load_and_paint(doc))?;
         let image = rasterize_with(&list, scroll, self.font.clone());
+        let stale_pixels = fresh.map_or(0, |fresh| {
+            let fresh = rasterize_with(&fresh, scroll, self.font.clone());
+            difference(&image, &fresh).differing_pixels
+        });
         let mut compat: Vec<String> = log
             .entries()
             .iter()
@@ -442,6 +466,7 @@ impl Renderer for EngineRenderer {
         Ok(Rendered {
             compat,
             script_errors,
+            stale_pixels,
             preprocessed,
             ..Rendered::new(image, list.items.len())
         })

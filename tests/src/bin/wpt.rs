@@ -21,7 +21,7 @@ use ferrite_tests::paths::Locations;
 use ferrite_tests::pool::{self, PoolOptions, RunOutcome};
 use ferrite_tests::render::{EngineRenderer, Renderer};
 use ferrite_tests::report::{self, RunRecord};
-use ferrite_tests::runner::{Runner, Status, TestResult, describe_comparison};
+use ferrite_tests::runner::{Runner, STALE_NOTE, Status, TestResult, describe_comparison};
 use ferrite_tests::source::{self, SourceKind};
 
 const HELP: &str = "\
@@ -320,6 +320,21 @@ fn print_report(record: &RunRecord, diff: &report::BaselineDiff) {
             total.blank_pass
         ),
         None => {}
+    }
+    let stale: Vec<&str> = record
+        .results
+        .iter()
+        .filter(|r| r.notes.iter().any(|n| n.starts_with(STALE_NOTE)))
+        .map(|r| r.id.as_str())
+        .collect();
+    if !stale.is_empty() {
+        println!(
+            "STALE: {} scripted test(s) render differently from a fresh layout:",
+            stale.len()
+        );
+        for id in &stale {
+            println!("  {id}");
+        }
     }
     let reasons = report::notrun_reasons(&record.results);
     if !reasons.is_empty() {

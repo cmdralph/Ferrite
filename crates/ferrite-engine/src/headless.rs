@@ -293,6 +293,17 @@ impl HeadlessPage {
         list
     }
 
+    /// The display list of the document as it is now, with every style and
+    /// box computed anew instead of updated. It must equal what
+    /// [`Self::render`] last returned: a difference is a change that the
+    /// incremental style or layout update missed. Runs no scripts.
+    pub fn render_from_scratch(&mut self) -> Arc<DisplayList> {
+        self.engine.page.borrow_mut().discard_rendering();
+        let mut list = None;
+        guarded(&mut self.engine, |e| list = Some(e.render_now()));
+        list.unwrap_or_else(|| Arc::new(DisplayList::new(self.viewport, ferrite_gfx::Color::WHITE)))
+    }
+
     pub fn title(&self) -> Option<String> {
         self.engine.page.borrow().title.clone()
     }

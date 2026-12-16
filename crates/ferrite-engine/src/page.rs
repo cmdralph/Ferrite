@@ -2177,6 +2177,17 @@ impl Page {
         }
     }
 
+    /// Forget every computed style, box and fragment: the next update
+    /// computes them anew from the document, as for a page just loaded.
+    pub(crate) fn discard_rendering(&mut self) {
+        self.styles = StyleMap::new();
+        self.layout = LayoutTree::new();
+        self.stylist.invalidate_sheets();
+        self.full_restyle = true;
+        self.layout_forced = true;
+        self.refresh_author_sheets();
+    }
+
     /// Bring style and layout up to date now, for a script that reads
     /// geometry or computed values (CSSOM View, CSSOM §9): what it changed
     /// so far counts, and only what is dirty is recomputed.

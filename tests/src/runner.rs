@@ -125,6 +125,9 @@ impl TestResult {
     }
 }
 
+/// Start of the note on [`Rendered::stale_pixels`].
+pub const STALE_NOTE: &str = "incremental update differs from a fresh layout:";
+
 /// Rendered documents kept between tests (references are shared).
 const CACHE_ENTRIES: usize = 24;
 
@@ -298,6 +301,11 @@ impl<R: Renderer> Runner<R> {
         for r in &rendered {
             if let Some(p) = &r.preprocessed {
                 result.notes.push(p.clone());
+            }
+            if r.stale_pixels > 0 {
+                result
+                    .notes
+                    .push(format!("{STALE_NOTE} {} pixels", r.stale_pixels));
             }
             let errors = r.script_errors.iter();
             result
