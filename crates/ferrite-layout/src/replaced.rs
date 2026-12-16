@@ -156,6 +156,13 @@ pub(crate) fn intrinsic_width(
 ) -> IntrinsicSizes {
     let st = layouter.b(id).style.clone();
     let pbh = pb_h(&padding(&st, 0.0), &border(&st));
+    if [&st.box_.height, &st.box_.min_height]
+        .iter()
+        .any(|s| matches!(s, Size::Length(l) if l.has_percentage()))
+        || matches!(&st.box_.max_height, ferrite_css::values::MaxSize::Length(l) if l.has_percentage())
+    {
+        layouter.note_height_dependence();
+    }
     // A percentage height still resolves against a definite containing
     // block height, which the intrinsic size then follows through the
     // ratio (WPT normal-flow/intrinsic-size-with-anonymous-block).
@@ -183,30 +190,38 @@ pub(crate) fn intrinsic_width(
 }
 
 /// The height of the containing block of `id` when it is definite from
-/// styles alone: the nearest non-anonymous ancestor's fixed `height`
-/// (anonymous block boxes are skipped for percentages, CSS 2.1 §9.2.1.1),
-/// or its stretched height as a flex item (crate::flex).
-fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
-    let mut p = layouter.b(id).parent;
-    for _ in 0..64 {
-        let pid = p?;
-        let pb = layouter.b(pid);
-        if pb.node.is_none() && pb.pseudo.is_none() {
-            p = pb.parent;
-            continue;
-        }
-        let st = &pb.style;
-        return match &st.box_.height {
-            Size::Length(l) if !l.has_percentage() => {
-                let pbv = pb_v(&padding(st, 0.0), &border(st));
-                Some(to_content(st, l.resolve(0.0), pbv))
+/// styles alone: the nearest non-anonymous ancestor's fixed `height`, or
+/// a percentage one that resolves against a definite height in turn
+/// (anonymous block boxes are skipped for percentages, CSS 2.1 §9.2.1.1;
+/// CSS 2.1 §10.5), or its stretched height as a flex item (crate::flex).
+pub(crate) fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
+    /// Nested percentage heights followed.
+    const MAX_PERCENT_CHAIN: u32 = 16;
+    fn resolve(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f32> {
+        let mut p = layouter.b(id).parent;
+        for _ in 0..64 {
+            let pid = p?;
+            let pb = layouter.b(pid);
+            if pb.node.is_none() && pb.pseudo.is_none() {
+                p = pb.parent;
+                continue;
             }
-            // Added for the Milestone 3 integration round (flex §9.8,
-            // WPT css-flexbox/aspect-ratio-intrinsic-size-001).
-            _ => crate::flex::stretched_item_height(layouter, pid),
-        };
+            let st = &pb.style;
+            let pbv = pb_v(&padding(st, 0.0), &border(st));
+            return match &st.box_.height {
+                Size::Length(l) if !l.has_percentage() => Some(to_content(st, l.resolve(0.0), pbv)),
+                Size::Length(l) if chain < MAX_PERCENT_CHAIN => {
+                    let basis = resolve(layouter, pid, chain + 1);
+                    crate::style::lp_opt(l, basis).map(|v| to_content(st, v, pbv))
+                }
+                // Added for the Milestone 3 integration round (flex §9.8,
+                // WPT css-flexbox/aspect-ratio-intrinsic-size-001).
+                _ => crate::flex::stretched_item_height(layouter, pid),
+            };
+        }
+        None
     }
-    None
+    resolve(layouter, id, 0)
 }
 
 /// Lay out a replaced element as an independent box.
