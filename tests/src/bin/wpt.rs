@@ -960,6 +960,8 @@ fn list_summary(entries: &[TestEntry], reftests: bool) {
             .filter(|e| e.doc.load == Load::Wrapper)
             .count();
         println!(".any.js / .window.js wrapper documents: {wrappers}");
+        let variants = entries.iter().filter(|e| e.id.contains(['?', '#'])).count();
+        println!("variants (one test each, id with ?query): {variants}");
         return;
     }
     let count = |p: &dyn Fn(&TestEntry) -> bool| entries.iter().filter(|e| p(e)).count();
