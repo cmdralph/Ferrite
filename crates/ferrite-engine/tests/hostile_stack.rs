@@ -150,6 +150,12 @@ fn source_text() {
                 "JSON.parse('['.repeat(100) + ']'.repeat(100)).length",
                 "1",
             ),
+            // The deepest text that is accepted.
+            (
+                "JSON.parse with a reviver",
+                "JSON.parse('{\"a\":'.repeat(127) + '1' + '}'.repeat(127), (k, v) => v).b",
+                "undefined",
+            ),
             (
                 "JSON.stringify",
                 "JSON.stringify(JSON.parse('['.repeat(20) + ']'.repeat(20))).length",
@@ -195,6 +201,27 @@ fn source_text() {
                 "3201",
             ),
             ("commas", "eval('1' + ',1'.repeat(9500))", "1"),
+            // The constructs with the least margin.
+            (
+                "arrows in a function",
+                "typeof eval('(function(){' + 'x=>'.repeat(2460) + '1})')",
+                "function",
+            ),
+            (
+                "for loops in a function",
+                "typeof eval('(function(){' + 'for(;;)'.repeat(2450) + '1})')",
+                "function",
+            ),
+            (
+                "copied sums",
+                "typeof eval('(function(){return 1' + '+1'.repeat(3290) + '})')",
+                "function",
+            ),
+            (
+                "assigned members",
+                "eval('var o={};o.o=o;o' + '.o'.repeat(3300) + '.p=1')",
+                "1",
+            ),
             ("ifs", "eval('if(1)'.repeat(2400) + '1')", "1"),
             (
                 "new Function",

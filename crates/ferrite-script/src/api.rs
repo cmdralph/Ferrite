@@ -581,7 +581,8 @@ pub struct Limits {
     /// Value stack slots.
     pub stack_size: usize,
     /// Bytes of the thread's native stack scripts may use, counted from
-    /// where the thread created its first realm.
+    /// the shallowest point at which the thread has created a realm (as
+    /// this one is created).
     ///
     /// The thread must have at least as much again below that: it is for
     /// what a script can start at any depth and nothing interrupts there

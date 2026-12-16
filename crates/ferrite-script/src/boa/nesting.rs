@@ -162,7 +162,9 @@
 //! `s.match(p)`, `s.search(p)`, …) are not source text, so they are not
 //! scanned. regress bounds the nesting of their groups, and our patched Boa
 //! their alternations (vendor/README.md, [`runtime_alternations`]). The time
-//! and memory they take are not bounded.
+//! and memory they take are not bounded. Nor is JSON text scanned here,
+//! though Boa parses it as a script: Boa bounds its nesting
+//! ([`json_nesting`]).
 
 use std::hash::{BuildHasher, RandomState};
 
@@ -186,6 +188,10 @@ const REFERENCE_STACK: usize = 16 << 20;
 /// 3.5 times the 291 bytes measured in a dev build (with the `i`, `v` and no
 /// flags, in groups and with a group in each; 96 in a lookbehind).
 const ALTERNATIVE_STACK: usize = 1 << 10;
+/// The stack to keep for one level of nesting in a JSON text, which Boa
+/// parses as a script: 2.2 times the 30 KiB measured in a dev build (for
+/// arrays, objects and both, with and without a reviver).
+const JSON_LEVEL_STACK: usize = 64 << 10;
 /// The most groups a regular expression literal may nest. regress, which
 /// validates the literals for Boa, rejects deeper nesting (its limit of 256
 /// disjunctions counts the outermost one), but only after a pass over the
@@ -357,6 +363,14 @@ impl Default for Bounds {
 /// with `stack` bytes of native stack left ([`ALTERNATIVE_STACK`]).
 pub(crate) fn runtime_alternations(stack: usize) -> usize {
     stack / ALTERNATIVE_STACK
+}
+
+/// The most levels the arrays and objects of a JSON text may nest with
+/// `stack` bytes of native stack left ([`JSON_LEVEL_STACK`]). On a tab's
+/// thread `serde_json`, which Boa validates the text with, refuses less (more
+/// than 127 levels).
+pub(crate) fn json_nesting(stack: usize) -> usize {
+    stack / JSON_LEVEL_STACK
 }
 
 /// Check that `src` stays within `bounds`.
@@ -2129,6 +2143,8 @@ mod tests {
         // Literals are compiled by the same function as patterns from
         // strings, so its bound must not be the lower one.
         assert!(runtime_alternations(REFERENCE_STACK) > MAX_REGEX_ALTERNATIONS as usize);
+        assert_eq!(json_nesting(REFERENCE_STACK), 256);
+        assert_eq!(json_nesting(1 << 20), 16);
     }
 
     fn ok(src: &str) -> bool {

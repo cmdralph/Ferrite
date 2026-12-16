@@ -82,6 +82,7 @@ fn escape(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
         };
         // d. Set R to the string-concatenation of R and S.
         // e. Set k to k + 1.
+        crate::builtins::String::check_length(vec.len())?; // FERRITE: up to six times the string.
         vec.extend(c.encode_utf16());
     }
 

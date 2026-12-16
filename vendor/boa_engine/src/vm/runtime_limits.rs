@@ -19,6 +19,9 @@ pub struct RuntimeLimits {
 
     /// Max number of alternatives (`|`) in a regular expression.
     regexp_alternatives: usize,
+
+    /// Max nesting of the arrays and objects in a JSON text.
+    json_nesting: usize,
 }
 
 impl Default for RuntimeLimits {
@@ -31,6 +34,7 @@ impl Default for RuntimeLimits {
             stack_size: 1024 * 10,
             native_stack: 0,
             regexp_alternatives: usize::MAX,
+            json_nesting: usize::MAX,
         }
     }
 }
@@ -141,6 +145,21 @@ impl RuntimeLimits {
     #[inline]
     pub fn set_regexp_alternatives_limit(&mut self, value: usize) {
         self.regexp_alternatives = value;
+    }
+
+    /// Get the limit on the nesting of a JSON text.
+    #[inline]
+    #[must_use]
+    pub const fn json_nesting_limit(&self) -> usize {
+        self.json_nesting
+    }
+
+    /// Set how deep the arrays and objects in the text given to `JSON.parse` may nest before it
+    /// is refused with a `SyntaxError`: the text is parsed as a script, by recursion.
+    /// `serde_json`, which validates it first, refuses more than 127 levels in any case.
+    #[inline]
+    pub fn set_json_nesting_limit(&mut self, value: usize) {
+        self.json_nesting = value;
     }
 }
 

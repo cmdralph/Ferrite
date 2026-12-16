@@ -365,6 +365,32 @@ const ALLOCATIONS: &[(&str, End, &str)] = &[
     ("BigInt shift", TooLarge, "1n << (2n ** 31n - 1n)"),
     ("BigInt shift right", TooLarge, "1n >> -(2n ** 31n - 1n)"),
     ("ArrayBuffer", TooLarge, "new ArrayBuffer(2 ** 53 - 1)"),
+    (
+        "ArrayBuffer: maxByteLength",
+        TooLarge,
+        "new ArrayBuffer(0, { maxByteLength: 2 ** 40 })",
+    ),
+    (
+        "SharedArrayBuffer: maxByteLength",
+        TooLarge,
+        "new SharedArrayBuffer(0, { maxByteLength: 2 ** 40 })",
+    ),
+    (
+        "JSON.stringify of control characters",
+        TooLarge,
+        "JSON.stringify('\\x01'.repeat(2 ** 28))",
+    ),
+    (
+        "JSON.stringify of a key",
+        TooLarge,
+        "JSON.stringify({ ['\\x01'.repeat(2 ** 28)]: 1 })",
+    ),
+    ("escape", TooLarge, "escape('\\u0100'.repeat(2 ** 28))"),
+    (
+        "encodeURI",
+        TooLarge,
+        "encodeURI('\\u0800'.repeat(2 ** 28))",
+    ),
     ("Array", TooLarge, "new Array(-1)"),
 ];
 
@@ -436,6 +462,88 @@ fn recursion_on_a_default_thread() {
     std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| run_all(realm().as_mut(), RECURSIONS))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// The reserve of a thread of Rust's default size: what a script starts from
+/// the deepest point it can reach, close to the bounds for that size (625
+/// points, 1,024 alternatives and 16 levels of JSON).
+/// `crates/ferrite-engine/tests/` does this for tabs.
+#[test]
+fn reserve_on_a_default_thread() {
+    let run = || {
+        let mut realm = realm();
+        let r = realm.as_mut();
+        for (source, expected) in [
+            ("eval('('.repeat(13) + '1' + ')'.repeat(13))", "1"),
+            ("eval('['.repeat(13) + ']'.repeat(13)).length", "1"),
+            ("eval('!'.repeat(150) + '1')", "true"),
+            ("eval('var v = 1' + '+1'.repeat(200) + '; v')", "201"),
+            (
+                "typeof eval('(function () {' + 'x=>'.repeat(120) + '1})')",
+                "function",
+            ),
+            (
+                "typeof eval('(function () {' + 'for(;;)'.repeat(110) + '1})')",
+                "function",
+            ),
+            ("new RegExp('a|'.repeat(1024) + 'b', 'i').test('B')", "true"),
+            (
+                "new RegExp('('.repeat(250) + 'a' + ')'.repeat(250)).test('a')",
+                "true",
+            ),
+            (
+                "new RegExp('(?<='.repeat(250) + 'a' + ')'.repeat(250)).test('a')",
+                "true",
+            ),
+            ("JSON.parse('['.repeat(16) + ']'.repeat(16)).length", "1"),
+            (
+                "JSON.parse('{\"]\\\\\"[\":'.repeat(16) + '1' + '}'.repeat(16), (k, v) => v) !== 1",
+                "true",
+            ),
+            // Deeper ones are refused, whatever the depth.
+            (
+                "(() => { try { JSON.parse('['.repeat(17) + ']'.repeat(17)) } catch (e) { return e } })()",
+                "SyntaxError: JSON text nests too deeply",
+            ),
+            (
+                "(() => { try { JSON.parse('['.repeat(127) + ']'.repeat(127)) } catch (e) { return e } })()",
+                "SyntaxError: JSON text nests too deeply",
+            ),
+            (
+                "(() => { try { JSON.parse('['.repeat(1e6)) } catch (e) { return e.name } })()",
+                "SyntaxError",
+            ),
+            (
+                "JSON.parse('[\"' + '['.repeat(1000) + '\"]')[0].length",
+                "1000",
+            ),
+        ] {
+            let result = eval_str(
+                r,
+                &format!(
+                    "(function () {{\n\
+                       let result;\n\
+                       (function down() {{\n\
+                         try {{ [[[[{{ toString: down }}]]]].join(); }} catch (e) {{\n\
+                           if (!(e instanceof RangeError)) throw e;\n\
+                           if (result === undefined) result = String({source});\n\
+                         }}\n\
+                         return '';\n\
+                       }})();\n\
+                       return result;\n\
+                     }})()"
+                ),
+            );
+            assert_eq!(result, expected, "{source}");
+            assert_alive(r, source);
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(run)
         .unwrap()
         .join()
         .unwrap();

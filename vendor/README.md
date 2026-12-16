@@ -30,8 +30,8 @@ vendor`).
 ### The native stack limit
 
 - `vm/runtime_limits.rs`: `RuntimeLimits::native_stack_limit`, the lowest
-  stack address scripts may reach (0, the default, is no limit), and
-  `regexp_alternatives_limit`; `initial_capacity`, for vectors whose length
+  stack address scripts may reach (0, the default, is no limit),
+  `regexp_alternatives_limit` and `json_nesting_limit`; `initial_capacity`, for vectors whose length
   a script chooses.
 - `vm/mod.rs`: `Context::remaining_native_stack` (public) and
   `check_native_stack`, which compares the address of a local with the
@@ -77,6 +77,8 @@ vendor`).
   walks and drops the chain of scopes by recursing.
 - `builtins/regexp/mod.rs`: `regexp_alternatives_limit`, since `regress`
   recurses once per alternative.
+- `builtins/json/mod.rs`: `json_nesting_limit`, since `JSON.parse` has the
+  text parsed and compiled as a script, about 30 KiB of stack per level.
 - `boa_string/src/vtable/slice.rs`: a slice of a slice keeps the string
   itself, not the slice, so that chains of slices are not dropped by
   recursing.
@@ -92,7 +94,8 @@ vendor`).
   in V8 (upstream: 2^32 - 1), checked with `check_length` and
   `concat_checked` wherever a script can multiply lengths: `+`, templates,
   `concat`, `join`, `toLocaleString`, `repeat`, `padStart`, `padEnd`,
-  `replace`, `replaceAll`, `String.raw`, `JSON.stringify`, `encodeURI`.
+  `replace`, `replaceAll`, `String.raw`, `JSON.stringify`, `encodeURI`,
+  `escape`.
   `boa_string/src/lib.rs`: the backstop, a panic (which unwinds) at 2^32.
 - `bigint.rs`: shifts have the limit that `pow` has.
 
@@ -106,6 +109,13 @@ vendor`).
   `import()` at a time. Ferrite loads no modules (`IdleModuleLoader`).
   **A module loader must limit the number of modules per realm** (or make
   those functions loops) before it loads the first one.
+- The `experimental` feature, which Ferrite does not enable. Its
+  `ArrayBuffer.prototype.transfer` allocates a length that a script chooses,
+  and it has calls of `expect` that fail at the native stack limit
+  (`Promise.allKeyed`).
+- Constant factors: strings and buffers of the greatest length are still
+  large, and some built-ins take several times as much (the keys of a
+  string object, 16 bytes for each character).
 - The parser and compiler, which recurse over source text. The embedder
   bounds its nesting before Boa sees it
   (`crates/ferrite-script/src/boa/nesting.rs`).
@@ -122,7 +132,8 @@ vendor`).
    `expect` on results that can now be errors (`grep -n "\.expect("`),
    `with_capacity` and `reserve`.
 4. `regress` may have changed: measure the stack an alternative takes
-   (`ALTERNATIVE_STACK` in `nesting.rs`).
+   (`ALTERNATIVE_STACK` in `nesting.rs`), and a level of JSON
+   (`JSON_LEVEL_STACK`).
 5. Run `cargo test -p ferrite-script -p ferrite-engine --test hostile_stack`
    in debug and release (an overflow aborts the test process), and
    `boa_speed` in `crates/ferrite-script/tests/` before and after.

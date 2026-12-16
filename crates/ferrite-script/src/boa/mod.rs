@@ -95,6 +95,7 @@ fn new_context(options: &RealmOptions) -> OwnedContext {
     runtime.set_recursion_limit(limits.recursion);
     runtime.set_stack_size_limit(limits.stack_size);
     runtime.set_regexp_alternatives_limit(nesting::runtime_alternations(limits.native_stack));
+    runtime.set_json_nesting_limit(nesting::json_nesting(limits.native_stack));
     shared.set_source_bounds(nesting::Bounds::for_stack(limits.native_stack));
 
     shared.capture_originals(&mut context);

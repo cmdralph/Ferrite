@@ -251,6 +251,13 @@ impl Json {
             return Err(JsNativeError::syntax().with_message(e.to_string()).into());
         }
 
+        // FERRITE: the parser and compiler below recurse over the text.
+        if nesting(&json_string) > context.runtime_limits().json_nesting_limit() {
+            return Err(JsNativeError::syntax()
+                .with_message("JSON text nests too deeply")
+                .into());
+        }
+
         // Check if a reviver is provided, to determine if we need source text tracking
         let has_reviver = args.get_or_undefined(1).is_callable();
 
@@ -839,7 +846,7 @@ impl Json {
 
         // 8. If Type(value) is String, return QuoteJSONString(value).
         if let Some(s) = value.as_string() {
-            return Ok(Some(Self::quote_json_string(&s)));
+            return Ok(Some(Self::quote_json_string(&s)?));
         }
 
         // 9. If Type(value) is Number, then
@@ -888,7 +895,8 @@ impl Json {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-quotejsonstring
-    fn quote_json_string(value: &JsString) -> JsString {
+    // FERRITE: fallible; the result can be six times as long.
+    fn quote_json_string(value: &JsString) -> JsResult<JsString> {
         let mut buf = [0; 2];
         // 1. Let product be the String value consisting solely of the code unit 0x0022 (QUOTATION MARK).
         let mut product = Vec::with_capacity(value.len() + 2);
@@ -896,6 +904,7 @@ impl Json {
 
         // 2. For each code point C of ! StringToCodePoints(value), do
         for code_point in value.code_points() {
+            crate::builtins::String::check_length(product.len())?; // FERRITE
             match code_point {
                 // a. If C is listed in the "Code Point" column of Table 73, then
                 // i. Set product to the string-concatenation of product and the
@@ -948,7 +957,7 @@ impl Json {
         product.push('"' as u16);
 
         // 4. Return product.
-        js_string!(&product[..])
+        Ok(js_string!(&product[..]))
     }
 
     /// `25.5.2.4 SerializeJSONObject ( state, value )`
@@ -1030,7 +1039,7 @@ impl Json {
             // b. If strP is not undefined, then
             if let Some(str_p) = str_p {
                 // i. Let member be QuoteJSONString(P).
-                let mut member = Self::quote_json_string(p).iter().collect::<Vec<_>>();
+                let mut member = Self::quote_json_string(p)?.iter().collect::<Vec<_>>();
 
                 // ii. Set member to the string-concatenation of member and ":".
                 member.push(':' as u16);
@@ -1253,4 +1262,27 @@ struct StateRecord {
     indent: JsString,
     gap: JsString,
     property_list: Option<Vec<JsString>>,
+}
+
+/// FERRITE: how deep the arrays and objects of a valid JSON text nest.
+fn nesting(text: &str) -> usize {
+    let (mut depth, mut deepest) = (0_usize, 0);
+    let (mut in_string, mut escaped) = (false, false);
+    for byte in text.bytes() {
+        if in_string {
+            in_string = escaped || byte != b'"';
+            escaped = !escaped && byte == b'\\';
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }
