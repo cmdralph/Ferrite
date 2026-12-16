@@ -8,7 +8,7 @@ use ferrite_css::values::{ObjectFit, Size};
 use ferrite_dom::atoms;
 use ferrite_gfx::{Point, Rect};
 
-use crate::box_tree::{BoxId, Replaced};
+use crate::box_tree::{BoxId, Outer, Replaced};
 use crate::flow::{BoxOutput, Cb, IntrinsicSizes, Layouter, WidthMode, relative_offset};
 use crate::fragment::{BoxFragment, BoxFragmentKind, ReplacedContent};
 use crate::style::{
@@ -194,10 +194,15 @@ pub(crate) fn intrinsic_width(
 /// a percentage one that resolves against a definite height in turn
 /// (anonymous block boxes are skipped for percentages, CSS 2.1 §9.2.1.1;
 /// CSS 2.1 §10.5), or its stretched height as a flex item (crate::flex).
+/// An absolutely positioned box has none known here: its containing block
+/// is its nearest positioned ancestor (CSS 2.1 §10.1), not its parent.
 pub(crate) fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
     /// Nested percentage heights followed.
     const MAX_PERCENT_CHAIN: u32 = 16;
     fn resolve(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f32> {
+        if matches!(layouter.b(id).outer, Outer::Abspos) {
+            return None;
+        }
         let mut p = layouter.b(id).parent;
         for _ in 0..64 {
             let pid = p?;

@@ -769,3 +769,23 @@ fn column_wrap_container_breaks_at_its_stretched_or_percentage_height() {
     );
     assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
 }
+
+#[test]
+fn an_abspos_column_wrap_container_resolves_its_percentage_height_against_its_containing_block() {
+    // CSS 2.1 §10.1: the containing block of an absolutely positioned box
+    // is its nearest positioned ancestor (500px), not its parent (50px), so
+    // all ten items fit one column and the shrink-to-fit width is one
+    // item's, not ten columns'.
+    let items: String = (0..10)
+        .map(|_| "<div style='width:40px;height:50px'></div>")
+        .collect();
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:500px'><div style='height:50px'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{items}</div>\
+             </div></div>"
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 40.0, 500.0));
+}
