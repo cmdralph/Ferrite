@@ -22,10 +22,10 @@ use ferrite_compositor::software::Rgba8Image;
 use ferrite_gfx::{Color, CornerRadii, Rect};
 use ferrite_paint::{DisplayItem, DisplayList};
 use ferrite_tests::fuzzy::{Fuzzy, Range};
-use ferrite_tests::manifest::{self, DiscoveryOptions, Doc, Load, RefNode, Relation, TestEntry};
+use ferrite_tests::manifest::{self, Doc, Load, RefNode, Relation, TestEntry};
 use ferrite_tests::paths::Locations;
 use ferrite_tests::pool::run_in_process;
-use ferrite_tests::render::{EngineRenderer, Rendered, Renderer, VIEWPORT, rasterize};
+use ferrite_tests::render::{EngineRenderer, RenderError, Rendered, Renderer, VIEWPORT, rasterize};
 use ferrite_tests::report;
 use ferrite_tests::runner::{Runner, Status};
 
@@ -40,8 +40,10 @@ enum Fake {
     Panic,
     Hang,
     Error,
-    /// The engine caught its own panic and reports a crashed load.
+    /// The engine caught its own panic.
     Crashed,
+    /// The document never became ready.
+    NeverReady,
 }
 
 struct FakeRenderer {
@@ -50,7 +52,7 @@ struct FakeRenderer {
 }
 
 impl Renderer for FakeRenderer {
-    fn render(&mut self, doc: &Doc) -> Result<Rendered, String> {
+    fn render(&mut self, doc: &Doc) -> Result<Rendered, RenderError> {
         let mut list = DisplayList::new(VIEWPORT, Color::TRANSPARENT);
         let mut square = |x: f32, rgb: u32| {
             list.push(DisplayItem::Rect {
@@ -65,8 +67,9 @@ impl Renderer for FakeRenderer {
             Fake::Shifted(x) => square(x, 0x008000),
             Fake::Panic => panic!("fake engine panic in {}", doc.id),
             Fake::Hang => std::thread::sleep(Duration::from_secs(30)),
-            Fake::Error => return Err("cannot load".into()),
-            Fake::Crashed => return Err("crashed: layout panicked".into()),
+            Fake::Error => return Err(RenderError::Load("cannot load".into())),
+            Fake::Crashed => return Err(RenderError::Crash("layout panicked".into())),
+            Fake::NeverReady => return Err(RenderError::Timeout("still waiting".into())),
         }
         Ok(Rendered {
             compat: vec!["css: fake-feature".into()],
@@ -126,6 +129,7 @@ fn fake_docs() -> HashMap<String, Fake> {
     d.insert("hang".into(), Fake::Hang);
     d.insert("error".into(), Fake::Error);
     d.insert("crashed".into(), Fake::Crashed);
+    d.insert("never-ready".into(), Fake::NeverReady);
     d
 }
 
@@ -207,6 +211,12 @@ fn harness_verdicts() {
     assert_eq!(r.status, Status::Fail);
     assert!(r.message.unwrap().contains("cannot load"));
     // A load the engine reports as crashed is CRASH.
+    let r = runner.run(
+        &entry("never-ready", vec![reference("green", Match)]),
+        false,
+    );
+    assert_eq!(r.status, Status::Timeout);
+    assert!(r.message.unwrap().contains("still waiting"));
     let r = runner.run(&entry("crashed", vec![reference("green", Match)]), false);
     assert_eq!(r.status, Status::Crash);
     assert!(r.message.unwrap().contains("layout panicked"));
@@ -356,7 +366,21 @@ fn discovery_on_a_synthetic_tree() {
     write(
         &wpt,
         "css/a/script.html",
-        "<link rel=match href=one-ref.html><script>1</script>",
+        "<link rel=match href=one-ref.html><script>1</script><script src=/common/here.js></script>\
+         <script src=gone.js></script>",
+    );
+    write(&wpt, "common/here.js", "1");
+    // Only a shared helper (a root-relative script) can be missing from the
+    // vendored subset; a missing relative one is part of the test.
+    write(
+        &wpt,
+        "css/a/helper.html",
+        "<link rel=match href=one-ref.html><script src=/common/gone.js></script>",
+    );
+    write(
+        &wpt,
+        "css/a/helper-in-ref.html",
+        "<link rel=match href=helper.html>",
     );
     write(
         &wpt,
@@ -395,7 +419,7 @@ fn discovery_on_a_synthetic_tree() {
     );
     write(&wpt, "css/a/plain.html", "<p>not a reftest");
     let locations = Locations::new(&dir).unwrap();
-    let entries = manifest::discover(&locations, &[], DiscoveryOptions::default()).unwrap();
+    let entries = manifest::discover(&locations, &[]).unwrap();
     let by_id: HashMap<&str, &TestEntry> = entries.iter().map(|e| (e.id.as_str(), e)).collect();
     let mut ids: Vec<&str> = by_id.keys().copied().collect();
     ids.sort();
@@ -404,6 +428,8 @@ fn discovery_on_a_synthetic_tree() {
         vec![
             "css/a/blank.html",
             "css/a/chain.xht",
+            "css/a/helper-in-ref.html",
+            "css/a/helper.html",
             "css/a/mid-ref.xht",
             "css/a/missing.html",
             "css/a/paged.xht",
@@ -441,11 +467,14 @@ fn discovery_on_a_synthetic_tree() {
     assert_eq!(mid.refs.len(), 1);
     assert_eq!(mid.refs[0].relation, Relation::Mismatch);
     assert_eq!(mid.refs[0].doc.id, "css/a/end-ref.xht");
-    assert_eq!(
-        by_id["css/a/wait.html"].notrun.as_deref(),
-        Some("reftest-wait (needs script)")
-    );
-    assert_eq!(by_id["css/a/script.html"].notrun.as_deref(), Some("script"));
+    assert_eq!(by_id["css/a/wait.html"].notrun, None);
+    assert_eq!(by_id["css/a/script.html"].notrun, None);
+    for id in ["css/a/helper.html", "css/a/helper-in-ref.html"] {
+        assert_eq!(
+            by_id[id].notrun.as_deref(),
+            Some("missing script /common/gone.js")
+        );
+    }
     assert_eq!(
         by_id["css/a/paged.xht"].notrun.as_deref(),
         Some("flag paged")
@@ -463,17 +492,6 @@ fn discovery_on_a_synthetic_tree() {
     );
     assert_eq!(by_id["css/a/blank.html"].notrun, None);
     assert_eq!(by_id["css/a/blank.html"].refs[0].doc.id, "about:blank");
-    // Script tests can be enabled.
-    let with_script = manifest::discover(
-        &locations,
-        &["css/a/script.html".to_string()],
-        DiscoveryOptions {
-            run_script_tests: true,
-        },
-    )
-    .unwrap();
-    assert_eq!(with_script.len(), 1);
-    assert_eq!(with_script[0].notrun, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -528,9 +546,13 @@ const REPRESENTATIVE: &[&str] = &[
     "css/css-grid/layout-algorithm/grid-flex-and-auto-columns-fill-available-width-001.html",
     "css/reference/pass_if_filler_text_underlined.html",
     "html/syntax/charset/after-1kb.html",
-    // NOTRUN examples (script, reftest-wait).
+    // With scripts: at load, in animation frames, behind `reftest-wait`.
     "css/CSS2/floats/float-paint-relayout.html",
     "css/CSS2/abspos/abspos-containing-block-initial-001.xht",
+    "css/CSS2/abspos/hypothetical-box-dynamic.html",
+    "css/CSS2/backgrounds/background-root-101.xht",
+    // NOTRUN (a helper script is not vendored).
+    "acid/acid2/reftest.html",
 ];
 
 #[test]
@@ -538,7 +560,7 @@ fn representative_reftests_keep_their_baseline() {
     let locations = Locations::from_env().unwrap();
     let mut filters: Vec<String> = REPRESENTATIVE.iter().map(|s| s.to_string()).collect();
     filters.push("ferrite".into());
-    let entries = manifest::discover(&locations, &filters, DiscoveryOptions::default()).unwrap();
+    let entries = manifest::discover(&locations, &filters).unwrap();
     for id in REPRESENTATIVE {
         assert!(
             entries.iter().any(|e| e.id == *id),
@@ -555,7 +577,7 @@ fn representative_reftests_keep_their_baseline() {
     assert!(
         entries
             .iter()
-            .any(|e| e.notrun.as_deref() == Some("script"))
+            .any(|e| e.notrun.as_deref() == Some("missing script /common/reftest-wait.js"))
     );
     let fuzzy = entries
         .iter()

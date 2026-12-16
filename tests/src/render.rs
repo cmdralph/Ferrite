@@ -16,21 +16,34 @@
 //!   [`NetService`] with no network access needed; XML documents (XHTML,
 //!   `.xml`, `.svg`) go through the engine's XML parser like any `file:`
 //!   load, or, when their root-relative URLs need mapping, as bytes with
-//!   their XML content type ([`HeadlessPage::load_bytes`]).
+//!   their XML content type ([`HeadlessPage::load_bytes`]);
+//! - scripting is on for every document, on a virtual clock, so that timers
+//!   and animation frames cost no waiting and run the same way every time.
+//!
+//! When the screenshot is taken (WPT "Reftests", and wptrunner's
+//! `executors/test-wait.js`): after the load and two animation frames. If
+//! the root element then has the class `reftest-wait`, a bubbling
+//! `TestRendered` event is dispatched on it, and the screenshot waits until
+//! a script has removed the class, and two frames more. A class that is
+//! never removed is a timeout.
 //!
 //! Compatibility reports made while a document is processed on this
 //! thread (`ferrite_gfx::compat::report`) are collected per document.
 
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ferrite_compositor::FrameParams;
 use ferrite_compositor::software::{self, Rgba8Image};
-use ferrite_engine::HeadlessPage;
+use ferrite_dom::Atom;
+use ferrite_engine::{ConsoleLevel, HeadlessPage};
 use ferrite_gfx::compat;
 use ferrite_gfx::test_font::AhemFont;
 use ferrite_gfx::{Color, CompatLog, Point, Rect, Size};
 use ferrite_net::{NetConfig, NetService};
 use ferrite_paint::DisplayList;
+use ferrite_script::{BoaEngine, ScriptEngine};
 
 use crate::compare::is_blank;
 use crate::manifest::{Doc, Load};
@@ -43,6 +56,44 @@ pub const VIEWPORT: Size = Size {
     height: 600.0,
 };
 
+/// The class on the root element that holds the screenshot back.
+const WAIT_CLASS: &str = "reftest-wait";
+/// One animation frame on the page's virtual clock.
+const FRAME: Duration = Duration::from_millis(16);
+/// Frames a document may keep [`WAIT_CLASS`]: 10 s on the page's clock, the
+/// time WPT gives a test.
+const MAX_WAIT_FRAMES: usize = 625;
+/// Frames without any timer, task or animation frame callback left after
+/// which nothing can remove [`WAIT_CLASS`] any more.
+const MAX_IDLE_FRAMES: usize = 3;
+/// The longest wait for a document's resources. `file:` loads take
+/// milliseconds; this stays below the pool's per-test timeout, so a page
+/// that never settles is reported with a reason and costs no worker.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(debug_assertions) { 20 } else { 4 });
+/// Script errors kept per document.
+const MAX_SCRIPT_ERRORS: usize = 5;
+
+/// Why a document has no image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderError {
+    /// The document could not be loaded.
+    Load(String),
+    /// The engine panicked (and recovered).
+    Crash(String),
+    /// The document never became ready for its screenshot.
+    Timeout(String),
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Load(m) => write!(f, "load error: {m}"),
+            Self::Crash(m) => write!(f, "engine panic: {m}"),
+            Self::Timeout(m) => f.write_str(m),
+        }
+    }
+}
+
 /// One rendered document.
 #[derive(Clone, Debug)]
 pub struct Rendered {
@@ -53,6 +104,8 @@ pub struct Rendered {
     pub display_items: usize,
     /// Compatibility reports, as `area: feature`.
     pub compat: Vec<String>,
+    /// Uncaught exceptions and `console.error` messages (the first few).
+    pub script_errors: Vec<String>,
     /// Preprocessing applied by the harness, if any.
     pub preprocessed: Option<String>,
 }
@@ -64,6 +117,7 @@ impl Rendered {
             image: Arc::new(image),
             display_items,
             compat: Vec::new(),
+            script_errors: Vec::new(),
             preprocessed: None,
         }
     }
@@ -76,7 +130,7 @@ impl Rendered {
 /// Renders reftest documents.
 pub trait Renderer {
     /// Render one document (by id) to an image.
-    fn render(&mut self, doc: &Doc) -> Result<Rendered, String>;
+    fn render(&mut self, doc: &Doc) -> Result<Rendered, RenderError>;
 
     /// Whether the engine paints anything at all: the canary page, which
     /// must draw a box, did not come out blank. Renders that are blank on
@@ -149,17 +203,25 @@ fn rasterize_with(list: &DisplayList, scroll: Point, glyphs: Arc<AhemFont>) -> R
 /// renders it blank.
 pub const CANARY_HTML: &str = "<!DOCTYPE html><style>html,body{margin:0}</style><div style=\"width:100px;height:100px;background-color:#00f\"></div>";
 
+/// The script canary: the box appears only if scripts, the load event, the
+/// `TestRendered` event, animation frames, timers and the wait for
+/// [`WAIT_CLASS`] all work.
+pub const SCRIPT_CANARY_HTML: &str = "<!DOCTYPE html><html class=reftest-wait><style>html,body{margin:0}.on{width:100px;height:100px;background-color:#00f}</style><div></div><script>onload=()=>addEventListener('TestRendered',()=>requestAnimationFrame(()=>setTimeout(()=>{document.querySelector('div').className='on';document.documentElement.className=''},20)))</script>";
+
 /// The real renderer: `HeadlessPage` with the Ahem font, through the
 /// software compositor.
 pub struct EngineRenderer {
     locations: Locations,
     net: Arc<NetService>,
     font: Arc<AhemFont>,
+    script: Arc<dyn ScriptEngine>,
     paints: bool,
 }
 
 impl EngineRenderer {
-    /// Start a network service for `file:` loads and render the canary.
+    /// Start a network service for `file:` loads and render the canaries.
+    /// An engine that paints but runs no script is an error: hundreds of
+    /// tests would fail for a reason their results do not show.
     pub fn new(locations: Locations) -> Result<Self, String> {
         let config = NetConfig {
             worker_threads: 1,
@@ -170,23 +232,35 @@ impl EngineRenderer {
             locations,
             net,
             font: Arc::new(AhemFont),
+            script: Arc::new(BoaEngine),
             paints: false,
         };
-        r.paints = r.canary().map(|i| !is_blank(&i)).unwrap_or(false);
+        r.paints = r.canary(CANARY_HTML).is_ok_and(|i| !is_blank(&i));
+        if r.paints {
+            let image = r
+                .canary(SCRIPT_CANARY_HTML)
+                .map_err(|e| format!("script canary: {e}"))?;
+            if is_blank(&image) {
+                return Err("script canary: the page's scripts did not run".into());
+            }
+        }
         Ok(r)
     }
 
-    /// Render the canary page.
-    pub fn canary(&mut self) -> Result<Rgba8Image, String> {
-        let base = self.locations.wpt_root_url().to_string();
+    /// Render a canary page.
+    fn canary(&self, html: &str) -> Result<Rgba8Image, RenderError> {
         let mut page = self.page();
-        page.load_html(CANARY_HTML, &base);
-        let list = page.render();
+        page.load_html(html, self.locations.wpt_root_url().as_str());
+        let list = settle(&mut page)?;
         Ok(rasterize_with(&list, Point::ZERO, self.font.clone()))
     }
 
     fn page(&self) -> HeadlessPage {
-        HeadlessPage::new(self.font.clone(), Some(self.net.clone()), VIEWPORT)
+        let mut page = HeadlessPage::new(self.font.clone(), Some(self.net.clone()), VIEWPORT);
+        page.set_script_engine(Some(self.script.clone()));
+        page.enable_virtual_time();
+        page.set_load_timeout(LOAD_TIMEOUT);
+        page
     }
 
     /// Load and paint one document; returns the display list and a note
@@ -194,29 +268,32 @@ impl EngineRenderer {
     pub fn display_list(
         &mut self,
         doc: &Doc,
-    ) -> Result<(Arc<DisplayList>, Option<String>), String> {
+    ) -> Result<(Arc<DisplayList>, Option<String>), RenderError> {
         self.load_and_paint(doc).map(|p| (p.list, p.note))
     }
 
-    /// Load and paint one document: the display list (the whole canvas),
+    /// Load one document, wait until it is ready for its screenshot (see
+    /// the module docs) and paint it: the display list (the whole canvas),
     /// the root scroll position its navigation left (a `#fragment` in the
     /// id scrolls), and a note on preprocessing.
-    pub fn load_and_paint(&mut self, doc: &Doc) -> Result<Painted, String> {
-        let url = self
-            .locations
-            .url_for_id(&doc.id)
-            .ok_or_else(|| format!("bad document id {}", doc.id))?;
+    pub fn load_and_paint(&mut self, doc: &Doc) -> Result<Painted, RenderError> {
+        let bad_id = || RenderError::Load(format!("bad document id {}", doc.id));
+        let url = self.locations.url_for_id(&doc.id).ok_or_else(bad_id)?;
         let mut page = self.page();
         let mut note = None;
         match doc.load {
             Load::Url if doc.id == ABOUT_BLANK => page.load_html("", ABOUT_BLANK),
-            Load::Url => page.load_url(url.as_str())?,
+            Load::Url => {
+                if let Err(e) = page.load_url(url.as_str()) {
+                    return Err(page
+                        .crash_reason()
+                        .map_or(RenderError::Load(e), RenderError::Crash));
+                }
+            }
             Load::PreprocessHtml | Load::PreprocessXhtml => {
-                let path = self
-                    .locations
-                    .path_for_id(&doc.id)
-                    .ok_or_else(|| format!("bad document id {}", doc.id))?;
-                let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let path = self.locations.path_for_id(&doc.id).ok_or_else(bad_id)?;
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| RenderError::Load(format!("{}: {e}", path.display())))?;
                 if doc.load == Load::PreprocessXhtml {
                     // An XML document with root-relative URLs: mapped, then
                     // parsed by the engine's XML parser as UTF-8 text (the
@@ -235,7 +312,7 @@ impl EngineRenderer {
                 }
             }
         }
-        let list = page.render();
+        let list = settle(&mut page)?;
         let scroll = page.scroll_position();
         // The engine records its reports in the page's own log (each
         // document processed inside `CompatLog::scope` of that log), so
@@ -245,8 +322,92 @@ impl EngineRenderer {
         for entry in page.compat().entries() {
             compat::report(entry.area, &entry.feature, &entry.detail);
         }
-        Ok(Painted { list, scroll, note })
+        Ok(Painted {
+            list,
+            scroll,
+            script_errors: script_errors(&page),
+            note,
+        })
     }
+}
+
+/// Wait until the loaded page is ready for its screenshot (see the module
+/// docs) and paint it.
+fn settle(page: &mut HeadlessPage) -> Result<Arc<DisplayList>, RenderError> {
+    let mut list = two_frames(page);
+    if waits(page) {
+        // As wptrunner does it: with the page's own `Event`.
+        page.evaluate_script(
+            "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles: true}))",
+        );
+        let mut idle = 0;
+        for _ in 0..MAX_WAIT_FRAMES {
+            if !waits(page) || idle == MAX_IDLE_FRAMES || page.timed_out() {
+                break;
+            }
+            idle = if has_work(page) { 0 } else { idle + 1 };
+            page.advance_time(FRAME);
+            page.render();
+        }
+        list = two_frames(page);
+    }
+    if let Some(reason) = page.crash_reason() {
+        return Err(RenderError::Crash(reason));
+    }
+    let reason = if page.timed_out() {
+        "the page did not finish loading"
+    } else if waits(page) {
+        "the class reftest-wait was never removed"
+    } else {
+        return Ok(list);
+    };
+    let errors = script_errors(page);
+    Err(RenderError::Timeout(match errors.first() {
+        Some(e) => format!("{reason} (script error: {e})"),
+        None => reason.to_string(),
+    }))
+}
+
+/// Two animation frames; the display list of the last. A page without
+/// anything left to run would paint the same list twice, so it gets one.
+fn two_frames(page: &mut HeadlessPage) -> Arc<DisplayList> {
+    let list = page.render();
+    if !has_work(page) {
+        return list;
+    }
+    page.advance_time(FRAME);
+    page.render()
+}
+
+/// Whether scripts of the page are still to run.
+fn has_work(page: &HeadlessPage) -> bool {
+    page.pending_timers() > 0
+        || page.pending_animation_frame_callbacks() > 0
+        || page.pending_tasks() > 0
+}
+
+/// Whether the root element has [`WAIT_CLASS`].
+fn waits(page: &HeadlessPage) -> bool {
+    let doc = page.document();
+    doc.document_element()
+        .and_then(|root| doc.element(root))
+        .and_then(|e| e.get_attr(&Atom::from("class")))
+        .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == WAIT_CLASS))
+}
+
+fn script_errors(page: &HeadlessPage) -> Vec<String> {
+    page.console()
+        .into_iter()
+        .filter(|e| e.level == ConsoleLevel::Error)
+        .take(MAX_SCRIPT_ERRORS)
+        .map(|e| {
+            let message: String = e.message.chars().take(200).collect();
+            match e.line {
+                0 => message,
+                line => format!("{message} (line {line})"),
+            }
+        })
+        .collect()
 }
 
 /// A document loaded and painted by [`EngineRenderer::load_and_paint`].
@@ -254,17 +415,22 @@ pub struct Painted {
     pub list: Arc<DisplayList>,
     /// The root scroll position to composite the viewport at.
     pub scroll: Point,
+    /// See [`Rendered::script_errors`].
+    pub script_errors: Vec<String>,
     /// Preprocessing applied by the harness, if any.
     pub note: Option<String>,
 }
 
 impl Renderer for EngineRenderer {
-    fn render(&mut self, doc: &Doc) -> Result<Rendered, String> {
+    fn render(&mut self, doc: &Doc) -> Result<Rendered, RenderError> {
         let log = CompatLog::new();
         let scope_url: Arc<str> = Arc::from(doc.id.as_str());
-        let Painted { list, scroll, note } =
-            log.scope(Some(scope_url), || self.load_and_paint(doc))?;
-        let preprocessed = note;
+        let Painted {
+            list,
+            scroll,
+            script_errors,
+            note: preprocessed,
+        } = log.scope(Some(scope_url), || self.load_and_paint(doc))?;
         let image = rasterize_with(&list, scroll, self.font.clone());
         let mut compat: Vec<String> = log
             .entries()
@@ -275,6 +441,7 @@ impl Renderer for EngineRenderer {
         compat.dedup();
         Ok(Rendered {
             compat,
+            script_errors,
             preprocessed,
             ..Rendered::new(image, list.items.len())
         })
@@ -301,7 +468,8 @@ mod tests {
         let reftests = dir.join("reftests");
         std::fs::create_dir_all(&reftests).unwrap();
         std::fs::create_dir_all(dir.join("data").join("wpt")).unwrap();
-        let html = "<!DOCTYPE html><script>1</script><iframe></iframe><p>x</p>";
+        let html = "<!DOCTYPE html><script>throw new Error('from the page')</script>\
+            <noscript><object></object></noscript><iframe></iframe><p>x</p>";
         std::fs::write(reftests.join("compat.html"), html).unwrap();
         let locations = Locations::new(&dir).unwrap();
         let mut renderer = EngineRenderer::new(locations).unwrap();
@@ -311,18 +479,100 @@ mod tests {
                 load,
             };
             let rendered = renderer.render(&doc).unwrap();
-            for expected in [
-                "script: script not executed (scripting disabled)",
-                "html: embedded content (iframe/object/embed) not rendered",
-            ] {
-                assert!(
-                    rendered.compat.iter().any(|c| c == expected),
-                    "{load:?}: {:?}",
-                    rendered.compat
-                );
-            }
+            let compat = &rendered.compat;
+            let embedded = "html: embedded content (iframe/object/embed) not rendered";
+            assert!(compat.iter().any(|c| c == embedded), "{load:?}: {compat:?}");
+            assert!(
+                !compat.iter().any(|c| c.starts_with("script:")),
+                "{load:?}: {compat:?}"
+            );
+            let errors = &rendered.script_errors;
+            assert!(
+                errors.len() == 1 && errors[0].contains("from the page"),
+                "{load:?}: {errors:?}"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Loads `html` as a reftest document and returns its settled render's
+    /// top-left pixel.
+    fn settled(name: &str, html: &str) -> Result<Option<[u8; 4]>, RenderError> {
+        let dir = std::env::temp_dir().join(format!("ferrite-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("data").join("wpt")).unwrap();
+        std::fs::create_dir_all(dir.join("reftests")).unwrap();
+        std::fs::write(dir.join("reftests").join("t.html"), html).unwrap();
+        let mut renderer = EngineRenderer::new(Locations::new(&dir).unwrap()).unwrap();
+        let doc = Doc {
+            id: "ferrite/t.html".into(),
+            load: Load::Url,
+        };
+        let rendered = renderer.render(&doc).map(|r| r.image.pixel(5, 5));
+        let _ = std::fs::remove_dir_all(dir);
+        rendered
+    }
+
+    const BOX: &str = "<!DOCTYPE html><style>body{margin:0}div{height:50px;background:red}\
+        .ok{background:#008000}</style><div></div>\
+        <script>const ok = () => document.querySelector('div').className = 'ok';\
+        const done = () => document.documentElement.className = '';</script>";
+    const GREEN: Option<[u8; 4]> = Some([0, 128, 0, 255]);
+    const RED: Option<[u8; 4]> = Some([255, 0, 0, 255]);
+
+    /// Without `reftest-wait`: the load and two animation frames.
+    #[test]
+    fn the_screenshot_comes_two_frames_after_the_load() {
+        let after = |frames: &str| format!("{BOX}<script>onload = () => {frames}</script>");
+        let one = after("requestAnimationFrame(ok)");
+        assert_eq!(settled("raf1", &one).unwrap(), GREEN);
+        let two = after("requestAnimationFrame(() => requestAnimationFrame(ok))");
+        assert_eq!(settled("raf2", &two).unwrap(), GREEN);
+        let late = after("setTimeout(ok, 1000)");
+        assert_eq!(settled("late", &late).unwrap(), RED);
+    }
+
+    /// With it: `TestRendered` on the root, then until the class is gone,
+    /// then two more frames.
+    #[test]
+    fn reftest_wait_holds_the_screenshot_back() {
+        let wait = |script: &str| {
+            let doc = BOX.replace(
+                "<!DOCTYPE html>",
+                "<!DOCTYPE html><html class='x reftest-wait'>",
+            );
+            format!("{doc}<script>{script}</script>")
+        };
+        let timer = wait("setTimeout(() => { ok(); done() }, 5000)");
+        assert_eq!(settled("timer", &timer).unwrap(), GREEN);
+        let event = wait(
+            "document.documentElement.addEventListener('TestRendered', e => {\
+             if (e.bubbles && e.target === document.documentElement) { ok(); done() } })",
+        );
+        assert_eq!(settled("event", &event).unwrap(), GREEN);
+        let frames_after = wait(
+            "setTimeout(() => { done(); requestAnimationFrame(() => requestAnimationFrame(ok)) }, 100)",
+        );
+        assert_eq!(settled("after", &frames_after).unwrap(), GREEN);
+    }
+
+    /// A class that is never removed is a timeout, at once when nothing is
+    /// left to run, and with the script error that probably caused it.
+    #[test]
+    fn an_endless_reftest_wait_is_a_timeout() {
+        let timeout = |name: &str, script: &str| {
+            let doc = format!("<!DOCTYPE html><html class=reftest-wait><script>{script}</script>");
+            match settled(name, &doc) {
+                Err(RenderError::Timeout(message)) => message,
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        let idle = timeout("idle", "onload = () => missing()");
+        assert!(
+            idle.contains("never removed") && idle.contains("missing"),
+            "{idle}"
+        );
+        let busy = timeout("busy", "setInterval(() => {}, 100)");
+        assert!(busy.contains("never removed"), "{busy}");
     }
 
     /// XHTML goes through the engine's XML parser on both load paths: `<div/>`

@@ -1816,6 +1816,7 @@ dependencies = [
  "ferrite-html",
  "ferrite-net",
  "ferrite-paint",
+ "ferrite-script",
  "ferrite-xml",
  "rayon",
  "serde",

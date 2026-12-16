@@ -568,7 +568,7 @@ where
         let l = locations.clone();
         std::thread::Builder::new()
             .name("wpt-in-process".into())
-            .stack_size(8 << 20)
+            .stack_size(ferrite_engine::TAB_STACK_SIZE)
             .spawn(move || {
                 let renderer = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     make(l.clone())

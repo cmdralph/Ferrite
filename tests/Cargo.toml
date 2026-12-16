@@ -16,6 +16,7 @@ path = "src/bin/wpt.rs"
 
 [dependencies]
 ferrite-engine.workspace = true
+ferrite-script.workspace = true
 ferrite-compositor.workspace = true
 ferrite-paint.workspace = true
 ferrite-gfx.workspace = true

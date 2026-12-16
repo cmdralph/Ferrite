@@ -40,7 +40,7 @@ use crate::compare::{Difference, diff_image, difference};
 use crate::fuzzy::Fuzzy;
 use crate::manifest::{Doc, RefNode, Relation, TestEntry};
 use crate::paths::Locations;
-use crate::render::{Rendered, Renderer};
+use crate::render::{RenderError, Rendered, Renderer};
 
 /// A test's outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -128,7 +128,7 @@ impl TestResult {
 /// Rendered documents kept between tests (references are shared).
 const CACHE_ENTRIES: usize = 24;
 
-type RenderOutcome = Result<Arc<Rendered>, String>;
+type RenderOutcome = Result<Arc<Rendered>, RenderError>;
 
 /// Runs tests with a [`Renderer`], caching reference renders.
 pub struct Runner<R: Renderer> {
@@ -142,7 +142,8 @@ pub struct Runner<R: Renderer> {
 struct Eval {
     comparisons: Vec<Comparison>,
     renders: HashMap<String, RenderOutcome>,
-    error: Option<String>,
+    /// The first document without an image, and why it has none.
+    error: Option<(String, RenderError)>,
 }
 
 impl<R: Renderer> Runner<R> {
@@ -212,11 +213,11 @@ impl<R: Renderer> Runner<R> {
         let (a, b) = match (a, b) {
             (Ok(a), Ok(b)) => (a, b),
             (Err(e), _) => {
-                eval.error.get_or_insert(format!("{}: {e}", left.id));
+                eval.error.get_or_insert((left.id.clone(), e));
                 return false;
             }
             (_, Err(e)) => {
-                eval.error.get_or_insert(format!("{}: {e}", r.doc.id));
+                eval.error.get_or_insert((r.doc.id.clone(), e));
                 return false;
             }
         };
@@ -272,20 +273,16 @@ impl<R: Renderer> Runner<R> {
             }
             Ok(passed) => {
                 result.status = if passed { Status::Pass } else { Status::Fail };
-                // A document that failed to load only matters when the
-                // test did not pass anyway (another match reference may
-                // have matched).
-                if let Some(e) = eval.error.as_ref().filter(|_| !passed) {
-                    // The engine catches its own panics and reports them
-                    // as a crashed load ("crashed: …"): that is a CRASH,
-                    // not a rendering difference.
-                    if e.contains("crashed:") {
-                        result.status = Status::Crash;
-                        result.message = Some(e.clone());
-                    } else {
-                        result.status = Status::Fail;
-                        result.message = Some(format!("load error: {e}"));
-                    }
+                // A document without an image only matters when the test
+                // did not pass anyway (another match reference may have
+                // matched).
+                if let Some((id, e)) = eval.error.as_ref().filter(|_| !passed) {
+                    result.status = match e {
+                        RenderError::Load(_) => Status::Fail,
+                        RenderError::Crash(_) => Status::Crash,
+                        RenderError::Timeout(_) => Status::Timeout,
+                    };
+                    result.message = Some(format!("{id}: {e}"));
                 }
             }
         }
@@ -302,6 +299,10 @@ impl<R: Renderer> Runner<R> {
             if let Some(p) = &r.preprocessed {
                 result.notes.push(p.clone());
             }
+            let errors = r.script_errors.iter();
+            result
+                .notes
+                .extend(errors.map(|e| format!("script error: {e}")));
         }
         result.notes.sort();
         result.notes.dedup();

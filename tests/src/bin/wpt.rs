@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use ferrite_tests::manifest::{self, DiscoveryOptions, Load, TestEntry};
+use ferrite_tests::manifest::{self, Load, TestEntry};
 use ferrite_tests::paths::Locations;
 use ferrite_tests::pool::{self, PoolOptions, RunOutcome};
 use ferrite_tests::render::{EngineRenderer, Renderer};
@@ -47,7 +47,6 @@ OPTIONS:
     -j, --jobs N          worker processes (default: available cores - 1; use 3 on a shared machine)
     --timeout SECS        per-test timeout (default 10, 30 in debug builds)
     --images N|all        failure image sets to write to tests/output (default 200)
-    --run-script-tests    run tests containing <script> (NOTRUN until the engine runs script)
     --restart-after N     recycle each worker after N tests (default 1000)
     --no-retry            do not re-run regressed tests once before reporting them
     -v, --verbose         print every non-PASS result and the workers' stderr
@@ -59,7 +58,6 @@ struct Options {
     jobs: usize,
     timeout: Duration,
     max_images: usize,
-    discovery: DiscoveryOptions,
     restart_after: usize,
     retry: bool,
     verbose: bool,
@@ -75,7 +73,6 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         jobs: PoolOptions::default_jobs(),
         timeout: Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 10 }),
         max_images: 200,
-        discovery: DiscoveryOptions::default(),
         restart_after: 1000,
         retry: true,
         verbose: false,
@@ -102,7 +99,6 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     _ => number(v, "--images")? as usize,
                 }
             }
-            "--run-script-tests" => o.discovery.run_script_tests = true,
             "--restart-after" => {
                 o.restart_after = number(it.next(), "--restart-after")?.max(1) as usize
             }
@@ -151,13 +147,9 @@ fn filters(locations: &Locations, paths: &[String]) -> Result<Vec<String>, Strin
     Ok(out)
 }
 
-fn discover(
-    locations: &Locations,
-    filters: &[String],
-    o: &Options,
-) -> Result<Vec<TestEntry>, String> {
+fn discover(locations: &Locations, filters: &[String]) -> Result<Vec<TestEntry>, String> {
     let t = Instant::now();
-    let entries = manifest::discover(locations, filters, o.discovery)?;
+    let entries = manifest::discover(locations, filters)?;
     let notrun = entries.iter().filter(|e| e.notrun.is_some()).count();
     eprintln!(
         "discovered {} reftests ({} NOTRUN) in {:.2} s",
@@ -229,7 +221,7 @@ fn run_and_record(
     o: &Options,
 ) -> Result<(RunRecord, report::BaselineDiff, Vec<String>), String> {
     let filters = filters(locations, &o.paths)?;
-    let entries = discover(locations, &filters, o)?;
+    let entries = discover(locations, &filters)?;
     let mut outcome = run_entries(&entries, locations, o)?;
     let baseline = report::read_baseline(&locations.baseline_file)?;
     let mut diff = report::compare_baseline(&baseline, &outcome.results, &filters);
@@ -285,7 +277,6 @@ fn clone_options(o: &Options) -> Options {
         jobs: o.jobs,
         timeout: o.timeout,
         max_images: o.max_images,
-        discovery: o.discovery,
         restart_after: o.restart_after,
         retry: o.retry,
         verbose: o.verbose,
@@ -457,8 +448,8 @@ fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     };
     let ids = filters(locations, std::slice::from_ref(path))?;
     let id = ids.first().cloned().unwrap_or_default();
-    let entry = manifest::find_test(locations, &id, o.discovery)?
-        .ok_or_else(|| format!("{id} is not a reftest"))?;
+    let entry =
+        manifest::find_test(locations, &id)?.ok_or_else(|| format!("{id} is not a reftest"))?;
     if let Some(reason) = &entry.notrun {
         println!("note: normally NOTRUN ({reason}); rendering anyway");
     }
@@ -529,7 +520,7 @@ fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
 
 fn cmd_list(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     let filters = filters(locations, &o.paths)?;
-    let entries = discover(locations, &filters, o)?;
+    let entries = discover(locations, &filters)?;
     if o.ids {
         for e in &entries {
             match &e.notrun {
@@ -592,7 +583,25 @@ fn cmd_list(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Everything runs on a thread with a tab's stack, which
+/// [`ferrite_engine::HeadlessPage`] needs for layout and script.
 fn main() -> ExitCode {
+    let runner = std::thread::Builder::new()
+        .name("wpt-main".into())
+        .stack_size(ferrite_engine::TAB_STACK_SIZE)
+        .spawn(run);
+    match runner.map(std::thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        // The panic hook has printed the message.
+        Ok(Err(_)) => ExitCode::from(101),
+        Err(e) => {
+            eprintln!("wpt: cannot start the main thread: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let o = match parse_args(&args) {
         Ok(o) => o,

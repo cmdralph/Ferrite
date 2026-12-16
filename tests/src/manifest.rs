@@ -16,11 +16,10 @@
 //! - **NOTRUN** (discovered and counted, but not rendered): print reftests
 //!   (`-print` files or a `print` directory: they need paged rendering),
 //!   `<meta name=flags>` containing `paged`, `interact`, `userstyle` or
-//!   `animated`; `class="reftest-wait"` on the root element and any
-//!   `<script>` in the test or a reference (Ferrite runs no script until
-//!   Milestone 4; overridable with [`DiscoveryOptions::run_script_tests`]);
-//!   `.sub.`/`.https.`/`.h2.`/`.www.` files (they need wptserve); SVG
-//!   documents (no SVG support); missing or non-local references.
+//!   `animated`; `.sub.`/`.https.`/`.h2.`/`.www.` files (they need
+//!   wptserve); SVG documents (no SVG support); missing or non-local
+//!   references; a root-relative `<script src>` (WPT's shared helpers, such
+//!   as `/common/reftest-wait.js`) that is not in the vendored subset.
 //! - **Fuzzy** annotations: [`crate::fuzzy`]; a per-reference annotation
 //!   applies to the reference whose resolved URL equals the resolved
 //!   prefix, an unprefixed one to every other reference of the file.
@@ -147,13 +146,6 @@ impl TestEntry {
     }
 }
 
-/// Discovery options.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DiscoveryOptions {
-    /// Run tests that contain `<script>` (once the engine runs script).
-    pub run_script_tests: bool,
-}
-
 /// What discovery learned from one document.
 #[derive(Clone, Debug, Default)]
 struct FileInfo {
@@ -168,9 +160,9 @@ struct FileInfo {
     fuzzy: Vec<(Option<Result<String, String>>, Fuzzy)>,
     invalid_fuzzy: Vec<String>,
     flags: Vec<String>,
-    reftest_wait: bool,
-    has_script: bool,
     testharness: bool,
+    /// Root-relative script URLs that name no file of the served trees.
+    missing_scripts: Vec<String>,
     needs_root_mapping: bool,
 }
 
@@ -233,7 +225,7 @@ fn inspect(locations: &Locations, id: &str) -> FileInfo {
         info.exists = false;
         return info;
     };
-    let opts = ParseOptions { scripting: false };
+    let opts = ParseOptions { scripting: true };
     let doc = match kind {
         // XML documents are discovered with the XML parser the engine
         // renders them with (a partial document after an error).
@@ -267,7 +259,6 @@ fn collect(doc: &Document, base: &url::Url, locations: &Locations, info: &mut Fi
     let href = Atom::from("href");
     let name = Atom::from("name");
     let content = Atom::from("content");
-    let class = Atom::from("class");
     let src = Atom::from("src");
     let resolve = |r: &str| -> Result<String, String> {
         match locations.resolve(base, r) {
@@ -275,13 +266,6 @@ fn collect(doc: &Document, base: &url::Url, locations: &Locations, info: &mut Fi
             None => Err(r.to_string()),
         }
     };
-    if let Some(root) = doc.document_element()
-        && let Some(e) = doc.element(root)
-        && e.get_attr(&class)
-            .is_some_and(|c| has_token(c, "reftest-wait"))
-    {
-        info.reftest_wait = true;
-    }
     let mut raw_fuzzy: Vec<FuzzyAnnotation> = Vec::new();
     for node in doc.descendants(doc.root()) {
         let NodeData::Element(e) = doc.data(node) else {
@@ -315,11 +299,20 @@ fn collect(doc: &Document, base: &url::Url, locations: &Locations, info: &mut Fi
                 }
             }
             "script" => {
-                info.has_script = true;
-                if e.get_attr(&src)
-                    .is_some_and(|s| s.trim_end().ends_with("testharness.js"))
-                {
+                let Some(url) = e.get_attr(&src).map(str::trim_ascii) else {
+                    continue;
+                };
+                if url.ends_with("testharness.js") {
                     info.testharness = true;
+                }
+                let found = || {
+                    resolve(url)
+                        .ok()
+                        .and_then(|id| locations.path_for_id(&id))
+                        .is_some_and(|p| p.is_file())
+                };
+                if url.starts_with('/') && !found() {
+                    info.missing_scripts.push(url.to_string());
                 }
             }
             _ => {}
@@ -381,7 +374,6 @@ fn classify_name(rel: &str) -> NameClass {
 /// Shared discovery state: a cache of inspected files.
 struct Discoverer<'a> {
     locations: &'a Locations,
-    options: DiscoveryOptions,
     cache: Mutex<HashMap<String, Arc<FileInfo>>>,
 }
 
@@ -448,11 +440,8 @@ impl<'a> Discoverer<'a> {
             if i.svg {
                 set("SVG document".into());
             }
-            if i.reftest_wait {
-                set("reftest-wait (needs script)".into());
-            }
-            if i.has_script && !self.options.run_script_tests {
-                set("script".into());
+            if let Some(url) = i.missing_scripts.first() {
+                set(format!("missing script {url}"));
             }
             for f in &i.flags {
                 if matches!(f.as_str(), "paged" | "interact" | "userstyle" | "animated") {
@@ -546,14 +535,9 @@ impl<'a> Discoverer<'a> {
 /// Every reftest under the WPT root (and Ferrite's own, from
 /// `tests/reftests/reftest.list`), sorted by id, restricted to ids under
 /// one of `filters` (id prefixes; empty = everything).
-pub fn discover(
-    locations: &Locations,
-    filters: &[String],
-    options: DiscoveryOptions,
-) -> Result<Vec<TestEntry>, String> {
+pub fn discover(locations: &Locations, filters: &[String]) -> Result<Vec<TestEntry>, String> {
     let d = Discoverer {
         locations,
-        options,
         cache: Mutex::new(HashMap::new()),
     };
     let wanted = |id: &str| filters.is_empty() || filters.iter().any(|f| id_matches(id, f));
@@ -769,12 +753,8 @@ fn own_doc_id(path: &str) -> Option<String> {
 }
 
 /// Load one entry by id (for `wpt show`): a WPT reftest or a Ferrite one.
-pub fn find_test(
-    locations: &Locations,
-    id: &str,
-    options: DiscoveryOptions,
-) -> Result<Option<TestEntry>, String> {
-    let all = discover(locations, &[id.to_string()], options)?;
+pub fn find_test(locations: &Locations, id: &str) -> Result<Option<TestEntry>, String> {
+    let all = discover(locations, &[id.to_string()])?;
     Ok(all.into_iter().find(|e| e.id == id))
 }
 
@@ -845,7 +825,7 @@ mod tests {
     #[test]
     fn own_manifest_references_vendored_documents() {
         let l = Locations::from_env().unwrap();
-        let entries = discover(&l, &["ferrite".to_string()], DiscoveryOptions::default()).unwrap();
+        let entries = discover(&l, &["ferrite".to_string()]).unwrap();
         let acid2 = entries
             .iter()
             .find(|e| e.id == "ferrite/acid/acid2/test.html#top")

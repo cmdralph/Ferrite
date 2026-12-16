@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ferrite_tests::manifest::{self, DiscoveryOptions};
+use ferrite_tests::manifest;
 use ferrite_tests::paths::Locations;
 use ferrite_tests::pool::{FAULTS_ENV, PoolOptions, run_pool};
 use ferrite_tests::runner::Status;
@@ -16,12 +16,7 @@ use ferrite_tests::runner::Status;
 #[test]
 fn hangs_and_crashes_are_isolated() {
     let locations = Locations::from_env().unwrap();
-    let mut entries = manifest::discover(
-        &locations,
-        &["ferrite".to_string()],
-        DiscoveryOptions::default(),
-    )
-    .unwrap();
+    let mut entries = manifest::discover(&locations, &["ferrite".to_string()]).unwrap();
     assert!(entries.len() >= 10);
     let hang = "ferrite/block/stacking-001.html";
     let abort = "ferrite/colors/notations-001.html";

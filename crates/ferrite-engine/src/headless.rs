@@ -33,10 +33,16 @@ const MAX_EVENTS: usize = 4096;
 #[derive(Default)]
 struct CollectingSink {
     events: Mutex<Vec<EngineEvent>>,
+    /// The first [`EngineEvent::Crashed`] since the load began.
+    crash: Mutex<Option<String>>,
 }
 
 impl EventSink for CollectingSink {
     fn send(&self, _tab: TabId, event: EngineEvent) {
+        if let EngineEvent::Crashed { reason } = &event {
+            let mut crash = self.crash.lock().unwrap_or_else(PoisonError::into_inner);
+            crash.get_or_insert_with(|| reason.clone());
+        }
         let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
         if events.len() >= MAX_EVENTS {
             events.remove(0);
@@ -48,6 +54,19 @@ impl EventSink for CollectingSink {
 impl CollectingSink {
     fn take(&self) -> Vec<EngineEvent> {
         std::mem::take(&mut *self.events.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn crash(&self) -> Option<String> {
+        self.crash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Forget what earlier documents reported.
+    fn clear(&self) {
+        self.take();
+        *self.crash.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -64,6 +83,7 @@ pub struct HeadlessPage {
     sink: Arc<CollectingSink>,
     compat: CompatLog,
     timeout: Duration,
+    timed_out: bool,
     dpr: f32,
     viewport: Size,
     last_list: Option<Arc<DisplayList>>,
@@ -94,6 +114,7 @@ impl HeadlessPage {
             sink,
             compat,
             timeout: DEFAULT_LOAD_TIMEOUT,
+            timed_out: false,
             dpr: 1.0,
             viewport,
             last_list: None,
@@ -117,7 +138,7 @@ impl HeadlessPage {
     /// the scripts that delay the load have run.
     pub fn load_html(&mut self, html: &str, base_url: &str) {
         let url = Url::parse(base_url).unwrap_or_else(|_| about_blank());
-        self.sink.take();
+        self.begin_load();
         let html = html.to_string();
         guarded(&mut self.engine, |e| e.load_html_document(&html, url));
         self.wait_until_loaded();
@@ -129,7 +150,7 @@ impl HeadlessPage {
     /// parser by type). Blocks like [`HeadlessPage::load_html`].
     pub fn load_bytes(&mut self, bytes: &[u8], content_type: &str, base_url: &str) {
         let url = Url::parse(base_url).unwrap_or_else(|_| about_blank());
-        self.sink.take();
+        self.begin_load();
         let body = bytes.to_vec();
         let content_type = content_type.to_string();
         guarded(&mut self.engine, |e| {
@@ -152,7 +173,7 @@ impl HeadlessPage {
                 _ => return Err(format!("not a URL: {url}")),
             },
         };
-        self.sink.take();
+        self.begin_load();
         guarded(&mut self.engine, |e| e.navigate_url(parsed));
         self.wait_until_loaded();
         self.log_load();
@@ -164,6 +185,24 @@ impl HeadlessPage {
             }
         }
         Ok(())
+    }
+
+    fn begin_load(&mut self) {
+        self.sink.clear();
+        self.timed_out = false;
+    }
+
+    /// The first engine panic since the last `load_*` call began (the page
+    /// then shows the crash page), whichever method ran into it.
+    pub fn crash_reason(&self) -> Option<String> {
+        self.sink.crash()
+    }
+
+    /// Whether the load, or a later wait for what scripts started, hit the
+    /// load timeout since the last `load_*` call began. What was unfinished
+    /// then has been cancelled.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
     }
 
     /// Log the load's timings and failed subresources (`ferrite
@@ -477,6 +516,7 @@ impl HeadlessPage {
             guarded(&mut self.engine, Engine::drain_event_loop);
             if self.engine.has_script_work() {
                 if Instant::now() >= deadline {
+                    self.timed_out = true;
                     let cmd = EngineCommand::Stop;
                     guarded(&mut self.engine, |e| e.handle(Msg::Command(cmd)));
                     return;
@@ -494,6 +534,7 @@ impl HeadlessPage {
             }
             let now = Instant::now();
             if now >= deadline {
+                self.timed_out = true;
                 let url = self.engine.page.borrow().url_arc();
                 self.compat.record(
                     ferrite_gfx::CompatArea::Net,

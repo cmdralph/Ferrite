@@ -39,8 +39,7 @@ paths (`css/CSS2/borders`), files or directories on disk, or `ferrite`.
 
 Options: `-j N` worker processes (default: cores − 1; use 3 on a shared
 machine), `--timeout SECS` (default 10; 30 in debug builds), `--images N|all`
-(failure image sets to write, default 200), `--run-script-tests`,
-`--restart-after N`, `--no-retry`, `-v`.
+(failure image sets to write, default 200), `--restart-after N`, `--no-retry`, `-v`.
 
 Failures write `test.png`, `ref.png`, `diff.png` (differing pixels in red)
 and `result.txt` to `tests/output/<test id>/`. `wpt show TEST` renders the
@@ -64,10 +63,9 @@ WPT conventions (manifest `sourcefile.py`): documents with
 `tools`, `crashtests` and `common` directories, not `-manual`/`-crash`/
 `-visual`, not testharness.js tests. References with their own references
 form chains. **NOTRUN**: print reftests, `<meta name=flags>` `paged`,
-`interact`, `userstyle`, `animated`; `reftest-wait` and any `<script>` (the
-runner has no script engine yet; `--run-script-tests` lifts the second, still
-without one); `.sub.` and
-other wptserve-only files; SVG documents; missing references.
+`interact`, `userstyle`, `animated`; `.sub.` and other wptserve-only files;
+SVG documents; missing references; root-relative `<script src>` helpers that
+are not vendored (the reason names the file).
 
 Pass condition: at least one `match` reference matches (if there are any)
 and every `mismatch` reference differs; a reference with references of its
@@ -75,6 +73,17 @@ own must pass in turn. Fuzzy annotations (`<meta name=fuzzy
 content="[ref:]maxDifference=a-b;totalPixels=c-d">`) follow wptrunner:
 `maxDifference` is the largest per-channel RGB difference, `totalPixels` the
 number of differing pixels; without one the images must be identical.
+
+### Scripts and the moment of the screenshot
+
+Scripting is on for every document, on a virtual clock: timers and animation
+frames run in order but cost no waiting. As in wptrunner
+(`executors/test-wait.js`), the screenshot comes two animation frames after
+the load. If the root element then has the class `reftest-wait`, a bubbling
+`TestRendered` event is dispatched on it, and the screenshot comes two frames
+after a script has removed the class. A class that is still there after 10 s
+of page time, or when nothing is left to run, is TIMEOUT. Uncaught exceptions
+and `console.error` messages are in a result's notes (`wpt show TEST`).
 
 ### Blank renders
 
@@ -84,6 +93,10 @@ box. If the canary is blank, tests whose renders are all blank are FAIL. If
 it paints, they are judged normally (blank "no red" references are common
 and legitimate) and counted in the report's "blank" column so the PASSes
 that rest on blank-vs-blank equality can be sanity-checked.
+
+A second canary paints its box only from a script, after the load,
+`TestRendered`, a frame and a timer. If it stays blank the worker refuses to
+start, so broken scripting stops the run instead of failing hundreds of tests.
 
 ## URLs, XHTML and the root mapping
 
