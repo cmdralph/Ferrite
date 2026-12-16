@@ -8,8 +8,8 @@
 //!   without `new`, a revoked proxy, a throwing `apply` trap getter, a
 //!   runtime limit checked on entry) leaves the `this` value, the function
 //!   and the arguments its caller pushed;
-//! - an uncatchable runtime-limit error (recursion, loop iterations, value
-//!   stack size) unwinds only to the nearest frame a host call created,
+//! - an uncatchable runtime-limit error (loop iterations, value stack size)
+//!   unwinds only to the nearest frame a host call created,
 //!   and leaves that frame's whole region (prologue, arguments, registers,
 //!   pending operands).
 //!
@@ -31,15 +31,15 @@
 //! error, uncatchable ones included — travels back through Rust
 //! ([`guarded`]) and is returned unchanged.
 //!
-//! The guard itself must not be refused. Boa checks the recursion and value
-//! stack limits when the guard frame is entered and again when it calls
+//! The guard itself must not be refused. Boa checks the recursion, value
+//! stack and native stack limits when the guard frame is entered and again when it calls
 //! [`run`]; a refusal there would leave the guard's own frame region behind.
 //! Boa's counters (frames plus nested host calls, the value stack length)
 //! are private, so [`headroom`] asks Boa: it calls a native that does
 //! nothing with the limits lowered by what the guard needs. A native call
 //! pops its operands before Boa checks the limits, so the probe leaves
 //! nothing behind, whatever the answer. An entry the probe refuses fails
-//! with Boa's own (uncatchable) limit error and pushes nothing.
+//! with Boa's own limit error and pushes nothing.
 //!
 //! The residual case: should the guard be refused anyway (the margins below
 //! wrong for some future Boa), the work does not run, the entry fails with
@@ -50,11 +50,10 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use boa_engine::error::RuntimeLimitError;
 use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::{Context, JsObject, JsResult, JsValue, NativeFunction, Source};
 
-use super::convert::js_string;
+use super::convert::{js_string, stack_overflow};
 use super::state::shared;
 
 /// The source name of the guard frame, and the name of [`run`]: frames
@@ -70,6 +69,12 @@ const GUARD_DEPTH: usize = 2;
 /// and function, its registers and the operands of the call to [`run`]);
 /// the guard needs a handful.
 const GUARD_VALUES: usize = 64;
+
+/// Native stack, in bytes, that the last check on the way into [`run`] (the
+/// guard frame's interpreter loop and the call it makes) may need beyond
+/// the probe's: measured in a dev build, 200 bytes. (Dev builds optimize
+/// Boa too.)
+const GUARD_STACK: usize = 64 << 10;
 
 /// Value stack slots a host construction of a native constructor pushes
 /// before Boa checks the limits (`undefined`, the constructor, a few
@@ -132,7 +137,8 @@ fn nothing(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
 }
 
 /// Fail with Boa's limit error unless `depth` more recursion units and
-/// `values` more value stack slots are available: Boa's own check, run by
+/// `values` more value stack slots are available, and the native stack the
+/// guard needs: Boa's own check, run by
 /// calling the probe with the limits lowered by that much. Leaves nothing
 /// on the value stack either way.
 pub(crate) fn headroom(context: &mut Context, depth: usize, values: usize) -> JsResult<()> {
@@ -143,6 +149,10 @@ pub(crate) fn headroom(context: &mut Context, depth: usize, values: usize) -> Js
     let mut lowered = limits;
     lowered.set_recursion_limit(limits.recursion_limit().saturating_sub(depth));
     lowered.set_stack_size_limit(limits.stack_size_limit().saturating_sub(values));
+    if limits.native_stack_limit() != 0 {
+        // The stack grows down: a higher address is less stack.
+        lowered.set_native_stack_limit(limits.native_stack_limit().saturating_add(GUARD_STACK));
+    }
     context.set_runtime_limits(lowered);
     let probed = guard.probe.call(&JsValue::undefined(), &[], context);
     context.set_runtime_limits(limits);
@@ -177,9 +187,7 @@ pub(crate) fn guarded<T: 'static>(
             // The residual case: refused before `run`, so the work is still
             // the innermost pending one.
             drop(state.pop_guarded());
-            Err(entered
-                .err()
-                .unwrap_or_else(|| RuntimeLimitError::Recursion.into()))
+            Err(entered.err().unwrap_or_else(|| stack_overflow()))
         }
     }
 }

@@ -8,7 +8,6 @@
 //! converts the result back.
 
 use boa_engine::builtins::object::OrdinaryObject;
-use boa_engine::error::RuntimeLimitError;
 use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{
@@ -21,7 +20,8 @@ use crate::api::{
 };
 
 use super::convert::{
-    js_object, js_string, js_to_throw, new_error, object, throw_to_js, to_js, to_value,
+    js_object, js_string, js_to_throw, new_error, object, stack_overflow, throw_to_js, to_js,
+    to_value,
 };
 use super::realm::BoaRealm;
 use super::state::{HostSlot, InterfaceEntry, shared};
@@ -30,8 +30,8 @@ use super::state::{HostSlot, InterfaceEntry, shared};
 /// counts these re-entries against `Limits::recursion` too, but each level
 /// costs far more Rust stack than a JavaScript call (the native's own
 /// frames plus a nested interpreter loop), so this tighter bound keeps a
-/// recursion through natives inside the tab thread's 16 MiB stack.
-/// Exceeding it is Boa's uncatchable recursion-limit error.
+/// recursion through natives far from [`crate::Limits::native_stack`],
+/// which bounds every other recursion. Exceeding it is the same RangeError.
 pub(crate) const MAX_NATIVE_DEPTH: usize = 256;
 
 /// What a native function is.
@@ -80,12 +80,12 @@ impl Drop for DepthGuard {
 }
 
 /// Count one more level of native nesting ([`MAX_NATIVE_DEPTH`]) until the
-/// guard drops; past the bound, Boa's uncatchable recursion-limit error.
+/// guard drops; past the bound, the error for too much recursion.
 pub(crate) fn enter_native(context: &Context) -> JsResult<DepthGuard> {
     let state = shared(context);
     let depth = state.native_depth();
     if depth >= MAX_NATIVE_DEPTH {
-        return Err(RuntimeLimitError::Recursion.into());
+        return Err(stack_overflow());
     }
     state.set_native_depth(depth + 1);
     Ok(DepthGuard { state, depth })

@@ -166,7 +166,7 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
     fn eval_script(&mut self, source: &str, origin: &ScriptOrigin) -> Result<Value, Throw> {
         let context = self.cx();
         let utf16: Vec<u16> = source.encode_utf16().collect();
-        if let Err(too_deep) = nesting::check(&utf16) {
+        if let Err(too_deep) = nesting::check(&utf16, shared(context).source_bounds()) {
             let thrown = new_error(ErrorKind::SyntaxError, nesting::too_deep_message(), context);
             let (line, column) = too_deep.line_column(&utf16);
             let position = super::state::Position {

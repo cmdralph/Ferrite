@@ -38,6 +38,7 @@ mod state;
 mod structured;
 
 use std::borrow::{Borrow, BorrowMut};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use boa_engine::Context;
@@ -93,9 +94,35 @@ fn new_context(options: &RealmOptions) -> OwnedContext {
     runtime.set_loop_iteration_limit(limits.loop_iterations);
     runtime.set_recursion_limit(limits.recursion);
     runtime.set_stack_size_limit(limits.stack_size);
+    runtime.set_regexp_alternatives_limit(nesting::runtime_alternations(limits.native_stack));
+    shared.set_source_bounds(nesting::Bounds::for_stack(limits.native_stack));
 
     shared.capture_originals(&mut context);
+    // Only now: a realm may be created close to the limit, and nothing
+    // above runs page code.
+    context
+        .runtime_limits_mut()
+        .set_native_stack_limit(native_stack_limit(limits.native_stack));
     OwnedContext(context)
+}
+
+thread_local! {
+    /// The highest address of this thread's native stack that a realm was
+    /// created at (stacks grow down on every target).
+    static STACK_BASE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The lowest address that scripts of a realm created now may reach, so
+/// that they use at most `bytes` of native stack. Realms that a script
+/// creates (frames, windows) share the allowance of the thread's first one
+/// instead of getting a fresh one from where the script stands.
+fn native_stack_limit(bytes: usize) -> usize {
+    let local = 0u8;
+    let here = std::ptr::from_ref(&local).addr();
+    let base = STACK_BASE.get().max(here);
+    STACK_BASE.set(base);
+    // 0 would turn the limit off.
+    base.saturating_sub(bytes).max(1)
 }
 
 /// The context owned by the realm handed to the host. Dropping it tears the
