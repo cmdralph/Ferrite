@@ -227,3 +227,21 @@ fn inline_abspos_on_an_empty_rtl_line_is_at_its_start_edge() {
     ));
     assert_eq!(p.rect("a"), r(140.0, 0.0, 10.0, 10.0));
 }
+
+#[test]
+fn an_empty_relative_inline_is_the_containing_block_of_its_abspos_child() {
+    // WPT positioning/toogle-abspos-on-relpos-inline-child: the inline box
+    // has no content, but still exists (CSS 2.1 §10.1: the containing block
+    // is the bounding box around its padding boxes), and its line box has
+    // no height (§9.4.2).
+    let p = page(&format!(
+        "<style>{BASE} #c{{height:50px;padding:50px 0 0 50px;margin-bottom:7px}}
+         #r{{position:relative}}
+         #a{{position:absolute;top:-50px;left:-50px;width:100px;height:100px}}</style>
+         <div id=c> <span id=r> <span id=a></span> </span> </div><div id=n>X</div>"
+    ));
+    assert_eq!(p.rect("a"), r(0.0, 0.0, 100.0, 100.0));
+    // The container keeps its height: the zero-height line adds nothing.
+    assert_eq!(p.rect("c").height(), 100.0);
+    assert_eq!(p.rect("n").y(), 107.0);
+}
