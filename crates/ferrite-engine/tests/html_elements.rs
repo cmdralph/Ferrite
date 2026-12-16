@@ -206,6 +206,41 @@ fn image_decode_rejects_without_an_image() {
     });
 }
 
+/// HTML §4.8.4.3: an `<img>` whose request finished fires `load`, one
+/// whose request failed fires `error`, and a request replaced before it
+/// finished fires nothing.
+#[test]
+fn image_elements_fire_load_and_error() {
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGQAAABkCAYAAABw4pVUAAAAPklEQVR42u3BMQEAAADCoPVPbQsvoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgKcBnKQAAdh7HF4AAAAASUVORK5CYII=";
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=ok><img id=bad><img id=sw><script>\
+             globalThis.log = [];\
+             const bad = 'data:image/png;base64,AAAA';\
+             for (const [id, src] of [['ok', '{PNG}'], ['bad', bad], ['sw', '{PNG}']]) {{\
+               const i = document.getElementById(id);\
+               i.onload = () => log.push(id + ':load');\
+               i.onerror = () => log.push(id + ':error');\
+               i.src = src;\
+             }}\
+             document.getElementById('sw').src = bad;\
+             </script>"
+        ));
+        for _ in 0..200 {
+            page.render();
+            if js::eval(&mut page, "log.length") == "3" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            js::eval(&mut page, "log.sort().join()"),
+            "bad:error,ok:load,sw:error"
+        );
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
 // ----------------------------------------------------------------------
 // With the `Document`, `Node` and `Element` bindings.
 // ----------------------------------------------------------------------

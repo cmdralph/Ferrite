@@ -4,7 +4,7 @@
 
 use ferrite_script::{CallArgs, InterfaceDef, Realm, Throw, Value};
 
-use super::super::{host, webidl, with_doc, wrap};
+use super::super::{host, webidl, with_doc, with_page, wrap};
 use super::reflect::{
     self, BLOCKING_SUPPORTED, CROSS_ORIGIN, Enumerated, FETCH_PRIORITY, REFERRER_POLICY,
     remove_attr, set_attr, this_element,
@@ -49,8 +49,8 @@ pub(crate) const META: InterfaceDef = interface(
 
 const STYLE_I: &str = "HTMLStyleElement";
 
-/// HTML §4.2.6 `HTMLStyleElement` (`sheet` and `disabled`, which reads the
-/// sheet, arrive with the CSSOM).
+/// HTML §4.2.6 `HTMLStyleElement` (`sheet` arrives with the CSSOM;
+/// `disabled` reads and sets the disabled flag of the element's sheet).
 pub(crate) const STYLE: InterfaceDef = interface(
     "HTMLStyleElement",
     "HTMLElement",
@@ -59,9 +59,22 @@ pub(crate) const STYLE: InterfaceDef = interface(
         tokens!(STYLE_I, "blocking", "blocking", Some(BLOCKING_SUPPORTED)),
         // HTML §16.3.
         string!(STYLE_I, "type", "type"),
+        accessor!("disabled", style_disabled_get, style_disabled_set),
     ],
     &[],
 );
+
+fn style_disabled_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
+    let element = this_element(realm, args, STYLE_I)?;
+    Ok(with_page(realm, |page| page.sheet_disabled(element))?.into())
+}
+
+fn style_disabled_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
+    let element = this_element(realm, args, STYLE_I)?;
+    let disabled = webidl::boolean(args.arg(0));
+    with_page(realm, |page| page.set_sheet_disabled(element, disabled))?;
+    Ok(Value::Undefined)
+}
 
 const BODY_I: &str = "HTMLBodyElement";
 

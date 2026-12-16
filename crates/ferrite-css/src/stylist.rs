@@ -32,7 +32,8 @@
 //! group: `LAYOUT_DIRTY` if a layout-affecting group changed,
 //! `PAINT_DIRTY` if only paint-affecting values changed; `CHILDREN_DIRTY`
 //! (on the parent) when the element's box type may have changed, and on
-//! the element when its `::before`/`::after`/`::marker` boxes appear or
+//! the element when its `::before`/`::after`/`::marker` boxes, or its
+//! `::first-line`/`::first-letter`/`::placeholder` styles, appear or
 //! disappear.
 
 use std::collections::{HashMap, VecDeque};
@@ -909,6 +910,10 @@ struct Frame {
     force: Force,
     /// The children's box parent is a flex or grid container.
     flex_parent: bool,
+    /// The node's non-inherited values changed: children that took one of
+    /// them through `inherit` ([`ComputedStyle::inherits_reset`]) are
+    /// restyled, and so on down the chain.
+    reset_changed: bool,
     pushed: bool,
 }
 
@@ -1016,6 +1021,7 @@ fn group_change<T: PartialEq>(a: &Arc<T>, b: &Arc<T>) -> bool {
 fn same_style(a: &Arc<ComputedStyle>, b: &Arc<ComputedStyle>) -> bool {
     Arc::ptr_eq(a, b)
         || (a.pseudo == b.pseudo
+            && a.inherits_reset == b.inherits_reset
             && !group_change(&a.font, &b.font)
             && !group_change(&a.inherited, &b.inherited)
             && !group_change(&a.custom, &b.custom)
@@ -1113,6 +1119,18 @@ fn style_change(old: &ComputedStyle, new: &ComputedStyle) -> Change {
     change
 }
 
+/// Whether any non-inherited value differs. A child that copies one with
+/// `inherit` (Cascade 4 §7.3.1) is computed from it.
+fn reset_values_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    group_change(&old.box_, &new.box_)
+        || group_change(&old.spacing, &new.spacing)
+        || group_change(&old.border, &new.border)
+        || group_change(&old.background, &new.background)
+        || group_change(&old.text_reset, &new.text_reset)
+        || group_change(&old.flex_grid, &new.flex_grid)
+        || group_change(&old.content, &new.content)
+}
+
 /// Whether the box type may have changed (box tree rebuild for the parent).
 fn box_type_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
     old.box_.display != new.box_.display
@@ -1130,6 +1148,7 @@ impl<'a> RestylePass<'a> {
             style: None,
             force: if full { Force::Subtree } else { Force::None },
             flex_parent: false,
+            reset_changed: false,
             pushed: false,
         }];
         while let Some(top) = stack.last_mut() {
@@ -1146,6 +1165,7 @@ impl<'a> RestylePass<'a> {
             let parent = top.node;
             let parent_force = top.force;
             let flex_parent = top.flex_parent;
+            let parent_reset_changed = top.reset_changed;
             let parent_style = top.style.clone();
             let node = doc.node(child);
             let flags = node.flags;
@@ -1158,7 +1178,9 @@ impl<'a> RestylePass<'a> {
             let old = styles.get(child).cloned();
             let needs_style = parent_force != Force::None
                 || flags.contains(NodeFlags::STYLE_DIRTY)
-                || old.is_none();
+                || old
+                    .as_ref()
+                    .is_none_or(|o| parent_reset_changed && o.inherits_reset);
             if !needs_style && !flags.contains(NodeFlags::DESCENDANT_STYLE_DIRTY) {
                 continue;
             }
@@ -1168,6 +1190,7 @@ impl<'a> RestylePass<'a> {
             } else {
                 Force::None
             };
+            let mut reset_changed = false;
             let style = if needs_style {
                 let new = self.style_element(
                     child,
@@ -1183,6 +1206,7 @@ impl<'a> RestylePass<'a> {
                     None => child_force = Force::Subtree,
                     Some(o) => {
                         if !Arc::ptr_eq(o, &new) {
+                            reset_changed = reset_values_changed(o, &new);
                             if group_change(&o.font, &new.font)
                                 || group_change(&o.inherited, &new.inherited)
                                 || group_change(&o.custom, &new.custom)
@@ -1215,7 +1239,9 @@ impl<'a> RestylePass<'a> {
                     None => continue,
                 }
             };
-            if (child_force != Force::None || flags.contains(NodeFlags::DESCENDANT_STYLE_DIRTY))
+            if (child_force != Force::None
+                || reset_changed
+                || flags.contains(NodeFlags::DESCENDANT_STYLE_DIRTY))
                 && doc.first_child(child).is_some()
             {
                 self.bloom.push_element(data);
@@ -1230,6 +1256,7 @@ impl<'a> RestylePass<'a> {
                     style: Some(style),
                     force: child_force,
                     flex_parent: child_flex,
+                    reset_changed,
                     pushed: true,
                 });
             }
@@ -1399,7 +1426,12 @@ impl<'a> RestylePass<'a> {
                 (Some(_), None) | (None, Some(_)) => {
                     if matches!(
                         p,
-                        PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+                        PseudoElement::Before
+                            | PseudoElement::After
+                            | PseudoElement::Marker
+                            | PseudoElement::FirstLine
+                            | PseudoElement::FirstLetter
+                            | PseudoElement::Placeholder
                     ) {
                         boxes_changed = true;
                     }

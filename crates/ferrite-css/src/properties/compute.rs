@@ -1489,6 +1489,7 @@ impl<'a> Computer<'a> {
             }
             CssWideKeyword::Inherit => {
                 if !l.inherited() || l == L::FontSize {
+                    self.style.inherits_reset |= self.has_parent && !l.inherited();
                     self.copy_from(l, true);
                 }
             }
@@ -1621,6 +1622,7 @@ impl<'a> Computer<'a> {
             let pi = &self.parent.inherited;
             let src = to_physical(declared, pi.writing_mode, pi.direction);
             if src != l && self.copy_cross(l, src) {
+                self.style.inherits_reset |= !l.inherited();
                 return;
             }
         }

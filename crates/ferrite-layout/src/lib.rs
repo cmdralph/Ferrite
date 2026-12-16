@@ -425,7 +425,7 @@ fn viewport_overflow(doc: &Document, styles: &StyleMap) -> ((Overflow, Overflow)
         return (normalize(o), Some(root));
     }
     if doc.is_html_element(root, &ferrite_dom::atoms::HTML)
-        && let Some(body) = doc.body()
+        && let Some(body) = doc.body_child()
         && doc.parent(body) == Some(root)
         && let Some(o) = pick(body)
     {
@@ -465,7 +465,7 @@ fn canvas_background(
     };
     if transparent(rs)
         && doc.is_html_element(root, &ferrite_dom::atoms::HTML)
-        && let Some(body) = doc.body()
+        && let Some(body) = doc.body_child()
         && doc.parent(body) == Some(root)
         && let Some(bs) = styles.get(body)
         && !bs.display().is_none()

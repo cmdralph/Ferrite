@@ -150,20 +150,29 @@ pub(crate) fn update(
                 let mut stale = false;
                 match (pb, style) {
                     (Some(b), Some(s)) => {
-                        if let Some(x) = tree.get(b)
-                            && !Arc::ptr_eq(&x.style, s)
-                        {
-                            let keep = if flags.intersects(RESTYLE_MARKS) || !same.eq(&x.style, s) {
-                                None
-                            } else {
-                                pseudo_boxes_unchanged(tree, b, styles, n, &mut same)
-                            };
-                            match keep {
-                                Some(pseudos) => {
-                                    adopt.push((b, s.clone()));
-                                    adopt.extend(pseudos);
+                        if let Some(x) = tree.get(b) {
+                            if !Arc::ptr_eq(&x.style, s) {
+                                let keep =
+                                    if flags.intersects(RESTYLE_MARKS) || !same.eq(&x.style, s) {
+                                        None
+                                    } else {
+                                        pseudo_boxes_unchanged(tree, b, styles, n, &mut same)
+                                    };
+                                match keep {
+                                    Some(pseudos) => {
+                                        adopt.push((b, s.clone()));
+                                        adopt.extend(pseudos);
+                                    }
+                                    None => stale = true,
                                 }
-                                None => stale = true,
+                            } else if flags.contains(NodeFlags::LAYOUT_DIRTY) {
+                                // The element's style is the same `Arc`; its
+                                // pseudo-element styles may not be (the
+                                // stylist marks only the element then).
+                                match pseudo_boxes_unchanged(tree, b, styles, n, &mut same) {
+                                    Some(pseudos) => adopt.extend(pseudos),
+                                    None => stale = true,
+                                }
                             }
                         }
                         if flags.contains(NodeFlags::LAYOUT_DIRTY) {
@@ -409,6 +418,8 @@ impl StyleEq {
             flex_grid,
             content,
             pseudo,
+            // Not a computed value: it only schedules restyles.
+            inherits_reset: _,
         } = a;
         *pseudo == b.pseudo
             && self.group(0, font, &b.font)

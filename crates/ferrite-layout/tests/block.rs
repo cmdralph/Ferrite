@@ -381,6 +381,38 @@ fn overflow_propagates_to_viewport_and_canvas_size() {
     );
 }
 
+/// CSS Overflow 3 §3.3: the viewport takes the overflow of the root's
+/// `body` child; a `frameset` before it is not a `body` (the DOM's
+/// `document.body` would be the frameset).
+#[test]
+fn overflow_propagates_from_a_body_after_a_frameset() {
+    let mut doc = parse("<body id=b></body>");
+    let html = doc.document_element().unwrap();
+    let body = doc.body().unwrap();
+    let frameset = doc.create_html_element("frameset", &[]);
+    doc.insert_before(html, frameset, Some(body)).unwrap();
+    let styles = style(
+        &doc,
+        &[rule("body", |s| {
+            b(s).overflow_x = Overflow::Hidden;
+            b(s).overflow_y = Overflow::Hidden;
+        })],
+    );
+    let images = ferrite_layout::ImageResources::default();
+    let mut tree = ferrite_layout::LayoutTree::new();
+    let ctx = ferrite_layout::LayoutContext {
+        styles: &styles,
+        text: &ferrite_gfx::test_font::AhemFont,
+        images: &images,
+        viewport: ferrite_gfx::Size::new(800.0, 600.0),
+    };
+    tree.layout(&mut doc, &ctx);
+    assert_eq!(
+        tree.viewport_overflow(),
+        (Overflow::Hidden, Overflow::Hidden)
+    );
+}
+
 /// HTML §15.3.3: block-level children with non-auto margins are aligned by
 /// `text-align: -webkit-center` on their containing block, whether they are
 /// ordinary blocks or establish an independent formatting context.
