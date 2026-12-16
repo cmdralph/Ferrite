@@ -126,6 +126,7 @@ khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42
 # allocations of script-chosen size (see vendor/README.md).
 boa_engine = { path = "vendor/boa_engine" }
 boa_string = { path = "vendor/boa_string" }
+regress = { path = "vendor/regress" }
 
 [profile.dev]
 incremental = true
