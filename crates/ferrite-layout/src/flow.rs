@@ -417,6 +417,10 @@ pub(crate) struct BoxCache {
     pub in_flow: Option<Box<(InFlowKey, InFlowCached)>>,
     /// Border-box intrinsic widths of the box (without margins).
     pub intrinsic: Option<IntrinsicSizes>,
+    /// The layout pass `intrinsic` was computed in when it depends on an
+    /// ancestor's height ([`Layouter::note_height_dependence`]), else 0:
+    /// such an entry is only valid within its pass.
+    pub intrinsic_pass: u64,
     pub ifc: Option<Arc<PreparedIfc>>,
     /// A table cell's placed fragment (crate::table), reused while its
     /// layout and placement are unchanged.
@@ -499,7 +503,15 @@ pub(crate) struct Layouter<'a> {
     /// Buffers for preparing inline content (crate::inline::prepare).
     pub(crate) prepare_bufs: Option<Box<inline::prepare::PrepareBufs>>,
     depth: usize,
+    /// Identifies this layout pass (never 0).
+    pass: u64,
+    /// Whether the intrinsic sizes being computed read an ancestor's
+    /// height ([`Layouter::note_height_dependence`]).
+    height_dependent: bool,
 }
+
+/// The next layout pass number (see `Layouter::pass`).
+static NEXT_PASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Recursion cap for layout (box depth is already capped by the builder;
 /// this protects against pathological anonymous nesting).
@@ -528,7 +540,48 @@ impl<'a> Layouter<'a> {
             inline_bufs: None,
             prepare_bufs: None,
             depth: 0,
+            pass: NEXT_PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            height_dependent: false,
         }
+    }
+
+    /// Record that the intrinsic sizes being computed depend on the
+    /// height of an ancestor (a percentage height or a stretched height
+    /// resolved from styles, CSS Sizing 3 §5.1). Those heights change
+    /// without clearing the caches of the boxes below the ancestor, so
+    /// every intrinsic size built on them (the box's and its ancestors')
+    /// is only kept for the current pass.
+    pub(crate) fn note_height_dependence(&mut self) {
+        self.height_dependent = true;
+    }
+
+    /// Whether a cache entry stamped `pass` (see `BoxCache::intrinsic_pass`)
+    /// is still valid: it does not depend on an ancestor's height, or it
+    /// was made in this pass, in which case the value the caller builds on
+    /// it depends on that height too.
+    pub(crate) fn pass_is_current(&mut self, pass: u64) -> bool {
+        if pass == 0 {
+            true
+        } else if pass == self.pass {
+            self.height_dependent = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Run `f`, returning its result and the pass number to stamp it with:
+    /// this pass if it noted a dependence on an ancestor's height, else 0.
+    /// The dependence stays noted for the caller's own bookkeeping.
+    pub(crate) fn track_height_dependence<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, u64) {
+        let outer = std::mem::replace(&mut self.height_dependent, false);
+        let r = f(self);
+        let dep = self.height_dependent;
+        self.height_dependent = outer || dep;
+        (r, if dep { self.pass } else { 0 })
     }
 
     #[inline]
@@ -2148,20 +2201,25 @@ impl<'a> Layouter<'a> {
 
     /// Border-box min-content and max-content widths of `id`, cached.
     pub(crate) fn intrinsic(&mut self, id: BoxId) -> IntrinsicSizes {
-        if let Some(i) = self.cache(id).intrinsic {
+        let c = self.cache(id);
+        if let (Some(i), pass) = (c.intrinsic, c.intrinsic_pass)
+            && self.pass_is_current(pass)
+        {
             return i;
         }
         if self.depth > MAX_LAYOUT_DEPTH {
             return IntrinsicSizes::default();
         }
         self.depth += 1;
-        let i = self.compute_intrinsic(id);
+        let (i, pass) = self.track_height_dependence(|l| l.compute_intrinsic(id));
         self.depth -= 1;
         let i = IntrinsicSizes {
             min: non_neg(i.min),
             max: non_neg(i.max.max(i.min)),
         };
-        self.cache(id).intrinsic = Some(i);
+        let c = self.cache(id);
+        c.intrinsic = Some(i);
+        c.intrinsic_pass = pass;
         i
     }
 

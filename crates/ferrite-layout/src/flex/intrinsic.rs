@@ -20,7 +20,8 @@ use super::layout_item;
 use crate::box_tree::{BoxId, BoxKind, Outer};
 use crate::flow::{Cb, IntrinsicSizes, Layouter, WidthMode, inner_display, is_table_cell};
 use crate::style::{
-    self, border, clamp_len, clamp_min_max, margins, non_neg, padding, pb_h, pb_v, to_content,
+    self, border, clamp_len, clamp_min_max, lp_opt, margins, non_neg, padding, pb_h, pb_v,
+    to_content,
 };
 
 /// A length that does not depend on a percentage basis (percentages of
@@ -39,16 +40,30 @@ fn fixed_gap(g: &Gap) -> f32 {
 /// Content-box min-/max-content widths of `id`'s contents, ignoring its own
 /// `width`, `min-width` and `max-width` (cached per box).
 pub(super) fn item_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
-    if let Some(c) = l.cache(id).flex.as_deref().and_then(|f| f.content) {
+    if let Some((c, pass)) = l
+        .cache(id)
+        .flex
+        .as_deref()
+        .and_then(|f| f.content.map(|c| (c, f.content_pass)))
+        && l.pass_is_current(pass)
+    {
         return c;
     }
+    let (c, pass) = l.track_height_dependence(|l| compute_item_content_sizes(l, id));
+    let f = l.cache(id).flex.get_or_insert_with(Default::default);
+    f.content = Some(c);
+    f.content_pass = pass;
+    c
+}
+
+fn compute_item_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSizes {
     let b = l.b(id);
     let st = &b.style;
     let pbh = pb_h(&padding(st, 0.0), &border(st));
     let plain = matches!(st.box_.width, Size::Auto)
         && matches!(st.box_.min_width, Size::Auto)
         && matches!(st.box_.max_width, MaxSize::None);
-    let c = if matches!(b.kind, BoxKind::Table) {
+    if matches!(b.kind, BoxKind::Table) {
         // A table's own width is a minimum in table layout, but not part
         // of its content sizes (WPT table-as-item-specified-width).
         let i = crate::table::intrinsic_content(l, id);
@@ -75,12 +90,7 @@ pub(super) fn item_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> IntrinsicSi
             min: non_neg(c.min),
             max: non_neg(c.max.max(c.min)),
         }
-    };
-    l.cache(id)
-        .flex
-        .get_or_insert_with(Default::default)
-        .content = Some(c);
-    c
+    }
 }
 
 /// In-flow children of a flex container (its flex items), skipping
@@ -160,11 +170,9 @@ pub(super) fn container_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> Intrin
         && rh.is_finite()
         && rw > 0.0
         && rh > 0.0
-        && let Size::Length(lv) = &st.box_.height
-        && let Some(h) = fixed(lv)
+        && let Some(h) = definite_block_size(l, id, &st)
     {
-        let pbv = pb_v(&padding(&st, 0.0), &border(&st));
-        let w = non_neg(to_content(&st, h, pbv) * rw / rh);
+        let w = non_neg(h * rw / rh);
         return IntrinsicSizes { min: w, max: w };
     }
     let fg = &st.flex_grid;
@@ -181,13 +189,17 @@ pub(super) fn container_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> Intrin
     let column_gap = fixed_gap(&fg.column_gap);
     if row {
         let gaps = column_gap * (n - 1) as f32;
-        // A single-line container with a fixed height stretches its items
-        // to it (§9.8 rule 3), which items with an aspect ratio transfer
-        // to their widths.
-        let pbv = pb_v(&padding(&st, 0.0), &border(&st));
-        let fixed_h = match &st.box_.height {
-            Size::Length(lv) if !wrap => fixed(lv).map(|v| to_content(&st, v, pbv)),
-            _ => None,
+        // A single-line container with a definite height stretches its
+        // items to it (§9.8 rule 3), which items with an aspect ratio
+        // transfer to their widths.
+        let fixed_h = if !wrap
+            && children
+                .iter()
+                .any(|&c| super::item::item_ratio(l.b(c)).is_some())
+        {
+            definite_block_size(l, id, &st)
+        } else {
+            None
         };
         let (mut sum_min, mut sum_max, mut max_min) = (0.0f32, 0.0f32, 0.0f32);
         for c in children {
@@ -213,7 +225,7 @@ pub(super) fn container_content_sizes(l: &mut Layouter<'_>, id: BoxId) -> Intrin
         min = min.max(ci.min).max(t);
         max = max.max(ci.max).max(t);
     }
-    if wrap && let Some(limit) = column_limit(&st) {
+    if wrap && let Some(limit) = column_limit(l, id, &st) {
         max = max.max(column_wrap_width(
             l,
             &children,
@@ -350,17 +362,50 @@ fn row_contribution(l: &mut Layouter<'_>, c: BoxId) -> (f32, f32) {
     (clamp(mn), clamp(mx))
 }
 
-/// The height at which a multi-line column container breaks its lines
-/// for intrinsic sizing: a fixed `height`, else a fixed `max-height`.
-fn column_limit(st: &ferrite_css::ComputedStyle) -> Option<f32> {
+/// The content-box height of flex container `id` known from styles alone
+/// (as in `replaced`, sizes known only from layout are ignored): its
+/// `height` (a percentage resolving against a definite containing block
+/// height), else its stretched height as a flex item (§9.8). CSS Sizing 3
+/// §5.1: percentages and stretched sizes resolve in intrinsic sizing when
+/// they are definite. Records the dependence on the ancestors' heights.
+fn definite_block_size(
+    l: &mut Layouter<'_>,
+    id: BoxId,
+    st: &ferrite_css::ComputedStyle,
+) -> Option<f32> {
     let pbv = pb_v(&padding(st, 0.0), &border(st));
     match &st.box_.height {
-        Size::Length(lv) => fixed(lv).map(|v| to_content(st, v, pbv)),
-        _ => match &st.box_.max_height {
-            MaxSize::Length(lv) => fixed(lv).map(|v| to_content(st, v, pbv)),
-            _ => None,
-        },
+        Size::Length(lv) if !lv.has_percentage() => Some(to_content(st, lv.resolve(0.0), pbv)),
+        Size::Length(lv) => {
+            l.note_height_dependence();
+            let basis = crate::replaced::definite_cb_height(l, id);
+            lp_opt(lv, basis).map(|v| to_content(st, v, pbv))
+        }
+        Size::Auto => {
+            l.note_height_dependence();
+            super::stretched_item_height(l, id)
+        }
+        _ => None,
     }
+}
+
+/// The height at which a multi-line column container breaks its lines
+/// for intrinsic sizing: its definite `height`, else its `max-height` (a
+/// percentage resolving as for [`definite_block_size`]).
+fn column_limit(l: &mut Layouter<'_>, id: BoxId, st: &ferrite_css::ComputedStyle) -> Option<f32> {
+    if let Some(h) = definite_block_size(l, id, st) {
+        return Some(h);
+    }
+    let pbv = pb_v(&padding(st, 0.0), &border(st));
+    let MaxSize::Length(lv) = &st.box_.max_height else {
+        return None;
+    };
+    if !lv.has_percentage() {
+        return Some(to_content(st, lv.resolve(0.0), pbv));
+    }
+    l.note_height_dependence();
+    let basis = crate::replaced::definite_cb_height(l, id);
+    lp_opt(lv, basis).map(|v| to_content(st, v, pbv))
 }
 
 /// §9.9.2: the max-content width of a multi-line column container: its

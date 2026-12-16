@@ -625,3 +625,147 @@ fn auto_margins_of_grid_items_do_not_stop_the_grid_from_shrinking() {
     assert_eq!(l.rect("c"), r(300.0, 280.0, 200.0, 100.0));
     assert_eq!(page(450, "margin-bottom:auto").rect("m").height(), 150.0);
 }
+
+/// Lay out `page(h0)`, change the height of `#t` to `h1` and relayout
+/// incrementally. The result must match a fresh layout of `page(h1)`: the
+/// intrinsic sizes of boxes below `#t` that follow its height (percentage
+/// and stretched heights, CSS Sizing 3 §5.1) must not be reused from
+/// before (WPT css-flexbox/aspect-ratio-intrinsic-size-*, col-wrap-009).
+fn height_change(page: impl Fn(u32) -> String, h0: u32, h1: u32, ids: &[&str]) -> Laid {
+    let mut l = css(&doc(&page(h0), ""));
+    let n = l.id("t");
+    let mut s = (**l.styles.get(n).unwrap()).clone();
+    height(&mut s, h1 as f32);
+    l.styles.set(n, Arc::new(s));
+    l.doc.mark_dirty(n, ferrite_dom::NodeFlags::LAYOUT_DIRTY);
+    l.relayout();
+    let fresh = css(&doc(&page(h1), ""));
+    for id in ids {
+        assert_eq!(l.rect(id), fresh.rect(id), "#{id}");
+    }
+    l
+}
+
+#[test]
+fn percentage_height_flex_container_transfers_its_stretched_ratio_item() {
+    // WPT aspect-ratio-intrinsic-size-005/-011/-012/-013/-014 (CSS Sizing 4
+    // §5.1, Flexbox §9.8): `height: 100%` resolves against the definite
+    // height of the containing block in the container's intrinsic sizes,
+    // so a stretched item with an aspect ratio gives it its width, and the
+    // widths follow the height when it changes.
+    let page = |ratio: &'static str, wrapper: &'static str, extra: &'static str| {
+        move |h: u32| {
+            format!(
+                "<div id=t style='height:{h}px;{wrapper};background:green'>\
+                 <div id=f style='display:flex;height:100%'>{extra}\
+                 <div id=i style='aspect-ratio:{ratio}'></div></div></div>"
+            )
+        }
+    };
+    // min-content, 1:1 (005).
+    let l = height_change(
+        page("1/1", "width:min-content", ""),
+        50,
+        100,
+        &["t", "f", "i"],
+    );
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(l.rect("i"), r(0.0, 0.0, 100.0, 100.0));
+    // fit-content (011).
+    let l = height_change(page("1/1", "width:fit-content", ""), 50, 100, &["t", "i"]);
+    assert_eq!(l.rect("t").width(), 100.0);
+    // A 2:1 ratio (012).
+    let l = height_change(page("2/1", "width:min-content", ""), 50, 100, &["t", "i"]);
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 200.0, 100.0));
+    // Another item with a width of its own (013).
+    let l = height_change(
+        page("1/1", "width:min-content", "<div style='width:30px'></div>"),
+        50,
+        100,
+        &["t", "i"],
+    );
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 130.0, 100.0));
+    // A float shrinks to fit it (014).
+    let l = height_change(page("1/1", "float:left", ""), 50, 100, &["t", "i"]);
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn percentage_height_replaced_descendants_follow_the_stretched_height() {
+    // WPT aspect-ratio-intrinsic-size-002: the canvas's `height: 100%`
+    // resolves against its stretched flex item, whose height follows the
+    // container's.
+    let l = height_change(
+        |h| {
+            format!(
+                "<div id=t style='display:inline-flex;height:{h}px'><div id=i>\
+                 <canvas id=k width=10 height=10 style='height:100%;display:block'></canvas>\
+                 </div></div>"
+            )
+        },
+        50,
+        100,
+        &["t", "i", "k"],
+    );
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn percentage_height_chain_sizes_the_flex_basis_of_an_item() {
+    // WPT percentage-heights-014: the item's `height: 50%` resolves against
+    // the container's definite height, so its canvas (`height: 100%`) is
+    // 100px tall and its 1:1 ratio makes the item's automatic minimum size
+    // 100px wide (the other item gets none).
+    let l = height_change(
+        |h| {
+            format!(
+                "<div id=t class=f style='width:100px;height:{h}px'>\
+                 <div id=a style='height:50%;flex:1;background:green'>\
+                 <canvas id=k width=10 height=10 style='height:100%;display:block'></canvas></div>\
+                 <div id=b style='flex:1'></div></div>"
+            )
+        },
+        100,
+        200,
+        &["a", "b", "k"],
+    );
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(l.rect("b").width(), 0.0);
+}
+
+#[test]
+fn column_wrap_container_breaks_at_its_stretched_or_percentage_height() {
+    // WPT intrinsic-size/col-wrap-009: a max-content wide column wrapping
+    // container is as wide as its columns, which break at the height it
+    // is stretched to; and col-wrap-dynamic: at its `max-height` as a
+    // percentage of a definite height.
+    let l = height_change(
+        |h| {
+            format!(
+                "<div id=t class=f style='height:{h}px'>\
+                 <div id=w style='display:flex;flex-flow:column wrap;width:max-content'>\
+                 <span id=a style='width:50px;height:100px'></span>\
+                 <span id=b style='width:50px;height:100px'></span></div></div>"
+            )
+        },
+        200,
+        100,
+        &["w", "a", "b"],
+    );
+    assert_eq!(l.rect("w"), r(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(l.rect("b").x(), 50.0);
+    let l = height_change(
+        |h| {
+            format!(
+                "<div id=t style='width:max-content;height:{h}px'>\
+                 <div id=w style='display:flex;flex-flow:column wrap;max-height:100%'>\
+                 <div style='min-width:50px;min-height:100px'></div>\
+                 <div style='min-width:50px;min-height:100px'></div></div></div>"
+            )
+        },
+        200,
+        100,
+        &["t", "w"],
+    );
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
+}
