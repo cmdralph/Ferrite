@@ -4026,6 +4026,10 @@ css/CSS2/positioning/bottom-offset-001.xht
 css/CSS2/positioning/bottom-offset-002.xht
 css/CSS2/positioning/bottom-offset-003.xht
 css/CSS2/positioning/bottom-offset-percentage-001.xht
+css/CSS2/positioning/dynamic-top-change-001.xht
+css/CSS2/positioning/dynamic-top-change-002.xht
+css/CSS2/positioning/dynamic-top-change-003.xht
+css/CSS2/positioning/dynamic-top-change-004.xht
 css/CSS2/positioning/left-004.xht
 css/CSS2/positioning/left-005.xht
 css/CSS2/positioning/left-006.xht
@@ -4214,6 +4218,7 @@ css/CSS2/positioning/right-offset-002.xht
 css/CSS2/positioning/right-offset-003.xht
 css/CSS2/positioning/right-offset-004.xht
 css/CSS2/positioning/right-offset-percentage-001.xht
+css/CSS2/positioning/toogle-abspos-on-relpos-inline-child.html
 css/CSS2/positioning/top-004.xht
 css/CSS2/positioning/top-005.xht
 css/CSS2/positioning/top-006.xht
@@ -4358,6 +4363,7 @@ css/CSS2/selectors/first-child-selector-002.xht
 css/CSS2/selectors/first-child-selector-003.xht
 css/CSS2/selectors/first-letter-001.xht
 css/CSS2/selectors/first-letter-abspos.html
+css/CSS2/selectors/first-letter-dynamic-001.xht
 css/CSS2/selectors/first-letter-dynamic-002.xht
 css/CSS2/selectors/first-letter-dynamic-003a.xht
 css/CSS2/selectors/first-letter-dynamic-003b.xht
@@ -5212,6 +5218,8 @@ css/CSS2/tables/table-anonymous-objects-009.xht
 css/CSS2/tables/table-anonymous-objects-010.xht
 css/CSS2/tables/table-anonymous-objects-011.xht
 css/CSS2/tables/table-anonymous-objects-012.xht
+css/CSS2/tables/table-anonymous-objects-015.xht
+css/CSS2/tables/table-anonymous-objects-016.xht
 css/CSS2/tables/table-anonymous-objects-017.xht
 css/CSS2/tables/table-anonymous-objects-018.xht
 css/CSS2/tables/table-anonymous-objects-019.xht
@@ -5949,6 +5957,7 @@ css/CSS2/visufx/clip-102.xht
 css/CSS2/visufx/overflow-applies-to-001.xht
 css/CSS2/visufx/overflow-propagation-001a.html
 css/CSS2/visufx/overflow-propagation-001b.html
+css/CSS2/visufx/overflow-propagation-001c.html
 css/CSS2/visufx/visibility-005.xht
 css/CSS2/visufx/visibility-block-001.xht
 css/CSS2/visufx/visibility-descendants-002.html
@@ -6105,12 +6114,18 @@ css/css-flexbox/anonymous-flex-item-005.html
 css/css-flexbox/anonymous-flex-item-006.html
 css/css-flexbox/anonymous-flex-item-restyle.html
 css/css-flexbox/aspect-ratio-intrinsic-size-001.html
+css/css-flexbox/aspect-ratio-intrinsic-size-002.html
 css/css-flexbox/aspect-ratio-intrinsic-size-003.html
 css/css-flexbox/aspect-ratio-intrinsic-size-004.html
+css/css-flexbox/aspect-ratio-intrinsic-size-005.html
 css/css-flexbox/aspect-ratio-intrinsic-size-006.html
 css/css-flexbox/aspect-ratio-intrinsic-size-008.html
 css/css-flexbox/aspect-ratio-intrinsic-size-009.html
 css/css-flexbox/aspect-ratio-intrinsic-size-010.html
+css/css-flexbox/aspect-ratio-intrinsic-size-011.html
+css/css-flexbox/aspect-ratio-intrinsic-size-012.html
+css/css-flexbox/aspect-ratio-intrinsic-size-013.html
+css/css-flexbox/aspect-ratio-intrinsic-size-014.html
 css/css-flexbox/aspect-ratio-transferred-max-size.html
 css/css-flexbox/auto-height-column-with-border-and-padding.html
 css/css-flexbox/auto-height-with-flex.html
@@ -6713,6 +6728,7 @@ css/css-flexbox/grid-flex-item-005.html
 css/css-flexbox/grid-flex-item-006.html
 css/css-flexbox/grid-flex-item-007.html
 css/css-flexbox/image-items-flake-001.html
+css/css-flexbox/inline-flex-column-image-load.html
 css/css-flexbox/inline-flex-min-content-height.html
 css/css-flexbox/intrinsic-size/col-flex-grow-negative-margin-001.html
 css/css-flexbox/intrinsic-size/col-negative-margin-hidden-grid-item-001.html
@@ -6722,6 +6738,7 @@ css/css-flexbox/intrinsic-size/col-wrap-003.html
 css/css-flexbox/intrinsic-size/col-wrap-006.html
 css/css-flexbox/intrinsic-size/col-wrap-007.html
 css/css-flexbox/intrinsic-size/col-wrap-008.html
+css/css-flexbox/intrinsic-size/col-wrap-009.html
 css/css-flexbox/intrinsic-size/col-wrap-011.html
 css/css-flexbox/intrinsic-size/col-wrap-012.html
 css/css-flexbox/intrinsic-size/col-wrap-013.html
@@ -6730,6 +6747,7 @@ css/css-flexbox/intrinsic-size/col-wrap-015.html
 css/css-flexbox/intrinsic-size/col-wrap-016.html
 css/css-flexbox/intrinsic-size/col-wrap-017.html
 css/css-flexbox/intrinsic-size/col-wrap-020.html
+css/css-flexbox/intrinsic-size/col-wrap-dynamic.html
 css/css-flexbox/intrinsic-size/row-001.html
 css/css-flexbox/intrinsic-size/row-002.html
 css/css-flexbox/intrinsic-size/row-003.html
@@ -6776,6 +6794,7 @@ css/css-flexbox/percentage-heights-007.html
 css/css-flexbox/percentage-heights-008.html
 css/css-flexbox/percentage-heights-009.html
 css/css-flexbox/percentage-heights-010.html
+css/css-flexbox/percentage-heights-014.html
 css/css-flexbox/percentage-heights-015.html
 css/css-flexbox/percentage-heights-016.html
 css/css-flexbox/percentage-heights-017.html
@@ -7133,6 +7152,7 @@ css/css-grid/grid-definition/grid-auto-repeat-multiple-values-002.html
 css/css-grid/grid-definition/grid-auto-repeat-multiple-values-003.html
 css/css-grid/grid-definition/grid-auto-repeat-multiple-values-004.html
 css/css-grid/grid-definition/grid-auto-repeat-multiple-values-005.html
+css/css-grid/grid-definition/grid-auto-repeat-positioned-container-001.html
 css/css-grid/grid-definition/grid-item-grid-container-percentage-rows-001.html
 css/css-grid/grid-definition/grid-item-grid-container-percentage-rows-002.html
 css/css-grid/grid-definition/grid-layout-auto-tracks.html
@@ -7143,6 +7163,7 @@ css/css-grid/grid-definition/grid-repeat-integer-002.html
 css/css-grid/grid-definition/grid-repeat-integer-003.html
 css/css-grid/grid-definition/grid-repeat-integer-004.html
 css/css-grid/grid-definition/grid-repeat-integer-005.html
+css/css-grid/grid-definition/grid-repeat-max-width-001.html
 css/css-grid/grid-definition/grid-support-named-grid-lines-002.html
 css/css-grid/grid-definition/grid-support-named-grid-lines-003.html
 css/css-grid/grid-definition/grid-template-columns-fit-content-001.html
@@ -7161,6 +7182,7 @@ css/css-grid/grid-items/aspect-ratio-002.html
 css/css-grid/grid-items/aspect-ratio-003.html
 css/css-grid/grid-items/aspect-ratio-004.html
 css/css-grid/grid-items/aspect-ratio-005.html
+css/css-grid/grid-items/aspect-ratio-grid-item-dynamic-container-shrink-001.html
 css/css-grid/grid-items/aspect-ratio-nonreplaced-max-content-contribution-002.html
 css/css-grid/grid-items/explicitly-sized-grid-item-as-table.html
 css/css-grid/grid-items/grid-img-item-percent-max-height-001.html
@@ -7381,8 +7403,6 @@ css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing
 css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/row-auto-placed-subgrid-standalone-columns-004.html
 css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/row-auto-placed-subgrid-standalone-columns-005.html
 css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/row-auto-placed-subgrid-standalone-columns-006.html
-css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/row-auto-placed-subgrid-standalone-columns-007.html
-css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/row-auto-placed-subgrid-standalone-columns-008.html
 css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/row-subgrid-with-column-standalone-axis-size-001.html
 css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid-lanes/track-sizing/row-subgrid-with-column-standalone-axis-size-002.html
 css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/baseline/column-grid-lanes-item-baseline-subgrid-001.html
@@ -7532,6 +7552,7 @@ css/css-grid/layout-algorithm/grid-find-fr-size-restart-algorithm.html
 css/css-grid/layout-algorithm/grid-fit-content-indefinite-percentage-not-stretched-001.html
 css/css-grid/layout-algorithm/grid-fit-content-indefinite-percentage-not-stretched-002.html
 css/css-grid/layout-algorithm/grid-flex-and-auto-columns-fill-available-width-001.html
+css/css-grid/layout-algorithm/grid-intrinsic-size-dynamic-block-size.html
 css/css-grid/layout-algorithm/grid-intrinsic-size-nested-baseline-grid-001.html
 css/css-grid/layout-algorithm/grid-intrinsic-track-sizes-min-size-001.html
 css/css-grid/layout-algorithm/grid-layout-free-space-unit.html
@@ -7598,9 +7619,11 @@ css/css-grid/subgrid/grid-gap-normal-001.html
 css/css-grid/subgrid/grid-gap-smaller-001.html
 css/css-grid/subgrid/independent-formatting-context-fieldset.html
 css/css-grid/subgrid/independent-tracks-from-parent-grid.html
+css/css-grid/subgrid/line-names-001.html
 css/css-grid/subgrid/line-names-002.html
 css/css-grid/subgrid/line-names-003.html
 css/css-grid/subgrid/line-names-004.html
+css/css-grid/subgrid/line-names-005.html
 css/css-grid/subgrid/line-names-006.html
 css/css-grid/subgrid/line-names-007.html
 css/css-grid/subgrid/line-names-008.html
@@ -7615,12 +7638,16 @@ css/css-grid/subgrid/line-names-parent-auto-repeat-001.html
 css/css-grid/subgrid/orthogonal-writing-mode-005.html
 css/css-grid/subgrid/orthogonal-writing-mode-006.html
 css/css-grid/subgrid/overflow-hidden-does-not-prohibit-subgrid.html
+css/css-grid/subgrid/parent-repeat-auto-fit-001.html
+css/css-grid/subgrid/parent-repeat-auto-fit-002.html
 css/css-grid/subgrid/percentage-track-sizing.html
 css/css-grid/subgrid/placement-implicit-001.html
+css/css-grid/subgrid/repeat-auto-fill-001.html
 css/css-grid/subgrid/repeat-auto-fill-002.html
 css/css-grid/subgrid/repeat-auto-fill-004.html
 css/css-grid/subgrid/repeat-auto-fill-005.html
 css/css-grid/subgrid/repeat-auto-fill-007.html
+css/css-grid/subgrid/repeat-auto-fill-008.html
 css/css-grid/subgrid/row-subgrid-intrinsic-size-transfer-001.html
 css/css-grid/subgrid/row-subgrid-intrinsic-size-transfer-002.html
 css/css-grid/subgrid/row-subgrid-intrinsic-size-transfer-003.html
