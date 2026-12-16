@@ -1,4 +1,11 @@
-# Reftests and the WPT runner (`ferrite-tests`)
+# Reftests, testharness.js tests and the WPT runner (`ferrite-tests`)
+
+The runner runs two kinds of tests from the vendored WPT subset
+(`tests/data/wpt`) and Ferrite's own reftests: **reftests**, which compare
+pixels, and **testharness.js tests**, which report their own results (see
+[testharness.js tests](#testharnessjs-tests) below). The two are discovered
+by one walk, run by the same worker pool, and reported, counted and
+baselined separately.
 
 A reftest renders a test document and its reference documents and compares
 the pixels ([WPT: Reftests](https://web-platform-tests.org/writing-tests/reftests.html)).
@@ -13,7 +20,9 @@ tests/
 ├── tests/smoke.rs  `cargo test` smoke test
 ├── data/wpt/       vendored WPT subset (see VENDORED_COMMIT)
 ├── reftests/       Ferrite's own reftests + reftest.list
-├── baselines/      wpt-reftests.txt: every test that PASSes (sorted)
+├── resources/      testharnessreport.js: the report script served to testharness.js tests
+├── baselines/      wpt-reftests.txt: every reftest that PASSes (sorted);
+│                   wpt-testharness.txt: every testharness.js test, with its failing subtests
 └── output/         failure images and run results (gitignored)
 ```
 
@@ -22,20 +31,26 @@ tests/
 Release builds are about 20× faster than debug builds:
 
 ```sh
-cargo run --release -p ferrite-tests --bin wpt -- run                 # everything (~9,100 tests)
+cargo run --release -p ferrite-tests --bin wpt -- run                 # everything (~9,100 reftests + ~2,200 testharness.js tests)
+cargo run --release -p ferrite-tests --bin wpt -- run --type testharness dom   # one kind, one directory
 cargo run --release -p ferrite-tests --bin wpt -- run css/CSS2/borders ferrite -j 3
 cargo run --release -p ferrite-tests --bin wpt -- show css/CSS2/borders/border-001.xht
+cargo run --release -p ferrite-tests --bin wpt -- show dom/abort/event.any.html   # a testharness.js test: its subtests
 cargo run --release -p ferrite-tests --bin wpt -- list css/css-grid    # discovery only
 cargo run --release -p ferrite-tests --bin wpt -- update-baselines    # run, then rewrite the baseline
 cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenerate TESTING.md's section
 cargo test -p ferrite-tests                                           # unit tests + smoke test
 ```
 
-`wpt run` prints PASS / FAIL / TIMEOUT / CRASH / NOTRUN counts per directory,
-writes `tests/output/results.json` (full runs) or `results-partial.json`,
-and exits with status 1 if any test listed in the baseline did not pass
-(regressed tests are re-run once first, to filter out flakes). Paths are WPT
-paths (`css/CSS2/borders`), files or directories on disk, or `ferrite`.
+`wpt run` prints PASS / FAIL / TIMEOUT / CRASH / NOTRUN counts per directory
+for each kind, writes `tests/output/results.json` (reftests) and
+`results-testharness.json` (full runs) or the `-partial` files, and exits
+with status 1 if a test regressed against its baseline (regressed tests are
+re-run once first, to filter out flakes). Paths are WPT paths
+(`css/CSS2/borders`, `dom/abort/event.any.html`), files or directories on
+disk, or `ferrite`; they filter both kinds. `--type reftest|testharness|all`
+(default `all`) picks the kinds; `update-baselines`, `update-testing-md`,
+`show` and `list` handle both.
 
 Options: `-j N` worker processes (default: cores − 1; use 3 on a shared
 machine), `--timeout SECS` (default 10; 30 in debug builds), `--images N|all`
@@ -124,7 +139,7 @@ their XML content type (`HeadlessPage::load_bytes`). The mapping is XML-aware
 (`src/source.rs`: rewritten values are escaped for XML, `<?xml-stylesheet?>`
 `href`s are mapped); nothing else in their source is changed.
 
-## Baseline and TESTING.md
+## Reftest baseline and TESTING.md
 
 `tests/baselines/wpt-reftests.txt` lists every PASS. Update it after an
 intentional change with `wpt update-baselines [PATHS]` (runs PATHS; entries
@@ -132,7 +147,8 @@ outside PATHS are kept) or `wpt update-baselines --last-run` (takes the PASSes
 of the last full run without running again), and commit it with the change;
 a number may only go down with an explanation. `wpt update-testing-md`
 regenerates the section of `TESTING.md` between the `wpt-reftests` markers
-from the last full run (`--run` runs everything first).
+from the last full run (`--run` runs everything first); the testharness.js
+section between the `wpt-testharness` markers is regenerated the same way.
 
 ## Ferrite's own reftests
 
@@ -164,3 +180,91 @@ Two extensions:
   `acid2/reftest.html` wraps it in an iframe and needs script).
 
 `#` starts a comment only at the start of a line or after whitespace.
+
+## testharness.js tests
+
+A document is a testharness.js test when it has a `<script src>` ending in
+`testharness.js` (HTML and XHTML; SVG documents are NOTRUN: no SVG support).
+`.any.js` and `.window.js` files are tests too: the runner builds the
+wrapper document WPT's server builds (testharness.js, the report script,
+the `// META: script=` includes, `<div id=log>`, the file) and runs its
+window variant, under the id WPT's manifest gives it: `dom/x.any.html`,
+`dom/x.window.html`. Files whose `// META: global=` leaves out `window` have
+no window variant and are not listed; variants (`<meta name=variant>`,
+`// META: variant=`) are not expanded. The NOTRUN rules are the reftests':
+`.sub.`/`.https.`/`.h2.`/`.www.` files and a root-relative script or
+`META: script=` include that is not vendored (`/resources/testdriver.js`,
+`/resources/check-layout-th.js`, `/common/*.js`, ...; the reason names it).
+WPT's rules for what is not a test (`support/`, `resources/`, `-manual`,
+...) apply.
+
+**Results.** `/resources/testharnessreport.js` is mapped to
+`tests/resources/testharnessreport.js` (`Locations::map_root_relative`);
+nothing under `tests/data/wpt` is modified. The report script calls
+`setup({output: false})` (no result table is built in the page) and keeps
+the results from `add_result_callback` / `add_completion_callback` in one
+non-enumerable window property. After every step the runner reads it with
+`HeadlessPage::evaluate_to_string`.
+
+**Time.** The page runs on the virtual clock. The loop renders a frame,
+advances, polls: 16 ms frames for the first half second and while
+animation frame callbacks wait, then steps that double up to a second
+while only timers and tasks are left (timers still run at their due times,
+in order, inside a step). It stops when the harness reports, when the
+harness's own timeout (10 s, 60 s with `<meta name=timeout content=long>`)
+plus 2 s of page time has passed, when nothing is left to run, or when the
+wall-clock budget (8 s in release, 24 s in debug builds, below the pool's
+timeout) is spent. The page's clock never runs more than 20 page ms per
+wall ms ahead after the first 200 ms: replies from other threads (`fetch()`
+of a `file:` URL) come in wall time, and without this pacing a test that
+waits for one would time out in virtual time before the reply arrived.
+A busy-wait on `performance.now()` or `Date.now()` never ends on a frozen
+clock (`dom/events/Event-timestamp-safe-resolution.html`).
+
+**Statuses.** A test PASSes when the harness status is OK and every subtest
+passed; TIMEOUT when the harness never completed (the loop gave up) or its
+status is TIMEOUT; CRASH on an engine panic or a worker that died; FAIL
+otherwise (harness status ERROR or PRECONDITION_FAILED, a failing subtest,
+a document that cannot be loaded). Subtest statuses are PASS, FAIL,
+TIMEOUT, NOTRUN and PRECONDITION_FAILED. Subtest names can repeat and are
+cut to 200 characters; messages to 300.
+
+**Canary.** Before the first testharness.js test, each worker runs a tiny
+document with one passing, one failing and one async test and checks that
+the report says exactly that (`render::HARNESS_CANARY_HTML`); if not, every
+test fails with that message instead of with a hundred different ones.
+
+**Baseline** (`tests/baselines/wpt-testharness.txt`, sorted by id, JSON
+strings for names):
+
+```
+dom/abort/event.any.html OK 16/16
+dom/nodes/Node-textContent.html OK 79/81
+  FAIL "For Element nodes, textContent should be the concatenation"
+  FAIL "Duplicate names appear once per subtest"
+dom/ranges/Range-set.html TIMEOUT 0/12
+```
+
+One line per test that ran (harness status or CRASH, subtests passed/total),
+then one line per subtest that did not pass. It shrinks as the engine
+improves. A test **regressed** when it crashes or times out and did not
+before, its harness status was OK and is not, fewer subtests pass, or a
+subtest fails that the baseline does not list (matched by name, duplicates
+as a multiset; a test whose harness had not completed cleanly before may
+list more subtests than the baseline knows when it gets further, as long as
+the passed count does not fall). `wpt run` exits 1 on regressions after one
+re-run of the regressed tests; `wpt update-baselines --type testharness`
+(`--last-run` to reuse the last full run) rewrites it.
+
+**Flakiness.** Results must not depend on the machine's speed, and a full
+run three times in a row gives identical results (statuses, harness
+statuses, subtest names and statuses). Sources of variation are removed by
+construction: the clock is virtual and paced against replies from other
+threads, and nothing in the report depends on timing. A test whose subtest
+names contain a date or random value would vary between runs; none of the
+vendored ones do.
+
+**Report.** Per directory: tests fully passing / total and subtests passed /
+total, the NOTRUN reasons and the most frequent causes of failing subtests
+(messages with literals and numbers folded away). `TESTING.md` has the
+second generated section, between the `wpt-testharness` markers.

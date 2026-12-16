@@ -341,6 +341,20 @@ mod tests {
         let l = locations();
         let mapped = l.map_root_relative("/fonts/ahem.css").unwrap();
         assert_eq!(l.id_for_url(&mapped).as_deref(), Some("fonts/ahem.css"));
+        // The report script of testharness.js is ours, not the vendored stub.
+        let report = l
+            .map_root_relative("/resources/testharnessreport.js")
+            .unwrap();
+        assert_eq!(
+            report.to_file_path().unwrap(),
+            l.resources_dir.join("testharnessreport.js")
+        );
+        assert!(l.resources_dir.join("testharnessreport.js").is_file());
+        let harness = l.map_root_relative("/resources/testharness.js").unwrap();
+        assert_eq!(
+            l.id_for_url(&harness).as_deref(),
+            Some("resources/testharness.js")
+        );
         assert!(l.map_root_relative("//example.com/x").is_none());
         assert!(l.map_root_relative("support/x.png").is_none());
         assert!(l.map_root_relative("http://a/b").is_none());

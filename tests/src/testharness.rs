@@ -242,7 +242,18 @@ impl HarnessRun {
             .iter()
             .filter(|s| s.status != SubtestStatus::Pass)
             .collect();
-        let first = failing.first()?;
+        let Some(first) = failing.first() else {
+            // A harness that is not OK without a message or a failing
+            // subtest (it timed out before any test finished).
+            return (self.report.status != HarnessStatus::Ok).then(|| {
+                let error = self
+                    .script_errors
+                    .first()
+                    .map(|e| format!(" (script error: {e})"))
+                    .unwrap_or_default();
+                format!("harness {}{error}", self.report.status.as_str())
+            });
+        };
         let detail = first
             .message
             .as_deref()
@@ -719,6 +730,20 @@ mod tests {
         assert_eq!(run(passing.clone(), true).status(), Status::Fail);
         passing.status = HarnessStatus::Timeout;
         assert_eq!(run(passing, true).status(), Status::Timeout);
+        // Not OK without a message or a failing subtest: say which status.
+        let mut silent = run(
+            HarnessReport {
+                status: HarnessStatus::Timeout,
+                message: None,
+                subtests: Vec::new(),
+            },
+            true,
+        );
+        silent.script_errors = vec!["x is not defined".into()];
+        assert_eq!(
+            silent.message().as_deref(),
+            Some("harness TIMEOUT (script error: x is not defined)")
+        );
         assert!(parse_report("not json").is_err());
         // A report of a test that has not completed has no harness status.
         let (status, report, _) = parse_report(r#"{"status":null,"tests":[]}"#).unwrap();
