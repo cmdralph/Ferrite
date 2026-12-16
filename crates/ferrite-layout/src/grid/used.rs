@@ -48,12 +48,23 @@ pub struct GridTracks {
 
 /// The used track list of one axis from its laid-out `layout`;
 /// `leading_implicit` is the explicit index of the first track (≤ 0).
+///
+/// `has_tracks` says whether the axis has any track in the grid: an
+/// explicit one, a subgridded one, or an implicit one an item made. A grid
+/// without items has the tracks of its explicit grid only (§8.5 step 3
+/// widens the grid for items), so an empty axis of an empty grid has none
+/// and its resolved value is `none` (§7.2.6), however many tracks the
+/// layout made to have something to size.
 pub(super) fn axis_tracks(
     layout: &AxisLayout,
     leading_implicit: i32,
     auto_repeats: Option<usize>,
     subgrid_lines: Option<Vec<Vec<Arc<str>>>>,
+    has_tracks: bool,
 ) -> GridAxisTracks {
+    if !has_tracks {
+        return GridAxisTracks::default();
+    }
     GridAxisTracks {
         sizes: layout.size.clone(),
         leading_implicit: usize::try_from(leading_implicit.saturating_neg()).unwrap_or(0),

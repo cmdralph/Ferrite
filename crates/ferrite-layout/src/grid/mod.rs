@@ -1591,7 +1591,8 @@ pub(crate) fn layout_grid_container(
         let lines = sub_count.map(|n| {
             used::group_by_line(&subgrid::own_line_names(template, n), n.saturating_add(1))
         });
-        used::axis_tracks(layout, origin, t.auto_repeats(), lines)
+        let has_tracks = t.count() > 0 || sub_count.is_some() || !items.is_empty();
+        used::axis_tracks(layout, origin, t.auto_repeats(), lines, has_tracks)
     };
     let tracks = GridTracks {
         columns: axis_used(
