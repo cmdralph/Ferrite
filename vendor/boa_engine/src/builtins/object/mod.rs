@@ -425,7 +425,8 @@ impl OrdinaryObject {
             if let Some(current_desc) = desc {
                 // i. If IsAccessorDescriptor(desc) is true, return desc.[[Set]].
                 return if current_desc.is_accessor_descriptor() {
-                    Ok(current_desc.expect_set().clone())
+                    // FERRITE: Boa's own accessors without a setter have no [[Set]] field.
+                    Ok(current_desc.set().cloned().unwrap_or_default())
                 } else {
                     // ii. Return undefined.
                     Ok(JsValue::undefined())

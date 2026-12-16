@@ -36,6 +36,7 @@ use crate::{
     },
     context::intrinsics::Intrinsics,
     js_string,
+    object::NativeObject,
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
@@ -45,6 +46,15 @@ use temporal_rs::{
     partial::PartialZonedDateTime, primitive::FiniteF64,
 };
 use temporal_rs::{options::RelativeTo, partial::PartialDate};
+
+/// FERRITE: a copy of the internal slots of `object`, if it is a `T`.
+///
+/// Used everywhere below in place of [`JsObject::downcast_ref`], which borrows the object:
+/// converting arguments and reading options runs page code, and changing a borrowed object
+/// panics. The slots never change, so a copy is as good.
+fn copy_of<T: NativeObject + Clone>(object: &JsObject) -> Option<T> {
+    object.downcast_ref::<T>().map(|slots| slots.clone())
+}
 
 // An enum representing common fields across `Temporal` objects.
 pub(crate) enum DateTimeValues {
@@ -175,15 +185,15 @@ pub(crate) fn get_relative_to_option(
     // 5. If value is an Object, then
     if let Some(object) = value.as_object() {
         // a. If value has an [[InitializedTemporalZonedDateTime]] internal slot, then
-        if let Some(zdt) = object.downcast_ref::<ZonedDateTime>() {
+        if let Some(zdt) = copy_of::<ZonedDateTime>(&object) {
             // i. Return the Record { [[PlainRelativeTo]]: undefined, [[ZonedRelativeTo]]: value }.
             return Ok(Some(RelativeTo::ZonedDateTime(zdt.inner.as_ref().clone())));
         // b. If value has an [[InitializedTemporalDate]] internal slot, then
-        } else if let Some(date) = object.downcast_ref::<PlainDate>() {
+        } else if let Some(date) = copy_of::<PlainDate>(&object) {
             // i. Return the Record { [[PlainRelativeTo]]: value, [[ZonedRelativeTo]]: undefined }.
             return Ok(Some(RelativeTo::PlainDate(date.inner.clone())));
         // c. If value has an [[InitializedTemporalDateTime]] internal slot, then
-        } else if let Some(dt) = object.downcast_ref::<PlainDateTime>() {
+        } else if let Some(dt) = copy_of::<PlainDateTime>(&object) {
             // i. Let plainDate be ! CreateTemporalDate(value.[[ISODateTime]].[[ISODate]], value.[[Calendar]]).
             // ii. Return the Record { [[PlainRelativeTo]]: plainDate, [[ZonedRelativeTo]]: undefined }.
             return Ok(Some(RelativeTo::PlainDate(dt.inner.clone().into())));
@@ -305,15 +315,15 @@ where
     MDF: FnOnce(&PlainMonthDay) -> JsResult<Option<Ret>>,
     ZDTF: FnOnce(&ZonedDateTime) -> JsResult<Option<Ret>>,
 {
-    if let Some(date) = object.downcast_ref::<PlainDate>() {
+    if let Some(date) = copy_of::<PlainDate>(&object) {
         return date_f(&date);
-    } else if let Some(dt) = object.downcast_ref::<PlainDateTime>() {
+    } else if let Some(dt) = copy_of::<PlainDateTime>(&object) {
         return datetime_f(&dt);
-    } else if let Some(ym) = object.downcast_ref::<PlainYearMonth>() {
+    } else if let Some(ym) = copy_of::<PlainYearMonth>(&object) {
         return year_month_f(&ym);
-    } else if let Some(md) = object.downcast_ref::<PlainMonthDay>() {
+    } else if let Some(md) = copy_of::<PlainMonthDay>(&object) {
         return month_day_f(&md);
-    } else if let Some(dt) = object.downcast_ref::<ZonedDateTime>() {
+    } else if let Some(dt) = copy_of::<ZonedDateTime>(&object) {
         return zoned_datetime_f(&dt);
     }
 

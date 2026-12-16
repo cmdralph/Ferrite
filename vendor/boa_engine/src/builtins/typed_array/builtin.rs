@@ -849,8 +849,9 @@ impl BuiltinTypedArray {
         // 11. For each element e of kept, do
         for (n, e) in kept.iter().enumerate() {
             // a. Perform ! Set(A, ! ToString(𝔽(n)), e, true).
-            a.set(n, e.clone(), true, context)
-                .js_expect("Set cannot fail here")?;
+            // FERRITE: not `js_expect`. If the callback shrank the buffer, `e` can be undefined,
+            // which has no BigInt value.
+            a.set(n, e.clone(), true, context)?;
             // b. Set n to n + 1.
         }
 

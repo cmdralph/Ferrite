@@ -334,7 +334,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -525,7 +525,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -553,7 +553,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -583,7 +583,7 @@ impl Duration {
         let item = args.get_or_undefined(0);
         // 1. If item is an Object and item has an [[InitializedTemporalDuration]] internal slot, then
         let object = item.as_object();
-        if let Some(duration) = object.as_ref().and_then(JsObject::downcast_ref::<Self>) {
+        if let Some(duration) = object.as_ref().and_then(super::copy_of::<Self>) {
             // a. Return ! CreateTemporalDuration(item.[[Years]], item.[[Months]], item.[[Weeks]],
             // item.[[Days]], item.[[Hours]], item.[[Minutes]], item.[[Seconds]], item.[[Milliseconds]],
             // item.[[Microseconds]], item.[[Nanoseconds]]).
@@ -645,7 +645,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -770,7 +770,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -798,7 +798,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -827,7 +827,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -859,7 +859,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -891,7 +891,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -991,7 +991,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -1067,7 +1067,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -1100,7 +1100,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -1130,7 +1130,7 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -1168,7 +1168,7 @@ pub(crate) fn to_temporal_duration(
     // 1a. If Type(item) is Object
     // 1b. and item has an [[InitializedTemporalDuration]] internal slot, then
     let object = item.as_object();
-    if let Some(duration) = object.as_ref().and_then(JsObject::downcast_ref::<Duration>) {
+    if let Some(duration) = object.as_ref().and_then(super::copy_of::<Duration>) {
         return Ok(*duration.inner);
     }
 
@@ -1200,7 +1200,7 @@ pub(crate) fn to_temporal_duration_record(
     };
 
     // 2. If temporalDurationLike has an [[InitializedTemporalDuration]] internal slot, then
-    if let Some(duration) = duration_obj.downcast_ref::<Duration>() {
+    if let Some(duration) = super::copy_of::<Duration>(&duration_obj) {
         // a. Return ! CreateDurationRecord(temporalDurationLike.[[Years]], temporalDurationLike.[[Months]], temporalDurationLike.[[Weeks]], temporalDurationLike.[[Days]], temporalDurationLike.[[Hours]], temporalDurationLike.[[Minutes]], temporalDurationLike.[[Seconds]], temporalDurationLike.[[Milliseconds]], temporalDurationLike.[[Microseconds]], temporalDurationLike.[[Nanoseconds]]).
         return Ok(*duration.inner);
     }

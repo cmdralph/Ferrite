@@ -288,7 +288,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -319,7 +319,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -353,7 +353,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -386,7 +386,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -419,7 +419,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -455,7 +455,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -489,7 +489,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -588,7 +588,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -618,7 +618,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("the this object must be a Temporal.Instant object.")
@@ -665,7 +665,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("the this object must be a Temporal.Instant object.")
@@ -692,7 +692,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("the this object must be a Temporal.Instant object.")
@@ -742,7 +742,7 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("the this object must be a Temporal.Instant object.")
@@ -801,9 +801,9 @@ fn to_temporal_instant(item: &JsValue, context: &mut Context) -> JsResult<InnerI
         //     i. Return ! CreateTemporalInstant(item.[[Nanoseconds]]).
         // c. NOTE: This use of ToPrimitive allows Instant-like objects to be converted.
         // d. Set item to ? ToPrimitive(item, string).
-        if let Some(instant) = obj.downcast_ref::<Instant>() {
+        if let Some(instant) = super::copy_of::<Instant>(&obj) {
             return Ok(*instant.inner);
-        } else if let Some(zdt) = obj.downcast_ref::<ZonedDateTime>() {
+        } else if let Some(zdt) = super::copy_of::<ZonedDateTime>(&obj) {
             return Ok(zdt.inner.to_instant());
         }
         item.to_primitive(context, PreferredType::String)?
