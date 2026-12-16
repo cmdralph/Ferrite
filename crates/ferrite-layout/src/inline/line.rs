@@ -662,7 +662,7 @@ fn ifc_holds_abspos_containing_block(p: &PreparedIfc) -> bool {
             Item::End { .. } => {
                 open.pop();
             }
-            Item::Abspos { .. } => {
+            Item::Abspos { .. }
                 if open.iter().any(|&b| {
                     p.boxes.get(b as usize).is_some_and(|ib| {
                         matches!(
@@ -670,9 +670,9 @@ fn ifc_holds_abspos_containing_block(p: &PreparedIfc) -> bool {
                             Position::Relative | Position::Sticky
                         )
                     })
-                }) {
-                    return true;
-                }
+                }) =>
+            {
+                return true;
             }
             _ => {}
         }
