@@ -277,3 +277,32 @@ fn restyle_keeps_list_items_with_equal_marker_styles() {
     let st = l.relayout();
     assert!(st.boxes_built > 0, "{st:?}");
 }
+
+/// A pseudo-element's style changes while the element's own style `Arc`
+/// stays (the stylist marks the element `LAYOUT_DIRTY` only): the pseudo
+/// box must take the new values (CSS Pseudo 4 §3).
+#[test]
+fn pseudo_style_change_with_the_same_element_style_is_not_lost() {
+    use ferrite_css::PseudoElement;
+    let mut l = layout(
+        "<body><div id=a>x</div><div id=b>y</div></body>",
+        &[pseudo_rule("#a", PseudoElement::Before, |s| {
+            Arc::make_mut(&mut s.content).content = ferrite_css::values::Content::Items(vec![
+                ferrite_css::values::ContentItem::String(Arc::from("b")),
+            ]);
+            b(s).display = ferrite_css::values::Display::BLOCK;
+            height(s, 10.0);
+        })],
+    );
+    let a = l.id("a");
+    assert_eq!(l.rect("b").y(), l.rect("a").max_y());
+    let before = l.rect("a").height();
+    let p = l.styles.pseudo(a, PseudoElement::Before).cloned().unwrap();
+    let mut p2 = (*p).clone();
+    height(&mut p2, 30.0);
+    l.styles.set_pseudo(a, PseudoElement::Before, Arc::new(p2));
+    l.doc.mark_dirty(a, NodeFlags::LAYOUT_DIRTY);
+    l.relayout();
+    assert_eq!(l.rect("a").height(), before + 20.0);
+    assert_eq!(l.rect("b").y(), l.rect("a").max_y());
+}

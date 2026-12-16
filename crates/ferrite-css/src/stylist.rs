@@ -32,7 +32,8 @@
 //! group: `LAYOUT_DIRTY` if a layout-affecting group changed,
 //! `PAINT_DIRTY` if only paint-affecting values changed; `CHILDREN_DIRTY`
 //! (on the parent) when the element's box type may have changed, and on
-//! the element when its `::before`/`::after`/`::marker` boxes appear or
+//! the element when its `::before`/`::after`/`::marker` boxes, or its
+//! `::first-line`/`::first-letter`/`::placeholder` styles, appear or
 //! disappear.
 
 use std::collections::{HashMap, VecDeque};
@@ -1425,7 +1426,12 @@ impl<'a> RestylePass<'a> {
                 (Some(_), None) | (None, Some(_)) => {
                     if matches!(
                         p,
-                        PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+                        PseudoElement::Before
+                            | PseudoElement::After
+                            | PseudoElement::Marker
+                            | PseudoElement::FirstLine
+                            | PseudoElement::FirstLetter
+                            | PseudoElement::Placeholder
                     ) {
                         boxes_changed = true;
                     }

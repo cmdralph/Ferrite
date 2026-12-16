@@ -808,3 +808,29 @@ fn inherit_of_a_reset_property_follows_the_parent_down_a_chain() {
     assert!(p.styles.get(p.id("c")).unwrap().inherits_reset);
     assert!(!p.styles.get(p.id("e")).unwrap().inherits_reset);
 }
+
+/// `::first-letter`, `::first-line` and `::placeholder` styles shape the
+/// boxes layout builds, so their appearing or disappearing rebuilds the
+/// element's children (CSS Pseudo 4 §3, §4).
+#[test]
+fn first_letter_and_first_line_appearing_or_disappearing_mark_children_dirty() {
+    let css = ".on p::first-letter { color: red } .on p::first-line { color: blue }";
+    let mut p = Page::new(PAGE, css);
+    let p1 = p.id("p1");
+    clear_layout_bits(&mut p);
+    p.set_class("main", "content on");
+    p.restyle();
+    let flags = p.doc.node(p1).flags;
+    assert!(
+        flags.contains(NodeFlags::LAYOUT_DIRTY | NodeFlags::CHILDREN_DIRTY),
+        "{flags:?}"
+    );
+    clear_layout_bits(&mut p);
+    p.set_class("main", "content");
+    p.restyle();
+    let flags = p.doc.node(p1).flags;
+    assert!(
+        flags.contains(NodeFlags::LAYOUT_DIRTY | NodeFlags::CHILDREN_DIRTY),
+        "{flags:?}"
+    );
+}
