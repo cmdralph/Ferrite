@@ -525,7 +525,10 @@ impl HeadlessPage {
             // Tasks the page queued and timers already due on the page
             // clock run as the event loop would while loading.
             guarded(&mut self.engine, Engine::drain_event_loop);
-            if self.engine.has_script_work() {
+            // Queued `<img>` event tasks hold back the window's `load`
+            // event (HTML §4.8.4.3): the next drain runs them, and the
+            // load event is not due before they have.
+            if self.engine.has_script_work() || self.engine.page.borrow().img_event_pending() {
                 if Instant::now() >= deadline {
                     self.timed_out = true;
                     let cmd = EngineCommand::Stop;

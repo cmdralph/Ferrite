@@ -258,6 +258,28 @@ fn image_elements_fire_load_and_error() {
     });
 }
 
+/// A headless load returns only after the window's `load` event: the event
+/// tasks of images, including the one a handler's new `src` (already
+/// decoded) queues at once, delay it. Nothing here pumps the page again
+/// after the load returns.
+#[test]
+fn headless_load_waits_for_the_window_load_event() {
+    js::on_tab_thread(|| {
+        let page = js::page(&format!(
+            "<!doctype html><img id=a><img id=b><script>\
+             const [a, b] = ['a', 'b'].map(id => document.getElementById(id));\
+             a.onload = () => {{ b.src = '{PNG}'; }};\
+             addEventListener('load', () => {{\
+               document.body.append(document.createElement('hr'));\
+             }});\
+             a.src = '{PNG}';\
+             </script>"
+        ));
+        assert_eq!(page.ready_state(), ferrite_engine::DocumentReadyState::Complete);
+        assert!(page.dump_dom().contains("<hr>"), "{}", page.dump_dom());
+    });
+}
+
 /// HTML §4.8.4.3: leaving the document is not a relevant mutation, so the
 /// request of a removed `<img>` goes on and fires its event, and inserting
 /// the element again with the same source makes no new request.
