@@ -1080,15 +1080,53 @@ fn own_doc_id(path: &str) -> Option<String> {
     }
 }
 
+/// The most variant ids [`find_test`] lists in its error.
+const SHOWN_VARIANTS: usize = 5;
+
+/// Fail when a filter that names a variant (it has a `?query` or a
+/// `#fragment`, and selects exactly that id) selects no test of `found`: a
+/// typo in the query, or a file that has no such variant. Without this the
+/// run would select nothing and succeed.
+pub fn check_variant_filters(filters: &[String], found: &Discovered) -> Result<(), String> {
+    for f in filters.iter().filter(|f| f.contains(['?', '#'])) {
+        let selects = |list: &[TestEntry]| list.iter().any(|e| id_matches(&e.id, f));
+        if !selects(&found.reftests) && !selects(&found.testharness) {
+            return Err(format!(
+                "{f}: no such variant (a variant is a test id with the ?query or #fragment \
+                 that `wpt list --ids` shows; or the kind is excluded by --type)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Load one entry by id (for `wpt show`): a WPT test of either kind or a
-/// Ferrite reftest.
+/// Ferrite reftest. The id of a file with variants selects its only variant;
+/// with several, the error lists them: `show` runs one test.
 pub fn find_test(locations: &Locations, id: &str) -> Result<Option<TestEntry>, String> {
     let all = discover_kinds(locations, &[id.to_string()], true, true)?;
-    Ok(all
-        .reftests
-        .into_iter()
-        .chain(all.testharness)
-        .find(|e| e.id == id))
+    check_variant_filters(&[id.to_string()], &all)?;
+    let mut found: Vec<TestEntry> = all.reftests.into_iter().chain(all.testharness).collect();
+    // Only the file's own variants count: a directory is not a test.
+    let file = file_part(id);
+    found.retain(|e| e.id == id || file_part(&e.id) == file);
+    if let Some(i) = found.iter().position(|e| e.id == id) {
+        return Ok(Some(found.swap_remove(i)));
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        n => {
+            let mut ids: Vec<&str> = found.iter().map(|e| e.id.as_str()).collect();
+            ids.sort_unstable();
+            let shown: Vec<&str> = ids.iter().take(SHOWN_VARIANTS).copied().collect();
+            let more = if n > SHOWN_VARIANTS { ", ..." } else { "" };
+            Err(format!(
+                "{id} has {n} variants; name one of them with its ?query or #fragment: {}{more}",
+                shown.join(", ")
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

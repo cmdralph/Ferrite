@@ -766,6 +766,26 @@ fn variants_are_tests_with_their_own_query() {
             .unwrap()
             .is_some()
     );
+    // `wpt show FILE`: the bare test, the only variant, or an error that
+    // lists the variants to choose from; a directory and a typo are not tests.
+    let found_id = |id: &str| {
+        manifest::find_test(&locations, id)
+            .unwrap()
+            .map(|e| e.id)
+            .unwrap_or_default()
+    };
+    assert_eq!(found_id("v/plain.html"), "v/plain.html");
+    assert_eq!(found_id("v/fragment.any.html"), "v/fragment.any.html#part");
+    assert_eq!(found_id("v"), "");
+    for file in ["v/mode.html", "v/w.window.html"] {
+        let e = manifest::find_test(&locations, file).unwrap_err();
+        assert!(
+            e.contains("2 variants") && e.contains(&format!("{file}?")),
+            "{e}"
+        );
+    }
+    let e = manifest::find_test(&locations, "v/mode.html?mode=nope").unwrap_err();
+    assert!(e.contains("no such variant"), "{e}");
 
     // They run, each with its own query.
     let renderer = EngineRenderer::new(locations.clone()).unwrap();

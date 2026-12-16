@@ -277,6 +277,7 @@ const HEADER: &str = "\
 # A test whose harness status is not OK also lists its passing subtests (PASS lines): a test
 # that gets further reveals subtests, and these tell which ones used to pass.
 # Names over 200 characters are cut and end in `…#<hash of the whole name>`.
+# The checkout's location in a name is `file:///wpt/` (the WPT root), whatever the checkout.
 # An id with a `?query` is a variant of a test file (`<meta name=variant>`, `// META: variant=`).
 # `wpt run` fails when a test regresses: it is NOTRUN, crashes or times out, its harness stops
 # being OK, fewer subtests pass, a subtest fails that is not listed here, or a listed passing
@@ -393,6 +394,20 @@ impl HarnessDiff {
     pub fn fails(&self) -> bool {
         !self.regressions.is_empty() || !self.missing.is_empty()
     }
+}
+
+/// Whether `r`, the re-run of a regressed test, no longer regresses against
+/// `baseline`. Only `r` is judged: a baselined test the one-result re-run
+/// does not hold (a variant of the same file, which the id of `r` also
+/// selects) is not `missing` here, it was not re-run.
+pub fn rerun_is_clean(baseline: &Baseline, r: &TestResult) -> bool {
+    compare_baseline(
+        baseline,
+        std::slice::from_ref(r),
+        std::slice::from_ref(&r.id),
+    )
+    .regressions
+    .is_empty()
 }
 
 /// The most names listed in a regression reason.
@@ -759,6 +774,27 @@ mod tests {
             assert!(parse_baseline(bad).is_err(), "{bad:?}");
         }
         assert!(parse_baseline("# only comments\n\n").unwrap().is_empty());
+    }
+
+    /// A clean re-run of a test whose file also has baselined variants is
+    /// accepted: the variants are not in the one-result re-run, which is not
+    /// a reason to keep the first result (they were not re-run).
+    #[test]
+    fn a_clean_rerun_is_accepted_beside_baselined_variants() {
+        let both = [
+            ok("v/plain.html", &[("a", true)]),
+            ok("v/plain.html?x=1", &[("a", true)]),
+        ];
+        let baseline: Baseline = both
+            .iter()
+            .filter_map(|r| Some((r.id.clone(), entry_of(r)?)))
+            .collect();
+        assert_eq!(baseline.len(), 2);
+        let clean = ok("v/plain.html", &[("a", true)]);
+        assert!(rerun_is_clean(&baseline, &clean));
+        // A re-run that still regresses is not.
+        let worse = ok("v/plain.html", &[("a", false)]);
+        assert!(!rerun_is_clean(&baseline, &worse));
     }
 
     #[test]
