@@ -317,12 +317,23 @@ fn resolve_self(
     }
 }
 
-/// Does `normal` self-alignment behave as `start` for this item (replaced
-/// elements and boxes with a preferred aspect ratio, Box Alignment 3
-/// §6.1)?
-fn normal_is_start(l: &Layouter<'_>, id: BoxId) -> bool {
+/// Does `normal` self-alignment behave as `start` for this item, in the
+/// inline and in the block axis (Grid 2 §6.2 "Grid Item Sizing", Box
+/// Alignment 3 §6.1)? Replaced elements: in both. A non-replaced box with
+/// a preferred aspect ratio is sized as a block-level box (CSS Sizing 4
+/// §5.1): with an `auto` height it fills its area in the inline axis (an
+/// `auto` width is stretch-fit, so an empty box is not zero wide) and its
+/// height follows from the ratio; with a definite height its width follows
+/// from the ratio (`start`). Its height is never stretched over the ratio.
+fn normal_is_start(l: &Layouter<'_>, id: BoxId) -> (bool, bool) {
     let b = l.b(id);
-    matches!(b.kind, BoxKind::Replaced(_)) || b.style.box_.aspect_ratio.is_some()
+    if matches!(b.kind, BoxKind::Replaced(_)) {
+        (true, true)
+    } else if b.style.box_.aspect_ratio.is_some() {
+        (matches!(b.style.box_.height, Size::Length(_)), true)
+    } else {
+        (false, false)
+    }
 }
 
 fn build_grid(
@@ -442,7 +453,7 @@ fn build_grid(
         .zip(&placement.areas)
         .map(|(&(_, _, c), &area)| {
             let cs = l.b(c).style.clone();
-            let start = normal_is_start(l, c);
+            let (start_inline, start_block) = normal_is_start(l, c);
             let item_rtl = cs.inherited.direction == Direction::Rtl;
             let (justify_safe, align_safe) = safe_flags(&cs, fg);
             Item {
@@ -456,7 +467,7 @@ fn build_grid(
                     true,
                     rtl,
                     item_rtl,
-                    start,
+                    start_inline,
                 ),
                 align: resolve_self(
                     cs.flex_grid.align_self,
@@ -464,7 +475,7 @@ fn build_grid(
                     false,
                     rtl,
                     item_rtl,
-                    start,
+                    start_block,
                 ),
                 style: cs,
                 area,

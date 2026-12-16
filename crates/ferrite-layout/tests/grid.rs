@@ -371,6 +371,30 @@ fn aspect_ratio_transfers_definite_sizes() {
     assert_eq!(l.rect("a"), r(0.0, 0.0, 80.0, 40.0));
 }
 
+/// Grid 2 §6.2: `normal` sizes a non-replaced box with a preferred aspect
+/// ratio as a block-level box: an `auto` height leaves the width stretched
+/// over the area (the height follows from the ratio), a definite height
+/// gives the width through the ratio.
+#[test]
+fn normal_alignment_of_aspect_ratio_items_is_block_level_sizing() {
+    let html = |w: u32, item: &str| {
+        format!(
+            "<style>#g {{ display: grid; grid-template-columns: 1fr 1fr; width: {w}px }}
+                    #a {{ aspect-ratio: 1.5; {item} }}</style>
+             <div id=g><div id=a></div><div id=s></div></div>"
+        )
+    };
+    for w in [200, 150] {
+        let l = grid(&html(w, ""));
+        let col = w as f32 / 2.0;
+        approx(l.rect("a"), r(0.0, 0.0, col, col / 1.5));
+        // The sibling fills its column and the row the item made.
+        approx(l.rect("s"), r(col, 0.0, col, col / 1.5));
+    }
+    let l = grid(&html(200, "height: 20px"));
+    approx(l.rect("a"), r(0.0, 0.0, 30.0, 20.0));
+}
+
 #[test]
 fn flexible_rows_of_an_auto_height_grid_rerun_against_its_height() {
     let l = grid(

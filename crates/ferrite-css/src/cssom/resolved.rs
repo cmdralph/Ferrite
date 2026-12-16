@@ -1165,7 +1165,9 @@ fn grid_template(t: &GridTemplate, used: &Option<UsedGridAxis>) -> String {
             }
             return s;
         }
-        if !axis.sizes.is_empty() {
+        // A `subgrid` list on a box that is no subgrid (its parent is no
+        // grid container) stays as specified.
+        if !axis.sizes.is_empty() && !matches!(t, GridTemplate::Subgrid(_)) {
             return match t {
                 GridTemplate::Tracks(items) => used_track_list(items, axis),
                 _ => join(&axis.sizes, " ", |size| px(*size)),
