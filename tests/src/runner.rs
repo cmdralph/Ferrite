@@ -282,7 +282,8 @@ impl<R: Renderer> Runner<R> {
             return TestResult::for_entry(entry, Status::NotRun, Some(reason.clone()));
         }
         if entry.kind == TestKind::Testharness {
-            return self.run_harness(entry);
+            let result = self.run_harness(entry);
+            return self.neutralized(result);
         }
         let out_dir = self.locations.output_dir_for(&entry.id);
         if write_images {
@@ -369,6 +370,18 @@ impl<R: Renderer> Runner<R> {
             }
         }
         result.ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.neutralized(result)
+    }
+
+    /// `result` with the checkout's location replaced in its message and
+    /// notes ([`Locations::neutralize`]): they are stored and compared, and
+    /// must not name a home directory. (A subtest's name and message were
+    /// done when the report was read, before the name is cut and hashed.)
+    fn neutralized(&self, mut result: TestResult) -> TestResult {
+        result.message = result.message.map(|m| self.locations.neutralize(&m));
+        for note in &mut result.notes {
+            *note = self.locations.neutralize(note);
+        }
         result
     }
 

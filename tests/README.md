@@ -46,9 +46,17 @@ cargo test -p ferrite-tests                                           # unit tes
 for each kind, writes `tests/output/results.json` (reftests) and
 `results-testharness.json` (full runs) or the `-partial` files, and exits
 with status 1 if a test regressed against its baseline (regressed tests are
-re-run once first, to filter out flakes). Paths are WPT paths
+re-run once first, to filter out flakes; each test whose first result the
+re-run replaced is named, with its first status and message, and keeps a
+`flaky:` note) or a baselined test is no longer in the run (removed from
+discovery: its coverage is lost). A baselined test that is now NOTRUN is a
+regression. Paths are WPT paths
 (`css/CSS2/borders`, `dom/abort/event.any.html`), files or directories on
-disk, or `ferrite`; they filter both kinds. `--type reftest|testharness|all`
+disk, or `ferrite` (the WPT root directory selects the WPT tests only, not
+`ferrite`); a `.any.js` / `.window.js` / `.worker.js` path selects the test
+it makes, and a file with variants (below) selects all of them, or one with
+its query (`html/syntax/parsing/html5lib_url.html?file=svg`; a query that
+names no test is an error, not an empty run); they filter both kinds. `--type reftest|testharness|all`
 (default `all`) picks the kinds; `update-baselines`, `update-testing-md`,
 `show` and `list` handle both.
 
@@ -102,7 +110,10 @@ and `console.error` messages are in a result's notes (`wpt show TEST`).
 
 ### Incremental updates
 
-A document with scripts is rendered twice: as its scripts left it, through
+A document in which script may have run (it has a `script` element or an
+event handler attribute such as `onload=`, or its source has a `<script`
+start tag, since a script can remove itself) is rendered twice: as its
+scripts left it, through
 the incremental style and layout updates, and once more with every style and
 box computed from scratch. The two images must be equal. `wpt run` lists the
 tests where they are not under **STALE**, and their notes give the number of
@@ -144,7 +155,8 @@ their XML content type (`HeadlessPage::load_bytes`). The mapping is XML-aware
 `tests/baselines/wpt-reftests.txt` lists every PASS. Update it after an
 intentional change with `wpt update-baselines [PATHS]` (runs PATHS; entries
 outside PATHS are kept) or `wpt update-baselines --last-run` (takes the PASSes
-of the last full run without running again), and commit it with the change;
+of the last full run without running again; it cannot be combined with PATHS,
+because it takes the whole run), and commit it with the change;
 a number may only go down with an explanation. `wpt update-testing-md`
 regenerates the section of `TESTING.md` between the `wpt-reftests` markers
 from the last full run (`--run` runs everything first); the testharness.js
@@ -189,9 +201,19 @@ A document is a testharness.js test when it has a `<script src>` ending in
 wrapper document WPT's server builds (testharness.js, the report script,
 the `// META: script=` includes, `<div id=log>`, the file) and runs its
 window variant, under the id WPT's manifest gives it: `dom/x.any.html`,
-`dom/x.window.html`. Files whose `// META: global=` leaves out `window` have
-no window variant and are not listed; variants (`<meta name=variant>`,
-`// META: variant=`) are not expanded. The NOTRUN rules are the reftests':
+`dom/x.window.html`. **Variants** (`<meta name=variant content="?a=b">`,
+`// META: variant=?a=b`) are expanded as WPT's manifest does: one test per
+variant, whose id is the file's followed by the variant
+(`html/syntax/parsing/html5lib_url.html?file=svg`,
+`dom/idlharness.window.html?include=Node`), loaded from the URL with that
+query (the page sees it in `location.search`); the bare file is not a test
+when it has variants. A variant is empty (the bare file) or starts with `?` or
+`#`; others are ignored, with a note on the entries. Worker tests cannot
+run: a `.worker.js` file and a `.any.js` file whose `// META: global=` leaves
+out `window` are NOTRUN (`needs a worker global`) under the ids WPT gives
+them (`dom/x.worker.html`, `dom/x.any.worker.html`, `...sharedworker.html`,
+`...serviceworker.html`); the worker variants of a `.any.js` file that also
+has a window variant are not listed. The NOTRUN rules are the reftests':
 `.sub.`/`.https.`/`.h2.`/`.www.` files and a root-relative script or
 `META: script=` include that is not vendored (`/resources/testdriver.js`,
 `/resources/check-layout-th.js`, `/common/*.js`, ...; the reason names it).
@@ -226,8 +248,16 @@ passed; TIMEOUT when the harness never completed (the loop gave up) or its
 status is TIMEOUT; CRASH on an engine panic or a worker that died; FAIL
 otherwise (harness status ERROR or PRECONDITION_FAILED, a failing subtest,
 a document that cannot be loaded). Subtest statuses are PASS, FAIL,
-TIMEOUT, NOTRUN and PRECONDITION_FAILED. Subtest names can repeat and are
-cut to 200 characters; messages to 300.
+TIMEOUT, NOTRUN and PRECONDITION_FAILED. Subtest names can repeat; names
+over 200 characters are cut to 200 and end in `…#` and a hash of the whole
+name (so names that differ only after the cut stay distinct; the report
+script itself cuts names at 1000 characters); messages are cut to 300. A
+test with more than 20,000 subtests is a harness ERROR (the rest are not
+looked at), never a PASS. Names, messages and notes never show where the
+checkout is: the WPT root (as a `file:` URL or a path) is written
+`file:///wpt/`, `tests/reftests` `file:///ferrite/` and `tests/resources`
+`file:///ferrite-resources/`, before a name is cut and hashed
+(`Locations::neutralize`), so baselines are the same in every checkout.
 
 **Canary.** Before the first testharness.js test, each worker runs a tiny
 document with one passing, one failing and one async test and checks that
@@ -242,18 +272,24 @@ dom/abort/event.any.html OK 16/16
 dom/nodes/Node-textContent.html OK 79/81
   FAIL "For Element nodes, textContent should be the concatenation"
   FAIL "Duplicate names appear once per subtest"
-dom/ranges/Range-set.html TIMEOUT 0/12
+dom/ranges/Range-set.html TIMEOUT 1/12
+  FAIL "Range.setStart"
+  PASS "Range.setEnd"
+html/syntax/parsing/html5lib_url.html?file=svg OK 9/9
 ```
 
 One line per test that ran (harness status or CRASH, subtests passed/total),
-then one line per subtest that did not pass. It shrinks as the engine
-improves. A test **regressed** when it crashes or times out and did not
-before, its harness status was OK and is not, fewer subtests pass, or a
-subtest fails that the baseline does not list (matched by name, duplicates
-as a multiset; a test whose harness had not completed cleanly before may
-list more subtests than the baseline knows when it gets further, as long as
-the passed count does not fall). `wpt run` exits 1 on regressions after one
-re-run of the regressed tests; `wpt update-baselines --type testharness`
+then one line per subtest that did not pass; a test whose harness status is
+not OK also lists the subtests that pass (`PASS` lines). It shrinks as the
+engine improves. A test **regressed** when it is now NOTRUN, or crashes or
+times out and did not before, its harness status was OK and is not, fewer
+subtests pass, a subtest fails that the baseline does not list (matched by
+name, duplicates as a multiset; a test whose harness had not completed
+cleanly before may list more subtests than the baseline knows when it gets
+further), or, for such a test, a subtest the baseline lists as passing does
+not pass any more (so a newly reached passing subtest cannot hide a lost
+one). `wpt run` exits 1 on regressions after one re-run of the regressed
+tests, and when a baselined test is not found any more; `wpt update-baselines --type testharness`
 (`--last-run` to reuse the last full run) rewrites it.
 
 **Flakiness.** The page's clock is virtual and paced against replies from

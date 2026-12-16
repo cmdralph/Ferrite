@@ -8,38 +8,53 @@
 //!
 //! # The baseline
 //!
-//! One line per test that ran (NOTRUN tests are not listed), sorted by id:
+//! One line per test that ran (a test that is NOTRUN is not listed), sorted
+//! by id. An id is the test's path, followed by its variant's `?query` or
+//! `#fragment` if it has one (`<meta name=variant>`, `// META: variant=`):
 //!
 //! ```text
 //! <test id> <status> <passed>/<total>
 //!   <FAIL|TIMEOUT|NOTRUN|PRECONDITION_FAILED> "<subtest name, JSON-escaped>"
+//!   PASS "<subtest name, JSON-escaped>"
 //! ```
 //!
 //! followed by one indented line per subtest that did not pass, in the
 //! harness's order. `<status>` is the harness status (`OK`, `ERROR`,
 //! `TIMEOUT`, `PRECONDITION_FAILED`), `CRASH` for an engine panic or a
 //! worker that died, and `ERROR` for a document that could not be loaded.
-//! Names are cut to [`crate::testharness::MAX_NAME_CHARS`] characters;
-//! several subtests may share a name (they are matched as a multiset). The
-//! file shrinks as the engine improves: a fully passing test is one line.
+//! A test whose status is not `OK` also lists the subtests that **pass**
+//! (`PASS` lines, after the others): such a test reveals more subtests as it
+//! gets further, so "which subtests passed" cannot be derived from the ones
+//! that fail. Names longer than [`crate::testharness::MAX_NAME_CHARS`] are
+//! cut and end in a hash of the whole name, so that names which differ only
+//! after the cut stay distinct; several subtests may still share a name
+//! (they are matched as a multiset). The file shrinks as the engine
+//! improves: a fully passing test is one line.
 //!
 //! # Regressions
 //!
 //! A test of the baseline regressed when, in the new run,
-//! - it crashes or times out and did not before;
+//! - it is NOTRUN, or crashes or times out and did not before;
 //! - its harness status was `OK` and is not any more;
 //! - fewer subtests pass than the baseline says;
 //! - a subtest that does not pass is not among the baseline's failing
 //!   subtests (by name) — unless the test's harness had not completed
 //!   cleanly before and now lists more subtests than it did, since a test
-//!   that gets further reveals subtests the baseline never saw (the
-//!   passed count still must not fall).
+//!   that gets further reveals subtests the baseline never saw;
+//! - the harness had not completed cleanly before and a subtest the
+//!   baseline lists as passing does not pass any more (also when the test
+//!   got further and its totals grew: a newly reached passing subtest must
+//!   not hide a lost one).
+//!
+//! A baselined test that the run did not produce at all (it was removed from
+//! discovery) is reported as missing; `wpt run` fails on it like on a
+//! regression, `wpt update-baselines` drops it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::manifest::id_matches;
+use crate::manifest;
 use crate::report::{Counts, RunRecord, group_of};
 use crate::runner::{Status, TestResult};
 use crate::testharness::{HarnessStatus, SubtestStatus};
@@ -204,6 +219,10 @@ pub struct BaselineEntry {
     pub total: usize,
     /// The subtests that did not pass.
     pub failing: Vec<(SubtestStatus, String)>,
+    /// The names of the subtests that passed, kept (in the baseline file)
+    /// only when `status` is not `OK`: the others are the ones not listed
+    /// in `failing`.
+    pub passing: Vec<String>,
 }
 
 /// The baseline: test id → entry.
@@ -211,6 +230,13 @@ pub type Baseline = BTreeMap<String, BaselineEntry>;
 
 /// The baseline entry of a result (`None` for NOTRUN).
 pub fn entry_of(r: &TestResult) -> Option<BaselineEntry> {
+    entry_with(r, false)
+}
+
+/// [`entry_of`], with the names of the passing subtests also when the
+/// harness status is `OK` if `all_passing` (a comparison needs them for the
+/// run it judges, the file keeps them for non-OK tests only).
+fn entry_with(r: &TestResult, all_passing: bool) -> Option<BaselineEntry> {
     if r.status == Status::NotRun {
         return None;
     }
@@ -221,6 +247,7 @@ pub fn entry_of(r: &TestResult) -> Option<BaselineEntry> {
         (_, None) => HarnessStatus::Error.as_str(),
     };
     let (passed, total) = r.subtest_counts();
+    let keep_passing = all_passing || status != "OK";
     Some(BaselineEntry {
         status: status.to_string(),
         passed,
@@ -231,6 +258,15 @@ pub fn entry_of(r: &TestResult) -> Option<BaselineEntry> {
             .filter(|t| t.status != SubtestStatus::Pass)
             .map(|t| (t.status, t.name.clone()))
             .collect(),
+        passing: if keep_passing {
+            r.subtests
+                .iter()
+                .filter(|t| t.status == SubtestStatus::Pass)
+                .map(|t| t.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -238,8 +274,14 @@ const HEADER: &str = "\
 # testharness.js results (WPT ids relative to tests/data/wpt): one line per test that ran,
 #   <id> <harness status> <subtests passed>/<subtests total>
 # then one indented line per subtest that does not pass: its status and name (JSON string).
-# `wpt run` fails when a test regresses: it crashes or times out, its harness stops being OK,
-# fewer subtests pass, or a subtest fails that is not listed here. `wpt update-baselines`
+# A test whose harness status is not OK also lists its passing subtests (PASS lines): a test
+# that gets further reveals subtests, and these tell which ones used to pass.
+# Names over 200 characters are cut and end in `…#<hash of the whole name>`.
+# The checkout's location in a name is `file:///wpt/` (the WPT root), whatever the checkout.
+# An id with a `?query` is a variant of a test file (`<meta name=variant>`, `// META: variant=`).
+# `wpt run` fails when a test regresses: it is NOTRUN, crashes or times out, its harness stops
+# being OK, fewer subtests pass, a subtest fails that is not listed here, or a listed passing
+# subtest stops passing; it also fails when a listed test is not found. `wpt update-baselines`
 # rewrites this file; it shrinks as the engine improves.
 ";
 
@@ -248,9 +290,14 @@ pub fn format_baseline(baseline: &Baseline) -> String {
     let mut s = String::from(HEADER);
     for (id, e) in baseline {
         let _ = writeln!(s, "{id} {} {}/{}", e.status, e.passed, e.total);
+        let json = |name: &str| serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
         for (status, name) in &e.failing {
-            let json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
-            let _ = writeln!(s, "  {} {json}", status.as_str());
+            let _ = writeln!(s, "  {} {}", status.as_str(), json(name));
+        }
+        if e.status != "OK" {
+            for name in &e.passing {
+                let _ = writeln!(s, "  {} {}", SubtestStatus::Pass.as_str(), json(name));
+            }
         }
     }
     s
@@ -273,7 +320,13 @@ pub fn parse_baseline(text: &str) -> Result<Baseline, String> {
                 .as_ref()
                 .ok_or_else(|| bad("subtest before a test"))?;
             if let Some(e) = out.get_mut(id) {
-                e.failing.push((status, name));
+                if status != SubtestStatus::Pass {
+                    e.failing.push((status, name));
+                } else if e.status == "OK" {
+                    return Err(bad("PASS line under a test whose harness status is OK"));
+                } else {
+                    e.passing.push(name);
+                }
             }
             continue;
         }
@@ -296,6 +349,7 @@ pub fn parse_baseline(text: &str) -> Result<Baseline, String> {
                 passed,
                 total,
                 failing: Vec::new(),
+                passing: Vec::new(),
             },
         );
         current = Some((*id).to_string());
@@ -325,7 +379,8 @@ pub fn write_baseline(path: &Path, baseline: &Baseline) -> Result<(), String> {
 pub struct HarnessDiff {
     /// Regressed tests with the reasons (see the module docs).
     pub regressions: Vec<(String, String)>,
-    /// Baseline tests in scope that the run did not produce.
+    /// Baseline tests in scope that the run did not produce (removed from
+    /// discovery).
     pub missing: Vec<String>,
     /// Tests that ran and are not in the baseline.
     pub new_tests: Vec<String>,
@@ -333,7 +388,69 @@ pub struct HarnessDiff {
     pub improved: usize,
 }
 
-/// Why `now` is worse than `base`, if it is.
+impl HarnessDiff {
+    /// Whether `wpt run` exits non-zero: a test regressed, or a baselined
+    /// test is not in the run any more (its subtests are not run either).
+    pub fn fails(&self) -> bool {
+        !self.regressions.is_empty() || !self.missing.is_empty()
+    }
+}
+
+/// Whether `r`, the re-run of a regressed test, no longer regresses against
+/// `baseline`. Only `r` is judged: a baselined test the one-result re-run
+/// does not hold (a variant of the same file, which the id of `r` also
+/// selects) is not `missing` here, it was not re-run.
+pub fn rerun_is_clean(baseline: &Baseline, r: &TestResult) -> bool {
+    compare_baseline(
+        baseline,
+        std::slice::from_ref(r),
+        std::slice::from_ref(&r.id),
+    )
+    .regressions
+    .is_empty()
+}
+
+/// The most names listed in a regression reason.
+const SHOWN_NAMES: usize = 3;
+
+fn name_list(names: &[&str]) -> String {
+    let shown: Vec<String> = names
+        .iter()
+        .take(SHOWN_NAMES)
+        .map(|n| format!("{n:?}"))
+        .collect();
+    format!(
+        "{}{}",
+        shown.join(", "),
+        if names.len() > SHOWN_NAMES {
+            ", …"
+        } else {
+            ""
+        }
+    )
+}
+
+/// The names of `wanted` that `have` does not cover, as multisets.
+fn uncovered<'a>(
+    wanted: impl IntoIterator<Item = &'a str>,
+    have: impl IntoIterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let mut left: HashMap<&str, usize> = HashMap::new();
+    for name in have {
+        *left.entry(name).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for name in wanted {
+        match left.get_mut(name) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => out.push(name),
+        }
+    }
+    out
+}
+
+/// Why `now` is worse than `base`, if it is. `now` must list its passing
+/// subtests whatever its status ([`entry_with`]).
 fn regression(base: &BaselineEntry, now: &BaselineEntry) -> Option<String> {
     let mut why: Vec<String> = Vec::new();
     for bad in ["CRASH", "TIMEOUT"] {
@@ -347,27 +464,35 @@ fn regression(base: &BaselineEntry, now: &BaselineEntry) -> Option<String> {
     if now.passed < base.passed {
         why.push(format!("{} -> {} subtests pass", base.passed, now.passed));
     }
-    // Failing subtests not listed in the baseline, by name (a multiset).
-    let mut listed: HashMap<&str, usize> = HashMap::new();
-    for (_, name) in &base.failing {
-        *listed.entry(name.as_str()).or_default() += 1;
-    }
+    // Failing subtests not listed in the baseline, by name (a multiset). A
+    // test that did not complete cleanly before and now lists more
+    // subtests got further: subtests the baseline never saw may fail.
     let reveals_more = base.status != "OK" && now.total > base.total;
     if !reveals_more {
-        let mut unlisted: Vec<&str> = Vec::new();
-        for (_, name) in &now.failing {
-            match listed.get_mut(name.as_str()) {
-                Some(n) if *n > 0 => *n -= 1,
-                _ => unlisted.push(name),
-            }
-        }
+        let unlisted = uncovered(
+            now.failing.iter().map(|(_, n)| n.as_str()),
+            base.failing.iter().map(|(_, n)| n.as_str()),
+        );
         if !unlisted.is_empty() {
-            let shown: Vec<String> = unlisted.iter().take(3).map(|n| format!("{n:?}")).collect();
             why.push(format!(
-                "{} subtest(s) fail that did not before: {}{}",
+                "{} subtest(s) fail that did not before: {}",
                 unlisted.len(),
-                shown.join(", "),
-                if unlisted.len() > 3 { ", …" } else { "" }
+                name_list(&unlisted)
+            ));
+        }
+    }
+    // Passing subtests the baseline names must still pass: the counts alone
+    // cannot tell a lost subtest from a newly reached one.
+    if base.status != "OK" {
+        let lost = uncovered(
+            base.passing.iter().map(String::as_str),
+            now.passing.iter().map(String::as_str),
+        );
+        if !lost.is_empty() {
+            why.push(format!(
+                "{} subtest(s) that passed before do not pass: {}",
+                lost.len(),
+                name_list(&lost)
             ));
         }
     }
@@ -382,17 +507,31 @@ pub fn compare_baseline(
 ) -> HarnessDiff {
     let by_id: HashMap<&str, BaselineEntry> = results
         .iter()
-        .filter_map(|r| entry_of(r).map(|e| (r.id.as_str(), e)))
+        .filter_map(|r| entry_with(r, true).map(|e| (r.id.as_str(), e)))
         .collect();
-    let in_scope = |id: &str| filters.is_empty() || filters.iter().any(|f| id_matches(id, f));
+    // Tests the run did not run: a baselined one is a regression, as for
+    // reftests (it is not "missing": it is still discovered).
+    let not_run: HashMap<&str, &str> = results
+        .iter()
+        .filter(|r| r.status == Status::NotRun)
+        .map(|r| (r.id.as_str(), r.message.as_deref().unwrap_or("no reason")))
+        .collect();
     let mut d = HarnessDiff::default();
-    for (id, base) in baseline.iter().filter(|(id, _)| in_scope(id)) {
+    for (id, base) in baseline
+        .iter()
+        .filter(|(id, _)| manifest::in_scope(id, filters))
+    {
         match by_id.get(id.as_str()) {
             Some(now) => match regression(base, now) {
                 Some(why) => d.regressions.push((id.clone(), why)),
                 None => d.improved += usize::from(now.passed > base.passed),
             },
-            None => d.missing.push(id.clone()),
+            None => match not_run.get(id.as_str()) {
+                Some(reason) => d
+                    .regressions
+                    .push((id.clone(), format!("now NOTRUN: {reason}"))),
+                None => d.missing.push(id.clone()),
+            },
         }
     }
     let mut new_tests: Vec<String> = by_id
@@ -412,7 +551,7 @@ pub fn updated_baseline(
     results: &[TestResult],
     filters: &[String],
 ) -> Baseline {
-    let in_scope = |id: &str| filters.is_empty() || filters.iter().any(|f| id_matches(id, f));
+    let in_scope = |id: &str| manifest::in_scope(id, filters);
     let mut out: Baseline = baseline
         .iter()
         .filter(|(id, _)| !in_scope(id))
@@ -509,9 +648,10 @@ pub fn testing_md_section(record: &RunRecord, baseline_len: usize) -> String {
     let _ = writeln!(
         s,
         "Baseline: `tests/baselines/wpt-testharness.txt` ({baseline_len} tests, with every failing \
-         subtest). `wpt run` exits non-zero when a test regresses: it crashes or times out, its \
-         harness status stops being OK, fewer subtests pass, or a subtest fails that the baseline \
-         does not list.\n"
+         subtest). `wpt run` exits non-zero when a test regresses: it is now NOTRUN, crashes or times out, \
+         its harness status stops being OK, fewer subtests pass, a subtest fails that the baseline \
+         does not list, or (for a test whose harness was not OK) a listed passing subtest stops \
+         passing; and when a baselined test is not found any more.\n"
     );
     s.push_str(
         "How to run (release build recommended; see `tests/README.md`):\n\n\
@@ -634,6 +774,27 @@ mod tests {
             assert!(parse_baseline(bad).is_err(), "{bad:?}");
         }
         assert!(parse_baseline("# only comments\n\n").unwrap().is_empty());
+    }
+
+    /// A clean re-run of a test whose file also has baselined variants is
+    /// accepted: the variants are not in the one-result re-run, which is not
+    /// a reason to keep the first result (they were not re-run).
+    #[test]
+    fn a_clean_rerun_is_accepted_beside_baselined_variants() {
+        let both = [
+            ok("v/plain.html", &[("a", true)]),
+            ok("v/plain.html?x=1", &[("a", true)]),
+        ];
+        let baseline: Baseline = both
+            .iter()
+            .filter_map(|r| Some((r.id.clone(), entry_of(r)?)))
+            .collect();
+        assert_eq!(baseline.len(), 2);
+        let clean = ok("v/plain.html", &[("a", true)]);
+        assert!(rerun_is_clean(&baseline, &clean));
+        // A re-run that still regresses is not.
+        let worse = ok("v/plain.html", &[("a", false)]);
+        assert!(!rerun_is_clean(&baseline, &worse));
     }
 
     #[test]
@@ -779,6 +940,131 @@ mod tests {
         let new = updated_baseline(&base, &[ok("a/1.html", &[("x", false)])], &["a".into()]);
         assert_eq!(new["a/1.html"].passed, 0);
         assert_eq!(new["b/1.html"], base["b/1.html"]);
+    }
+
+    /// A baselined test that is now NOTRUN regressed (its subtests are no
+    /// longer run); one that is not in the run at all is missing, and both
+    /// fail `wpt run`.
+    #[test]
+    fn a_test_that_no_longer_runs_fails_the_run() {
+        let base = updated_baseline(
+            &Baseline::new(),
+            &[
+                ok("t/a.html", &[("x", true)]),
+                ok("t/b.html", &[("x", true)]),
+                ok("t/c.html", &[("x", true)]),
+            ],
+            &[],
+        );
+        let now = [
+            TestResult::new(
+                "t/a.html",
+                Status::NotRun,
+                Some("missing script /x.js".into()),
+            ),
+            ok("t/b.html", &[("x", true)]),
+        ];
+        let d = compare_baseline(&base, &now, &["t".into()]);
+        assert_eq!(
+            d.regressions,
+            [(
+                "t/a.html".to_string(),
+                "now NOTRUN: missing script /x.js".to_string()
+            )]
+        );
+        assert_eq!(d.missing, ["t/c.html"]);
+        assert!(d.fails());
+        let only_missing = compare_baseline(&base, &now[1..], &["t/c.html".into()]);
+        assert!(only_missing.regressions.is_empty() && only_missing.fails());
+        let only_notrun = compare_baseline(&base, &now[..1], &["t/a.html".into()]);
+        assert!(only_notrun.missing.is_empty() && only_notrun.fails());
+        let fine = compare_baseline(&base, &now[1..], &["t/b.html".into()]);
+        assert!(!fine.fails(), "{fine:?}");
+        // Updating drops it: NOTRUN tests are not listed.
+        let updated = updated_baseline(&base, &now, &["t".into()]);
+        assert_eq!(updated.keys().collect::<Vec<_>>(), ["t/b.html"]);
+    }
+
+    /// A test whose harness had not completed cleanly may reveal subtests,
+    /// but a passing subtest it loses is still a regression, even when a
+    /// newly reached one passes in its place.
+    #[test]
+    fn a_newly_reached_subtest_does_not_hide_a_lost_one() {
+        let timeout = |subs: &[(&str, bool)]| {
+            result(
+                "t/click.html",
+                Status::Timeout,
+                Some(HarnessStatus::Timeout),
+                subs,
+            )
+        };
+        let before: Vec<(&str, bool)> = (0..33).map(|i| (NAMES[i], i < 11)).collect();
+        let base = updated_baseline(&Baseline::new(), &[timeout(&before)], &[]);
+        assert_eq!(base["t/click.html"].passing.len(), 11);
+        let filter = ["t/click.html".to_string()];
+        // One of the 11 now fails, and a 34th subtest passes: 11 -> 11 pass.
+        let mut after: Vec<(&str, bool)> = before.clone();
+        after[3].1 = false;
+        after.push((NAMES[33], true));
+        let d = compare_baseline(&base, &[timeout(&after)], &filter);
+        assert_eq!(d.regressions.len(), 1, "{d:?}");
+        assert!(
+            d.regressions[0]
+                .1
+                .contains("that passed before do not pass")
+                && d.regressions[0].1.contains(NAMES[3]),
+            "{d:?}"
+        );
+        // Getting further without losing any is fine, failing or passing.
+        let mut further = before.clone();
+        further.push((NAMES[33], true));
+        further.push((NAMES[34], false));
+        let d = compare_baseline(&base, &[timeout(&further)], &filter);
+        assert!(d.regressions.is_empty(), "{d:?}");
+        assert_eq!(d.improved, 1);
+        // Names are a multiset.
+        let twice = [("same", true), ("same", true), ("x", false)];
+        let base = updated_baseline(&Baseline::new(), &[timeout(&twice)], &[]);
+        let once = [("same", true), ("same", false), ("x", false), ("y", true)];
+        let d = compare_baseline(&base, &[timeout(&once)], &filter);
+        assert_eq!(d.regressions.len(), 1, "{d:?}");
+    }
+
+    const NAMES: [&str; 35] = [
+        "n00", "n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09", "n10", "n11", "n12",
+        "n13", "n14", "n15", "n16", "n17", "n18", "n19", "n20", "n21", "n22", "n23", "n24", "n25",
+        "n26", "n27", "n28", "n29", "n30", "n31", "n32", "n33", "n34",
+    ];
+
+    /// The passing subtests of a test that is not OK are in the file (and
+    /// only of those); files without them still read.
+    #[test]
+    fn passing_names_are_kept_for_tests_that_are_not_ok() {
+        let results = [
+            result(
+                "t/err.html",
+                Status::Fail,
+                Some(HarnessStatus::Error),
+                &[("ok one", true), ("bad", false), ("ok \"two\"", true)],
+            ),
+            ok("t/ok.html", &[("a", true), ("b", false)]),
+        ];
+        let base = updated_baseline(&Baseline::new(), &results, &[]);
+        let text = format_baseline(&base);
+        assert!(
+            text.contains(
+                "t/err.html ERROR 2/3\n  FAIL \"bad\"\n  PASS \"ok one\"\n  PASS \"ok \\\"two\\\"\"\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("t/ok.html OK 1/2\n  FAIL \"b\"\n"), "{text}");
+        assert!(!text.contains("PASS \"a\""), "{text}");
+        assert_eq!(parse_baseline(&text).unwrap(), base);
+        // The older format: no PASS lines.
+        let old = parse_baseline("t/err.html ERROR 2/3\n  FAIL \"bad\"\n").unwrap();
+        assert!(old["t/err.html"].passing.is_empty());
+        // PASS lines under an OK test are not what this module writes.
+        assert!(parse_baseline("t/ok.html OK 1/2\n  PASS \"a\"\n").is_err());
     }
 
     #[test]

@@ -46,7 +46,7 @@ use ferrite_paint::DisplayList;
 use ferrite_script::{BoaEngine, ScriptEngine};
 
 use crate::compare::{difference, is_blank};
-use crate::manifest::{Doc, Load};
+use crate::manifest::{self, Doc, Load};
 use crate::paths::{ABOUT_BLANK, Locations};
 use crate::source::{self, SourceKind};
 use crate::testharness::{self, Driven, HarnessReport, HarnessRun, HarnessStatus};
@@ -345,8 +345,12 @@ impl EngineRenderer {
 
     /// The wrapper document of a `.any.js` / `.window.js` test.
     fn wrapper_html(&self, doc: &Doc) -> Result<String, RenderError> {
-        let script = testharness::script_id(&doc.id)
-            .ok_or_else(|| RenderError::Load(format!("{} is not a wrapper id", doc.id)))?;
+        let script = testharness::script_id(&doc.id).ok_or_else(|| {
+            RenderError::Load(format!(
+                "{} is not a window wrapper (worker tests cannot run)",
+                doc.id
+            ))
+        })?;
         let path = self
             .locations
             .path_for_id(&script)
@@ -360,6 +364,39 @@ impl EngineRenderer {
             &meta,
             script.ends_with(".any.js"),
         ))
+    }
+
+    /// Whether script may have run in the loaded document, and so changed
+    /// it after the parse: the final DOM has a `script` element or an event
+    /// handler content attribute (`onload=...`), or the source has a
+    /// `<script` start tag (a script can remove itself, and the engine does
+    /// not tell the harness that one ran).
+    fn ran_script(&self, page: &HeadlessPage, doc: &Doc) -> bool {
+        if has_script_elements(page) {
+            return true;
+        }
+        let Some(path) = self.locations.path_for_id(&doc.id) else {
+            return false;
+        };
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() && m.len() <= manifest::MAX_DOCUMENT_BYTES => {}
+            _ => return false,
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        let xml = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "xht" | "xhtml" | "xml" | "svg"
+            )
+        });
+        let text = if xml {
+            source::decode_xml(&bytes)
+        } else {
+            source::decode_html(&bytes).0
+        };
+        has_script_start_tag(&text)
     }
 
     /// Load one document, wait until it is ready for its screenshot (see
@@ -379,8 +416,11 @@ impl EngineRenderer {
         for entry in page.compat().entries() {
             compat::report(entry.area, &entry.feature, &entry.detail);
         }
-        // Without scripts nothing changed after the load.
-        let fresh = has_scripts(&page).then(|| page.render_from_scratch());
+        // Without script nothing changed after the load: compare with a
+        // fresh layout whenever one could have run (see `ran_script`).
+        let fresh = self
+            .ran_script(&page, doc)
+            .then(|| page.render_from_scratch());
         Ok(Painted {
             list,
             fresh,
@@ -492,12 +532,15 @@ impl EngineRenderer {
         };
         let (completed, gave_up, report, dropped) = match driven {
             Driven::Crashed(reason) => return Err(RenderError::Crash(reason)),
-            Driven::Completed(json) => match testharness::parse_report(&json) {
+            Driven::Completed(json) => match testharness::parse_report_in(&json, &self.locations) {
                 Ok((_, report, dropped)) => (true, None, report, dropped),
                 Err(e) => (true, None, unreadable(e), 0),
             },
             Driven::GaveUp { reason, partial } => {
-                let (report, dropped) = match partial.as_deref().map(testharness::parse_report) {
+                let (report, dropped) = match partial
+                    .as_deref()
+                    .map(|j| testharness::parse_report_in(j, &self.locations))
+                {
                     Some(Ok((_, report, dropped))) => (report, dropped),
                     Some(Err(e)) => (unreadable(e), 0),
                     None => (
@@ -602,12 +645,28 @@ fn waits(page: &HeadlessPage) -> bool {
         .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == WAIT_CLASS))
 }
 
-fn has_scripts(page: &HeadlessPage) -> bool {
+/// Whether the document has a `script` element or an event handler content
+/// attribute (HTML §8.1.8.2: a name starting with `on`) on an element.
+fn has_script_elements(page: &HeadlessPage) -> bool {
     let doc = page.document();
     doc.descendants(doc.root()).any(|n| {
-        doc.element(n)
-            .is_some_and(|e| e.local_name().as_str() == "script")
+        doc.element(n).is_some_and(|e| {
+            e.local_name().as_str() == "script"
+                || e.attrs.iter().any(|a| {
+                    let name = a.name.local.as_str().as_bytes();
+                    name.len() > 2 && name[..2].eq_ignore_ascii_case(b"on")
+                })
+        })
     })
+}
+
+/// Whether `source` has a `<script` start tag (ASCII case-insensitive).
+/// One pass, no allocation.
+fn has_script_start_tag(source: &str) -> bool {
+    source
+        .as_bytes()
+        .windows(7)
+        .any(|w| w[0] == b'<' && w[1..].eq_ignore_ascii_case(b"script"))
 }
 
 fn script_errors(page: &HeadlessPage) -> Vec<String> {
@@ -846,6 +905,59 @@ mod tests {
                 "{load:?}: {:?}",
                 rendered.compat
             );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The comparison with a fresh layout is made for every document in
+    /// which script may have run: one with a `script` element, one with an
+    /// event handler attribute only (`<body onload=...>`), and one whose
+    /// script removed itself (the element is gone, the source has it). A
+    /// document without any is not laid out twice.
+    #[test]
+    fn scripted_documents_are_compared_with_a_fresh_layout() {
+        let dir = std::env::temp_dir().join(format!("ferrite-render-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("data").join("wpt")).unwrap();
+        std::fs::create_dir_all(dir.join("reftests")).unwrap();
+        let docs = [
+            (
+                "static",
+                "<!DOCTYPE html><p style='letter-spacing: 1px'>x</p>",
+                false,
+            ),
+            (
+                "script",
+                "<!DOCTYPE html><p id=a>x</p><script>document.getElementById('a').style.color='red'</script>",
+                true,
+            ),
+            (
+                "handler",
+                "<!DOCTYPE html><body onload=\"document.getElementById('a').style.letterSpacing='7em'\"><p id=a>x</p>",
+                true,
+            ),
+            (
+                "removed",
+                "<!DOCTYPE html><p id=a>x</p><SCRIPT>document.getElementById('a').style.color='red';\
+                 document.currentScript.remove()</SCRIPT>",
+                true,
+            ),
+            (
+                "not-a-handler",
+                "<!DOCTYPE html><p o=2 data-onclick=x id=a>x</p>",
+                false,
+            ),
+        ];
+        let mut renderer = EngineRenderer::new(Locations::new(&dir).unwrap()).unwrap();
+        for (name, html, scripted) in docs {
+            std::fs::write(dir.join("reftests").join(format!("{name}.html")), html).unwrap();
+            for load in [Load::Url, Load::PreprocessHtml] {
+                let doc = Doc {
+                    id: format!("ferrite/{name}.html"),
+                    load,
+                };
+                let painted = renderer.load_and_paint(&doc).unwrap();
+                assert_eq!(painted.fresh.is_some(), scripted, "{name} ({load:?})");
+            }
         }
         let _ = std::fs::remove_dir_all(dir);
     }

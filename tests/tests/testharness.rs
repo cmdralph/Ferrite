@@ -13,7 +13,9 @@ use ferrite_tests::paths::Locations;
 use ferrite_tests::pool::{FAULTS_ENV, PoolOptions, run_pool};
 use ferrite_tests::render::{EngineRenderer, RenderError, Renderer, check_harness_canary};
 use ferrite_tests::runner::{Runner, Status, TestResult};
-use ferrite_tests::testharness::{HarnessRun, HarnessStatus, MAX_NAME_CHARS, SubtestStatus};
+use ferrite_tests::testharness::{
+    HarnessRun, HarnessStatus, MAX_NAME_CHARS, SubtestStatus, cap_name,
+};
 
 const SCRIPTS: &str = "<script src=/resources/testharness.js></script>\
     <script src=/resources/testharnessreport.js></script>";
@@ -63,6 +65,18 @@ fn find<'a>(results: &'a [TestResult], id: &str) -> &'a TestResult {
             results.iter().map(|r| &r.id).collect::<Vec<_>>()
         )
     })
+}
+
+/// The page time of a result, parsed from its `page time: N ms` note.
+fn page_time(r: &TestResult) -> u64 {
+    r.notes
+        .iter()
+        .find_map(|n| {
+            n.strip_prefix("page time: ")
+                .and_then(|n| n.strip_suffix(" ms"))
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or_else(|| panic!("no page time note: {r:?}"))
 }
 
 fn names(r: &TestResult) -> Vec<(&str, SubtestStatus)> {
@@ -202,6 +216,9 @@ fn verdicts_on_synthetic_documents() {
         [
             "t/a.any.html",
             "t/b.window.html",
+            "t/c.any.serviceworker.html",
+            "t/c.any.sharedworker.html",
+            "t/c.any.worker.html",
             "t/d.any.html",
             "t/dup.html",
             "t/error.html",
@@ -224,11 +241,14 @@ fn verdicts_on_synthetic_documents() {
         "{pass:?}"
     );
     assert_eq!(pass.subtest_counts(), (2, 2));
+    assert!(page_time(pass) < 5_000, "{pass:?}");
 
     let dup = find(&results, "t/dup.html");
     assert_eq!(dup.status, Status::Fail);
     assert_eq!(dup.subtest_counts(), (3, 4));
-    let capped = format!("{}…", "n".repeat(MAX_NAME_CHARS));
+    // Cut names end in a hash of the whole name, within the limit.
+    let capped = cap_name(&long);
+    assert_eq!(capped.chars().count(), MAX_NAME_CHARS);
     assert_eq!(
         names(dup),
         [
@@ -255,9 +275,14 @@ fn verdicts_on_synthetic_documents() {
 
     let long_page = find(&results, "t/long.html");
     assert_eq!(long_page.status, Status::Pass, "{long_page:?}");
+    // The timer fires at 30 s of page time; the loop polls in steps of at
+    // most a second, so the report is read a step later at most. The wall
+    // time of the run (it paces itself against the wall clock) is not what
+    // is checked here.
+    let page_ms = page_time(long_page);
     assert!(
-        long_page.notes.iter().any(|n| n == "page time: 30000 ms") || long_page.ms < 5000,
-        "{long_page:?}"
+        (30_000..=32_000).contains(&page_ms),
+        "page time {page_ms} ms: {long_page:?}"
     );
 
     let explicit = find(&results, "t/explicit.html");
@@ -304,6 +329,17 @@ fn verdicts_on_synthetic_documents() {
     assert_eq!(names(any).len(), 2);
     let window = find(&results, "t/b.window.html");
     assert_eq!(window.status, Status::Pass, "{window:?}");
+    // A worker-only file is NOTRUN under the ids WPT gives its tests, and
+    // nothing pretends to run it in a window.
+    for id in [
+        "t/c.any.worker.html",
+        "t/c.any.sharedworker.html",
+        "t/c.any.serviceworker.html",
+    ] {
+        let worker = find(&results, id);
+        assert_eq!(worker.status, Status::NotRun, "{id}");
+        assert_eq!(worker.message.as_deref(), Some("needs a worker global"));
+    }
     let gone = find(&results, "t/d.any.html");
     assert_eq!(gone.status, Status::NotRun);
     assert_eq!(
@@ -379,10 +415,12 @@ fn discovery_rules() {
         [
             ("d/a.any.html", None),
             ("d/b.window.html", None),
+            ("d/c.worker.html", Some("needs a worker global")),
             (
                 "d/driver.html",
                 Some("missing script /resources/testdriver.js")
             ),
+            ("d/e.any.worker.html", Some("needs a worker global")),
             ("d/f.sub.any.html", Some("needs wptserve (.sub.)")),
             ("d/h.any.html", None),
             ("d/long.html", None),
@@ -419,7 +457,17 @@ fn discovery_rules() {
         ["d/b.window.html", "d/ok.html"]
     );
     assert_eq!(ids(&["d/a.any"]).len(), 0);
-    assert_eq!(ids(&["d"]).len(), 12);
+    assert_eq!(ids(&["d"]).len(), 14);
+    // A worker test is selected by its own id, by its script's wrapper id
+    // and by the script's id, and cannot run in a window.
+    assert_eq!(ids(&["d/c.worker.html"]), ["d/c.worker.html"]);
+    assert_eq!(ids(&["d/e.any.worker.html"]), ["d/e.any.worker.html"]);
+    assert_eq!(ids(&["d/e.any.html"]), ["d/e.any.worker.html"]);
+    assert_eq!(
+        ids(&["d/e.any.js"]).len(),
+        0,
+        "a script id is not a test id"
+    );
     // Long timeouts come from the meta element and from `// META: timeout=long`;
     // the pool gives those six times the time.
     let long: Vec<&str> = entries
@@ -583,4 +631,215 @@ fn workers_run_testharness_tests() {
         }
     }
     assert!(outcome.worker_restarts >= 1);
+}
+
+/// Variants: one test per `<meta name=variant>` and `// META: variant=`,
+/// with the variant after the id, the page loaded from that URL (it sees
+/// the query in `location.search`), the bare file not a test, and filters
+/// that select the file or one variant.
+#[test]
+fn variants_are_tests_with_their_own_query() {
+    let (dir, locations) = scratch("variants");
+    let wpt = &locations.wpt_root;
+    let page =
+        |metas: &str, body: &str| format!("<!DOCTYPE html>{metas}{SCRIPTS}<script>{body}</script>");
+    // The page checks the query it was loaded with against the variant.
+    write(
+        wpt,
+        "v/mode.html",
+        &page(
+            "<meta name=variant content=\"?mode=open\"><meta name=variant content=\"?mode=closed\">\
+             <meta name=variant content=\"?mode=open\">",
+            "test(() => { \
+               const mode = new URLSearchParams(location.search).get('mode'); \
+               assert_in_array(mode, ['open', 'closed']); \
+               assert_equals(new URL(location.href).searchParams.get('mode'), mode); \
+             }, 'mode from the query');\
+             test(() => assert_true(location.search.startsWith('?mode=')), 'search');",
+        ),
+    );
+    // An empty variant is the bare file; one that is not a variant is ignored.
+    write(
+        wpt,
+        "v/plain.html",
+        &page(
+            "<meta name=variant content=''><meta name=variant content='?x=1&y=a b'>\
+             <meta name=variant content='nope'><meta name=variant>",
+            "test(() => assert_true(location.search === '' || location.search === '?x=1&y=a%20b', \
+             location.search), 'search is the variant');",
+        ),
+    );
+    // `.window.js` / `.any.js` files take variants from their META header.
+    write(
+        wpt,
+        "v/w.window.js",
+        "// META: variant=?include=Node\n// META: variant=?exclude=Node\n\
+         test(() => assert_true(['?include=Node', '?exclude=Node'].includes(location.search)), \
+         'search ' + location.search);",
+    );
+    write(
+        wpt,
+        "v/fragment.any.js",
+        "// META: variant=#part\ntest(() => assert_equals(location.hash, '#part'), 'hash');",
+    );
+    // No variants: the bare file.
+    write(
+        wpt,
+        "v/bare.html",
+        &page(
+            "",
+            "test(() => assert_equals(location.search, ''), 'none');",
+        ),
+    );
+    // Worker-only files can have variants; each is a NOTRUN entry.
+    write(
+        wpt,
+        "v/work.any.js",
+        "// META: global=dedicatedworker\n// META: variant=?a\ntest(() => {});",
+    );
+
+    let entries = manifest::discover_testharness(&locations, &[]).unwrap();
+    let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "v/bare.html",
+            "v/fragment.any.html#part",
+            "v/mode.html?mode=closed",
+            "v/mode.html?mode=open",
+            "v/plain.html",
+            "v/plain.html?x=1&y=a%20b",
+            "v/w.window.html?exclude=Node",
+            "v/w.window.html?include=Node",
+            "v/work.any.worker.html?a",
+        ]
+    );
+    let by_id = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+    assert_eq!(
+        by_id("v/mode.html?mode=open").doc.id,
+        "v/mode.html?mode=open"
+    );
+    assert!(
+        by_id("v/plain.html")
+            .notes
+            .iter()
+            .any(|n| n.contains("ignored variant \"nope\"")),
+        "{:?}",
+        by_id("v/plain.html")
+    );
+    assert_eq!(
+        by_id("v/work.any.worker.html?a").notrun.as_deref(),
+        Some("needs a worker global")
+    );
+
+    // Filters: the file selects all its variants, a variant selects itself,
+    // a directory selects everything, another file selects nothing.
+    let ids_of = |filters: &[&str]| -> Vec<String> {
+        let f: Vec<String> = filters.iter().map(|s| s.to_string()).collect();
+        manifest::discover_testharness(&locations, &f)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect()
+    };
+    assert_eq!(
+        ids_of(&["v/mode.html"]),
+        ["v/mode.html?mode=closed", "v/mode.html?mode=open"]
+    );
+    assert_eq!(
+        ids_of(&["v/mode.html?mode=open"]),
+        ["v/mode.html?mode=open"]
+    );
+    assert_eq!(ids_of(&["v/w.window.html"]).len(), 2);
+    assert_eq!(
+        ids_of(&["v/w.window.html?include=Node"]),
+        ["v/w.window.html?include=Node"]
+    );
+    assert_eq!(
+        ids_of(&["v/fragment.any.html"]),
+        ["v/fragment.any.html#part"]
+    );
+    assert_eq!(ids_of(&["v/mode.html?mode=nope"]).len(), 0);
+    assert_eq!(ids_of(&["v"]).len(), 9);
+    assert!(
+        manifest::find_test(&locations, "v/mode.html?mode=closed")
+            .unwrap()
+            .is_some()
+    );
+    // `wpt show FILE`: the bare test, the only variant, or an error that
+    // lists the variants to choose from; a directory and a typo are not tests.
+    let found_id = |id: &str| {
+        manifest::find_test(&locations, id)
+            .unwrap()
+            .map(|e| e.id)
+            .unwrap_or_default()
+    };
+    assert_eq!(found_id("v/plain.html"), "v/plain.html");
+    assert_eq!(found_id("v/fragment.any.html"), "v/fragment.any.html#part");
+    assert_eq!(found_id("v"), "");
+    for file in ["v/mode.html", "v/w.window.html"] {
+        let e = manifest::find_test(&locations, file).unwrap_err();
+        assert!(
+            e.contains("2 variants") && e.contains(&format!("{file}?")),
+            "{e}"
+        );
+    }
+    let e = manifest::find_test(&locations, "v/mode.html?mode=nope").unwrap_err();
+    assert!(e.contains("no such variant"), "{e}");
+
+    // They run, each with its own query.
+    let renderer = EngineRenderer::new(locations.clone()).unwrap();
+    let mut runner = Runner::new(renderer, locations.clone());
+    let results: Vec<TestResult> = entries.iter().map(|e| runner.run(e, false)).collect();
+    for r in &results {
+        if r.id.contains(".worker.") {
+            assert_eq!(r.status, Status::NotRun, "{r:?}");
+        } else {
+            assert_eq!(r.status, Status::Pass, "{r:?}");
+        }
+    }
+    let closed = find(&results, "v/mode.html?mode=closed");
+    assert_eq!(closed.subtest_counts(), (2, 2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a page reports about where it was loaded from does not show the
+/// checkout (the baseline would differ per checkout, and show a home
+/// directory): in subtest names, messages and notes.
+#[test]
+fn reports_do_not_show_the_checkout() {
+    let (dir, locations) = scratch("neutral");
+    let wpt = &locations.wpt_root;
+    let root = locations.wpt_root_url().to_string();
+    let path = locations.wpt_root.display().to_string();
+    write(
+        wpt,
+        "n/where.html",
+        &format!(
+            "<!DOCTYPE html>{SCRIPTS}<script>\
+             test(() => assert_unreached(location.href), 'Check ' + location.href);\
+             test(() => assert_equals(1, 2, '{path}/n/x'), 'plain {path}/n/x');\
+             test(() => {{}}, 'long ' + 'x'.repeat(190) + ' ' + location.href);\
+             </script>"
+        ),
+    );
+    let results = run_all(&locations);
+    let r = find(&results, "n/where.html");
+    assert_eq!(
+        r.subtests[0].name, "Check file:///wpt/n/where.html",
+        "{r:?}"
+    );
+    assert_eq!(r.subtests[1].name, "plain file:///wpt/n/x", "{r:?}");
+    let long = &r.subtests[2].name;
+    assert_eq!(long.chars().count(), MAX_NAME_CHARS, "{long}");
+    assert_eq!(
+        long,
+        &cap_name(&format!(
+            "long {} file:///wpt/n/where.html",
+            "x".repeat(190)
+        ))
+    );
+    let shown = format!("{r:?}");
+    assert!(!shown.contains(&root) && !shown.contains(&path), "{shown}");
+    let _ = std::fs::remove_dir_all(dir);
 }

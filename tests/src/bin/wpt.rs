@@ -38,7 +38,8 @@ USAGE:
     wpt update-baselines [PATHS...] [OPTIONS]
                                             run, then rewrite tests/baselines/wpt-reftests.txt and
                                             wpt-testharness.txt (entries outside PATHS are kept;
-                                            --last-run reuses the last full run instead)
+                                            --last-run reuses the last full run instead, and
+                                            cannot be combined with PATHS)
     wpt update-testing-md [--run] [OPTIONS] regenerate the sections of TESTING.md from the last
                                             full runs (tests/output/results*.json)
     wpt show TEST                           run TEST: reftests render it and its references into
@@ -47,8 +48,12 @@ USAGE:
     wpt list [PATHS...] [--ids]             discovery only
     wpt worker                              (internal) worker process
 
-PATHS are WPT paths (css/CSS2/borders, css/css-flexbox/align-content-001.htm, dom/abort/event.any.html),
-files or directories on disk, or `ferrite` for tests/reftests. Default: everything.
+PATHS are WPT paths (css/CSS2/borders, css/css-flexbox/align-content-001.htm, dom/abort/event.any.html
+or its script dom/abort/event.any.js), files or directories on disk, or `ferrite` for tests/reftests.
+A test file with variants is one test per variant: name the file for all of them, or one variant
+(html/syntax/parsing/html5lib_url.html?file=svg). Default: everything.
+
+`wpt run` exits 1 when a baselined test regressed (also: it is now NOTRUN) or is not found any more.
 
 OPTIONS:
     --type reftest|testharness|all
@@ -176,11 +181,17 @@ fn filters(locations: &Locations, paths: &[String]) -> Result<Vec<String>, Strin
             }
             continue;
         }
-        let id = trimmed.trim_start_matches('/').to_string();
+        let id = trimmed.trim_start_matches('/');
+        // A variant's `?query` or `#fragment` is not part of the file's
+        // path: the file is looked up and turned into the id of the test it
+        // makes, and the variant is appended again.
+        let (file, variant) = id.split_at(id.find(['?', '#']).unwrap_or(id.len()));
         let exists = |id: &str| locations.path_for_id(id).is_some_and(|p| p.exists());
-        // A wrapper id (`dom/x.any.html`) names a script that makes it.
-        if exists(&id) || testharness::script_id(&id).is_some_and(|s| exists(&s)) {
-            out.push(id);
+        // A wrapper id (`dom/x.any.html`) names a script that makes it, and
+        // a script's own WPT path (`dom/x.any.js`) selects the test it makes.
+        if exists(file) || testharness::source_id(file).is_some_and(|s| exists(&s)) {
+            let file = testharness::wrapper_id(file).unwrap_or_else(|| file.to_string());
+            out.push(format!("{file}{variant}"));
         } else {
             return Err(format!("{p}: no such test or directory"));
         }
@@ -196,6 +207,7 @@ fn discover(
     let t = Instant::now();
     let found =
         manifest::discover_kinds(locations, filters, kinds.reftests(), kinds.testharness())?;
+    manifest::check_variant_filters(filters, &found)?;
     let notrun = |v: &[TestEntry]| v.iter().filter(|e| e.notrun.is_some()).count();
     if kinds.reftests() {
         eprintln!(
@@ -305,6 +317,22 @@ fn entries_named(entries: &[TestEntry], ids: &BTreeSet<&str>) -> Vec<TestEntry> 
         .collect()
 }
 
+/// Name each test whose first result a clean re-run replaced: a regression
+/// that does not repeat is not dropped silently.
+fn print_flaky(flaky: &[report::Flaky]) {
+    if flaky.is_empty() {
+        return;
+    }
+    eprintln!(
+        "{} test(s) regressed on the first run and not on the re-run (their first result is \
+         replaced; flaky):",
+        flaky.len()
+    );
+    for f in flaky {
+        eprintln!("  {}", f.line());
+    }
+}
+
 /// Run reftests, retry regressions once, save the record.
 fn run_reftests(
     entries: &[TestEntry],
@@ -323,16 +351,10 @@ fn run_reftests(
         let ids: BTreeSet<&str> = diff.regressions.iter().map(|(id, _)| id.as_str()).collect();
         let retry = entries_named(entries, &ids);
         let again = run_entries(&retry, locations, &retry_options(o))?;
-        for r in again.results {
-            if r.status == Status::Pass
-                && let Some(slot) = outcome.results.iter_mut().find(|x| x.id == r.id)
-            {
-                let first = slot.status;
-                *slot = r;
-                slot.notes
-                    .push(format!("flaky: {} on the first run", first.as_str()));
-            }
-        }
+        let flaky = report::replace_flaky(&mut outcome.results, again.results, |r| {
+            r.status == Status::Pass
+        });
+        print_flaky(&flaky);
         diff = report::compare_baseline(&baseline, &outcome.results, filters);
     }
     let record = record_of(locations, o, filters, outcome);
@@ -360,22 +382,11 @@ fn run_harness_tests(
         let ids: BTreeSet<&str> = diff.regressions.iter().map(|(id, _)| id.as_str()).collect();
         let retry = entries_named(entries, &ids);
         let again = run_entries(&retry, locations, &retry_options(o))?;
-        for r in again.results {
-            // The re-run replaces the first result when it no longer regresses.
-            let clean = harness_report::compare_baseline(
-                &baseline,
-                std::slice::from_ref(&r),
-                std::slice::from_ref(&r.id),
-            )
-            .regressions
-            .is_empty();
-            if clean && let Some(slot) = outcome.results.iter_mut().find(|x| x.id == r.id) {
-                let first = slot.status;
-                *slot = r;
-                slot.notes
-                    .push(format!("flaky: {} on the first run", first.as_str()));
-            }
-        }
+        // The re-run replaces the first result when it no longer regresses.
+        let flaky = report::replace_flaky(&mut outcome.results, again.results, |r| {
+            harness_report::rerun_is_clean(&baseline, r)
+        });
+        print_flaky(&flaky);
         diff = harness_report::compare_baseline(&baseline, &outcome.results, filters);
     }
     let record = record_of(locations, o, filters, outcome);
@@ -510,7 +521,8 @@ fn print_report(record: &RunRecord, diff: &report::BaselineDiff) {
     }
     if !diff.missing.is_empty() {
         println!(
-            "{} baseline entries were not found (removed tests?):",
+            "{} baseline entries were not found (tests removed from discovery; this fails the run, \
+             `wpt update-baselines` drops them):",
             diff.missing.len()
         );
         for id in diff.missing.iter().take(20) {
@@ -600,7 +612,8 @@ fn print_harness_report(record: &RunRecord, diff: &harness_report::HarnessDiff) 
     }
     if !diff.missing.is_empty() {
         println!(
-            "{} baseline entries were not found (removed tests?):",
+            "{} baseline entries were not found (tests removed from discovery; this fails the run, \
+             `wpt update-baselines` drops them):",
             diff.missing.len()
         );
         for id in diff.missing.iter().take(20) {
@@ -623,11 +636,11 @@ fn cmd_run(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     let mut regressed = false;
     if let Some((record, diff)) = &run.reftests {
         print_report(record, diff);
-        regressed |= !diff.regressions.is_empty();
+        regressed |= diff.fails();
     }
     if let Some((record, diff)) = &run.harness {
         print_harness_report(record, diff);
-        regressed |= !diff.regressions.is_empty();
+        regressed |= diff.fails();
     }
     Ok(if regressed {
         ExitCode::from(1)
@@ -636,7 +649,23 @@ fn cmd_run(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     })
 }
 
+/// `--last-run` takes the baselines from the last *full* run, and so cannot
+/// be limited to PATHS: the rest of the run would be written to the
+/// baselines as well, including the regressions the user did not look at.
+fn check_last_run(o: &Options) -> Result<(), String> {
+    if o.last_run && !o.paths.is_empty() {
+        return Err(format!(
+            "--last-run takes the baselines from the last full run and cannot be limited to \
+             PATHS ({}); drop --last-run to run just those paths, or drop the paths to take \
+             the whole run",
+            o.paths.join(" ")
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_update_baselines(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
+    check_last_run(o)?;
     // The records to take the baselines from, per kind, and their scope.
     let mut reftests: Option<(RunRecord, Vec<String>)> = None;
     let mut harness: Option<(RunRecord, Vec<String>)> = None;
@@ -750,6 +779,28 @@ fn cmd_update_testing_md(locations: &Locations, o: &Options) -> Result<ExitCode,
     Ok(ExitCode::SUCCESS)
 }
 
+/// The directory `wpt show` writes the files of test `id` to. A variant's
+/// query can hold `/` and `..` (it is page-independent text from a test
+/// file), so only the file part of the id keeps its directories; the
+/// variant becomes part of the last name.
+fn show_dir(locations: &Locations, id: &str) -> PathBuf {
+    let (file, variant) = id.split_at(id.find(['?', '#']).unwrap_or(id.len()));
+    let variant: String = variant
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._=&%-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    locations
+        .output_dir
+        .join("show")
+        .join(format!("{file}{variant}"))
+}
+
 fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     let [path] = o.paths.as_slice() else {
         return Err("usage: wpt show TEST".into());
@@ -761,7 +812,7 @@ fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     if let Some(reason) = &entry.notrun {
         println!("note: normally NOTRUN ({reason}); running anyway");
     }
-    let dir = locations.output_dir.join("show").join(&id);
+    let dir = show_dir(locations, &id);
     let _ = std::fs::remove_dir_all(&dir);
     let mut renderer = EngineRenderer::new(locations.clone())?;
     println!(
@@ -904,6 +955,15 @@ fn cmd_list(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The tests that are a `.any.js` / `.window.js` wrapper document. A worker
+/// test made from such a file (NOTRUN, `x.any.worker.html`) has none.
+fn wrapper_documents(entries: &[TestEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|e| e.doc.load == Load::Wrapper && testharness::script_id(&e.id).is_some())
+        .count()
+}
+
 fn list_summary(entries: &[TestEntry], reftests: bool) {
     let results: Vec<TestResult> = entries
         .iter()
@@ -926,11 +986,12 @@ fn list_summary(entries: &[TestEntry], reftests: bool) {
         println!("NOTRUN {r}: {n}");
     }
     if !reftests {
-        let wrappers = entries
-            .iter()
-            .filter(|e| e.doc.load == Load::Wrapper)
-            .count();
-        println!(".any.js / .window.js wrapper documents: {wrappers}");
+        println!(
+            ".any.js / .window.js wrapper documents: {}",
+            wrapper_documents(entries)
+        );
+        let variants = entries.iter().filter(|e| e.id.contains(['?', '#'])).count();
+        println!("variants (one test each, id with ?query): {variants}");
         return;
     }
     let count = |p: &dyn Fn(&TestEntry) -> bool| entries.iter().filter(|e| p(e)).count();
@@ -1026,5 +1087,158 @@ fn run() -> ExitCode {
             eprintln!("wpt: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Naming a `.any.js` / `.window.js` / `.worker.js` file by its WPT path
+    /// selects the test it makes, as naming it on disk does; a variant's
+    /// query is kept, so that it selects that variant.
+    #[test]
+    fn scripts_and_variants_name_the_tests_they_make() {
+        let l = Locations::from_env().unwrap();
+        let f = |p: &str| filters(&l, &args(&[p])).unwrap();
+        assert_eq!(f("dom/abort/event.any.js"), ["dom/abort/event.any.html"]);
+        assert_eq!(f("dom/abort/event.any.html"), ["dom/abort/event.any.html"]);
+        assert_eq!(
+            f("dom/events/event-global.worker.js"),
+            ["dom/events/event-global.worker.html"]
+        );
+        assert_eq!(
+            f("dom/idlharness.window.js"),
+            ["dom/idlharness.window.html"]
+        );
+        assert_eq!(
+            f("html/syntax/parsing/html5lib_url.html?file=svg"),
+            ["html/syntax/parsing/html5lib_url.html?file=svg"]
+        );
+        assert_eq!(
+            f("dom/idlharness.window.html?include=Node"),
+            ["dom/idlharness.window.html?include=Node"]
+        );
+        assert!(filters(&l, &args(&["dom/abort/nothing.any.js"])).is_err());
+        // The same on disk.
+        let on_disk = l.wpt_root.join("dom/abort/event.any.js");
+        assert_eq!(
+            filters(&l, &[on_disk.display().to_string()]).unwrap(),
+            ["dom/abort/event.any.html"]
+        );
+        // And discovery agrees: the filter selects the 1 test, not 0.
+        let found = manifest::discover_kinds(&l, &f("dom/abort/event.any.js"), true, true).unwrap();
+        assert_eq!(found.testharness.len(), 1);
+    }
+
+    /// A `?query` on a script's path names the variant of the test it makes;
+    /// one that names no discovered test is an error, not a run of nothing.
+    #[test]
+    fn a_variant_that_does_not_exist_is_an_error() {
+        let l = Locations::from_env().unwrap();
+        let found = |p: &str| -> Result<manifest::Discovered, String> {
+            discover(&l, &filters(&l, &args(&[p]))?, Kinds::All)
+        };
+        // Script path and query together.
+        assert_eq!(
+            filters(&l, &args(&["dom/idlharness.window.js?include=Node"])).unwrap(),
+            ["dom/idlharness.window.html?include=Node"]
+        );
+        let ok = found("dom/idlharness.window.js?include=Node").unwrap();
+        assert_eq!(ok.testharness.len(), 1);
+        assert_eq!(
+            ok.testharness[0].id,
+            "dom/idlharness.window.html?include=Node"
+        );
+        assert_eq!(
+            found("html/syntax/parsing/html5lib_url.html?file=svg")
+                .unwrap()
+                .testharness
+                .len(),
+            1
+        );
+        // A typo, a file without variants, a script's variant that is not.
+        for bad in [
+            "html/syntax/parsing/html5lib_url.html?file=svgg",
+            "dom/abort/event.any.html?x",
+            "dom/idlharness.window.js?include=Nod",
+            "dom/idlharness.window.html#frag",
+        ] {
+            let e = found(bad)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} selected nothing, no error"));
+            assert!(e.contains("no such variant"), "{bad}: {e}");
+        }
+        // The variants' file still selects all of them.
+        assert_eq!(
+            found("dom/idlharness.window.js").unwrap().testharness.len(),
+            2
+        );
+    }
+
+    /// The wrapper count of `wpt list` counts window wrapper documents, not
+    /// the NOTRUN entries of worker tests made from `.any.js` files.
+    #[test]
+    fn worker_tests_are_not_wrapper_documents() {
+        let l = Locations::from_env().unwrap();
+        let paths = [
+            "dom/abort/event.any.js",
+            "dom/idlharness.any.js",
+            "dom/events/event-global.worker.js",
+        ];
+        let f = filters(&l, &args(&paths)).unwrap();
+        let found = manifest::discover_kinds(&l, &f, false, true).unwrap();
+        let notrun: Vec<&str> = found
+            .testharness
+            .iter()
+            .filter(|e| e.notrun.is_some())
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(notrun.len(), 4, "{notrun:?}");
+        assert_eq!(found.testharness.len(), 5);
+        assert_eq!(wrapper_documents(&found.testharness), 1);
+    }
+
+    /// A variant's query cannot send `wpt show` out of its output directory
+    /// (it deletes and recreates the directory).
+    #[test]
+    fn show_directories_stay_inside_the_output_directory() {
+        let l = Locations::from_env().unwrap();
+        let base = l.output_dir.join("show");
+        for id in [
+            "dom/a.html?x=../../..",
+            "dom/a.html?x=/../../b",
+            "dom/a.html#../../..",
+            "dom/a.html?..",
+        ] {
+            let dir = show_dir(&l, id);
+            assert!(dir.starts_with(&base), "{id}: {dir:?}");
+            let rel = dir.strip_prefix(&base).unwrap();
+            assert!(
+                rel.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "{id}: {dir:?}"
+            );
+            assert_eq!(rel.parent(), Some(Path::new("dom")), "{id}: {dir:?}");
+        }
+        assert_eq!(show_dir(&l, "dom/a.html"), base.join("dom/a.html"));
+    }
+
+    /// `--last-run` reuses a whole run: it cannot be limited to paths, and
+    /// says so instead of writing everything.
+    #[test]
+    fn last_run_cannot_be_limited_to_paths() {
+        let o = parse_args(&args(&["update-baselines", "dom", "--last-run"])).unwrap();
+        let e = check_last_run(&o).unwrap_err();
+        assert!(e.contains("--last-run") && e.contains("dom"), "{e}");
+        assert!(
+            check_last_run(&parse_args(&args(&["update-baselines", "--last-run"])).unwrap())
+                .is_ok()
+        );
+        assert!(check_last_run(&parse_args(&args(&["update-baselines", "dom"])).unwrap()).is_ok());
     }
 }
