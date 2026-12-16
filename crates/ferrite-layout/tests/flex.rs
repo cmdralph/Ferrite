@@ -769,3 +769,140 @@ fn column_wrap_container_breaks_at_its_stretched_or_percentage_height() {
     );
     assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
 }
+
+#[test]
+fn an_abspos_column_wrap_container_resolves_its_percentage_height_against_its_containing_block() {
+    // CSS 2.1 §10.1: the containing block of an absolutely positioned box
+    // is its nearest positioned ancestor (500px), not its parent (50px), so
+    // all ten items fit one column and the shrink-to-fit width is one
+    // item's, not ten columns'.
+    let items: String = (0..10)
+        .map(|_| "<div style='width:40px;height:50px'></div>")
+        .collect();
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:500px'><div style='height:50px'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{items}</div>\
+             </div></div>"
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 40.0, 500.0));
+}
+
+/// Ten 40x50px items for a column wrap container.
+fn ten_items() -> String {
+    (0..10)
+        .map(|_| "<div style='width:40px;height:50px'></div>")
+        .collect()
+}
+
+#[test]
+fn an_abspos_column_wrap_container_resolves_against_its_parent_when_that_is_the_containing_block() {
+    // CSS 2.1 §10.1: here the box-tree parent is the positioned ancestor, so
+    // its 100px height is the limit: two items per column, five columns.
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:100px'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{}</div>\
+             </div>",
+            ten_items()
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 200.0, 100.0));
+}
+
+#[test]
+fn an_abspos_box_resolves_against_the_padding_box_of_its_containing_block() {
+    // The padding box is 150px high (100px + 50px padding): three items per
+    // column, four columns.
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:100px;padding-top:50px'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{}</div>\
+             </div>",
+            ten_items()
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 50.0, 160.0, 150.0));
+}
+
+#[test]
+fn an_abspos_box_with_no_positioned_ancestor_resolves_against_the_initial_containing_block() {
+    // The initial containing block is the 600px viewport, not the 50px
+    // parent: ten 100px items make two columns of six and four.
+    let items: String = (0..10)
+        .map(|_| "<div style='width:40px;height:100px'></div>")
+        .collect();
+    let l = css(&doc(
+        &format!(
+            "<div style='height:50px'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{items}</div>\
+             </div>"
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 80.0, 600.0));
+}
+
+#[test]
+fn a_fixed_box_resolves_against_the_viewport_not_a_positioned_ancestor() {
+    let items: String = (0..10)
+        .map(|_| "<div style='width:40px;height:100px'></div>")
+        .collect();
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:100px'>\
+             <div id=a style='position:fixed;display:flex;flex-flow:column wrap;height:100%'>{items}</div>\
+             </div>"
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a").size, ferrite_gfx::Size::new(80.0, 600.0));
+}
+
+#[test]
+fn an_abspos_box_resolves_against_a_containing_block_whose_height_its_insets_make_definite() {
+    // The positioned ancestor has `top: 0; bottom: 0` and `height: auto`
+    // (CSS 2.1 §10.6.4), so it is 100px high, and its abspos child resolves 100%
+    // against that.
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:100px'>\
+             <div style='position:absolute;inset:0'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{}</div>\
+             </div></div>",
+            ten_items()
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 200.0, 100.0));
+}
+
+#[test]
+fn a_percentage_height_chain_through_an_abspos_box_follows_its_containing_block() {
+    // The image's 100% height resolves against the abspos box's own
+    // percentage of its containing block (300px), so its intrinsic width,
+    // and the shrink-to-fit width of the abspos box, are 300px.
+    let html = doc(
+        "<div style='position:relative;width:600px;height:300px'>\
+         <div id=a style='position:absolute;height:100%'><img id=i style='height:100%'></div></div>",
+        "",
+    );
+    let mut images = ImageResources::default();
+    let n = parse(&html)
+        .get_element_by_id(parse(&html).root(), "i")
+        .unwrap();
+    images.by_node.insert(
+        n,
+        ferrite_layout::LoadedImage {
+            key: ferrite_gfx::ImageKey(1),
+            width: 100,
+            height: 100,
+        },
+    );
+    let l = css_images(&html, images);
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 300.0, 300.0));
+}

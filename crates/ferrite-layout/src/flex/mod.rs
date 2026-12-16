@@ -81,7 +81,7 @@ struct LayoutKey {
 
 /// Layouts kept per item: a measuring and a final layout per container
 /// pass, for a couple of container inputs.
-const LAYOUT_CACHE_SIZE: usize = 6;
+pub(crate) const LAYOUT_CACHE_SIZE: usize = 6;
 
 fn mode_key(mode: WidthMode) -> (u8, u32) {
     match mode {

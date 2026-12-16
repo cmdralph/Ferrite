@@ -12,8 +12,13 @@ use std::sync::Arc;
 
 use super::AxisLayout;
 
-/// Records kept per container (as many as its cached layouts).
-const RECORDS: usize = 4;
+/// Records kept per container: one for every layout that can stay cached
+/// for the box. A cache hit runs no grid layout and so records nothing; a
+/// record evicted before its layout would leave `grid_tracks` without
+/// tracks for a fragment that is still reused. A flex item keeps
+/// [`crate::flex::LAYOUT_CACHE_SIZE`] layouts, and its in-flow and
+/// independent layouts are cached besides.
+const RECORDS: usize = crate::flex::LAYOUT_CACHE_SIZE + 2;
 
 /// Content boxes this close (px) are the same box.
 const SAME_SIZE: f32 = 0.01;
@@ -43,12 +48,23 @@ pub struct GridTracks {
 
 /// The used track list of one axis from its laid-out `layout`;
 /// `leading_implicit` is the explicit index of the first track (≤ 0).
+///
+/// `has_tracks` says whether the axis has any track in the grid: an
+/// explicit one, a subgridded one, or an implicit one an item made. A grid
+/// without items has the tracks of its explicit grid only (§8.5 step 3
+/// widens the grid for items), so an empty axis of an empty grid has none
+/// and its resolved value is `none` (§7.2.6), however many tracks the
+/// layout made to have something to size.
 pub(super) fn axis_tracks(
     layout: &AxisLayout,
     leading_implicit: i32,
     auto_repeats: Option<usize>,
     subgrid_lines: Option<Vec<Vec<Arc<str>>>>,
+    has_tracks: bool,
 ) -> GridAxisTracks {
+    if !has_tracks {
+        return GridAxisTracks::default();
+    }
     GridAxisTracks {
         sizes: layout.size.clone(),
         leading_implicit: usize::try_from(leading_implicit.saturating_neg()).unwrap_or(0),
