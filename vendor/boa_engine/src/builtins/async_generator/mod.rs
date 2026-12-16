@@ -15,6 +15,7 @@ use crate::{
     },
     context::intrinsics::Intrinsics,
     error::JsNativeError,
+    job::PromiseJob,
     js_string,
     native_function::NativeFunction,
     object::{CONSTRUCTOR, FunctionObjectBuilder, JsObject},
@@ -259,9 +260,11 @@ impl AsyncGenerator {
 
             // b. Perform ! AsyncGeneratorAwaitReturn(generator).
             // FERRITE: with the step that `await_return` leaves to its callers.
-            if !Self::await_return(generator, return_value, context)? {
-                Self::drain_queue(generator, context)?;
-            }
+            let result = match Self::await_return(generator, return_value, context) {
+                Ok(false) => Self::drain_queue(generator, context),
+                waits => waits.map(|_| ()),
+            };
+            Self::drain_later_if_refused(generator, result, context)?;
         }
         // 9. Else if state is suspended-yield, then
         else if state == AsyncGeneratorState::SuspendedYield {
@@ -427,15 +430,15 @@ impl AsyncGenerator {
         let promise_capability = &next.capability;
 
         // 5. Let value be completion.[[Value]].
-        match completion {
+        let settled = match completion {
             // 6. If completion is a throw completion, then
             Err(e) => {
                 // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « value »).
-                promise_capability.reject().call(
-                    &JsValue::undefined(),
-                    &[e.into_opaque(context)?],
-                    context,
-                )?;
+                e.into_opaque(context).and_then(|e| {
+                    promise_capability
+                        .reject()
+                        .call(&JsValue::undefined(), &[e], context)
+                })
             }
 
             // 7. Else,
@@ -465,9 +468,19 @@ impl AsyncGenerator {
                     &JsValue::undefined(),
                     &[iterator_result],
                     context,
-                )?;
+                )
             }
+        };
+
+        // FERRITE: a call that is refused at a runtime limit has not settled the promise, so the
+        // request stays in the queue. (An error that ends the script is not a refusal.)
+        if let Err(err) = settled {
+            if err.is_catchable() {
+                generator.borrow_mut().data_mut().queue.push_front(next);
+            }
+            return Err(err);
         }
+
         // 8. Return unused.
         Ok(())
     }
@@ -520,14 +533,30 @@ impl AsyncGenerator {
 
         // 8. Assert: result is never an abrupt completion.
         // FERRITE: not an assertion. A runtime limit ends the generator this way.
-        if let CompletionRecord::Throw(err) = result {
-            return Err(err);
-        }
-
         // 9. Assert: When we return here, genContext has already been removed from the execution context stack and
         //    callerContext is the currently running execution context.
         // 10. Return unused.
-        Ok(())
+        Self::drain_later_if_refused(generator, result.consume().map(|_| ()), context)
+    }
+
+    /// FERRITE: passes `result` on. If it is an error, the generator has ended, but a runtime
+    /// limit refused the calls that settle its requests: a job does it, where the stack is not
+    /// as deep.
+    fn drain_later_if_refused(
+        generator: &JsObject<AsyncGenerator>,
+        result: JsResult<()>,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        if result.is_err() {
+            generator.borrow_mut().data_mut().state = AsyncGeneratorState::DrainingQueue;
+            let generator = generator.clone();
+            let job = PromiseJob::new(move |context| {
+                Self::drain_queue(&generator, context)?;
+                Ok(JsValue::undefined())
+            });
+            context.job_executor().enqueue_job(job.into(), context);
+        }
+        result
     }
 
     /// `AsyncGeneratorAwaitReturn ( generator )`
