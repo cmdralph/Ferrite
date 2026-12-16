@@ -527,8 +527,14 @@ impl HeadlessPage {
             guarded(&mut self.engine, Engine::drain_event_loop);
             // Queued `<img>` event tasks hold back the window's `load`
             // event (HTML §4.8.4.3): the next drain runs them, and the
-            // load event is not due before they have.
-            if self.engine.has_script_work() || self.engine.page.borrow().img_event_pending() {
+            // load event is not due before they have. After it they are
+            // ordinary tasks: a page whose `onload` keeps switching the
+            // source would never be done.
+            let load_held_back = {
+                let page = self.engine.page.borrow();
+                page.img_event_pending() && page.ready_state() != DocumentReadyState::Complete
+            };
+            if self.engine.has_script_work() || load_held_back {
                 if Instant::now() >= deadline {
                     self.timed_out = true;
                     let cmd = EngineCommand::Stop;

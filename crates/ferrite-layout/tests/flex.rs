@@ -906,3 +906,54 @@ fn a_percentage_height_chain_through_an_abspos_box_follows_its_containing_block(
     let l = css_images(&html, images);
     assert_eq!(l.rect("a"), r(0.0, 0.0, 300.0, 300.0));
 }
+
+/// `page` with a `natural` px square image at `#i`.
+fn with_square_image(page: &str, natural: u32) -> Laid {
+    let html = doc(page, "");
+    let parsed = parse(&html);
+    let mut images = ImageResources::default();
+    images.by_node.insert(
+        parsed.get_element_by_id(parsed.root(), "i").unwrap(),
+        ferrite_layout::LoadedImage {
+            key: ferrite_gfx::ImageKey(1),
+            width: natural,
+            height: natural,
+        },
+    );
+    css_images(&html, images)
+}
+
+#[test]
+fn an_inset_sized_abspos_height_respects_its_limits_in_intrinsic_sizes() {
+    // CSS 2.1 §10.7: 600px between the insets, limited to 200px, so the
+    // image is 200px wide and the shrink-to-fit box with it; a minimum
+    // works the same way.
+    for (cb, limit, side) in [
+        (600, "max-height:200px", 200.0),
+        (100, "min-height:300px", 300.0),
+    ] {
+        let l = with_square_image(
+            &format!(
+                "<div style='position:relative;width:800px;height:{cb}px'>\
+                 <div id=a style='position:absolute;top:0;bottom:0;{limit}'>\
+                 <img id=i style='height:100%'></div></div>"
+            ),
+            200,
+        );
+        assert_eq!(l.rect("a"), r(0.0, 0.0, side, side), "{limit}");
+    }
+}
+
+#[test]
+fn an_abspos_box_in_a_grid_area_does_not_resolve_against_the_whole_grid() {
+    // CSS Grid 2 §10.1: the containing block is the 50px first row, not the
+    // 300px padding box of the grid.
+    let l = with_square_image(
+        "<div style='position:relative;display:grid;width:600px;height:300px;\
+         grid-template-rows:50px 250px'>\
+         <div id=a style='position:absolute;grid-row:1/2;height:100%'>\
+         <img id=i style='height:100%'></div></div>",
+        50,
+    );
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 50.0, 50.0));
+}

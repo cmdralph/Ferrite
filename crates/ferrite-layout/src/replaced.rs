@@ -4,15 +4,20 @@
 
 use std::sync::Arc;
 
-use ferrite_css::values::{ObjectFit, Position, Size};
+use ferrite_css::values::{
+    DisplayInside, GridLine, LengthPercentage, MaxSize, ObjectFit, Position, Size,
+};
 use ferrite_dom::atoms;
 use ferrite_gfx::{Point, Rect};
 
 use crate::box_tree::{BoxId, BoxKind, Outer, Replaced};
-use crate::flow::{BoxOutput, Cb, IntrinsicSizes, Layouter, WidthMode, relative_offset};
+use crate::flow::{
+    BoxOutput, Cb, IntrinsicSizes, Layouter, WidthMode, inner_display, relative_offset,
+};
 use crate::fragment::{BoxFragment, BoxFragmentKind, ReplacedContent};
 use crate::style::{
-    border, clamp_len, lp, lp_opt, margins_zero_auto, non_neg, padding, pb_h, pb_v, to_content,
+    border, clamp_len, clamp_min_max, lp, lp_opt, margins_zero_auto, non_neg, padding, pb_h, pb_v,
+    to_content,
 };
 
 /// The preferred aspect ratio (width / height): `aspect-ratio` wins unless
@@ -247,9 +252,10 @@ fn content_height(layouter: &Layouter<'_>, pid: BoxId, chain: u32) -> Option<f32
 /// The content height of the absolutely positioned box `id` whose `height`
 /// is `auto` and whose `top` and `bottom` are both set: the containing
 /// block's height less the insets, margins, padding and border (CSS 2.1
-/// §10.6.4; `auto` margins are 0). `None` when that needs a percentage of
-/// the containing block's width, or the containing block's height is not
-/// definite.
+/// §10.6.4; `auto` margins are 0), within a fixed `min-height` and
+/// `max-height`. `None` when that needs a percentage of the containing
+/// block's width, or the containing block's height or one of the limits is
+/// not definite.
 fn inset_height(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f32> {
     let st = &layouter.b(id).style;
     let sp = &st.spacing;
@@ -260,12 +266,25 @@ fn inset_height(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f32> {
     {
         return None;
     }
+    let pbv = pb_v(&padding(st, 0.0), &border(st));
+    let fixed =
+        |l: &LengthPercentage| (!l.has_percentage()).then(|| to_content(st, l.resolve(0.0), pbv));
+    let min = match &st.box_.min_height {
+        Size::Auto => 0.0,
+        Size::Length(l) => fixed(l)?,
+        _ => return None,
+    };
+    let max = match &st.box_.max_height {
+        MaxSize::None => None,
+        MaxSize::Length(l) => Some(fixed(l)?),
+        _ => return None,
+    };
     let cbh = resolve_cb_height(layouter, id, chain + 1)?;
     let top = crate::style::inset(st, 0, cbh)?;
     let bottom = crate::style::inset(st, 2, cbh)?;
     let m = crate::style::margins_zero_auto(st, 0.0);
-    let pbv = pb_v(&padding(st, 0.0), &border(st));
-    Some(non_neg(cbh - top - bottom - m.top - m.bottom - pbv))
+    let h = non_neg(cbh - top - bottom - m.top - m.bottom - pbv);
+    Some(clamp_min_max(h, min, max))
 }
 
 /// The padding-box height of the containing block of the absolutely
@@ -275,7 +294,10 @@ fn inset_height(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f32> {
 /// [`crate::positioned`]), or the initial containing block, whose height
 /// is the viewport's (CSS 2.1 §10.1). `None` when that ancestor is an
 /// inline box or a table part, or its height is not definite, or its
-/// vertical padding is a percentage of a width not known here.
+/// vertical padding is a percentage of a width not known here, or it is a
+/// grid container and the box is placed in some of its rows: the
+/// containing block is then that grid area (CSS Grid 2 §10.1), whose
+/// height only the grid's layout knows.
 fn abspos_cb_height(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f32> {
     let fixed = layouter.b(id).style.position() == Position::Fixed;
     let mut p = layouter.b(id).parent;
@@ -295,6 +317,12 @@ fn abspos_cb_height(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f3
             continue;
         }
         if !matches!(pb.kind, BoxKind::Block { .. }) || pb.outer == Outer::TableInternal {
+            return None;
+        }
+        let placed = &layouter.b(id).style.flex_grid;
+        if inner_display(&pb.style) == Some(DisplayInside::Grid)
+            && (placed.grid_row_start != GridLine::Auto || placed.grid_row_end != GridLine::Auto)
+        {
             return None;
         }
         let pad = &pb.style.spacing.padding;

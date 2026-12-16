@@ -283,6 +283,31 @@ fn headless_load_waits_for_the_window_load_event() {
     });
 }
 
+/// After the window's `load` event an `<img>` event is an ordinary task: a
+/// page that keeps switching an image must not keep the load from ending.
+#[test]
+fn headless_load_ends_while_a_page_keeps_switching_an_image() {
+    js::on_tab_thread(|| {
+        // The same picture under another URL.
+        let other = PNG.replace("image/png", "image/png;v=2");
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=a src='{PNG}'><img src='{other}'><script>\
+             const a = document.getElementById('a');\
+             globalThis.n = 0;\
+             addEventListener('load', () => {{\
+               a.onload = () => {{ a.src = ++n % 2 ? '{PNG}' : '{other}'; }};\
+               a.src = '{other}';\
+             }});\
+             </script>"
+        ));
+        assert!(!page.timed_out());
+        assert_eq!(js::eval(&mut page, "document.readyState"), "complete");
+        settle(&mut page, "n > 3");
+        check(&mut page, &[("n > 3", "true")]);
+        assert!(!page.timed_out());
+    });
+}
+
 /// HTML §4.8.4.3: leaving the document is not a relevant mutation, so the
 /// request of a removed `<img>` goes on and fires its event, and inserting
 /// the element again with the same source makes no new request.
