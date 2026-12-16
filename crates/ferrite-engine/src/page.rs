@@ -1522,22 +1522,18 @@ impl Page {
         }
     }
 
-    /// Publish a bound `<img>`'s image to layout once it is decoded, with
-    /// its density-corrected natural size (HTML §4.8.4.3 "density-corrected
-    /// natural width and height").
-    fn publish_img(&mut self, img: NodeId) {
-        let Some(binding) = self.img_bindings.get(&img) else {
-            return;
-        };
-        // Only elements in the document take part in layout.
-        if !binding.requested || !self.img_set.contains(&img) {
-            return;
+    /// The decoded image of `img`'s current request with its
+    /// density-corrected natural size (HTML §4.8.4.3 "density-corrected
+    /// natural width and height"), whether or not the element is in the
+    /// document; `None` while the request is unfinished or failed.
+    pub(crate) fn img_loaded(&self, img: NodeId) -> Option<LoadedImage> {
+        let binding = self.img_bindings.get(&img)?;
+        if !binding.requested {
+            return None;
         }
-        let Some(entry) = self.images.get(&binding.source) else {
-            return;
-        };
+        let entry = self.images.get(&binding.source)?;
         let ImageState::Ready { width, height } = entry.state else {
-            return;
+            return None;
         };
         let density = if binding.density.is_finite() && binding.density > 0.0 {
             binding.density
@@ -1545,10 +1541,22 @@ impl Page {
             1.0
         };
         let corrected = |v: u32| ((v as f32 / density).round() as u32).max(1);
-        let loaded = LoadedImage {
+        Some(LoadedImage {
             key: entry.key,
             width: corrected(width),
             height: corrected(height),
+        })
+    }
+
+    /// Publish a bound `<img>`'s image to layout once it is decoded, with
+    /// its density-corrected natural size.
+    fn publish_img(&mut self, img: NodeId) {
+        // Only elements in the document take part in layout.
+        if !self.img_set.contains(&img) {
+            return;
+        }
+        let Some(loaded) = self.img_loaded(img) else {
+            return;
         };
         if self.resources.by_node.insert(img, loaded) != Some(loaded) {
             self.doc.mark_dirty(img, NodeFlags::LAYOUT_DIRTY);

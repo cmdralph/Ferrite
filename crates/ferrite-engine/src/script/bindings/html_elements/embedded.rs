@@ -424,7 +424,15 @@ fn image_state(page: &mut Page, image: NodeId) -> ImageState {
     if srcset.is_none() && src.is_none_or(str::is_empty) {
         return ImageState::Empty;
     }
-    if let Some(loaded) = page.resources().by_node.get(&image) {
+    // An element outside the document takes no part in layout, but its
+    // request goes on and its image is just as available.
+    if let Some(loaded) = page
+        .resources()
+        .by_node
+        .get(&image)
+        .copied()
+        .or_else(|| page.img_loaded(image))
+    {
         return ImageState::Available {
             width: loaded.width,
             height: loaded.height,

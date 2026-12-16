@@ -194,7 +194,13 @@ impl Page {
             if !attr_seen.insert((element, name.clone())) {
                 continue;
             }
-            if self.doc.get(element).is_none() || !self.doc.is_connected(element) {
+            if self.doc.get(element).is_none() {
+                continue;
+            }
+            if !self.doc.is_connected(element) {
+                // An element outside the document keeps its image request
+                // (see `remove_img`), so a new source replaces it now.
+                self.detached_attribute_changed(element, &name);
                 continue;
             }
             let new = self
@@ -631,6 +637,47 @@ impl Page {
             }
         } else if local == atoms::SCRIPT {
             self.script_attribute_changed(element, attr, old, parser);
+        }
+    }
+
+    /// An attribute of `element`, which is outside the document, changed.
+    /// Only an `<img>` that has a request, or a `<source>` among such
+    /// images, is affected: HTML §4.8.4.3 "relevant mutations" make the
+    /// request for the new source whether or not the element is in the
+    /// document, and the old request no longer fires its events.
+    fn detached_attribute_changed(&mut self, element: NodeId, name: &QualName) {
+        if name.ns != Namespace::None {
+            return;
+        }
+        let Some(el) = self.doc.element(element) else {
+            return;
+        };
+        if el.name.ns != Namespace::Html {
+            return;
+        }
+        let attr = name.local.as_str();
+        if el.local_name() == &atoms::IMG {
+            if matches!(
+                attr,
+                "src" | "srcset" | "sizes" | "crossorigin" | "referrerpolicy"
+            ) && self.img_bindings.contains_key(&element)
+            {
+                self.bind_img(element);
+            }
+        } else if el.local_name() == &atoms::SOURCE
+            && matches!(attr, "src" | "srcset" | "sizes" | "media" | "type")
+            && let Some(parent) = self.doc.parent(element)
+            && self.doc.is_html_element(parent, &atoms::PICTURE)
+        {
+            let imgs: Vec<NodeId> = self
+                .doc
+                .children(parent)
+                .filter(|&c| self.doc.is_html_element(c, &atoms::IMG))
+                .filter(|c| self.img_bindings.contains_key(c))
+                .collect();
+            for img in imgs {
+                self.bind_img(img);
+            }
         }
     }
 

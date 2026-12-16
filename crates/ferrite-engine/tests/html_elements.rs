@@ -275,7 +275,10 @@ fn headless_load_waits_for_the_window_load_event() {
              a.src = '{PNG}';\
              </script>"
         ));
-        assert_eq!(page.ready_state(), ferrite_engine::DocumentReadyState::Complete);
+        assert_eq!(
+            page.ready_state(),
+            ferrite_engine::DocumentReadyState::Complete
+        );
         assert!(page.dump_dom().contains("<hr>"), "{}", page.dump_dom());
     });
 }
@@ -313,6 +316,79 @@ fn image_requests_survive_removal() {
         );
         settle(&mut page, "log.length == 2");
         assert_eq!(js::eval(&mut page, "log.join()"), "load,error");
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// A new `src` replaces the request of an `<img>` that is outside the
+/// document: the old request fires nothing, the new one fires its event
+/// once, and inserting the element makes no further request or event.
+#[test]
+fn detached_image_with_a_new_src_fires_only_for_it() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=i src='{PNG}'><script>\
+             globalThis.log = [];\
+             const i = document.getElementById('i');\
+             i.onload = () => log.push('load:' + i.src.slice(0, 15));\
+             i.onerror = () => log.push('error');\
+             i.remove();\
+             i.src = 'data:image/png;base64,AAAA';\
+             </script>"
+        ));
+        settle(&mut page, "log.length >= 1");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join()"), "error");
+        js::run_clean(&mut page, "document.body.append(i);");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join()"), "error");
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// The same for the `<source>` of a detached `<picture>`'s image.
+#[test]
+fn detached_picture_source_change_replaces_the_request() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><picture id=p><source id=s srcset='{PNG}'><img id=i></picture>\
+             <script>\
+             globalThis.log = [];\
+             const [p, s, i] = ['p', 's', 'i'].map(id => document.getElementById(id));\
+             i.onload = () => log.push('load');\
+             i.onerror = () => log.push('error');\
+             p.remove();\
+             s.srcset = 'data:image/png;base64,AAAA';\
+             </script>"
+        ));
+        settle(&mut page, "log.length >= 1");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join()"), "error");
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// An `<img>` outside the document whose request finished reports its
+/// image: in its own `load` event it is `complete` and has its natural
+/// size, and `decode()` settles.
+#[test]
+fn detached_image_reports_its_loaded_image() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=i src='{PNG}'><script>\
+             globalThis.log = [];\
+             const i = document.getElementById('i');\
+             i.onload = async () => {{\
+               log.push([i.complete, i.naturalWidth, i.naturalHeight].join());\
+               await i.decode();\
+               log.push('decoded');\
+             }};\
+             i.remove();\
+             </script>"
+        ));
+        settle(&mut page, "log.length == 2");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join(';')"), "true,100,100;decoded");
         assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
     });
 }
