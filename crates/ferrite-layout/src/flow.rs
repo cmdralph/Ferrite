@@ -1746,6 +1746,9 @@ impl<'a> Layouter<'a> {
         // inside this box (CSS 2.1 §8.3.1).
         let collapse_bottom = g.height.is_none() && no_bottom_edge && !seq.clearance_through;
         let mut pinned = false;
+        // Where this box itself resolved the margins before it, after its
+        // watcher was popped: a replay must tell the enclosing blocks.
+        let mut own_res = None;
         let (top, used_h) = match resolved_top {
             Some(t) => {
                 let content_top = t + g.border.top + g.padding.top;
@@ -1823,6 +1826,7 @@ impl<'a> Layouter<'a> {
                     (t, 0.0)
                 } else {
                     let t = seq.resolve();
+                    own_res = Some(t);
                     seq.cursor = t + used + pbv;
                     seq.pending = CollapsedMargin::new(mb);
                     (t, used)
@@ -1853,7 +1857,7 @@ impl<'a> Layouter<'a> {
                 border_top_off: top - c0,
                 cursor_end_off: seq.cursor - c0,
                 pending_end: seq.pending,
-                first_res_off: first_res.map(|r| r - c0),
+                first_res_off: first_res.or(own_res).map(|r| r - c0),
                 last_baseline,
                 pinned,
             };

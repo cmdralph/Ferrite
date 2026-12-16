@@ -306,3 +306,32 @@ fn pseudo_style_change_with_the_same_element_style_is_not_lost() {
     assert_eq!(l.rect("a").height(), before + 20.0);
     assert_eq!(l.rect("b").y(), l.rect("a").max_y());
 }
+
+/// A reused block that resolved the margins before it (a leaf with a
+/// height) must tell its ancestors where they start, as a fresh layout
+/// does (WPT css/css-grid/grid-lanes/…/row-auto-repeat-auto-008).
+#[test]
+fn a_reused_leaf_resolves_the_position_of_its_ancestors() {
+    let html = "<body><p id=before>x</p>\
+                <div id=t><div id=g><div id=c></div></div></div><p id=after>y</p></body>";
+    let rules = |h: f32| {
+        [
+            rule("p", |s| margin(s, 10.0, 0.0, 10.0, 0.0)),
+            rule("#t", move |s| height(s, h)),
+            rule("#c", |s| height(s, 50.0)),
+        ]
+    };
+    let mut l = layout(html, &rules(0.0));
+    let t = l.id("t");
+    let mut s = (**l.styles.get(t).unwrap()).clone();
+    height(&mut s, 100.0);
+    l.styles.set(t, Arc::new(s));
+    l.doc.mark_dirty(t, NodeFlags::LAYOUT_DIRTY);
+    let st = l.relayout();
+    assert!(st.boxes_reused > 0, "{st:?}");
+    let fresh = layout(html, &rules(100.0));
+    for id in ["t", "g", "c", "after"] {
+        assert_eq!(l.rect(id), fresh.rect(id), "#{id}");
+    }
+    assert_eq!(l.rect("g").height(), 50.0);
+}
