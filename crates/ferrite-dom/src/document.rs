@@ -478,6 +478,16 @@ impl Document {
         })
     }
 
+    /// First child of the document element that is an HTML `body` element:
+    /// unlike [`Document::body`] a `frameset` does not count. The element
+    /// whose overflow and background CSS may propagate to the viewport
+    /// (CSS Overflow 3 §3.3, CSS Backgrounds 3 §2.11.2).
+    pub fn body_child(&self) -> Option<NodeId> {
+        let html = self.document_element()?;
+        self.element_children(html)
+            .find(|&c| self.is_html_element(c, &atoms::BODY))
+    }
+
     pub fn head(&self) -> Option<NodeId> {
         let html = self.document_element()?;
         self.element_children(html)
@@ -1138,6 +1148,12 @@ mod tests {
         assert_eq!(t1, t2, "adjacent text merges");
         assert_eq!(d.text_content(html), "hello world");
         assert_eq!(d.body(), Some(body));
+        assert_eq!(d.body_child(), Some(body));
+        let frameset = d.create_html_element("frameset", &[]);
+        d.insert_before(html, frameset, Some(body)).unwrap();
+        assert_eq!(d.body(), Some(frameset), "document.body takes a frameset");
+        assert_eq!(d.body_child(), Some(body), "CSS looks for a body only");
+        d.detach(frameset);
         assert!(d.element(body).unwrap().has_class(&Atom::from("b")));
         let div = d.create_html_element("div", &[]);
         d.insert_before(body, div, Some(t1)).unwrap();

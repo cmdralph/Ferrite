@@ -196,7 +196,7 @@ pub fn build_from_fragments(input: &PaintInput<'_>) -> DisplayList {
         &TreeEnv {
             scroll_offsets: input.scroll_offsets,
             viewport: icb.size,
-            body: input.doc.and_then(|d| d.body()),
+            body: input.doc.and_then(|d| d.body_child()),
             doc: input.doc,
             styles: input.styles,
         },
