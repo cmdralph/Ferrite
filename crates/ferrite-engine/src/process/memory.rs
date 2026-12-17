@@ -11,24 +11,28 @@
 //! 700 MB resident, and a footprint of 3 GB).
 //!
 //! - **macOS:** the physical footprint, which counts compressed and swapped
-//!   memory, from `/usr/bin/footprint` (ships with the system, about 20 ms
-//!   for one process, 120 ms for 50; it reads the kernel's ledger, so it
-//!   needs no privilege and no signature for a process of the same user).
-//!   It costs about 2.5 ms of CPU per process, so one call looks at no more
-//!   than [`FOOTPRINT_BATCH`] processes, in turn; `ps` (the resident size,
-//!   9 ms for any number) looks at all of them every time and is the floor
-//!   and the fallback: a process that `footprint` does not report (it has
-//!   gone, the tool is missing, it hangs) counts as its resident size. A
-//!   page that fills memory is therefore noticed within
-//!   `ceil(tabs / FOOTPRINT_BATCH)` rounds.
+//!   memory, from `/usr/bin/footprint` (ships with the system; it reads
+//!   the kernel's ledger, so it needs no privilege and no signature for a
+//!   process of the same user). Measured on a loaded 10-core Mac, per call,
+//!   with 1, 10, 24 and 50 processes: 11, 28, 62 and 120 ms of wall time and
+//!   9, 47, 100 and 190 ms of CPU. That is some 3.7 ms of CPU for each
+//!   process (50 tabs every second would take a fifth of a core), so one
+//!   call looks at no more than [`FOOTPRINT_BATCH`] processes, in turn;
+//!   `ps` (the resident size, 9 ms for any number) looks at all of them
+//!   every time and is the floor and the fallback: a process that
+//!   `footprint` does not report (it has gone, the tool is missing, it
+//!   hangs) counts as its resident size. A page that fills memory is
+//!   therefore noticed within `ceil(tabs / FOOTPRINT_BATCH)` rounds.
 //! - **Linux:** `VmRSS` plus `VmSwap` of `/proc/<pid>/status`. Zram and
 //!   zswap pages are counted as swap.
 //! - **Other Unix:** `ps`, the resident size only.
 //! - **Windows:** `tasklist` reports the working set only. Pages that
 //!   Windows has trimmed, compressed or paged out are missing, so a page
-//!   can fill memory under pressure and stay below the limit. Windows has
-//!   no tool that shows the commit charge of a process and that ships with
-//!   every edition; this is a known limit, not a decision.
+//!   can fill memory under pressure and stay below the limit. This is a
+//!   known limit. The private bytes of a process are in `Get-Process` and
+//!   in `GetProcessMemoryInfo`, but starting PowerShell costs too much for
+//!   a sample every few seconds, and the API needs `unsafe` calls into the
+//!   system.
 //!
 //! Every tool is run by its absolute path (`PATH` is somebody else's: a
 //! browser must not run a program that someone put there), with a deadline,
@@ -64,13 +68,26 @@ pub(crate) trait MemorySampler: Send + Sync {
 #[cfg(any(windows, all(unix, not(target_os = "linux"))))]
 const TOOL_DEADLINE: Duration = Duration::from_secs(3);
 
+/// How long `footprint` may take (8 times what 50 processes need): the
+/// watchdog counts no round as longer than [`MAX_STEP`], so a round that
+/// waits for a tool delays the detection of a page that does not answer.
+///
+/// [`MAX_STEP`]: super::watchdog::MAX_STEP
+#[cfg(target_os = "macos")]
+const FOOTPRINT_DEADLINE: Duration = Duration::from_secs(1);
+
+/// How many rounds go without `footprint` after it did not answer in time
+/// (a machine that thrashes): its resident sizes stand in for it.
+#[cfg(target_os = "macos")]
+const FOOTPRINT_PAUSE: usize = 2;
+
 /// The most that is read from a tool: its output is a few KiB.
 #[cfg(any(windows, all(unix, not(target_os = "linux"))))]
 const MAX_OUTPUT: u64 = 4 << 20;
 
 /// How many processes one call of `footprint` looks at (about 45 ms of wall
-/// time and 70 ms of CPU): all of them every second, while a ping is
-/// unanswered, would take 15% of a core for 50 tabs.
+/// time and 65 ms of CPU): all of them every second, while a ping is
+/// unanswered, would take a fifth of a core for 50 tabs.
 #[cfg(any(test, target_os = "macos"))]
 const FOOTPRINT_BATCH: usize = 16;
 
@@ -80,6 +97,9 @@ pub(crate) struct SystemSampler {
     /// Where the next batch of `footprint` starts.
     #[cfg(target_os = "macos")]
     cursor: AtomicUsize,
+    /// Rounds that remain without `footprint`, after it was too slow.
+    #[cfg(target_os = "macos")]
+    footprint_pause: AtomicUsize,
     /// `footprint` has failed (and was said): once is enough.
     #[cfg(target_os = "macos")]
     footprint_failed: AtomicBool,
@@ -116,20 +136,31 @@ impl SystemSampler {
         let mut found = resident_with_ps(pids)?;
         #[cfg(target_os = "macos")]
         {
-            let batch = footprint_batch(pids, &self.cursor);
-            match footprint(&batch) {
-                Ok(sizes) => {
-                    for (pid, bytes) in sizes {
-                        let size = found.entry(pid).or_insert(0);
-                        *size = (*size).max(bytes);
+            let paused = self
+                .footprint_pause
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |rounds| {
+                    rounds.checked_sub(1)
+                })
+                .is_ok();
+            if !paused {
+                match footprint(&footprint_batch(pids, &self.cursor)) {
+                    Ok(sizes) => {
+                        for (pid, bytes) in sizes {
+                            let size = found.entry(pid).or_insert(0);
+                            *size = (*size).max(bytes);
+                        }
                     }
-                }
-                // The resident sizes stand in for it.
-                Err(error) => {
-                    if !self.footprint_failed.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(
-                            "cannot measure the footprint of page processes, using their resident size: {error}"
-                        );
+                    // The resident sizes stand in for it.
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::TimedOut {
+                            self.footprint_pause
+                                .store(FOOTPRINT_PAUSE, Ordering::Relaxed);
+                        }
+                        if !self.footprint_failed.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "cannot measure the footprint of page processes, using their resident size: {error}"
+                            );
+                        }
                     }
                 }
             }
@@ -201,7 +232,7 @@ fn footprint(pids: &[u32]) -> io::Result<HashMap<u32, u64>> {
     for pid in pids {
         command.arg("-p").arg(pid.to_string());
     }
-    let mut found = parse_footprint(&run_tool(command, TOOL_DEADLINE)?);
+    let mut found = parse_footprint(&run_tool(command, FOOTPRINT_DEADLINE)?);
     // Only the processes that were asked for (a number can also match a
     // name).
     found.retain(|pid, _| pids.contains(pid));
@@ -582,8 +613,11 @@ Summary Footprint: 2146784 B
 
     /// A child that has written 192 MiB of the same byte (memory that the
     /// system compresses to nothing when it is short of memory, and that
-    /// then hardly shows in the resident size) is measured in full. Under
-    /// pressure the resident size would fail this; the footprint does not.
+    /// then hardly shows in the resident size) is counted in full by
+    /// `footprint`. The test does not make the machine short of memory (it
+    /// cannot, reliably): it shows that the tool counts all of it, and
+    /// that the sampler passes it on. Under pressure, measured by hand,
+    /// such a child had 681 of its 3002 MiB resident, and `footprint` 3002.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_child_with_compressible_pages_is_measured_in_full() {
@@ -609,7 +643,10 @@ Summary Footprint: 2146784 B
             .unwrap();
         assert_eq!(line.trim(), "ready");
         let pid = child.0.id();
+        let least = (MIB * 95 / 100) << 20;
+        let found = footprint(&[pid]).unwrap();
+        assert!(found[&pid] >= least, "{found:?}");
         let found = SystemSampler::default().resident(&[pid]).unwrap();
-        assert!(found[&pid] >= (MIB * 95 / 100) << 20, "{found:?}");
+        assert!(found[&pid] >= least, "{found:?}");
     }
 }
