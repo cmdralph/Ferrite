@@ -139,7 +139,7 @@ fn cors_error(reason: impl Into<String>) -> NetError {
 
 /// Fetch §2.2.1 "CORS-safelisted method": `GET`, `HEAD` or `POST` (the
 /// comparison is case-sensitive).
-pub(crate) fn is_cors_safelisted_method(method: &Method) -> bool {
+pub fn is_cors_safelisted_method(method: &Method) -> bool {
     matches!(method.as_str(), "GET" | "HEAD" | "POST")
 }
 
@@ -223,6 +223,17 @@ pub(crate) fn is_cors_safelisted_request_header(name: &str, value: &[u8]) -> boo
         "range" => is_simple_range(value),
         _ => false,
     }
+}
+
+/// Fetch §2.2.2 "no-CORS-safelisted request-header": the headers a
+/// `no-cors` request may carry from the page, which are `accept`,
+/// `accept-language`, `content-language` and `content-type`, with values
+/// that are CORS-safelisted. `name` is lowercase.
+pub fn is_no_cors_safelisted_request_header(name: &str, value: &[u8]) -> bool {
+    matches!(
+        name,
+        "accept" | "accept-language" | "content-language" | "content-type"
+    ) && is_cors_safelisted_request_header(name, value)
 }
 
 /// The combined value of a header, as bytes (Fetch "get": the values joined
@@ -820,6 +831,23 @@ mod tests {
             serialize_request_origin(&origin("data:text/plain,x"), false),
             "null"
         );
+    }
+
+    #[test]
+    fn no_cors_safelisted_request_headers() {
+        let ok =
+            |name: &str, value: &str| is_no_cors_safelisted_request_header(name, value.as_bytes());
+        assert!(ok("accept", "image/png"));
+        assert!(ok("accept-language", "en"));
+        assert!(ok("content-language", "de"));
+        assert!(ok("content-type", "text/plain"));
+        // Safelisted for CORS, but not for `no-cors` (media only).
+        assert!(!ok("range", "bytes=0-"));
+        // The value must be safelisted too.
+        assert!(!ok("content-type", "application/json"));
+        // Custom headers never are.
+        assert!(!ok("x-csrf-token", "1"));
+        assert!(!ok("authorization", "Bearer x"));
     }
 
     #[test]

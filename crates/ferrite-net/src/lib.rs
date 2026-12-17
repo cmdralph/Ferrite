@@ -99,6 +99,7 @@ mod x509;
 pub use cache::{CacheStats, HttpCache};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use cookies::{Cookie, CookieJar, MAX_DOCUMENT_COOKIE_STRING_LEN, SameSite};
+pub use cors::{is_cors_safelisted_method, is_no_cors_safelisted_request_header};
 pub use data_url::{DataUrl, forgiving_base64_decode, process_data_url};
 pub use date::{format_http_date, parse_cookie_date, parse_http_date};
 pub use error::{NetError, TimeoutPhase};

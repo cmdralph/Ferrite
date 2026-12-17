@@ -18,10 +18,18 @@ use crate::messages::EngineEvent;
 use crate::process::frames::{FrameDecoder, FrameLimits};
 use crate::process::outbox::Kind;
 use crate::process::protocol::{
-    self, CallOp, CallReply, FetchRequest, FromRenderer, MAX_COOKIE_BYTES, MAX_NOTICE_BYTES,
-    ToRenderer, WireEvent,
+    self, CallOp, CallReply, FetchRequest, FromRenderer, MAX_COOKIE_BYTES, ToRenderer, WireEvent,
 };
-use crate::web_storage::StorageNotice;
+use crate::web_storage::{StorageNotice, StorageOp, StorageReply};
+
+/// How many bytes of messages a renderer may send per second (frames
+/// apart), sustained: the flood limit counts messages, and this counts what
+/// they weigh, so that a renderer cannot keep the reader busy with
+/// megabyte titles.
+const BYTES_PER_SECOND: usize = 128 << 20;
+/// How many bytes it may send at once after it was quiet: more than the
+/// largest request body (256 MiB) and a few `localStorage` values.
+const BYTE_BURST: usize = 512 << 20;
 
 /// Something no honest renderer does.
 #[derive(Debug)]
@@ -81,6 +89,11 @@ pub(super) fn read_loop(host: &Arc<Host>, mut input: impl Read) -> Option<String
             host.limits.event_burst,
             Instant::now(),
         ),
+        bytes: Bucket::new(
+            u32::try_from(BYTES_PER_SECOND / protocol::BYTES_PER_TOKEN).unwrap_or(u32::MAX),
+            u32::try_from(BYTE_BURST / protocol::BYTES_PER_TOKEN).unwrap_or(u32::MAX),
+            Instant::now(),
+        ),
         document: None,
         last_call: 0,
     };
@@ -125,10 +138,11 @@ pub(super) fn read_loop(host: &Arc<Host>, mut input: impl Read) -> Option<String
                 continue;
             }
         };
+        let buffer_len = buffer.len();
         if buffer.capacity() > 16 << 20 {
             buffer = Vec::new();
         }
-        reader.throttle(&message);
+        reader.throttle(&message, buffer_len);
         if let Err(Violation(what)) = reader.handle(message) {
             tracing::warn!("renderer of tab {} ended: {what}", host.id.0);
             host.fail(format!("The page did something it must not do ({what})."));
@@ -140,6 +154,8 @@ struct Reader {
     host: Arc<Host>,
     decoder: FrameDecoder,
     bucket: Bucket,
+    /// The weight of what the renderer says (see [`BYTES_PER_SECOND`]).
+    bytes: Bucket,
     /// The committed document's URL, to name it in the compat log.
     document: Option<Arc<str>>,
     /// The number of the last call; the next must be higher.
@@ -149,12 +165,17 @@ struct Reader {
 impl Reader {
     /// Wait as long as the flood limit asks (in slices, so that the end of
     /// the renderer is noticed).
-    fn throttle(&mut self, message: &FromRenderer) {
+    fn throttle(&mut self, message: &FromRenderer, len: usize) {
         let cost = protocol::token_cost(message);
-        if cost == 0 {
+        let byte_cost = protocol::byte_cost(message, len);
+        if cost == 0 && byte_cost == 0 {
             return;
         }
-        let mut wait = self.bucket.take(cost, Instant::now());
+        let now = Instant::now();
+        let mut wait = self
+            .bucket
+            .take(cost, now)
+            .max(self.bytes.take(byte_cost, now));
         while !wait.is_zero() && !self.host.ended() {
             let slice = wait.min(Duration::from_millis(50));
             std::thread::sleep(slice);
@@ -206,7 +227,6 @@ impl Reader {
                 self.host.storage.set_origin(self.host.id, origin);
                 Ok(())
             }
-            FromRenderer::StorageBroadcast(notice) => self.broadcast(notice),
             FromRenderer::Compat(changes) => {
                 self.host.compat.merge(changes);
                 Ok(())
@@ -226,10 +246,12 @@ impl Reader {
 
     fn event(&mut self, event: WireEvent) -> Result<(), Violation> {
         let mut event = event.into_event();
-        lock(&self.host.policy)
+        let forward = lock(&self.host.policy)
             .event(&mut event)
             .map_err(|e| Violation::new(e.to_string()))?;
-        self.host.events.send(event);
+        if forward {
+            self.host.events.send(event);
+        }
         Ok(())
     }
 
@@ -238,9 +260,16 @@ impl Reader {
             return Err(Violation::new("a URL that is too long"));
         }
         let parsed = Url::parse(url).map_err(|_| Violation::new("a document that is not a URL"))?;
-        lock(&self.host.policy)
+        let committed = lock(&self.host.policy)
             .commit(&parsed)
             .map_err(|e| Violation::new(e.to_string()))?;
+        // The document that was there is gone, and its `localStorage`
+        // registration with it, until the new one says which origin it has
+        // (and the policy agrees).
+        self.host.storage.set_origin(self.host.id, None);
+        // The UI is told by the browser: the document the browser acts for
+        // is the one in the address bar, whatever the renderer reports.
+        self.host.events.send(committed);
         let mut label = parsed.as_str();
         if label.len() > ferrite_gfx::compat::MAX_DOCUMENT_LEN {
             let mut end = ferrite_gfx::compat::MAX_DOCUMENT_LEN;
@@ -319,23 +348,28 @@ impl Reader {
         let host = self.host.clone();
         let reply = match op {
             CallOp::Storage { origin, op } => {
-                let allowed = lock(&host.policy).storage(&origin);
                 // An origin that is not the document's has an empty area.
-                CallReply::Storage(if allowed {
-                    host.storage.call(&origin, op)
-                } else {
-                    protocol::empty_storage_reply(&op)
+                let (allowed, url) = {
+                    let policy = lock(&host.policy);
+                    (
+                        policy.storage(&origin),
+                        policy.storage_url().map(ToString::to_string),
+                    )
+                };
+                CallReply::Storage(match url.filter(|_| allowed) {
+                    Some(url) => self.storage(&origin, op, url),
+                    None => protocol::empty_storage_reply(&op),
                 })
             }
-            CallOp::Cookies => {
-                let url = lock(&host.policy).web_document().cloned();
+            CallOp::Cookies { url } => {
+                let url = lock(&host.policy).cookie_url(&url);
                 CallReply::Cookies(
                     url.map(|url| host.net.document_cookies(&url))
                         .unwrap_or_default(),
                 )
             }
-            CallOp::SetCookie(cookie) => {
-                let url = lock(&host.policy).web_document().cloned();
+            CallOp::SetCookie { url, cookie } => {
+                let url = lock(&host.policy).cookie_url(&url);
                 if let Some(url) = url
                     && cookie.len() <= MAX_COOKIE_BYTES
                 {
@@ -364,24 +398,30 @@ impl Reader {
         Ok(())
     }
 
-    fn broadcast(&mut self, mut notice: StorageNotice) -> Result<(), Violation> {
-        let (allowed, url) = {
-            let policy = lock(&self.host.policy);
-            (
-                policy.storage(&notice.origin),
-                policy.web_document().map(|url| url.to_string()),
-            )
-        };
-        let Some(url) = url.filter(|_| allowed) else {
-            return Err(Violation::new("a storage change for another origin"));
-        };
-        if notice.size() > MAX_NOTICE_BYTES {
-            return Err(Violation::new("a storage change that is too large"));
+    /// Run a call on the committed document's `localStorage`. A change that
+    /// it makes is told to the other tabs from what the browser executed
+    /// (HTML §12.2.4 "broadcast"): the renderer says nothing of its own, so
+    /// it cannot invent a change or one that is too large for the area,
+    /// and a write costs the renderer one call.
+    fn storage(&self, origin: &str, op: StorageOp, url: String) -> StorageReply {
+        let writes = matches!(
+            op,
+            StorageOp::Set(..) | StorageOp::Remove(_) | StorageOp::Clear
+        );
+        let reply = self.host.storage.call(origin, op);
+        if writes && let StorageReply::Changed(Ok(Some(change))) = &reply {
+            self.host.storage.broadcast(
+                self.host.id,
+                StorageNotice {
+                    origin: origin.to_string(),
+                    key: change.key.clone(),
+                    old_value: change.old.clone(),
+                    new_value: change.new.clone(),
+                    url,
+                },
+            );
         }
-        // The document that made the change is the committed one.
-        notice.url = url;
-        self.host.storage.broadcast(self.host.id, notice);
-        Ok(())
+        reply
     }
 }
 

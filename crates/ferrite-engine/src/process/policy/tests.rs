@@ -109,15 +109,19 @@ impl Tab {
         self.commit(committed).expect("the document commits");
     }
 
+    /// What the UI is told when the document at `target` is committed (again).
     fn committed_security(&mut self, target: &str) -> SecurityState {
-        let mut event = EngineEvent::Committed {
+        // What a hostile renderer claims in its own `Committed` is dropped.
+        let mut claim = EngineEvent::Committed {
             url: target.into(),
-            // What a hostile renderer claims.
             security: secure("bank.example"),
         };
-        self.policy.event(&mut event).expect("an honest commit");
-        match event {
-            EngineEvent::Committed { security, .. } => security,
+        assert!(!self.policy.event(&mut claim).expect("dropped, not refused"));
+        match self.policy.commit(&url(target)).expect("an honest commit") {
+            EngineEvent::Committed { security, url } => {
+                assert_eq!(url, target);
+                security
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -315,14 +319,24 @@ fn honest_navigations_pass() {
                 SecurityState::Internal
             );
         }),
-        ("an error page for a refused page request", |t| {
-            // The engine commits the error at the URL it asked for.
-            let mut request = Tab::browser_request("https://never-typed.example/");
-            let id = t.id();
-            assert!(t.policy.authorize(id, &mut request).is_err());
-            t.commit("https://never-typed.example/")
-                .expect("the error page");
-        }),
+        (
+            "an error page for a page request the browser let through",
+            |t| {
+                // A page's link to a site that is down: the engine commits the
+                // error at the URL it asked for.
+                t.visit(
+                    "https://a.example/",
+                    "https://a.example/",
+                    "https://a.example/",
+                );
+                let request = t.request("https://down.example/", Destination::Document);
+                let id = t.id();
+                let mut request = request;
+                t.policy.authorize(id, &mut request).expect("a link");
+                t.policy.finished(id);
+                t.commit("https://down.example/").expect("the error page");
+            },
+        ),
         (
             "an HTTP status page and a download page commit the final URL",
             |t| {
@@ -745,12 +759,17 @@ fn hostile_commits_are_refused() {
             "{label}"
         );
         assert_eq!(tab.policy.doc.url, before, "{label}: the document stays");
-        // The same through the event.
+        // The renderer's own `Committed` changes nothing: it is dropped, and
+        // the browser tells the UI only of commits it accepted.
         let mut event = EngineEvent::Committed {
             url: target.to_string(),
             security: SecurityState::Local,
         };
-        assert!(tab.policy.event(&mut event).is_err(), "{label}: event");
+        assert_eq!(tab.policy.event(&mut event), Ok(false), "{label}: event");
+        assert_eq!(
+            tab.policy.doc.url, before,
+            "{label}: the event commits nothing"
+        );
     }
 }
 
@@ -920,7 +939,7 @@ fn what_the_renderer_sets_is_corrected() {
     // referrer, deadline: the browser's values.
     let mut t = Tab::new();
     web_page(&mut t);
-    let mut request = t.request("https://cdn.example/x.js", Destination::Script);
+    let mut request = t.request("https://a.example/x.js", Destination::Script);
     request.top_level_site = Some(Site::from_url(&url("https://bank.example/")));
     request.local_access = true;
     request.timeout = Some(Duration::MAX);
@@ -1090,7 +1109,7 @@ fn hostile_events_are_refused_or_corrected() {
             reason: long.clone(),
         },
         EngineEvent::LoadFailed {
-            url: long.clone(),
+            url: t.policy.doc.url.to_string(),
             error: long.clone(),
         },
         EngineEvent::NavigationStarted {
@@ -1104,8 +1123,16 @@ fn hostile_events_are_refused_or_corrected() {
     let EngineEvent::TitleChanged(title) = &events[0] else {
         panic!()
     };
-    assert_eq!(title.len(), MAX_TEXT_LEN);
+    assert_eq!(title.len(), MAX_TITLE_LEN);
     assert!(title.chars().all(|c| c == 'é'));
+    let EngineEvent::HoveredLink(Some(link)) = &events[1] else {
+        panic!()
+    };
+    assert_eq!(link.len(), MAX_LINK_LEN);
+    let EngineEvent::Crashed { reason } = &events[2] else {
+        panic!()
+    };
+    assert_eq!(reason.len(), MAX_TEXT_LEN);
 }
 
 #[test]
@@ -1127,13 +1154,11 @@ fn storage_is_the_committed_documents() {
     }
     // Opaque documents have none.
     for page in ["data:text/html,x", "file:///tmp/a.html", "about:blank"] {
-        t.commit(page)
-            .or_else(|_| {
-                t.policy
-                    .command(&EngineCommand::Navigate { input: page.into() });
-                t.commit(page)
-            })
-            .expect(page);
+        if page == "about:blank" {
+            t.commit(page).expect(page);
+        } else {
+            t.visit(page, page, page);
+        }
         for origin in ["https://a.example", "https://bank.example", "null", ""] {
             assert!(!t.policy.storage(origin), "{page}: {origin:?}");
         }
@@ -1161,12 +1186,23 @@ fn a_blob_document_does_not_take_its_creators_origin() {
     request.origin = Some(url("https://a.example/").origin());
     request.destination = Destination::Fetch;
     assert!(t.policy.authorize(1, &mut request).is_err());
-    // One of another origin is not something the browser fetched or granted.
+    // One of another origin is an error page as well, whatever its URL
+    // says: no origin, no storage, no lock, and the UI is told.
     web_page(&mut t);
+    let event = t
+        .policy
+        .commit(&url("blob:https://bank.example/uuid"))
+        .expect("an error page");
     assert!(matches!(
-        t.commit("blob:https://bank.example/uuid"),
-        Err(PolicyError::NotGranted(_))
+        event,
+        EngineEvent::Committed {
+            security: SecurityState::Internal,
+            ..
+        }
     ));
+    assert!(!t.policy.doc.origin.is_tuple());
+    assert!(!t.policy.storage("https://bank.example"));
+    web_page(&mut t);
     assert!(t.policy.storage("https://a.example"));
     // Blobs with no origin of their own are error pages like any other.
     t.commit("blob:null/uuid").expect("opaque");
@@ -1260,7 +1296,7 @@ fn state_is_bounded() {
             input: format!("https://typed{i}.example/"),
         });
     }
-    assert_eq!(t.policy.asked.keys.len(), MAX_ASKED);
+    assert_eq!(t.policy.asked.len(), MAX_ASKED);
     for i in 0..(MAX_GRANTS * 3) {
         let id = 100_000 + i as u64;
         let mut request = t.request(&format!("https://nav{i}.example/"), Destination::Document);
@@ -1269,7 +1305,7 @@ fn state_is_bounded() {
             .response(id, &mut secure_head(&format!("https://nav{i}.example/")));
         t.policy.finished(id);
     }
-    assert_eq!(t.policy.grants.keys.len(), MAX_GRANTS);
+    assert_eq!(t.policy.grants.len(), MAX_GRANTS);
     assert!(t.policy.heads.len() <= MAX_HEADS);
     // The oldest are forgotten, the newest remembered.
     assert!(t.commit("https://nav0.example/").is_err());
@@ -1282,7 +1318,7 @@ fn urls_of_any_size_cost_a_key() {
     let mut t = Tab::new();
     let huge = format!("data:text/plain,{}", "a".repeat(MAX_URL_LEN - 100));
     t.visit(&huge, &huge, &huge);
-    assert!(t.policy.asked.keys.len() <= 2);
+    assert!(t.policy.asked.len() <= 2);
     // Over the limit: refused.
     let too_long = format!("data:text/plain,{}", "a".repeat(MAX_URL_LEN));
     t.policy.command(&EngineCommand::Navigate {
@@ -1294,7 +1330,7 @@ fn urls_of_any_size_cost_a_key() {
     );
     let mut request = Tab::browser_request(&too_long);
     blocked(t.policy.authorize(1, &mut request));
-    let mut event = EngineEvent::Committed {
+    let mut event = EngineEvent::DocumentUrlChanged {
         url: too_long,
         security: SecurityState::Local,
     };
