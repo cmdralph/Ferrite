@@ -895,35 +895,48 @@ fn receivers_changed_by_their_arguments() {
 /// arguments change whenever it looks at them.
 const ATTACKS: &str = include_str!("boa_attacks.js");
 
+/// Attacks the functions `first`, `first + threads`, …, and returns the names
+/// of those that panicked.
+fn attack_functions(first: usize, threads: usize) -> Vec<String> {
+    let start = || {
+        let mut realm = realm();
+        eval(realm.as_mut(), ATTACKS);
+        realm
+    };
+    let mut realm = start();
+    let functions = eval_num(realm.as_mut(), "functions.length") as usize;
+    assert!(functions > 800, "{functions} functions");
+    let mut panicked = Vec::new();
+    for i in (first..functions).step_by(threads) {
+        let attack = catch_unwind(AssertUnwindSafe(|| {
+            eval(realm.as_mut(), &format!("attack({i})"));
+            realm.run_microtasks();
+        }));
+        if attack.is_err() {
+            // What a panic leaves behind is not to be used again.
+            std::mem::forget(std::mem::replace(&mut realm, start()));
+            panicked.push(eval_str(realm.as_mut(), &format!("functions[{i}].name")));
+        }
+    }
+    panicked
+}
+
 #[test]
 fn no_builtin_panics() {
-    on_tab_thread(|| {
-        let start = || {
-            let mut realm = realm();
-            eval(realm.as_mut(), ATTACKS);
-            realm
-        };
-        let mut realm = start();
-        let functions = eval_num(realm.as_mut(), "functions.length") as usize;
-        assert!(functions > 800, "{functions} functions");
-        let mut panicked = Vec::new();
-        for i in 0..functions {
-            let name = eval_str(realm.as_mut(), &format!("functions[{i}].name"));
-            let attack = catch_unwind(AssertUnwindSafe(|| {
-                eval(realm.as_mut(), &format!("attack({i})"));
-                realm.run_microtasks();
-            }));
-            if attack.is_err() {
-                panicked.push(name);
-                // What a panic leaves behind is not to be used again.
-                std::mem::forget(std::mem::replace(&mut realm, start()));
-            }
-        }
-        assert!(
-            panicked.is_empty(),
-            "{} panicked:\n{}",
-            panicked.len(),
-            panicked.join("\n")
-        );
-    });
+    const THREADS: usize = 4;
+    let threads: Vec<_> = (0..THREADS)
+        .map(|first| {
+            std::thread::spawn(move || on_tab_thread(move || attack_functions(first, THREADS)))
+        })
+        .collect();
+    let panicked: Vec<String> = threads
+        .into_iter()
+        .flat_map(|thread| thread.join().unwrap())
+        .collect();
+    assert!(
+        panicked.is_empty(),
+        "{} panicked:\n{}",
+        panicked.len(),
+        panicked.join("\n")
+    );
 }
