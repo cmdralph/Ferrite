@@ -1383,7 +1383,10 @@ impl Driver {
                             .and_then(fold_rounded_clip)
                             .filter(|leaf| leaf_supported(leaf, &caps));
                         if let Some(leaf) = folded {
-                            Self::draw_leaf(&leaf, images, backend);
+                            self.draw_leaf_faded(
+                                items, i, &leaf, rect, &space, scale, images, backend, fallback,
+                                &env, &mut stats, &mut meter, fade,
+                            );
                             stats.items_drawn += 1;
                             i = end.saturating_add(1);
                             continue;
@@ -1484,7 +1487,7 @@ impl Driver {
                     // into the colors, images and layers drawn inside.
                     let mut simple = false;
                     if !stacking_supported(sc, &caps, info.blends) {
-                        if sc.opacity * fade < MIN_OPACITY {
+                        if plain_opacity(sc) * fade < MIN_OPACITY {
                             // Nothing of it shows (a click catcher at 1%
                             // is not drawn at 100%).
                             if fixed {
@@ -1582,8 +1585,13 @@ impl Driver {
                     // The group the backend is asked for: the effects of the
                     // context, or, in the simple form, only its opacity, when
                     // the backend can apply that.
+                    let opacity = if simple {
+                        plain_opacity(sc)
+                    } else {
+                        sc.opacity
+                    };
                     let group = if simple {
-                        (caps.group_opacity && sc.opacity < 1.0)
+                        (caps.group_opacity && opacity < 1.0)
                             .then_some((BlendMode::Normal, &[][..]))
                     } else {
                         needs_group(sc, info.blends).then_some((sc.blend_mode, &sc.filters[..]))
@@ -1591,12 +1599,7 @@ impl Driver {
                     if let Some((blend, filters)) = group {
                         // Bounds of the content wherever its sticky frames
                         // move it, so the group's layer holds all of it.
-                        backend.push_group(
-                            context_bounds(sc, info.shift),
-                            sc.opacity,
-                            blend,
-                            filters,
-                        );
+                        backend.push_group(context_bounds(sc, info.shift), opacity, blend, filters);
                         o.group = true;
                         groups.push(Group {
                             first: i + 1,
@@ -1604,9 +1607,9 @@ impl Driver {
                             scrolls: scrolls.len(),
                             root: false,
                         });
-                    } else if simple && sc.opacity < 1.0 {
+                    } else if simple && opacity < 1.0 {
                         fades.push(fade);
-                        fade *= sc.opacity;
+                        fade *= opacity;
                         o.faded = true;
                     }
                     opened.push(o);
@@ -1896,7 +1899,7 @@ impl Driver {
         };
         // Resolving, hashing and predicting the range look at every item of
         // it: what a frame may look at is bounded (see `budget`).
-        if !meter.scan(range.len()) {
+        if !meter.scan(range.len()) || !meter.found(budget::inner_looks(range)) {
             return false;
         }
         // Sticky frames and scroll offsets as they are this frame (the
@@ -1945,11 +1948,10 @@ impl Driver {
         let Some(to_group) = backdrop::to_group(outer, &group.space) else {
             return Backdrop::Unavailable;
         };
-        // The layer holds the group's content up to the context: that is
-        // copied, resolved and hashed (and predicted), several looks at each
-        // item.
+        // The group's content up to the context is walked for what lies
+        // under it.
         let held = end.saturating_add(1).saturating_sub(group.first);
-        if !meter.scan(held.saturating_mul(BACKDROP_LOOKS)) {
+        if !meter.scan(held / BACKDROP_WALK) {
             return Backdrop::Declined;
         }
         let extent = to_group.outer_rect(&extent);
@@ -1976,6 +1978,13 @@ impl Driver {
         ) else {
             return Backdrop::Unavailable;
         };
+        // What was found there is copied, resolved and hashed.
+        let looks = (range.len() as u64)
+            .saturating_add(budget::inner_looks(&range))
+            .saturating_mul(BACKDROP_LOOKS);
+        if !meter.found(looks) {
+            return Backdrop::Declined;
+        }
         let range = resolve_range(&range, &env, true);
         let stable_id = match items.get(start) {
             Some(DisplayItem::PushStackingContext(sc)) => sc.id,
@@ -2093,7 +2102,14 @@ impl Driver {
                 stats.layers_reused += 1;
                 (layer, work)
             }
-            Some((None, _)) => return false,
+            Some((None, work)) => {
+                // It lost content when it was made. The attempt counts as
+                // it did then: the next level of a nest would otherwise
+                // make a new one in every frame.
+                meter.charge(work, 0);
+                stats.fallback_work = stats.fallback_work.saturating_add(work);
+                return false;
+            }
             None => {
                 let predicted = if mode.allowance {
                     // The layer of one faded image: its pixels, within the
@@ -2172,8 +2188,12 @@ impl Driver {
 }
 
 /// How many times more than a plain range the content of a backdrop costs to
-/// look at (see [`Meter::scan`]).
-const BACKDROP_LOOKS: usize = 3;
+/// look at (see [`Meter::found`]).
+const BACKDROP_LOOKS: u64 = 3;
+
+/// Items the walk for a backdrop passes in the time of one look at an item:
+/// what does not lie under the context is only compared with it.
+const BACKDROP_WALK: usize = 4;
 
 /// How a range is shown as a layer.
 #[derive(Clone, Copy)]
@@ -2208,6 +2228,15 @@ enum Backdrop {
 
 /// Opacities below this show nothing (less than half a level of 255).
 const MIN_OPACITY: f32 = 1.0 / 512.0;
+
+/// The opacity of a context drawn in its simple form: its own and that of
+/// its `opacity()` filters (Filter Effects 1 §8.8: the same multiplication).
+fn plain_opacity(sc: &StackingContext) -> f32 {
+    sc.filters.iter().fold(sc.opacity, |opacity, f| match f {
+        Filter::Opacity(amount) => opacity * amount.clamp(0.0, 1.0),
+        _ => opacity,
+    })
+}
 
 /// The one leaf of the context `items[start]..=items[end]`, with the
 /// context's opacity (times `fade`) multiplied into its colors, when that
@@ -3896,6 +3925,59 @@ mod tests {
             );
         }
         assert_eq!(raster.layers, 1, "tried once");
+    }
+
+    /// The attempts at a nest are the same in every frame: what a level cost
+    /// in the first one is not free for the level inside it in the next.
+    #[test]
+    fn a_nest_that_lost_content_is_not_tried_level_by_level() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        let levels = 40;
+        for _ in 0..levels {
+            dl.push(DisplayItem::PushClip {
+                rect: view(),
+                radii: CornerRadii::uniform(24.0),
+            });
+        }
+        dl.push(fill(view(), 3));
+        dl.push(fill(view(), 4));
+        for _ in 0..levels {
+            dl.push(DisplayItem::PopClip);
+        }
+        let mut driver = Driver::new();
+        let mut raster = Metered::new(FRAME_BUDGET / 2);
+        raster.drop_all = true;
+        let mut made = Vec::new();
+        for _ in 0..4 {
+            let mut rec = Recorder {
+                caps: Some(gpui_like()),
+                ..Default::default()
+            };
+            let log = ferrite_gfx::CompatLog::new();
+            log.scope(None, || {
+                driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
+            });
+            made.push(raster.layers);
+        }
+        assert!(
+            made[0] >= 1 && made.iter().all(|m| *m == made[0]),
+            "{made:?}"
+        );
+    }
+
+    #[test]
+    fn opacity_filters_are_opacity_in_the_simple_form() {
+        let sc = StackingContext {
+            id: 1,
+            bounds: view(),
+            transform: Transform2D::IDENTITY,
+            opacity: 0.5,
+            blend_mode: BlendMode::Normal,
+            filters: vec![Filter::Opacity(0.5), Filter::Blur(2.0)],
+            fixed: false,
+            isolate: false,
+        };
+        assert!((plain_opacity(&sc) - 0.25).abs() < 1e-6);
     }
 
     /// C2 and C3: past the budget an image under an opacity is still

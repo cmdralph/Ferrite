@@ -401,7 +401,25 @@ fn write_loop(
                     compat.scope(None, || encoder.encode(&frame, &mut frame_messages));
                     drop(frame);
                     for message in frame_messages.drain(..) {
-                        protocol::write(&mut output, &mut buffer, &FromRenderer::Frame(message))?;
+                        match protocol::write(
+                            &mut output,
+                            &mut buffer,
+                            &FromRenderer::Frame(message),
+                        ) {
+                            // Longer than a message may be (a text of half a
+                            // gigabyte): nothing of it was written. The tab
+                            // keeps what it showed before.
+                            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                compat.scope(None, || {
+                                    ferrite_gfx::compat::report(
+                                        ferrite_gfx::CompatArea::Paint,
+                                        "page too large to show (frame left out)",
+                                        "the drawing of the page is longer than one message may be",
+                                    );
+                                });
+                            }
+                            other => other?,
+                        }
                     }
                     write_compat(&mut output, &mut buffer, compat)?;
                 }

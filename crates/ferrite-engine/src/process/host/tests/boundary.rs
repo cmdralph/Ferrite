@@ -55,7 +55,6 @@ fn an_error_page_has_no_storage_and_the_old_registration_is_gone() {
             url: SITE.into(),
         },
     );
-    rig.sync();
     rig.say(&FromRenderer::Call {
         call: 1,
         op: CallOp::Storage {
@@ -99,11 +98,19 @@ fn the_ui_is_told_of_the_commits_the_browser_accepted_and_only_those() {
         })
         .collect();
     assert_eq!(committed, [SITE.to_string()]);
-    // And the one it asks for, which the browser did not fetch, ends it.
+    // The one it asks for, which the browser did not fetch, is shown without
+    // a lock, and has nothing of the site: no storage, and no origin.
     rig.say(&FromRenderer::Commit {
         url: "https://bank.test/".into(),
     });
-    rig.assert_ended("bank.test");
+    rig.sync();
+    assert!(matches!(
+        rig.sink.events().last(),
+        Some(EngineEvent::Committed { url, security: SecurityState::Internal })
+            if url == "https://bank.test/"
+    ));
+    let policy = crate::process::host::lock(&rig.host.policy);
+    assert!(!policy.storage("https://bank.test"));
 }
 
 #[test]

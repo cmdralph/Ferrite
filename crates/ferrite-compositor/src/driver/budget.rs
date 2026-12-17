@@ -61,17 +61,31 @@ impl Meter {
         }
     }
 
-    /// Take `items` from what the frame may still look at; `false` (and
-    /// nothing left) when that is more than is left: the range is then not
-    /// looked at, and is drawn in its simple form.
+    /// Take `items` from what the frame may still look at, before looking;
+    /// `false` (and nothing taken) when that is more than is left: the range
+    /// is then not looked at, and is drawn in its simple form.
     pub fn scan(&mut self, items: usize) -> bool {
-        let items = items as u64;
-        if items <= self.scan_left {
-            self.scan_left -= items;
-            true
-        } else {
-            self.scan_left = 0;
-            false
+        match self.scan_left.checked_sub(items as u64) {
+            Some(left) => {
+                self.scan_left = left;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Like [`scan`](Self::scan), for what was found while looking: the
+    /// looks behind it are done, so a refusal takes what was left.
+    pub fn found(&mut self, looks: u64) -> bool {
+        match self.scan_left.checked_sub(looks) {
+            Some(left) => {
+                self.scan_left = left;
+                true
+            }
+            None => {
+                self.scan_left = 0;
+                false
+            }
         }
     }
 
@@ -104,6 +118,31 @@ impl Meter {
         }
     }
 }
+
+/// What is inside the items of `range`, in looks at an item (see
+/// [`SCAN_PER_FRAME`]): hashing reads every glyph, gradient stop and path
+/// verb (measured: 3 ns a glyph, 4 ns a stop, against 60 ns an item).
+pub(super) fn inner_looks(range: &[DisplayItem]) -> u64 {
+    let parts: u64 = range
+        .iter()
+        .map(|item| match item {
+            DisplayItem::Text(run) => run.glyphs.len() as u64,
+            DisplayItem::PushTextClip { runs, .. } => {
+                runs.iter().map(|r| 16 + r.glyphs.len() as u64).sum()
+            }
+            DisplayItem::LinearGradient(g) => g.stops.len() as u64,
+            DisplayItem::RadialGradient(g) => g.stops.len() as u64,
+            DisplayItem::ConicGradient(g) => g.stops.len() as u64,
+            DisplayItem::PushClipPath(path) => 2 * path.verbs.len() as u64,
+            DisplayItem::PushStackingContext(sc) => 2 * sc.filters.len() as u64,
+            _ => 0,
+        })
+        .fold(0, u64::saturating_add);
+    parts / PARTS_PER_LOOK
+}
+
+/// Glyphs, stops and verbs that cost as much to hash as one item.
+const PARTS_PER_LOOK: u64 = 16;
 
 /// Work units per pixel of rasterizing the leaf `item` in a fallback layer
 /// (the backend cannot draw it itself).
@@ -341,7 +380,8 @@ fn fade_color(c: Color, a: f32) -> Color {
 
 /// `item` with its colors' alpha multiplied by `a`: what opacity does to a
 /// single thing that does not overlap itself. `None` for what holds no
-/// color to multiply (an image).
+/// color to multiply (an image, or color glyphs: an emoji ignores the
+/// color of its run).
 pub(super) fn fade_item(item: &DisplayItem, a: f32) -> Option<DisplayItem> {
     let stops = |stops: &[GradientStop]| -> Vec<GradientStop> {
         stops
@@ -358,7 +398,7 @@ pub(super) fn fade_item(item: &DisplayItem, a: f32) -> Option<DisplayItem> {
             radii: *radii,
             color: fade_color(*color, a),
         },
-        DisplayItem::Text(run) => {
+        DisplayItem::Text(run) if !run.is_color => {
             let mut run = run.clone();
             run.color = fade_color(run.color, a);
             DisplayItem::Text(run)
@@ -413,9 +453,38 @@ mod tests {
         meter.scan_left = 10;
         assert!(meter.scan(6));
         assert!(!meter.scan(5), "more than is left");
-        assert_eq!(meter.scan_left, 0, "a refusal takes what was left");
+        assert_eq!(meter.scan_left, 4, "nothing was looked at");
+        assert!(meter.scan(1));
+        assert!(!meter.found(5), "more than is left");
+        assert_eq!(meter.scan_left, 0, "the looks are done");
         assert!(!meter.scan(1));
         assert!(meter.scan(0));
+    }
+
+    #[test]
+    fn what_is_inside_the_items_counts_as_looks() {
+        let text = DisplayItem::Text(ferrite_paint::GlyphRun {
+            font: ferrite_gfx::FontId(0),
+            size: 16.0,
+            color: Color::BLACK,
+            is_color: false,
+            glyphs: vec![
+                ferrite_paint::Glyph {
+                    id: ferrite_gfx::GlyphId(1),
+                    origin: ferrite_gfx::Point::new(0.0, 0.0),
+                };
+                1_600
+            ],
+            bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+        });
+        assert_eq!(inner_looks(&[fill(0), text.clone()]), 100);
+        // Opacity is not the alpha of color glyphs.
+        assert!(fade_item(&text, 0.5).is_some());
+        let DisplayItem::Text(mut emoji) = text else {
+            return;
+        };
+        emoji.is_color = true;
+        assert!(fade_item(&DisplayItem::Text(emoji), 0.5).is_none());
     }
 
     #[test]

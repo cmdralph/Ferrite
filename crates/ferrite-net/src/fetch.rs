@@ -1444,24 +1444,13 @@ fn response_head(
 /// piece at once.
 const BODY_PIECE: usize = 64 * 1024;
 
-/// How much encoded input is fed to a content decoder at a time. The decoder
-/// hands its output to a callback that cannot wait, so the output of one
-/// slice is held until the sink has room: the less input, the less held.
-const DECODE_SLICE: usize = 1024;
-
-/// The most decoded bytes held at once for a sink that has no room, from one
-/// slice of input (a slice of an honest body decodes to a few KiB; the
-/// formats' own best ratios are about a thousand to one).
-const MAX_HELD_DECODED: usize = 16 << 20;
-
 /// Delivers decoded body chunks, enforcing the size limit and teeing into
 /// the cache buffer.
 ///
 /// A sink that has no room ([`FetchEventSink::poll_room`]) does not make the
 /// fetch wait on a thread: [`write`](Self::write) only queues, and the
 /// fetch's task awaits room in [`flush`](Self::flush), which the caller runs
-/// after each `write` (the decoders call `write` from a callback that cannot
-/// await, which is why the two are apart).
+/// after each `write`.
 struct BodyWriter<'a> {
     sink: &'a mut dyn FetchEventSink,
     decoded: u64,
@@ -1470,8 +1459,6 @@ struct BodyWriter<'a> {
     tee_limit: usize,
     /// What has not been delivered yet, in order.
     pending: std::collections::VecDeque<Bytes>,
-    /// Bytes in `pending` that were copied out of a decoder.
-    held: usize,
 }
 
 impl<'a> BodyWriter<'a> {
@@ -1488,20 +1475,7 @@ impl<'a> BodyWriter<'a> {
             tee,
             tee_limit,
             pending: std::collections::VecDeque::new(),
-            held: 0,
         }
-    }
-
-    /// Queue what a decoder produced (a copy: it is held until the next
-    /// `flush`, so what one slice of input may produce is limited).
-    fn write_decoded(&mut self, chunk: &[u8]) -> Result<(), NetError> {
-        self.held += chunk.len();
-        if self.held > MAX_HELD_DECODED {
-            return Err(NetError::Decoding(
-                "a few bytes of the body decode to far too much".into(),
-            ));
-        }
-        self.write(Bytes::copy_from_slice(chunk))
     }
 
     fn write(&mut self, mut chunk: Bytes) -> Result<(), NetError> {
@@ -1530,8 +1504,7 @@ impl<'a> BodyWriter<'a> {
     /// Deliver what is queued, waiting (as a task) for room before each
     /// piece.
     async fn flush(&mut self) -> Result<(), NetError> {
-        while let Some(piece) = self.pending.front() {
-            let length = piece.len();
+        while !self.pending.is_empty() {
             std::future::poll_fn(|cx| self.sink.poll_room(cx)).await;
             let Some(piece) = self.pending.pop_front() else {
                 break;
@@ -1539,9 +1512,7 @@ impl<'a> BodyWriter<'a> {
             if !self.sink.deliver(FetchEvent::Data(piece)) {
                 return Err(NetError::Cancelled);
             }
-            self.held = self.held.saturating_sub(length);
         }
-        self.held = 0;
         Ok(())
     }
 }
@@ -1662,11 +1633,9 @@ async fn deliver_http(
                         writer.flush().await?;
                     }
                     Some(decoder) => {
-                        // In slices, with the sink's room awaited between
-                        // them: what a decoder makes of one slice is held
-                        // until then.
-                        for slice in data.chunks(DECODE_SLICE) {
-                            decoder.feed(slice, &mut |chunk: &[u8]| writer.write_decoded(chunk))?;
+                        decoder.push(&data);
+                        while let Some(piece) = decoder.pull()? {
+                            writer.write(piece)?;
                             writer.flush().await?;
                         }
                     }
@@ -1674,8 +1643,11 @@ async fn deliver_http(
                 rec.decoded = writer.decoded;
             }
             if let Some(decoder) = &mut decoder {
-                decoder.finish(&mut |chunk: &[u8]| writer.write_decoded(chunk))?;
-                writer.flush().await?;
+                decoder.end();
+                while let Some(piece) = decoder.pull()? {
+                    writer.write(piece)?;
+                    writer.flush().await?;
+                }
             }
             rec.decoded = writer.decoded;
             if connection_reusable(&headers) {

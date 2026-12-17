@@ -108,6 +108,47 @@ fn opacity_stays_after_the_budget_is_spent() {
     }
 }
 
+/// Past the budget, `filter: opacity()` and a rounded clip around one fill
+/// (an avatar) inside a faded context are as faint as a plain fill there.
+#[test]
+fn every_form_of_opacity_stays_after_the_budget_is_spent() {
+    let (w, h) = (1280.0, 800.0);
+    let view = Rect::new(0.0, 0.0, w, h);
+    let mut filtered = context(view, 1.0, Transform2D::IDENTITY, 0x5000, false);
+    if let DisplayItem::PushStackingContext(sc) = &mut filtered {
+        sc.filters = vec![ferrite_paint::Filter::Opacity(0.5)];
+    }
+    let faded = context(view, 0.5, Transform2D::IDENTITY, 0x5000, false);
+    let left = Rect::new(0.0, 0.0, w / 2.0, h);
+    let clip = DisplayItem::PushClip {
+        rect: left,
+        radii: CornerRadii::uniform(8.0),
+    };
+    let black = rect(left, Color::BLACK);
+    let dot = rect(Rect::new(w - 9.0, 0.0, 9.0, 9.0), Color::BLACK);
+    for (name, items) in [
+        ("filter", vec![filtered, black.clone(), dot.clone()]),
+        (
+            "folded clip",
+            vec![faded, clip, black, DisplayItem::PopClip, dot],
+        ),
+    ] {
+        let mut page = DisplayList::new(ferrite_gfx::Size::new(w, h), Color::WHITE);
+        for item in items {
+            page.push(item);
+        }
+        page.push(DisplayItem::PopStackingContext);
+        let list = behind_hostile_prefix(&page, 150);
+        let (img, stats) = Window::new().frame(&list, &params(w, h));
+        let px = img.pixel(img.width / 4, img.height / 2).unwrap_or([0; 4]);
+        assert!((i32::from(px[0]) - 128).abs() <= 8, "{name}: {px:?}");
+        assert!(
+            stats.degraded > 0,
+            "{name}: the budget was spent: {stats:?}"
+        );
+    }
+}
+
 /// C1 and C3: the pages of the honest set that have rounded shells and
 /// photos are still drawn after the budget is spent: text, boxes and
 /// images are there (clips may be square, images sampled cheaply), so the

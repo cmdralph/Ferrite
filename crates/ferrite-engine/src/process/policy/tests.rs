@@ -86,15 +86,35 @@ impl Tab {
         Ok(())
     }
 
+    /// An `Err` with `NotGranted` for a page that nobody asked for: it is
+    /// shown, so that an honest page never ends its renderer, but must have
+    /// no rights of any kind.
     fn commit(&mut self, target: &str) -> Result<(), PolicyError> {
         let target = url(target);
         let mut event = EngineEvent::Committed {
             url: target.to_string(),
             security: SecurityState::Insecure,
         };
-        self.policy.commit(&target)?;
+        let told = self.policy.commit(&target)?;
         self.policy.event(&mut event)?;
         self.doc = target;
+        if self.policy.doc.refused {
+            let doc = &self.policy.doc;
+            assert!(!doc.origin.is_tuple() && doc.storage_origin.is_none());
+            assert!(!doc.local_access && !doc.opens_data && !doc.compat_page);
+            assert!(!self.policy.compat_page());
+            assert!(matches!(
+                told,
+                EngineEvent::Committed {
+                    security: SecurityState::Internal,
+                    ..
+                }
+            ));
+            // Committing it again does not make it more.
+            self.policy.commit(&self.doc)?;
+            assert!(self.policy.doc.refused);
+            return Err(PolicyError::NotGranted(self.doc.to_string()));
+        }
         Ok(())
     }
 
@@ -753,12 +773,12 @@ fn hostile_commits_are_refused() {
         eprintln!("hostile commit: {label}");
         setup(&mut tab);
         let target = url(target);
-        let before = tab.policy.doc.url.clone();
+        // Shown at most, with no rights of any kind (`Tab::commit` looks).
         assert!(
-            matches!(tab.policy.commit(&target), Err(PolicyError::NotGranted(_))),
+            matches!(tab.commit(target.as_str()), Err(PolicyError::NotGranted(_))),
             "{label}"
         );
-        assert_eq!(tab.policy.doc.url, before, "{label}: the document stays");
+        let before = tab.policy.doc.url.clone();
         // The renderer's own `Committed` changes nothing: it is dropped, and
         // the browser tells the UI only of commits it accepted.
         let mut event = EngineEvent::Committed {
@@ -940,6 +960,7 @@ fn what_the_renderer_sets_is_corrected() {
     let mut t = Tab::new();
     web_page(&mut t);
     let mut request = t.request("https://a.example/x.js", Destination::Script);
+    request.mode = Some(RequestMode::Cors);
     request.top_level_site = Some(Site::from_url(&url("https://bank.example/")));
     request.local_access = true;
     request.timeout = Some(Duration::MAX);
@@ -1308,7 +1329,8 @@ fn state_is_bounded() {
     assert_eq!(t.policy.grants.len(), MAX_GRANTS);
     assert!(t.policy.heads.len() <= MAX_HEADS);
     // The oldest are forgotten, the newest remembered.
-    assert!(t.commit("https://nav0.example/").is_err());
+    let first = t.policy.key(&url("https://nav0.example/"));
+    assert!(!t.policy.grants.contains(first));
     t.commit(&format!("https://nav{}.example/", MAX_GRANTS * 3 - 1))
         .expect("the last link");
 }
@@ -1664,15 +1686,14 @@ fn no_cors_requests_to_other_origins_have_what_needs_no_preflight() {
     );
     let sent = t.authorize(form).expect("a form post");
     assert!(sent.headers.contains_key("content-type"));
-    // The page's own origin is not restricted, nor is a CORS request (the
-    // network layer preflights it).
+    // Nor can a redirect of the page's own site carry them elsewhere. A CORS
+    // request is free: the network layer preflights it.
     let mut own = no_cors(&t, "https://a.example/api", Method::DELETE);
     own.headers.insert(
         HeaderName::from_static("x-csrf-token"),
         HeaderValue::from_static("1"),
     );
-    let sent = t.authorize(own).expect("same origin");
-    assert!(sent.headers.contains_key("x-csrf-token"));
+    blocked(t.authorize(own));
     let mut cors = no_cors(&t, "https://bank.example/api", Method::DELETE);
     cors.mode = Some(RequestMode::Cors);
     cors.headers.insert(
@@ -1906,12 +1927,7 @@ fn back_reaches_the_entries_a_burst_of_push_states_made_without_the_browser_hear
             .expect("the browser lets it through");
         t.commit(target).expect("the page commits");
     }
-    // Without the user's step, or for an origin the tab never showed, not.
-    let mut unasked = EngineEvent::NavigationStarted {
-        url: "https://a.example/route/7".into(),
-        browser_initiated: true,
-    };
-    assert!(t.policy.event(&mut unasked).is_err());
+    // An origin the tab never showed is not reached.
     t.policy.command(&EngineCommand::GoBack);
     let mut stranger = EngineEvent::NavigationStarted {
         url: "https://bank.example/".into(),
@@ -1934,71 +1950,29 @@ fn back_reaches_the_entries_a_burst_of_push_states_made_without_the_browser_hear
 }
 
 #[test]
-fn a_step_of_the_history_buys_one_fetch_of_an_unheard_of_page() {
-    // A taken-over renderer that was given one Back must not make any
-    // number of requests as the user's own navigations.
+fn history_steps_of_scripts_reach_the_origins_the_tab_showed_and_no_others() {
+    // `history.back()` and `location.reload()` are sent like the user's own
+    // steps, and an entry may be one the browser was never told of.
     let mut t = Tab::new();
     web_page(&mut t);
-    let mut moved = EngineEvent::DocumentUrlChanged {
-        url: "https://a.example/route/9".into(),
-        security: SecurityState::Insecure,
-    };
-    t.policy.event(&mut moved).expect("pushState");
-    t.visit(
-        "https://b.example/",
-        "https://b.example/",
-        "https://b.example/",
-    );
-    // No step, no fetch.
+    t.policy
+        .authorize(80, &mut Tab::browser_request("https://a.example/x"))
+        .expect("an origin the tab showed");
     blocked(
         t.policy
-            .authorize(80, &mut Tab::browser_request("https://a.example/x")),
+            .authorize(81, &mut Tab::browser_request("https://bank.example/")),
     );
-    t.policy.command(&EngineCommand::GoBack);
+    // A local page needs the user, unless it is the document's own, or the
+    // document is a local page itself.
+    let file = "file:///tmp/a.html";
+    blocked(t.policy.authorize(82, &mut Tab::browser_request(file)));
+    t.visit(file, file, file);
     t.policy
-        .authorize(81, &mut Tab::browser_request("https://a.example/route/3"))
-        .expect("the step leads to an entry nobody told the browser of");
-    // The same page again is the same step; others are not.
+        .authorize(83, &mut Tab::browser_request(file))
+        .expect("location.reload()");
     t.policy
-        .authorize(82, &mut Tab::browser_request("https://a.example/route/3"))
-        .expect("the same page");
-    for (id, other) in [
-        (83, "https://a.example/route/4"),
-        (84, "https://b.example/admin"),
-        (85, "https://bank.example/"),
-    ] {
-        blocked(t.policy.authorize(id, &mut Tab::browser_request(other)));
-    }
-    t.policy.finished(81);
-    t.policy.finished(82);
-    t.commit("https://a.example/route/3").expect("the page");
-    // The commit ended the step: nothing is left of it.
-    blocked(
-        t.policy
-            .authorize(86, &mut Tab::browser_request("https://a.example/route/5")),
-    );
-    // Two steps buy two pages, and no third.
-    t.policy.command(&EngineCommand::GoBack);
-    t.policy.command(&EngineCommand::GoBack);
-    t.policy
-        .authorize(87, &mut Tab::browser_request("https://a.example/route/2"))
-        .expect("first");
-    t.policy
-        .authorize(88, &mut Tab::browser_request("https://a.example/route/1"))
-        .expect("second");
-    blocked(
-        t.policy
-            .authorize(89, &mut Tab::browser_request("https://a.example/route/0")),
-    );
-    t.policy.finished(87);
-    t.commit("https://a.example/route/2").expect("first commit");
-    t.policy.finished(88);
-    t.commit("https://a.example/route/1")
-        .expect("second commit");
-    blocked(
-        t.policy
-            .authorize(90, &mut Tab::browser_request("https://a.example/route/0")),
-    );
+        .authorize(84, &mut Tab::browser_request("file:///tmp/b.html"))
+        .expect("history.back() between local pages");
 }
 
 #[test]
@@ -2017,7 +1991,8 @@ fn two_quick_steps_back_through_local_pages_both_work() {
     t.fetch_document(Tab::browser_request(a), a)
         .expect("second");
     t.commit(a).expect("commit second");
-    // And no more.
+    // And no more, from a web page.
+    web_page(&mut t);
     let mut again = Tab::browser_request(b);
     blocked(t.policy.authorize(99, &mut again));
 }

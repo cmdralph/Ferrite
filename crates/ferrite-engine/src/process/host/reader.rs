@@ -179,7 +179,7 @@ impl Reader {
             .bucket
             .take(cost, now)
             .max(self.bytes.take(byte_cost, now));
-        while !wait.is_zero() && !self.host.discarding() {
+        while !wait.is_zero() && !self.host.discarding() && !self.host.is_gone() {
             let slice = wait.min(Duration::from_millis(50));
             std::thread::sleep(slice);
             wait -= slice;
@@ -221,13 +221,16 @@ impl Reader {
             }
             FromRenderer::Commit { url } => self.commit(&url),
             FromRenderer::Call { call, op } => self.call(call, op),
-            FromRenderer::StorageOrigin(origin) => {
-                if let Some(origin) = &origin
-                    && !lock(&self.host.policy).storage(origin)
-                {
-                    return Err(Violation::new(
-                        "a storage origin that is not the document's",
-                    ));
+            FromRenderer::StorageOrigin(mut origin) => {
+                if let Some(wanted) = &origin {
+                    let policy = lock(&self.host.policy);
+                    if policy.claims(wanted) {
+                        origin = None;
+                    } else if !policy.storage(wanted) {
+                        return Err(Violation::new(
+                            "a storage origin that is not the document's",
+                        ));
+                    }
                 }
                 self.host.storage.set_origin(self.host.id, origin);
                 Ok(())

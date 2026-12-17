@@ -253,6 +253,9 @@ struct Doc {
     security: SecurityState,
     storage_origin: Option<String>,
     compat_page: bool,
+    /// Nobody asked for this page: the renderer may show it (an honest one
+    /// shows its error page there), with no privileges at all.
+    refused: bool,
 }
 
 impl Doc {
@@ -284,8 +287,31 @@ impl Doc {
             opens_data,
             security,
             compat_page,
+            refused: false,
             current: url.clone(),
             url,
+        }
+    }
+
+    /// The document at `url` that the browser neither fetched nor was asked
+    /// for: no origin but an opaque one, no local pages, no lock.
+    fn refused(url: Url) -> Self {
+        Self {
+            local_access: false,
+            opens_data: false,
+            compat_page: false,
+            refused: true,
+            ..Self::new(url, SecurityState::Internal, false)
+        }
+    }
+
+    /// Whether the document may go to this local page without the user: to
+    /// itself (a reload), and where its links may lead.
+    fn may_go_to(&self, url: &Url) -> bool {
+        match url.scheme() {
+            "file" if self.local_access => true,
+            "data" if self.opens_data => true,
+            _ => !self.refused && self.same_document(url),
         }
     }
 
@@ -341,16 +367,12 @@ pub(crate) struct Policy {
     /// How many of those credits fetches were allowed under (one fetch
     /// each, spent by the commit that ends the step).
     used: usize,
-    /// The URL the browser let through under a credit though it had never
-    /// heard of it (see [`Policy::step_to`]): fetching it again is the same
-    /// step.
-    leading: Option<u64>,
     /// Resources the committed document loaded: what its requests may name
     /// as their referrer, besides the document itself.
     loaded: Recent,
     /// The web origins of the documents this tab showed (by a hash of the
     /// origin): a step of the history may lead to any URL of them (see
-    /// [`Policy::step_to`]).
+    /// [`Policy::may_open`]).
     visited: Recent,
 }
 
@@ -370,7 +392,6 @@ impl Policy {
             typed: VecDeque::new(),
             steps: 0,
             used: 0,
-            leading: None,
             loaded: Recent::new(MAX_LOADED),
             visited: Recent::new(MAX_VISITED),
         }
@@ -389,30 +410,18 @@ impl Policy {
         self.asked.contains(key) || self.moved.contains(key)
     }
 
-    /// Whether a step of the history that no fetch was allowed for yet may
-    /// lead to this web page: a document that pushes a burst of URLs
-    /// reports only the last of them, and the entries before it are known
-    /// to the renderer's history alone, but they are of the origin of a
-    /// document this tab showed.
-    fn step_to(&self, url: &Url) -> bool {
-        self.used < self.steps
-            && matches!(url.scheme(), "http" | "https")
-            && self.visited.contains(self.hasher.hash_one(url.origin()))
-    }
-
-    /// Whether the browser may fetch this page for the user: the user asked
-    /// for it in this tab, or a step of the history leads to it, which
-    /// buys one such fetch (and the same page again) and no more.
-    fn may_open(&mut self, url: &Url, key: u64) -> bool {
-        if self.user_asked(key) || self.leading == Some(key) {
-            return true;
-        }
-        if self.step_to(url) {
-            self.used += 1;
-            self.leading = Some(key);
-            return true;
-        }
-        false
+    /// Whether the browser may fetch this page for the history of the tab:
+    /// the user asked for it in this tab, or it is of the origin of a
+    /// document this tab showed (a document that pushes a burst of URLs
+    /// reports only the last of them; the entries before it are known to
+    /// the renderer's history alone). Scripts step through the history too
+    /// (`history.back()`, `location.reload()`), so no command of the user
+    /// is needed: web pages can open each other anyway.
+    fn may_open(&self, url: &Url, key: u64) -> bool {
+        self.user_asked(key)
+            || self.doc.may_go_to(url)
+            || (matches!(url.scheme(), "http" | "https")
+                && self.visited.contains(self.hasher.hash_one(url.origin())))
     }
 
     /// A commit ends the step that led to it: its credit, and the fetch
@@ -420,13 +429,6 @@ impl Policy {
     fn spend_step(&mut self) {
         self.steps = self.steps.saturating_sub(1);
         self.used = self.used.saturating_sub(1);
-    }
-
-    /// A step within a document (Back or Forward to an entry of the same
-    /// document) ends a step as well, but fetches nothing.
-    fn spend_step_within(&mut self) {
-        self.steps = self.steps.saturating_sub(1);
-        self.used = self.used.min(self.steps);
     }
 
     /// Spend the credit of a user command that leads to the local page with
@@ -537,12 +539,11 @@ impl Policy {
             }
             _ => return Err(NetError::UnsupportedScheme(scheme)),
         }
-        // Fetch §2.2.1, §2.2.2: a `no-cors` request to another origin is
-        // one that needs no preflight, so it has such a method and such
-        // headers; the page cannot send others without the server's say.
+        // Fetch §2.2.1, §2.2.2: a `no-cors` request is one that needs no
+        // preflight, so it has such a method and such headers. Also to the
+        // document's own origin: a redirect can lead to another.
         if request.effective_mode() == RequestMode::NoCors
             && matches!(scheme.as_str(), "http" | "https")
-            && !self.same_origin(&request.url)
         {
             if !is_cors_safelisted_method(&request.method) {
                 return Err(blocked("a no-cors request may only be GET, HEAD or POST"));
@@ -634,7 +635,10 @@ impl Policy {
                 }
                 // A local page needs the user's command just now, not only
                 // that the tab showed it once.
-                if !matches!(scheme, "http" | "https") && !self.take_credit(key) {
+                if !matches!(scheme, "http" | "https")
+                    && !self.doc.may_go_to(&url)
+                    && !self.take_credit(key)
+                {
                     return Err(blocked("the user did not ask for this local page just now"));
                 }
                 request.headers.clear();
@@ -708,9 +712,10 @@ impl Policy {
             return Err(PolicyError::UrlTooLong);
         }
         let key = self.key(url);
-        // The document again (an encoding restart, recovery): nothing new
-        // is opened.
-        let same = *url == self.doc.url;
+        // The document again (an encoding restart, also after the page
+        // changed its URL; recovery): nothing new is opened.
+        let same = !self.doc.refused && self.doc.same_document(url);
+        let web = matches!(url.scheme(), "http" | "https");
         let allowed = match url.scheme() {
             "about" => url.path() == "blank" || same || self.take_credit(key),
             // Made in the renderer, no request: opened by a document that
@@ -719,29 +724,55 @@ impl Policy {
             // Fetched: by a user command or a local document, which the
             // browser let through.
             "file" | "data" => same || self.grants.contains(key),
-            "http" | "https" => self.user_asked(key) || self.grants.contains(key),
-            "javascript" => false,
+            "http" | "https" => same || self.user_asked(key) || self.grants.contains(key),
+            "javascript" => return Err(PolicyError::NotGranted(shorten(url.as_str()))),
             // A scheme nothing implements: the renderer shows its error
             // page, with no request made. Such a document has an opaque
             // origin and no privileges.
             _ => true,
         };
         if !allowed {
-            return Err(PolicyError::NotGranted(shorten(url.as_str())));
+            // Not an offence: a page can step back to a local page, or race
+            // with the user's own steps. The renderer shows what it likes
+            // there, but the page has no rights.
+            self.doc = Doc::refused(url.clone());
+            self.spend_step();
+            self.forget_document();
+            return Ok(EngineEvent::Committed {
+                url: url.to_string(),
+                security: SecurityState::Internal,
+            });
         }
-        let has_head =
-            matches!(url.scheme(), "http" | "https") && self.heads.iter().any(|(k, _)| *k == key);
-        let security = self.security_of(url, key);
+        let has_head = web && self.heads.iter().any(|(k, _)| *k == key);
+        // A navigation that failed shows its error page at its URL, also if
+        // that is of the document's origin; a restart has neither a new
+        // head nor a navigation, and stays the document that it was.
+        let restart =
+            web && same && !has_head && !self.grants.contains(key) && self.doc.origin.is_tuple();
+        let security = if restart {
+            self.doc.security.clone()
+        } else {
+            self.security_of(url, key)
+        };
+        let again = same && (restart || *url == self.doc.url);
         self.asked.touch(key);
-        if matches!(url.scheme(), "http" | "https") {
+        if web {
             self.visited.touch(self.hasher.hash_one(url.origin()));
         }
-        self.doc = Doc::new(url.clone(), security.clone(), has_head);
-        // What the user's commands and the renderer's fetches allowed
-        // before this document is spent: only navigations still in flight
-        // keep theirs, and the step that led here has its credit used.
+        self.doc = Doc::new(url.clone(), security.clone(), has_head || restart);
         self.spend_step();
-        self.leading = None;
+        if !again {
+            self.forget_document();
+        }
+        Ok(EngineEvent::Committed {
+            url: url.to_string(),
+            security,
+        })
+    }
+
+    /// What the document before this one allowed is over: only navigations
+    /// still in flight keep their grants.
+    fn forget_document(&mut self) {
         self.loaded.clear();
         self.grants.clear();
         let live: Vec<u64> = self
@@ -755,10 +786,13 @@ impl Policy {
         for key in live {
             self.grants.touch(key);
         }
-        Ok(EngineEvent::Committed {
-            url: url.to_string(),
-            security,
-        })
+    }
+
+    /// Whether `origin` is what the URL of the document names, though the
+    /// document has no right to it (an error page): no offence, but it gets
+    /// nothing.
+    pub fn claims(&self, origin: &str) -> bool {
+        (self.doc.claimed.as_ref()).is_some_and(|c| c.ascii_serialization() == origin)
     }
 
     /// What the address bar shows for a document at `url`: what the browser
@@ -793,7 +827,8 @@ impl Policy {
                 }
                 let key = self.key(&parsed);
                 self.moved.touch(key);
-                self.spend_step_within();
+                // (The credit of a Back that is still on its way is not spent
+                // here: the page may change its URL at any time.)
                 self.doc.current = parsed;
                 *security = self.doc.security.clone();
             }
@@ -804,8 +839,7 @@ impl Policy {
                 if *browser_initiated {
                     let parsed = parse(url)?;
                     let key = self.key(&parsed);
-                    if !(self.user_asked(key) || self.leading == Some(key) || self.step_to(&parsed))
-                    {
+                    if !self.may_open(&parsed, key) {
                         return Err(PolicyError::NotAskedFor(shorten(url)));
                     }
                 } else {

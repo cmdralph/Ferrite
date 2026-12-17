@@ -1092,6 +1092,15 @@ impl Engine {
         }
     }
 
+    /// A press or release is meant for what the page is now, not for the
+    /// last frame: right after a load there is no layout to hit yet, and a
+    /// click there would be lost.
+    fn flush_for_hit_test(&mut self) {
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        log.scope(Some(url), || self.page.borrow_mut().flush_layout());
+    }
+
     /// The element under `position` (text hits report their parent).
     fn hit_element_at(&self, position: Point) -> Option<ferrite_dom::NodeId> {
         let page = self.page.borrow();
@@ -1217,6 +1226,7 @@ impl Engine {
         modifiers: Modifiers,
         click_count: u32,
     ) {
+        self.flush_for_hit_test();
         let element = self.hit_element_at(position);
         if self.script.is_some() {
             let page_id = self.page.borrow().id;
@@ -1277,6 +1287,7 @@ impl Engine {
                 .move_state(&old, &[], ElementState::ACTIVE);
         }
         let pressed_link = self.pressed_link.take();
+        self.flush_for_hit_test();
         let element = self.hit_element_at(position);
         if self.script.is_some() {
             let page_id = self.page.borrow().id;

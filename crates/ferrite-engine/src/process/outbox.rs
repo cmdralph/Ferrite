@@ -172,6 +172,12 @@ impl<T, F> Outbox<T, F> {
         Poll::Pending
     }
 
+    /// The task that waited with this id is gone.
+    pub(crate) fn forget_room(&self, id: u64) {
+        let waker = self.lock().room_wakers.remove(&id);
+        drop(waker);
+    }
+
     /// Whether [`poll_room`](Self::poll_room) would wait now.
     #[cfg(test)]
     pub(crate) fn body_congested(&self) -> bool {

@@ -712,6 +712,8 @@ pub(crate) struct Host {
     child: Mutex<Option<Arc<dyn Child>>>,
     end: Mutex<End>,
     /// The connection is closed and its resources released.
+    /// The process was seen to have ended (see [`Host::is_gone`]).
+    gone: AtomicBool,
     over: AtomicBool,
     visible: AtomicBool,
     /// A command was sent to a hidden tab and no ping has gone after it.
@@ -763,6 +765,7 @@ impl Host {
             child: Mutex::new(None),
             end: Mutex::new(End::Running),
             over: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             visible: AtomicBool::new(true),
             waiting: AtomicBool::new(false),
             pinged: AtomicU64::new(0),
@@ -925,6 +928,12 @@ impl Host {
         matches!(*lock(&self.end), End::Killed | End::Failed(_))
     }
 
+    /// The process was seen to have ended: what is left in its pipe is read
+    /// without the flood limit, which would hold back nobody.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
+    }
+
     /// The connection is closed.
     pub(crate) fn is_over(&self) -> bool {
         self.over.load(Ordering::SeqCst)
@@ -991,6 +1000,7 @@ impl Host {
     /// A fetch is over: forget it. Returns its canceller.
     pub(crate) fn fetch_done(&self, id: u64) -> Option<Canceller> {
         lock(&self.policy).finished(id);
+        self.outbox.forget_room(id);
         lock(&self.fetches).remove(id)?.canceller
     }
 
@@ -1253,7 +1263,11 @@ impl Watched for Host {
 
     fn process_ended(&self) -> bool {
         let child = lock(&self.child).clone();
-        child.is_some_and(|child| child.try_wait().is_some())
+        let ended = child.is_some_and(|child| child.try_wait().is_some());
+        if ended {
+            self.gone.store(true, Ordering::SeqCst);
+        }
+        ended
     }
 
     fn abandon(&self) {

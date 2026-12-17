@@ -704,22 +704,8 @@ fn document_cookie_calls_reach_the_network_layer_for_web_pages_only() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn committing_a_page_nobody_asked_for_ends_the_renderer() {
-    let mut rig = Rig::new();
-    rig.say(&FromRenderer::Commit {
-        url: "https://evil.test/".into(),
-    });
-    rig.assert_ended("must not do");
-}
-
-#[test]
 fn commits_that_are_not_urls_or_not_allowed_end_the_renderer() {
-    for url in [
-        "not a url",
-        "javascript:alert(1)",
-        "file:///etc/passwd",
-        "ferrite://compat",
-    ] {
+    for url in ["not a url", "javascript:alert(1)"] {
         let mut rig = Rig::new();
         rig.say(&FromRenderer::Commit { url: url.into() });
         rig.assert_ended("must not do");
