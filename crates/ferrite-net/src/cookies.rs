@@ -23,6 +23,11 @@ const MAX_COOKIE_AGE: Duration = Duration::from_secs(34_560_000);
 const MAX_NAME_VALUE_LEN: usize = 4096;
 /// RFC 6265bis §5.6 attribute-value limit.
 const MAX_ATTRIBUTE_VALUE_LEN: usize = 1024;
+/// The longest string `document.cookie` accepts, in bytes. A cookie needs
+/// at most 4096 bytes of name and value and a few attributes of 1024 bytes;
+/// longer assignments are ignored before they are parsed, so a script cannot
+/// make the network layer (or a pipe) carry megabytes for nothing.
+pub const MAX_DOCUMENT_COOKIE_STRING_LEN: usize = 64 * 1024;
 /// Per-site cookie limit (Chromium's value; §6.1 requires at least 50 per
 /// domain). It applies to all cookies of one registrable domain together,
 /// as in Chromium: counted per cookie domain, one site could spread cookies
@@ -781,7 +786,9 @@ impl CookieJar {
         top_level_site: Option<&Site>,
         cookie_string: &str,
     ) -> bool {
-        if !matches!(document_url.scheme(), "http" | "https") {
+        if !matches!(document_url.scheme(), "http" | "https")
+            || cookie_string.len() > MAX_DOCUMENT_COOKIE_STRING_LEN
+        {
             return false;
         }
         if self.is_blocked_third_party(document_url, top_level_site) {
