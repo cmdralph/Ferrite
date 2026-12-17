@@ -69,6 +69,11 @@ impl Ramp {
         Some(ramp)
     }
 
+    /// How many stops the ramp has (at least one).
+    pub fn stop_count(&self) -> usize {
+        self.colors.len().max(1)
+    }
+
     fn period(&self) -> f32 {
         match (self.offsets.first(), self.offsets.last()) {
             (Some(a), Some(b)) => b - a,

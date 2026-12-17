@@ -30,6 +30,7 @@ mod resample;
 mod shadow;
 mod target;
 mod text;
+pub mod work;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -46,6 +47,7 @@ use crate::driver::Driver;
 
 pub use compositor::{MAX_GROUP_DEPTH, SoftwareCompositor};
 pub use output::{DiffStats, PngError, Rgba8Image, diff_images};
+pub use work::{FRAME_CAP, LAYER_CAP, UNITS_PER_MS};
 
 use compositor::{FrameSetup, fit_surface};
 use geom::{is_usable, to_ts};
@@ -170,6 +172,7 @@ fn pixel_hash(data: &[u8]) -> u64 {
 pub struct SoftwareRasterizer {
     compositor: SoftwareCompositor,
     driver: Driver,
+    cap: u64,
 }
 
 impl SoftwareRasterizer {
@@ -177,6 +180,7 @@ impl SoftwareRasterizer {
         Self {
             compositor: SoftwareCompositor::new(glyphs),
             driver: Driver::for_layers(),
+            cap: LAYER_CAP,
         }
     }
 
@@ -187,6 +191,18 @@ impl SoftwareRasterizer {
 }
 
 impl FallbackRasterizer for SoftwareRasterizer {
+    fn set_work_cap(&mut self, cap: u64) {
+        self.cap = cap;
+    }
+
+    fn work_done(&self) -> u64 {
+        self.compositor.work_spent()
+    }
+
+    fn work_refused(&self) -> bool {
+        self.compositor.work_refused()
+    }
+
     /// Pixel (0,0) of the result is `bounds.origin`; the layer spans exactly
     /// `bounds` (its pixel size is `bounds.size × scale` rounded up, reduced
     /// uniformly if it would exceed the surface limits — `RasterLayer::scale`
@@ -231,6 +247,7 @@ impl FallbackRasterizer for SoftwareRasterizer {
             scale: s,
             clear_color: Color::TRANSPARENT,
         };
+        self.compositor.set_work_cap(self.cap);
         let mut frame = FixedFrame {
             inner: &mut self.compositor,
             setup,

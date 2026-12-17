@@ -12,14 +12,18 @@
 use tiny_skia::{FillRule, Mask, Path, Pixmap};
 
 use super::geom::IRect;
+use super::work;
 
 /// A clip shape in layer pixel coordinates.
 pub(crate) enum ClipShape {
     /// Pixel-aligned rectangle: coverage is exactly 0 or 255.
     Rect(IRect),
     /// Anything else (rounded, rotated, fractional, `clip-path` shapes):
-    /// anti-aliased path filled with its fill rule.
-    Path(Path, FillRule),
+    /// anti-aliased path filled with its fill rule. The rectangle is where
+    /// the path's coverage is known to be full (the inside of a rounded
+    /// rectangle that no corner or edge reaches), empty when unknown: the
+    /// mask need not be touched there.
+    Path(Path, FillRule, IRect),
     /// A coverage bitmap over `rect` (row-major, `rect.width()` bytes per
     /// row); everything outside `rect` is clipped (glyph shapes,
     /// `background-clip: text`).
@@ -30,6 +34,9 @@ pub(crate) enum ClipShape {
 
 pub(crate) struct ClipEntry {
     pub shape: ClipShape,
+    /// Cumulative clip bounds before this shape (the layer's extent for the
+    /// first one).
+    pub outer: IRect,
     /// Cumulative clip bounds in layer pixels (already ∩ layer extent).
     pub bounds: IRect,
     /// The cumulative clip is exactly `bounds` (every shape so far is a
@@ -93,7 +100,7 @@ impl Layer {
         let prev_exact = self.clips.last().is_none_or(|c| c.exact);
         let (bounds, exact) = match &shape {
             ClipShape::Rect(r) => (prev_bounds.intersect(r), prev_exact),
-            ClipShape::Path(p, _) => {
+            ClipShape::Path(p, _, _) => {
                 let b = IRect::from_ts_rect(&p.bounds()).unwrap_or(IRect::EMPTY);
                 (prev_bounds.intersect(&b), false)
             }
@@ -102,6 +109,7 @@ impl Layer {
         };
         self.clips.push(ClipEntry {
             shape,
+            outer: prev_bounds,
             bounds,
             exact,
             mask: None,
@@ -166,7 +174,7 @@ impl Layer {
         };
         let from = start.map_or(0, |i| i + 1);
         for entry in self.clips.get(from..=top)? {
-            apply_shape(&mut mask, &entry.shape);
+            apply_shape(&mut mask, &entry.shape, &entry.outer, &entry.bounds);
         }
         let bytes = mask.data().len();
         if let Some(t) = self.clips.get_mut(top) {
@@ -175,14 +183,71 @@ impl Layer {
         Some(bytes)
     }
 
+    /// The work, in [`work`] units, of materializing the top clip's mask:
+    /// copying (or filling) the layer-sized mask once, and what the shapes
+    /// not yet applied cost over their bounds.
+    pub fn mask_cost(&self) -> u64 {
+        let Some(top) = self.clips.len().checked_sub(1) else {
+            return 0;
+        };
+        let from = self.clips[..top]
+            .iter()
+            .rposition(|c| c.mask.is_some())
+            .map_or(0, |i| i + 1);
+        let layer = self.extent().area();
+        let mut units = layer.saturating_mul(work::MASK_COPY);
+        for e in self.clips.get(from..=top).unwrap_or_default() {
+            let pixels = match &e.shape {
+                // The strips around the interior only.
+                ClipShape::Path(path, _, interior) => {
+                    let whole = IRect::from_ts_rect(&path.bounds())
+                        .map_or(e.bounds, |b| b.intersect(&self.extent()));
+                    whole
+                        .area()
+                        .saturating_sub(interior.intersect(&whole).area())
+                }
+                // Applied pixel by pixel over the whole mask.
+                ClipShape::Coverage { .. } => layer.saturating_mul(2),
+                ClipShape::Rect(_) | ClipShape::Nothing => 0,
+            };
+            units = units.saturating_add(pixels.saturating_mul(work::MASK_SHAPE));
+        }
+        units
+    }
+
+    /// Replace the shapes the top clip's mask would still have to apply by
+    /// the rectangles that bound them (the budget ran out): the mask is then
+    /// a copy of its parent's with the outside zeroed, or not needed at all.
+    pub fn degrade_unmasked_clips(&mut self) {
+        let Some(top) = self.clips.len().checked_sub(1) else {
+            return;
+        };
+        let from = self.clips[..top]
+            .iter()
+            .rposition(|c| c.mask.is_some())
+            .map_or(0, |i| i + 1);
+        let exact = from
+            .checked_sub(1)
+            .and_then(|i| self.clips.get(i))
+            .is_none_or(|c| c.exact);
+        for e in self.clips.iter_mut().skip(from) {
+            if !matches!(e.shape, ClipShape::Nothing) {
+                e.shape = ClipShape::Rect(e.bounds);
+                e.exact = exact;
+            }
+        }
+    }
+
     /// The top clip's mask (if materialized).
     pub fn top_mask(&self) -> Option<&Mask> {
         self.clips.last().and_then(|c| c.mask.as_ref())
     }
 }
 
-/// Intersect `mask` with a clip shape.
-fn apply_shape(mask: &mut Mask, shape: &ClipShape) {
+/// Intersect `mask` with a clip shape. `outer` is the cumulative clip
+/// bounds before the shape and `bounds` after it: the mask is zero outside
+/// `outer` already, and the shape leaves nothing outside `bounds`.
+fn apply_shape(mask: &mut Mask, shape: &ClipShape, outer: &IRect, bounds: &IRect) {
     let w = mask.width() as usize;
     let h = mask.height() as usize;
     if w == 0 || h == 0 {
@@ -211,8 +276,40 @@ fn apply_shape(mask: &mut Mask, shape: &ClipShape) {
                 }
             }
         }
-        ClipShape::Path(p, rule) => {
-            mask.intersect_path(p, *rule, true, tiny_skia::Transform::identity());
+        ClipShape::Path(path, rule, interior) => {
+            let extent = IRect::from_size(w as u32, h as u32);
+            let bounds = bounds.intersect(&extent);
+            // Nothing of the outer clip survives outside the path's bounds.
+            zero_ring(mask, &outer.intersect(&extent), &bounds);
+            if bounds.is_empty() {
+                return;
+            }
+            // Coverage is only computed where it can be below full: over
+            // the path's bounds, or the four strips around `interior`. The
+            // area rasterized is cut from the path's own bounds (never from
+            // the outer clip), because a rasterizer's anti-aliasing of a
+            // curve depends on where it clips it: the coverage is then what
+            // `Mask::intersect_path` gives, bit for bit.
+            let Some(whole) = IRect::from_ts_rect(&path.bounds()).map(|b| b.intersect(&extent))
+            else {
+                return;
+            };
+            let inner = interior.intersect(&whole);
+            if inner.is_empty() {
+                multiply_path(mask, path, *rule, &whole, &bounds);
+                return;
+            }
+            let strips = [
+                IRect::new(whole.x0, whole.y0, whole.x1, inner.y0),
+                IRect::new(whole.x0, inner.y1, whole.x1, whole.y1),
+                IRect::new(whole.x0, inner.y0, inner.x0, inner.y1),
+                IRect::new(inner.x1, inner.y0, whole.x1, inner.y1),
+            ];
+            for strip in strips {
+                if !strip.is_empty() && !strip.intersect(&bounds).is_empty() {
+                    multiply_path(mask, path, *rule, &strip, &bounds);
+                }
+            }
         }
         ClipShape::Coverage { rect, coverage } => {
             let cw = rect.width() as usize;
@@ -237,6 +334,88 @@ fn apply_shape(mask: &mut Mask, shape: &ClipShape) {
                     *m = mul255(u32::from(*m), u32::from(c)) as u8;
                 }
             }
+        }
+    }
+}
+
+/// Set `outer \ inner` (`inner` inside `outer`) to zero.
+fn zero_ring(mask: &mut Mask, outer: &IRect, inner: &IRect) {
+    let w = mask.width() as usize;
+    if outer.is_empty() {
+        return;
+    }
+    let data = mask.data_mut();
+    let rows = outer.y0.max(0) as usize..(outer.y1.max(0) as usize).min(data.len() / w.max(1));
+    for y in rows {
+        let Some(row) = data.get_mut(y * w..(y + 1) * w) else {
+            continue;
+        };
+        let (ox0, ox1) = (outer.x0.max(0) as usize, (outer.x1.max(0) as usize).min(w));
+        if inner.is_empty() || (y as i32) < inner.y0 || (y as i32) >= inner.y1 {
+            if let Some(s) = row.get_mut(ox0..ox1) {
+                s.fill(0);
+            }
+        } else {
+            let (ix0, ix1) = (inner.x0.max(0) as usize, (inner.x1.max(0) as usize).min(w));
+            if let Some(s) = row.get_mut(ox0..ix0.max(ox0)) {
+                s.fill(0);
+            }
+            if let Some(s) = row.get_mut(ix1.max(ox0)..ox1) {
+                s.fill(0);
+            }
+        }
+    }
+}
+
+/// Multiply the mask inside `apply` by the coverage of `path`, which is
+/// rasterized over `area` (inside the mask) only: what
+/// `Mask::intersect_path` does, so that its cost follows `area` and not the
+/// mask.
+fn multiply_path(mask: &mut Mask, path: &Path, rule: FillRule, area: &IRect, apply: &IRect) {
+    let (aw, ah) = (area.width(), area.height());
+    let Some(mut cover) = Mask::new(aw, ah) else {
+        zero_rect(mask, &area.intersect(apply));
+        return;
+    };
+    cover.fill_path(
+        path,
+        rule,
+        true,
+        tiny_skia::Transform::from_translate(-(area.x0 as f32), -(area.y0 as f32)),
+    );
+    let w = mask.width() as usize;
+    let data = mask.data_mut();
+    let cdata = cover.data();
+    let part = area.intersect(apply);
+    if part.is_empty() {
+        return;
+    }
+    let (skip, len) = ((part.x0 - area.x0) as usize, part.width() as usize);
+    for (cy, crow) in cdata.chunks_exact(aw as usize).enumerate() {
+        let y = area.y0 + cy as i32;
+        if y < part.y0 || y >= part.y1 {
+            continue;
+        }
+        let start = y as usize * w + part.x0 as usize;
+        let (Some(row), Some(crow)) =
+            (data.get_mut(start..start + len), crow.get(skip..skip + len))
+        else {
+            continue;
+        };
+        for (m, &c) in row.iter_mut().zip(crow) {
+            *m = mul255(u32::from(*m), u32::from(c)) as u8;
+        }
+    }
+}
+
+fn zero_rect(mask: &mut Mask, area: &IRect) {
+    let w = mask.width() as usize;
+    let data = mask.data_mut();
+    for y in area.y0.max(0)..area.y1 {
+        let start = y as usize * w + area.x0.max(0) as usize;
+        let end = y as usize * w + (area.x1.max(0) as usize).min(w);
+        if let Some(s) = data.get_mut(start..end) {
+            s.fill(0);
         }
     }
 }
@@ -404,6 +583,94 @@ mod tests {
             for b in [0u32, 1, 127, 128, 254, 255] {
                 let exact = ((a * b) as f32 / 255.0).round() as u32;
                 assert_eq!(mul255(a, b), exact, "{a} {b}");
+            }
+        }
+    }
+
+    /// The mask a path clip leaves, computed the way `Mask::intersect_path`
+    /// does on the whole layer (the reference the bounded version replaced).
+    fn reference(mask: &Mask, path: &Path, rule: FillRule) -> Mask {
+        let mut m = mask.clone();
+        m.intersect_path(path, rule, true, tiny_skia::Transform::identity());
+        m
+    }
+
+    fn rrect_path_px(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
+        let mut pb = tiny_skia::PathBuilder::new();
+        let k = 0.552_284_8 * r;
+        pb.move_to(x + r, y);
+        pb.line_to(x + w - r, y);
+        pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+        pb.line_to(x + w, y + h - r);
+        pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+        pb.line_to(x + r, y + h);
+        pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+        pb.line_to(x, y + r);
+        pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+        pb.close();
+        pb.finish().unwrap()
+    }
+
+    /// Applying a path clip over its bounds only (and the strips around its
+    /// interior) is bit-identical to intersecting the whole mask.
+    #[test]
+    fn bounded_path_clips_match_the_full_intersection() {
+        let (w, h) = (97u32, 83u32);
+        let extent = IRect::from_size(w, h);
+        for (x, y, pw, ph, r) in [
+            (5.3, 7.7, 60.2, 50.9, 12.4),
+            (0.0, 0.0, 97.0, 83.0, 20.0),
+            (-10.5, 3.25, 140.0, 40.5, 30.0),
+            (20.0, 20.0, 30.0, 30.0, 15.0),
+            (11.1, 9.9, 70.0, 66.0, 3.0),
+        ] {
+            let path = rrect_path_px(x, y, pw, ph, r);
+            let b = IRect::from_ts_rect(&path.bounds())
+                .unwrap()
+                .intersect(&extent);
+            // The interior as `rounded_interior` computes it.
+            let interior = IRect::new(
+                (x + r + 2.0).ceil() as i32,
+                (y + r + 2.0).ceil() as i32,
+                (x + pw - r - 2.0).floor() as i32,
+                (y + ph - r - 2.0).floor() as i32,
+            );
+            for interior in [IRect::EMPTY, interior] {
+                let mut base = Mask::new(w, h).unwrap();
+                base.data_mut().fill(255);
+                // A parent clip with a ragged mask, to see products.
+                let parent = rrect_path_px(2.0, 2.0, 90.0, 70.0, 9.0);
+                base.intersect_path(
+                    &parent,
+                    FillRule::Winding,
+                    true,
+                    tiny_skia::Transform::identity(),
+                );
+                let outer = IRect::from_ts_rect(&parent.bounds())
+                    .unwrap()
+                    .intersect(&extent);
+                let mut want = reference(&base, &path, FillRule::Winding);
+                let mut got = base.clone();
+                apply_shape(
+                    &mut got,
+                    &ClipShape::Path(path.clone(), FillRule::Winding, interior),
+                    &outer,
+                    &outer.intersect(&b),
+                );
+                let diff: Vec<(usize, usize, u8, u8)> = want
+                    .data()
+                    .iter()
+                    .zip(got.data())
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(i, (a, b))| (i % w as usize, i / w as usize, *a, *b))
+                    .take(10)
+                    .collect();
+                assert!(
+                    diff.is_empty(),
+                    "{x} {y} {pw} {ph} {r} {interior:?}: {diff:?}"
+                );
+                let _ = &mut want;
             }
         }
     }
