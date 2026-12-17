@@ -592,6 +592,12 @@ impl Policy {
         self.doc.storage_origin.as_deref() == Some(origin)
     }
 
+    /// The committed document's URL if it is a web page (`http` or `https`):
+    /// the document whose `document.cookie` a renderer may read and write.
+    pub fn web_document(&self) -> Option<&Url> {
+        matches!(self.doc.url.scheme(), "http" | "https").then_some(&self.doc.url)
+    }
+
     /// `ferrite://compat` is the committed document: it may ask for the
     /// browser's compatibility log.
     pub fn compat_page(&self) -> bool {
