@@ -588,15 +588,19 @@ impl Fetcher for PipeFetcher {
         self.client.clone()
     }
 
-    fn document_cookies(&self, _url: &Url) -> String {
-        match self.calls.call(CallOp::Cookies) {
+    fn document_cookies(&self, url: &Url) -> String {
+        let url = url.to_string();
+        match self.calls.call(CallOp::Cookies { url }) {
             Some(CallReply::Cookies(cookies)) => cookies,
             _ => String::new(),
         }
     }
 
-    fn set_document_cookie(&self, _url: &Url, cookie: &str) {
-        self.calls.post(CallOp::SetCookie(cookie.to_string()));
+    fn set_document_cookie(&self, url: &Url, cookie: &str) {
+        self.calls.post(CallOp::SetCookie {
+            url: url.to_string(),
+            cookie: cookie.to_string(),
+        });
     }
 }
 
@@ -652,10 +656,10 @@ impl StorageBackend for RemoteStorage {
             .push(FromRenderer::StorageOrigin(origin), 0, Kind::Plain);
     }
 
-    fn broadcast(&self, _from: TabId, notice: StorageNotice) {
-        self.outbox
-            .push(FromRenderer::StorageBroadcast(notice), 0, Kind::Plain);
-    }
+    /// Nothing is sent: the browser makes the notice for the other tabs from
+    /// the `Set`, `Remove` or `Clear` call it executed (a renderer cannot
+    /// invent one, and a write is one call).
+    fn broadcast(&self, _from: TabId, _notice: StorageNotice) {}
 
     fn register(&self, _tab: TabId, receiver: NoticeReceiver) {
         *lock(&self.receiver) = Some(receiver);

@@ -9,31 +9,64 @@
 //!
 //! A renderer is hostile input. What is enforced, whatever it sends:
 //!
-//! - `file:` and `ferrite:` are opened only where the user asked for them or
-//!   a local document (`file:` or `ferrite:`) did. A `data:` page may be
-//!   opened by the user or by a local or `data:` document, as in the engine.
+//! - `file:`, `data:` and `ferrite:` pages are opened only where the user or
+//!   a local document (`file:`, `data:` or `ferrite:`) asked for them. The
+//!   user's part is a *credit*: what they typed (once), and one step of the
+//!   history (Back, Forward, Reload) for each command, spent when it is
+//!   used, and one by each commit or step within a document that follows
+//!   (so that credits do not outlive the commands). A web page that has no
+//!   credit cannot commit a local page, however often the tab showed it
+//!   before.
+//! - A step of the history may lead to a web page of the origin of a
+//!   document this tab showed even if the browser never heard of its URL:
+//!   a document that pushes a burst of URLs reports only the last one, and
+//!   the entries before it are known to the renderer's history alone. Each
+//!   step buys one such fetch (the credit is spent by the commit that ends
+//!   it), so a renderer that was given one Back cannot make any number of
+//!   requests as the user's own navigations.
 //! - A request carries the committed document's origin and top-level site,
 //!   and the document's right to local schemes; the browser sets them, and a
 //!   wrong origin is refused. A document of an opaque origin (`data:`,
 //!   `file:`, `about:`) is one origin to the browser, whatever the renderer
 //!   makes of it: opaque origins do not survive the pipe, so the browser
-//!   keeps the committed document's own.
+//!   keeps the committed document's own. A cross-origin `no-cors` request
+//!   has only the methods and headers that Fetch allows without a
+//!   preflight, and a document's navigation is a plain `GET`. A referrer
+//!   that is neither of the document's origin nor a resource the document
+//!   loaded is replaced by the document's URL.
 //! - A browser-initiated request (no origin) is for what the user asked for
 //!   in this tab: what they typed, and the documents this tab showed.
 //! - The address bar shows only URLs the browser fetched, or granted, for
 //!   this tab, and its security state is what the browser saw in the
-//!   response head; the renderer's claim is overwritten.
+//!   response head. The browser itself tells the UI that a document was
+//!   committed ([`Policy::commit`] returns the event), when it accepts the
+//!   renderer's `Commit`; the renderer's own `Committed` is dropped. So the
+//!   document the browser acts for is always the one in the address bar.
+//! - A document gets a tuple origin (and with it `localStorage`, cookies and
+//!   a request `Origin`) only if the browser delivered a response head for
+//!   its URL from a navigation of this tab. An error page, or a page the
+//!   renderer made up for a URL, has an opaque origin.
 //! - `localStorage` is only that of the committed document's origin.
 //!
-//! What is *not* enforced (the limits of this pass): a renderer can still
-//! ask for any `http(s)` URL with the cookies of the user, and can show its
-//! own content under a URL the browser fetched for the tab. The browser
-//! never sees the document being built, only what crosses the pipe.
+//! What is *not* enforced (the limits of this pass): a tab keeps its process
+//! when it goes to another site. A renderer that has been *taken over* can
+//! therefore navigate to any `http(s)` URL (with the user's cookies, the
+//! address bar shows that site then, with the lock the browser saw), get a
+//! real response head, and then show its own content there, with that
+//! site's `localStorage`, script-visible cookies and `Origin`. The
+//! remedy is a new process for a cross-site navigation. A `no-cors`
+//! response is opaque to the page, but its body does reach the renderer
+//! process. The browser never sees the document being built, only what
+//! crosses the pipe.
 //!
 //! All state is bounded: a fixed number of URLs, response heads and fetches.
 //! URLs are kept as keyed 64-bit hashes (the key is random and stays in this
 //! process), so that a `data:` URL of any size costs eight bytes, and a
-//! renderer that guesses wrong is ended on the spot.
+//! renderer that guesses wrong is ended on the spot. The sets of URLs the
+//! user's history may lead back to are large (a quarter of a million
+//! documents, 65,536 steps within documents): the engine keeps 100 history
+//! entries, but an entry stays reachable however many other documents the
+//! tab showed since.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
@@ -41,7 +74,7 @@ use std::time::Duration;
 
 use ferrite_net::{
     Destination, HeaderMap, HeaderName, Method, NetError, Origin, Referrer, Request, RequestMode,
-    ResponseHead, Site,
+    ResponseHead, Site, is_cors_safelisted_method, is_no_cors_safelisted_request_header,
 };
 use url::Url;
 
@@ -51,8 +84,14 @@ use crate::messages::{EngineCommand, EngineEvent, SecurityState};
 
 /// Longest URL accepted, from the renderer or from the address bar.
 pub(crate) const MAX_URL_LEN: usize = 2 << 20;
-/// Longest text (title, error, link) passed on to the UI; longer text is cut.
+/// Longest text (error, link) passed on to the UI; longer text is cut.
 pub(crate) const MAX_TEXT_LEN: usize = 1 << 20;
+/// Longest title passed on to the UI (the tab shows at most 1,024
+/// characters of it); longer text is cut.
+pub(crate) const MAX_TITLE_LEN: usize = 8 << 10;
+/// Longest hovered link passed on to the UI (the status bubble shows 2,048
+/// characters of it).
+pub(crate) const MAX_LINK_LEN: usize = 8 << 10;
 /// Largest request body.
 pub(crate) const MAX_REQUEST_BODY: usize = 256 << 20;
 /// Most fetches in flight for one tab.
@@ -60,14 +99,22 @@ pub(crate) const MAX_IN_FLIGHT: usize = 16_384;
 /// Longest deadline a request keeps; a longer one is shortened.
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// URLs the user asked for in this tab: typed, or committed, most recent.
-const MAX_ASKED: usize = 1024;
+/// Eight bytes and a stamp each; large because a history entry stays
+/// reachable (Back) however many documents the tab showed since.
+const MAX_ASKED: usize = 1 << 18;
 /// URLs reached by steps within a document (`pushState`, fragments), most
 /// recent: a page that changes its URL all the time forgets only these.
-const MAX_MOVED: usize = 256;
+const MAX_MOVED: usize = 1 << 16;
 /// URLs the renderer may commit because it asked for them, most recent.
 const MAX_GRANTS: usize = 256;
 /// Response heads of documents kept for the address bar's security state.
 const MAX_HEADS: usize = 64;
+/// Credits of the user's commands that wait to be used.
+const MAX_CREDITS: usize = 8;
+/// Resources of the committed document remembered as possible referrers.
+const MAX_LOADED: usize = 4096;
+/// Web origins of the documents a tab showed that are remembered.
+const MAX_VISITED: usize = 4096;
 
 /// A renderer did something no honest renderer does. The host ends it.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -88,6 +135,9 @@ pub(crate) enum PolicyError {
     /// A navigation was reported as the user's that the user did not ask for.
     #[error("a navigation to {0} was reported as started by the user")]
     NotAskedFor(String),
+    /// A load failure for a URL that is not the committed document's.
+    #[error("a load failed at {failed}, but the document is {document}")]
+    FailedElsewhere { failed: String, document: String },
     /// An event that only the browser may send.
     #[error("the renderer sent an event that only the browser sends")]
     BrowserOnly,
@@ -111,35 +161,60 @@ fn clip(text: &mut String, max: usize) {
     }
 }
 
-/// A small most-recently-used set of keys. Every operation takes time
-/// proportional to the (fixed) capacity.
+/// A most-recently-used set of keys, of a fixed capacity. Every operation
+/// takes a constant time on average: an entry is a stamp in a map, and the
+/// queue that finds the oldest holds stale stamps that are skipped, and
+/// swept when they outnumber the live ones.
 #[derive(Debug)]
 struct Recent {
-    keys: VecDeque<u64>,
+    stamps: HashMap<u64, u64>,
+    order: VecDeque<(u64, u64)>,
+    next: u64,
     capacity: usize,
 }
 
 impl Recent {
     fn new(capacity: usize) -> Self {
         Self {
-            keys: VecDeque::new(),
+            stamps: HashMap::new(),
+            order: VecDeque::new(),
+            next: 0,
             capacity,
         }
     }
 
     fn contains(&self, key: u64) -> bool {
-        self.keys.contains(&key)
+        self.stamps.contains_key(&key)
     }
 
     /// Adds `key`, or makes it the most recent; the oldest goes at capacity.
     fn touch(&mut self, key: u64) {
-        if let Some(i) = self.keys.iter().position(|k| *k == key) {
-            self.keys.remove(i);
+        self.next += 1;
+        self.stamps.insert(key, self.next);
+        self.order.push_back((key, self.next));
+        while self.stamps.len() > self.capacity {
+            let Some((old, stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self.stamps.get(&old) == Some(&stamp) {
+                self.stamps.remove(&old);
+            }
         }
-        self.keys.push_back(key);
-        if self.keys.len() > self.capacity {
-            self.keys.pop_front();
+        if self.order.len() > 2 * self.capacity + 16 {
+            let stamps = &self.stamps;
+            self.order
+                .retain(|(key, stamp)| stamps.get(key) == Some(stamp));
         }
+    }
+
+    fn clear(&mut self) {
+        self.stamps.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.stamps.len()
     }
 }
 
@@ -156,9 +231,18 @@ enum Fetch {
 #[derive(Debug)]
 struct Doc {
     url: Url,
+    /// Where the document is now: its URL after steps within it (`pushState`,
+    /// fragments). `url` stays what was committed.
+    current: Url,
     /// The browser's own origin for the document: a tuple origin for
-    /// `http(s)`, otherwise opaque (and the same one every time asked).
+    /// `http(s)` documents the browser fetched, otherwise opaque (and the
+    /// same one every time asked).
     origin: Origin,
+    /// An `http(s)` document the browser has no response for (an error page,
+    /// or what a renderer made up) is opaque, but the engine names its
+    /// requests with the origin of its URL: that is accepted as the
+    /// document's own.
+    claimed: Option<Origin>,
     site: Site,
     /// May the document's requests load `file:` and `ferrite:` (the
     /// engine's `Page::local_access`).
@@ -172,12 +256,15 @@ struct Doc {
 }
 
 impl Doc {
-    fn new(url: Url, security: SecurityState) -> Self {
-        // Only `http(s)` documents have a tuple origin here. `Url::origin`
-        // would give `blob:https://bank.example/x` the bank's origin.
-        let origin = match url.scheme() {
-            "http" | "https" => url.origin(),
-            _ => Origin::new_opaque(),
+    fn new(url: Url, security: SecurityState, has_head: bool) -> Self {
+        // Only `http(s)` documents the browser fetched have a tuple origin
+        // here. `Url::origin` would give `blob:https://bank.example/x` the
+        // bank's origin, and a made-up page the origin it names.
+        let web = matches!(url.scheme(), "http" | "https");
+        let (origin, claimed) = if web && has_head {
+            (url.origin(), None)
+        } else {
+            (Origin::new_opaque(), web.then(|| url.origin()))
         };
         let scheme = url.scheme();
         let local_access = matches!(scheme, "file" | "ferrite");
@@ -192,10 +279,12 @@ impl Doc {
             site: Site::from_origin(&origin),
             storage_origin: origin.is_tuple().then(|| origin.ascii_serialization()),
             origin,
+            claimed,
             local_access,
             opens_data,
             security,
             compat_page,
+            current: url.clone(),
             url,
         }
     }
@@ -205,6 +294,7 @@ impl Doc {
         Self::new(
             Url::parse("about:blank").expect("about:blank is a URL"),
             SecurityState::Internal,
+            false,
         )
     }
 
@@ -234,13 +324,34 @@ pub(crate) struct Policy {
     /// URLs of steps within a document, which Back and Forward may lead
     /// back to (kept apart, so that they cannot push out `asked`).
     moved: Recent,
-    /// Further URLs the renderer may commit: those it asked for (a page that
-    /// fails to load commits its error page at the URL that failed) and the
-    /// final URLs of the responses the browser saw.
+    /// Further URLs the renderer may commit because the browser let it ask
+    /// for them (a page that fails to load commits its error page at the URL
+    /// that failed). Cleared by each commit, but for the navigations still
+    /// in flight.
     grants: Recent,
     /// The security state of the documents the browser fetched, by URL.
     heads: VecDeque<(u64, SecurityState)>,
     fetches: HashMap<u64, Fetch>,
+    /// Local pages (`file:`, `data:`, `ferrite:`, `about:`) the user typed
+    /// and that have not been opened yet.
+    typed: VecDeque<u64>,
+    /// Steps of the history (Back, Forward, Reload) the user asked for and
+    /// that have not led anywhere local yet.
+    steps: usize,
+    /// How many of those credits fetches were allowed under (one fetch
+    /// each, spent by the commit that ends the step).
+    used: usize,
+    /// The URL the browser let through under a credit though it had never
+    /// heard of it (see [`Policy::step_to`]): fetching it again is the same
+    /// step.
+    leading: Option<u64>,
+    /// Resources the committed document loaded: what its requests may name
+    /// as their referrer, besides the document itself.
+    loaded: Recent,
+    /// The web origins of the documents this tab showed (by a hash of the
+    /// origin): a step of the history may lead to any URL of them (see
+    /// [`Policy::step_to`]).
+    visited: Recent,
 }
 
 impl Policy {
@@ -256,6 +367,12 @@ impl Policy {
             grants: Recent::new(MAX_GRANTS),
             heads: VecDeque::new(),
             fetches: HashMap::new(),
+            typed: VecDeque::new(),
+            steps: 0,
+            used: 0,
+            leading: None,
+            loaded: Recent::new(MAX_LOADED),
+            visited: Recent::new(MAX_VISITED),
         }
     }
 
@@ -272,25 +389,91 @@ impl Policy {
         self.asked.contains(key) || self.moved.contains(key)
     }
 
+    /// Whether a step of the history that no fetch was allowed for yet may
+    /// lead to this web page: a document that pushes a burst of URLs
+    /// reports only the last of them, and the entries before it are known
+    /// to the renderer's history alone, but they are of the origin of a
+    /// document this tab showed.
+    fn step_to(&self, url: &Url) -> bool {
+        self.used < self.steps
+            && matches!(url.scheme(), "http" | "https")
+            && self.visited.contains(self.hasher.hash_one(url.origin()))
+    }
+
+    /// Whether the browser may fetch this page for the user: the user asked
+    /// for it in this tab, or a step of the history leads to it, which
+    /// buys one such fetch (and the same page again) and no more.
+    fn may_open(&mut self, url: &Url, key: u64) -> bool {
+        if self.user_asked(key) || self.leading == Some(key) {
+            return true;
+        }
+        if self.step_to(url) {
+            self.used += 1;
+            self.leading = Some(key);
+            return true;
+        }
+        false
+    }
+
+    /// A commit ends the step that led to it: its credit, and the fetch
+    /// that was allowed under it, are spent.
+    fn spend_step(&mut self) {
+        self.steps = self.steps.saturating_sub(1);
+        self.used = self.used.saturating_sub(1);
+    }
+
+    /// A step within a document (Back or Forward to an entry of the same
+    /// document) ends a step as well, but fetches nothing.
+    fn spend_step_within(&mut self) {
+        self.steps = self.steps.saturating_sub(1);
+        self.used = self.used.min(self.steps);
+    }
+
+    /// Spend the credit of a user command that leads to the local page with
+    /// this key: the user typed it, or asked for a step of the history and
+    /// the tab showed the page before.
+    fn take_credit(&mut self, key: u64) -> bool {
+        if let Some(i) = self.typed.iter().position(|k| *k == key) {
+            self.typed.remove(i);
+            return true;
+        }
+        if self.used < self.steps && self.user_asked(key) {
+            self.used += 1;
+            return true;
+        }
+        false
+    }
+
     /// The user asked for something: what may now be opened. Call it for
     /// every command forwarded to the renderer, and for the input the tab
     /// starts with.
     pub fn command(&mut self, command: &EngineCommand) {
-        // Reload, Back and Forward lead to documents this tab showed, which
-        // are known already.
-        let EngineCommand::Navigate { input } = command else {
-            return;
-        };
-        if input.len() > MAX_URL_LEN {
-            return;
-        }
-        if let Some(fixed) = fixup_input(input, &self.search_url) {
-            let key = self.key(&fixed.url);
-            self.asked.touch(key);
-            if let Some(fallback) = fixed.http_fallback {
-                let key = self.key(&fallback);
-                self.asked.touch(key);
+        match command {
+            // Back, Forward and Reload lead to documents this tab showed,
+            // which are known already; each is one credit for a local one.
+            EngineCommand::Reload { .. } | EngineCommand::GoBack | EngineCommand::GoForward => {
+                self.steps = (self.steps + 1).min(MAX_CREDITS);
             }
+            EngineCommand::Navigate { input } => {
+                if input.len() > MAX_URL_LEN {
+                    return;
+                }
+                if let Some(fixed) = fixup_input(input, &self.search_url) {
+                    let key = self.key(&fixed.url);
+                    self.asked.touch(key);
+                    if !matches!(fixed.url.scheme(), "http" | "https") {
+                        self.typed.push_back(key);
+                        if self.typed.len() > MAX_CREDITS {
+                            self.typed.pop_front();
+                        }
+                    }
+                    if let Some(fallback) = fixed.http_fallback {
+                        let key = self.key(&fallback);
+                        self.asked.touch(key);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -325,14 +508,9 @@ impl Policy {
         let key = self.key(&request.url);
 
         if request.destination.is_navigation() {
-            // A page that cannot load shows its error at the URL that
-            // failed, even when what it asked for was refused: web URLs
-            // are open to every renderer anyway.
-            if request.destination == Destination::Document
-                && matches!(scheme.as_str(), "http" | "https")
-            {
-                self.grants.touch(key);
-            }
+            // Only what passed the checks may be committed: a page that
+            // cannot load shows its error at the URL that failed, but a
+            // renderer that was refused has no claim to it.
             self.check_navigation(request, key, &scheme)?;
             if request.destination == Destination::Document {
                 self.grants.touch(key);
@@ -359,8 +537,28 @@ impl Policy {
             }
             _ => return Err(NetError::UnsupportedScheme(scheme)),
         }
+        // Fetch §2.2.1, §2.2.2: a `no-cors` request to another origin is
+        // one that needs no preflight, so it has such a method and such
+        // headers; the page cannot send others without the server's say.
+        if request.effective_mode() == RequestMode::NoCors
+            && matches!(scheme.as_str(), "http" | "https")
+            && !self.same_origin(&request.url)
+        {
+            if !is_cors_safelisted_method(&request.method) {
+                return Err(blocked("a no-cors request may only be GET, HEAD or POST"));
+            }
+            retain_no_cors_headers(&mut request.headers);
+        }
+        if matches!(scheme.as_str(), "http" | "https") {
+            self.loaded.touch(key);
+        }
         self.fetches.insert(id, Fetch::Resource);
         Ok(())
+    }
+
+    /// Whether `url` is of the committed document's own origin.
+    fn same_origin(&self, url: &Url) -> bool {
+        self.doc.origin.is_tuple() && url.origin() == self.doc.origin
     }
 
     /// The origin, top-level site and local access of a request made by the
@@ -379,9 +577,9 @@ impl Policy {
             }
             // The origin of a `data:` or `file:` document is opaque, and
             // opaque origins do not cross the pipe: any opaque origin is
-            // the document's.
+            // the document's. So is the origin an error page's URL names.
             Some(origin) => {
-                if origin.is_tuple() {
+                if origin.is_tuple() && self.doc.claimed.as_ref() != Some(origin) {
                     return Err(wrong());
                 }
             }
@@ -389,12 +587,29 @@ impl Policy {
         request.origin = Some(self.doc.origin.clone());
         request.top_level_site = Some(self.doc.site.clone());
         request.local_access = self.doc.local_access;
+        // Referrer Policy §8.3: the document, or what it loaded.
+        if let Referrer::Url(referrer) = &request.referrer
+            && !self.may_refer(referrer)
+        {
+            request.referrer = Referrer::Url(self.doc.current.clone());
+        }
         Ok(())
+    }
+
+    /// Whether `url` may be the referrer of the committed document's
+    /// request: the document itself, anything of its origin, or a resource
+    /// the document loaded (a style sheet is the referrer of its images).
+    fn may_refer(&self, url: &Url) -> bool {
+        let key = self.key(url);
+        key == self.key(&self.doc.url)
+            || key == self.key(&self.doc.current)
+            || self.same_origin(url)
+            || self.loaded.contains(key)
     }
 
     /// A navigation: by the user (no origin), or by the document.
     fn check_navigation(
-        &self,
+        &mut self,
         request: &mut Request,
         key: u64,
         scheme: &str,
@@ -410,11 +625,17 @@ impl Policy {
                 if request.destination != Destination::Document {
                     return Err(blocked("only a page is opened by the browser"));
                 }
-                if !self.user_asked(key) {
+                let url = request.url.clone();
+                if !self.may_open(&url, key) {
                     return Err(blocked("the user did not ask for this page in this tab"));
                 }
                 if request.method != Method::GET || request.body.is_some() {
                     return Err(blocked("the browser opens pages with GET"));
+                }
+                // A local page needs the user's command just now, not only
+                // that the tab showed it once.
+                if !matches!(scheme, "http" | "https") && !self.take_credit(key) {
+                    return Err(blocked("the user did not ask for this local page just now"));
                 }
                 request.headers.clear();
                 request.referrer = Referrer::NoReferrer;
@@ -424,6 +645,12 @@ impl Policy {
             }
             Some(_) => {
                 self.check_origin(request)?;
+                // A page opens pages the way a link does: with GET (the
+                // engine makes no other), and sends no headers of its own.
+                if request.method != Method::GET || request.body.is_some() {
+                    return Err(blocked("a page opens pages with GET"));
+                }
+                request.headers.clear();
                 match scheme {
                     "http" | "https" => Ok(()),
                     "file" if self.doc.local_access => Ok(()),
@@ -472,35 +699,66 @@ impl Policy {
     /// anything). The document must be one the browser fetched or granted
     /// for this tab, or the user asked for; the requests that follow carry
     /// its origin.
-    pub fn commit(&mut self, url: &Url) -> Result<(), PolicyError> {
+    ///
+    /// Returns what the UI is told: [`EngineEvent::Committed`] with the
+    /// URL, and the security state the browser knows. The renderer's own
+    /// `Committed` is dropped ([`Policy::event`]).
+    pub fn commit(&mut self, url: &Url) -> Result<EngineEvent, PolicyError> {
         if url.as_str().len() > MAX_URL_LEN {
             return Err(PolicyError::UrlTooLong);
         }
         let key = self.key(url);
-        let granted = self.user_asked(key) || self.grants.contains(key);
+        // The document again (an encoding restart, recovery): nothing new
+        // is opened.
+        let same = *url == self.doc.url;
         let allowed = match url.scheme() {
-            "about" => url.path() == "blank" || granted,
-            // Opened by a document that may open them: no request is made.
-            "ferrite" => granted || self.doc.opens_data,
-            "file" | "data" | "http" | "https" => granted,
+            "about" => url.path() == "blank" || same || self.take_credit(key),
+            // Made in the renderer, no request: opened by a document that
+            // may open them, or by the user.
+            "ferrite" => same || self.doc.opens_data || self.take_credit(key),
+            // Fetched: by a user command or a local document, which the
+            // browser let through.
+            "file" | "data" => same || self.grants.contains(key),
+            "http" | "https" => self.user_asked(key) || self.grants.contains(key),
             "javascript" => false,
             // A scheme nothing implements: the renderer shows its error
             // page, with no request made. Such a document has an opaque
-            // origin and no privileges. But `blob:https://bank.example/x`
-            // has the bank's origin by the URL Standard: only as the
-            // document's own, or as something the browser granted.
-            _ => {
-                let origin = url.origin();
-                !origin.is_tuple() || origin == self.doc.origin || granted
-            }
+            // origin and no privileges.
+            _ => true,
         };
         if !allowed {
             return Err(PolicyError::NotGranted(shorten(url.as_str())));
         }
+        let has_head =
+            matches!(url.scheme(), "http" | "https") && self.heads.iter().any(|(k, _)| *k == key);
         let security = self.security_of(url, key);
         self.asked.touch(key);
-        self.doc = Doc::new(url.clone(), security);
-        Ok(())
+        if matches!(url.scheme(), "http" | "https") {
+            self.visited.touch(self.hasher.hash_one(url.origin()));
+        }
+        self.doc = Doc::new(url.clone(), security.clone(), has_head);
+        // What the user's commands and the renderer's fetches allowed
+        // before this document is spent: only navigations still in flight
+        // keep theirs, and the step that led here has its credit used.
+        self.spend_step();
+        self.leading = None;
+        self.loaded.clear();
+        self.grants.clear();
+        let live: Vec<u64> = self
+            .fetches
+            .values()
+            .filter_map(|fetch| match fetch {
+                Fetch::Navigation(key) => Some(*key),
+                Fetch::Resource => None,
+            })
+            .collect();
+        for key in live {
+            self.grants.touch(key);
+        }
+        Ok(EngineEvent::Committed {
+            url: url.to_string(),
+            security,
+        })
     }
 
     /// What the address bar shows for a document at `url`: what the browser
@@ -519,23 +777,12 @@ impl Policy {
     }
 
     /// Check an event on its way to the UI, and put the security state the
-    /// browser knows into `Committed` and `DocumentUrlChanged`.
-    pub fn event(&mut self, event: &mut EngineEvent) -> Result<(), PolicyError> {
+    /// browser knows into `DocumentUrlChanged`. Returns whether to forward
+    /// it: the renderer's `Committed` is not (the browser sends its own,
+    /// when it accepts the `Commit`).
+    pub fn event(&mut self, event: &mut EngineEvent) -> Result<bool, PolicyError> {
         match event {
-            EngineEvent::Committed { url, security } => {
-                // The commit the renderer announced ([`Policy::commit`]) is
-                // the document; one that was not announced is checked now.
-                let parsed = parse(url)?;
-                if self.doc.url == parsed {
-                    // The same document again (an encoding restart, a
-                    // reload): what the browser saw of it since.
-                    let key = self.key(&parsed);
-                    self.doc.security = self.security_of(&parsed, key);
-                } else {
-                    self.commit(&parsed)?;
-                }
-                *security = self.doc.security.clone();
-            }
+            EngineEvent::Committed { .. } => return Ok(false),
             EngineEvent::DocumentUrlChanged { url, security } => {
                 let parsed = parse(url)?;
                 if !self.doc.same_document(&parsed) {
@@ -546,6 +793,8 @@ impl Policy {
                 }
                 let key = self.key(&parsed);
                 self.moved.touch(key);
+                self.spend_step_within();
+                self.doc.current = parsed;
                 *security = self.doc.security.clone();
             }
             EngineEvent::NavigationStarted {
@@ -554,7 +803,9 @@ impl Policy {
             } => {
                 if *browser_initiated {
                     let parsed = parse(url)?;
-                    if !self.user_asked(self.key(&parsed)) {
+                    let key = self.key(&parsed);
+                    if !(self.user_asked(key) || self.leading == Some(key) || self.step_to(&parsed))
+                    {
                         return Err(PolicyError::NotAskedFor(shorten(url)));
                     }
                 } else {
@@ -562,11 +813,18 @@ impl Policy {
                 }
             }
             EngineEvent::LoadFailed { url, error } => {
-                clip(url, MAX_TEXT_LEN);
+                // The honest engine commits its error page first, at the
+                // URL that failed.
+                if parse(url)? != self.doc.url {
+                    return Err(PolicyError::FailedElsewhere {
+                        failed: shorten(url),
+                        document: shorten(self.doc.url.as_str()),
+                    });
+                }
                 clip(error, MAX_TEXT_LEN);
             }
-            EngineEvent::TitleChanged(text) => clip(text, MAX_TEXT_LEN),
-            EngineEvent::HoveredLink(Some(text)) => clip(text, MAX_TEXT_LEN),
+            EngineEvent::TitleChanged(text) => clip(text, MAX_TITLE_LEN),
+            EngineEvent::HoveredLink(Some(text)) => clip(text, MAX_LINK_LEN),
             EngineEvent::Crashed { reason } => clip(reason, MAX_TEXT_LEN),
             EngineEvent::Unresponsive | EngineEvent::Responsive => {
                 return Err(PolicyError::BrowserOnly);
@@ -582,7 +840,7 @@ impl Policy {
             | EngineEvent::Favicon(_)
             | EngineEvent::AnimationFrameRequested => {}
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether the document may use this origin's storage: the committed
@@ -592,10 +850,30 @@ impl Policy {
         self.doc.storage_origin.as_deref() == Some(origin)
     }
 
-    /// The committed document's URL if it is a web page (`http` or `https`):
-    /// the document whose `document.cookie` a renderer may read and write.
-    pub fn web_document(&self) -> Option<&Url> {
-        matches!(self.doc.url.scheme(), "http" | "https").then_some(&self.doc.url)
+    /// Where the committed document is now, if it has a `localStorage`: the
+    /// URL of its storage notices.
+    pub fn storage_url(&self) -> Option<&Url> {
+        self.doc
+            .storage_origin
+            .is_some()
+            .then_some(&self.doc.current)
+    }
+
+    /// The URL whose cookies the committed document reads and writes, if it
+    /// is a web page (`http` or `https`) that the browser fetched: where
+    /// the document is now. `claimed` is the URL the renderer's engine
+    /// names (after `pushState` it is not the committed one, and the event
+    /// that tells the browser comes later): it is used if it is of the
+    /// document's own origin, and ignored otherwise.
+    pub fn cookie_url(&self, claimed: &str) -> Option<Url> {
+        if !self.doc.origin.is_tuple() {
+            return None;
+        }
+        let claimed = (claimed.len() <= MAX_URL_LEN)
+            .then(|| Url::parse(claimed).ok())
+            .flatten()
+            .filter(|url| self.doc.same_document(url));
+        Some(claimed.unwrap_or_else(|| self.doc.current.clone()))
     }
 
     /// `ferrite://compat` is the committed document: it may ask for the
@@ -668,6 +946,25 @@ fn strip_forbidden_headers(headers: &mut HeaderMap) {
         let kept: HeaderMap = headers
             .iter()
             .filter(|(name, value)| !is_forbidden_request_header(name, value.as_bytes()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        *headers = kept;
+    }
+}
+
+/// Fetch §2.2.2: a `no-cors` request keeps only the headers that are
+/// "no-CORS-safelisted"; the page's others are removed, as a user agent
+/// does that makes no preflight for it.
+fn retain_no_cors_headers(headers: &mut HeaderMap) {
+    if headers
+        .iter()
+        .any(|(name, value)| !is_no_cors_safelisted_request_header(name.as_str(), value.as_bytes()))
+    {
+        let kept: HeaderMap = headers
+            .iter()
+            .filter(|(name, value)| {
+                is_no_cors_safelisted_request_header(name.as_str(), value.as_bytes())
+            })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
         *headers = kept;

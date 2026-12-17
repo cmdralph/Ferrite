@@ -30,6 +30,8 @@ use crate::process::pipe::{PipeReader, PipeWriter};
 use crate::process::protocol::{CallOp, CallReply, FetchRequest, FromRenderer, WireEvent};
 use crate::web_storage::{StorageNotice, StorageOp, StorageReply};
 
+mod boundary;
+
 /// Wait until no connection thread of any test is left.
 fn no_threads() {
     let start = Instant::now();
@@ -262,7 +264,8 @@ impl Rig {
         }
     }
 
-    /// The user asks for `url`, and the renderer commits it.
+    /// The user asks for `url`, the renderer fetches it (the browser lets
+    /// the request through and sees the response head) and commits it.
     fn open(&mut self, url: &str) {
         assert!(
             self.tab()
@@ -272,6 +275,24 @@ impl Rig {
             self.heard(),
             ToRenderer::Command(EngineCommand::Navigate { .. })
         ));
+        let parsed = ferrite_net::Url::parse(url).unwrap();
+        if matches!(parsed.scheme(), "http" | "https" | "file" | "data") {
+            static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
+            let id = IDS.fetch_add(1, Ordering::SeqCst);
+            let mut request =
+                Request::get(parsed.clone()).with_destination(ferrite_net::Destination::Document);
+            let mut policy = lock(&self.host.policy);
+            policy.authorize(id, &mut request).unwrap();
+            let mut head = ferrite_net::Response::new(
+                parsed,
+                ferrite_net::StatusCode::OK,
+                ferrite_net::HeaderMap::new(),
+                Vec::new(),
+            )
+            .head;
+            policy.response(id, &mut head);
+            policy.finished(id);
+        }
         self.say(&FromRenderer::Commit { url: url.into() });
         self.say(&FromRenderer::Event(WireEvent::Committed {
             url: url.into(),
@@ -386,7 +407,7 @@ fn an_honest_renderer_gets_its_fetches_and_the_ui_gets_its_events() {
     assert!(
         matches!(
             &events[0],
-            EngineEvent::Committed { url, security: SecurityState::Internal } if url == SITE
+            EngineEvent::Committed { url, security: SecurityState::Secure { .. } } if url == SITE
         ),
         "{events:?}"
     );
@@ -568,17 +589,23 @@ fn a_change_in_another_tab_reaches_the_renderer_as_a_notice() {
         }),
     );
     storage.set_origin(TabId(9), Some(ORIGIN.into()));
-    rig.say(&FromRenderer::StorageBroadcast(StorageNotice {
-        origin: ORIGIN.into(),
-        key: Some("a".into()),
-        old_value: None,
-        new_value: Some("b".into()),
-        url: "https://evil.test/claimed".into(),
-    }));
+    rig.say(&FromRenderer::Call {
+        call: 1,
+        op: CallOp::Storage {
+            origin: ORIGIN.into(),
+            op: StorageOp::Set("a".into(), "b".into()),
+        },
+    });
+    assert!(matches!(rig.heard(), ToRenderer::Reply { call: 1, .. }));
     rig.sync();
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
+    // The browser made the notice from the write it executed.
     assert_eq!(seen[0].url, SITE, "the browser says which document it was");
+    assert_eq!(seen[0].origin, ORIGIN);
+    assert_eq!(seen[0].key.as_deref(), Some("a"));
+    assert_eq!(seen[0].old_value, None);
+    assert_eq!(seen[0].new_value.as_deref(), Some("b"));
 }
 
 #[test]
@@ -633,15 +660,18 @@ fn document_cookie_calls_reach_the_network_layer_for_web_pages_only() {
     rig.open(SITE);
     rig.say(&FromRenderer::Call {
         call: 1,
-        op: CallOp::SetCookie("a=b".into()),
+        op: CallOp::SetCookie {
+            url: SITE.into(),
+            cookie: "a=b".into(),
+        },
     });
     rig.say(&FromRenderer::Call {
         call: 2,
-        op: CallOp::Cookies,
+        op: CallOp::Cookies { url: SITE.into() },
     });
     // The network service of this build answers an empty jar until the
     // cookie API is implemented there; what matters is that the calls are
-    // answered, in order, without a URL on the wire.
+    // answered, in order.
     assert!(matches!(
         rig.heard(),
         ToRenderer::Reply {
@@ -660,7 +690,7 @@ fn document_cookie_calls_reach_the_network_layer_for_web_pages_only() {
     rig.open("data:text/html,x");
     rig.say(&FromRenderer::Call {
         call: 3,
-        op: CallOp::Cookies,
+        op: CallOp::Cookies { url: SITE.into() },
     });
     assert!(matches!(
         rig.heard(),
@@ -705,10 +735,6 @@ fn commits_that_are_not_urls_or_not_allowed_end_the_renderer() {
 #[test]
 fn events_that_lie_about_the_documents_end_the_renderer() {
     let lies = [
-        WireEvent::Committed {
-            url: "https://evil.test/".into(),
-            security: SecurityState::Insecure,
-        },
         WireEvent::NavigationStarted {
             url: "https://evil.test/".into(),
             browser_initiated: true,
@@ -717,9 +743,14 @@ fn events_that_lie_about_the_documents_end_the_renderer() {
             url: "https://b.test/".into(),
             security: SecurityState::Insecure,
         },
-        WireEvent::Committed {
+        // A load that failed at a URL that is not the document's.
+        WireEvent::LoadFailed {
+            url: "https://bank.test/login".into(),
+            error: "down".into(),
+        },
+        WireEvent::LoadFailed {
             url: "no url".into(),
-            security: SecurityState::Insecure,
+            error: "down".into(),
         },
     ];
     for lie in lies {
@@ -728,6 +759,32 @@ fn events_that_lie_about_the_documents_end_the_renderer() {
         rig.say(&FromRenderer::Event(lie));
         rig.assert_ended("must not do");
     }
+    // The renderer's own `Committed` is not a lie but not heard either: the
+    // browser tells the UI of the commits it accepted.
+    let mut rig = Rig::new();
+    rig.open(SITE);
+    for url in ["https://evil.test/", "no url"] {
+        rig.say(&FromRenderer::Event(WireEvent::Committed {
+            url: url.into(),
+            security: SecurityState::Secure {
+                protocol: "TLSv1.3".into(),
+                cipher: "x".into(),
+                certificate_subject: None,
+            },
+        }));
+    }
+    rig.sync();
+    assert!(rig.sink.crashes().is_empty());
+    let committed: Vec<String> = rig
+        .sink
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            EngineEvent::Committed { url, .. } => Some(url),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(committed, [SITE.to_string()]);
 }
 
 /// A renderer cannot make the address bar show a lock for a page the
@@ -855,12 +912,12 @@ fn calls_must_be_numbered_upwards() {
     rig.open(SITE);
     rig.say(&FromRenderer::Call {
         call: 5,
-        op: CallOp::Cookies,
+        op: CallOp::Cookies { url: SITE.into() },
     });
     assert!(matches!(rig.heard(), ToRenderer::Reply { call: 5, .. }));
     rig.say(&FromRenderer::Call {
         call: 5,
-        op: CallOp::Cookies,
+        op: CallOp::Cookies { url: SITE.into() },
     });
     rig.assert_ended("number was used");
 }
@@ -875,27 +932,24 @@ fn storage_that_is_not_the_documents_ends_the_renderer() {
     drop(rig);
     let mut rig = Rig::new();
     rig.open(SITE);
-    rig.say(&FromRenderer::StorageBroadcast(StorageNotice {
-        origin: "https://b.test".into(),
-        key: None,
-        old_value: None,
-        new_value: None,
-        url: SITE.into(),
-    }));
-    rig.assert_ended("another origin");
-
-    // A change that is far too large.
-    drop(rig);
-    let mut rig = Rig::new();
-    rig.open(SITE);
-    rig.say(&FromRenderer::StorageBroadcast(StorageNotice {
-        origin: ORIGIN.into(),
-        key: None,
-        old_value: None,
-        new_value: Some("x".repeat(20 << 20)),
-        url: SITE.into(),
-    }));
-    rig.assert_ended("too large");
+    // The notices for the other tabs are the browser's own: a renderer has
+    // no message to send one with, and what it executes on another
+    // origin's area finds it empty.
+    rig.say(&FromRenderer::Call {
+        call: 1,
+        op: CallOp::Storage {
+            origin: "https://b.test".into(),
+            op: StorageOp::Set("k".into(), "v".into()),
+        },
+    });
+    assert!(matches!(
+        rig.heard(),
+        ToRenderer::Reply {
+            call: 1,
+            reply: CallReply::Storage(StorageReply::Changed(Ok(None)))
+        }
+    ));
+    assert!(rig.sink.crashes().is_empty());
 }
 
 #[test]

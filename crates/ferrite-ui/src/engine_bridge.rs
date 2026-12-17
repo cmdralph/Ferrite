@@ -7,14 +7,17 @@
 //!   coalesced in a per-tab slot so that only the newest frame of each tab
 //!   is ever queued (a slow UI drops intermediate frames instead of
 //!   accumulating display lists). Damage of dropped frames is merged into
-//!   the frame that replaces them.
+//!   the frame that replaces them. Events where only the last one counts (a
+//!   title, the hovered link, the cursor, the content size) coalesce the same
+//!   way, so that a renderer that sends them by the thousand costs the UI
+//!   thread one of each between two of its turns.
 //! - [`EngineFactory`] / [`TabEngine`] abstract how a tab's engine is
 //!   started and addressed, so the chrome runs unchanged against the real
 //!   engine ([`RealEngine`], i.e. [`ferrite_engine::spawn_tab`]; or
 //!   [`ProcessEngine`], one renderer process per tab) and against test
 //!   doubles such as [`crate::demo_engine::DemoEngine`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -196,15 +199,60 @@ enum Message {
     Event(TabId, EngineEvent),
     /// A frame for this tab is waiting in the frame slots.
     FrameReady(TabId),
+    /// An event of this kind for this tab is waiting in the last-wins slots.
+    Latest(TabId, Latest),
 }
 
 type FrameSlots = Arc<Mutex<HashMap<TabId, Frame>>>;
+
+/// The events of which only the newest counts: the UI keeps the last value
+/// and nothing else of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Latest {
+    Title,
+    HoveredLink,
+    Cursor,
+    ContentSize,
+}
+
+const LATEST_KINDS: usize = 4;
+
+impl Latest {
+    fn of(event: &EngineEvent) -> Option<Self> {
+        match event {
+            EngineEvent::TitleChanged(_) => Some(Self::Title),
+            EngineEvent::HoveredLink(_) => Some(Self::HoveredLink),
+            EngineEvent::CursorChanged(_) => Some(Self::Cursor),
+            EngineEvent::ContentSizeChanged(_) => Some(Self::ContentSize),
+            _ => None,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The pending events of one kind for one tab. Each entry has a
+/// [`Message::Latest`] in the channel that stands for its place among the
+/// other events; a newer event replaces the last entry while it is still the
+/// newest thing queued for the tab ([`Pending::open`]).
+#[derive(Default)]
+struct LatestSlot {
+    entries: VecDeque<EngineEvent>,
+    /// Nothing else was queued for the tab since the last entry, so a newer
+    /// event of this kind may take its place without changing the order.
+    open: bool,
+}
+
+type LatestSlots = Arc<Mutex<HashMap<TabId, [LatestSlot; LATEST_KINDS]>>>;
 
 /// The [`EventSink`] engine threads call. Never blocks (the frame-slot lock
 /// is held only for a map insert).
 pub struct ChannelSink {
     tx: UnboundedSender<Message>,
     frames: FrameSlots,
+    latest: LatestSlots,
 }
 
 impl ChannelSink {
@@ -215,6 +263,39 @@ impl ChannelSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&tab);
+        self.latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&tab);
+    }
+
+    /// Queue an event of which only the newest counts: it replaces the one
+    /// queued before it unless something else was queued for the tab since.
+    fn send_latest(&self, tab: TabId, kind: Latest, event: EngineEvent) {
+        let mut slots = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = &mut slots.entry(tab).or_default()[kind.index()];
+        if slot.open
+            && let Some(last) = slot.entries.back_mut()
+        {
+            *last = event;
+            return;
+        }
+        slot.entries.push_back(event);
+        slot.open = true;
+        // Sent with the lock held, so that the messages come in the order of
+        // the entries.
+        let _ = self.tx.unbounded_send(Message::Latest(tab, kind));
+    }
+
+    /// Something else is queued for the tab: what comes later must not
+    /// replace what is queued before it.
+    fn close_latest(&self, tab: TabId) {
+        let mut slots = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slots) = slots.get_mut(&tab) {
+            for slot in slots.iter_mut() {
+                slot.open = false;
+            }
+        }
     }
 }
 
@@ -237,12 +318,17 @@ impl EventSink for ChannelSink {
                 slots.insert(tab, frame);
                 drop(slots);
                 if was_empty {
+                    self.close_latest(tab);
                     let _ = self.tx.unbounded_send(Message::FrameReady(tab));
                 }
             }
-            event => {
-                let _ = self.tx.unbounded_send(Message::Event(tab, event));
-            }
+            event => match Latest::of(&event) {
+                Some(kind) => self.send_latest(tab, kind, event),
+                None => {
+                    self.close_latest(tab);
+                    let _ = self.tx.unbounded_send(Message::Event(tab, event));
+                }
+            },
         }
     }
 }
@@ -255,6 +341,7 @@ pub const MAX_BATCH: usize = 512;
 pub struct EventReceiver {
     rx: UnboundedReceiver<Message>,
     frames: FrameSlots,
+    latest: LatestSlots,
     /// The previous batch was cut at [`MAX_BATCH`]: yield before the next.
     yield_next: bool,
 }
@@ -293,12 +380,27 @@ impl EventReceiver {
                     batch.push((tab, EngineEvent::Frame(frame)));
                 }
             }
+            Message::Latest(tab, kind) => {
+                let event = self
+                    .latest
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_mut(&tab)
+                    .and_then(|slots| slots[kind.index()].entries.pop_front());
+                if let Some(event) = event {
+                    batch.push((tab, event));
+                }
+            }
         }
     }
 
     /// Drop a closed tab's pending frame.
     pub fn forget(&self, tab: TabId) {
         self.frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&tab);
+        self.latest
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&tab);
@@ -309,14 +411,17 @@ impl EventReceiver {
 pub fn event_channel() -> (Arc<ChannelSink>, EventReceiver) {
     let (tx, rx) = unbounded();
     let frames: FrameSlots = Arc::default();
+    let latest: LatestSlots = Arc::default();
     (
         Arc::new(ChannelSink {
             tx,
             frames: frames.clone(),
+            latest: latest.clone(),
         }),
         EventReceiver {
             rx,
             frames,
+            latest,
             yield_next: false,
         },
     )
@@ -389,6 +494,47 @@ mod tests {
     }
 
     #[test]
+    fn events_where_only_the_last_counts_coalesce_and_keep_their_place() {
+        let (sink, mut rx) = event_channel();
+        let (a, b) = (TabId(1), TabId(2));
+        // A renderer that floods titles, links and cursors: one of each.
+        for i in 0..10_000 {
+            sink.send(a, EngineEvent::TitleChanged(format!("t{i}")));
+            sink.send(a, EngineEvent::HoveredLink(Some(format!("l{i}"))));
+            sink.send(b, EngineEvent::TitleChanged(format!("b{i}")));
+        }
+        sink.send(
+            a,
+            EngineEvent::Committed {
+                url: "https://a.test/".into(),
+                security: ferrite_engine::SecurityState::Insecure,
+            },
+        );
+        // After another event of the tab, a title is a new one: it must not
+        // jump in front of the commit that clears the old.
+        for i in 0..100 {
+            sink.send(a, EngineEvent::TitleChanged(format!("after{i}")));
+        }
+        let batch = block_on(rx.next_batch()).unwrap_or_default();
+        assert_eq!(
+            describe(&batch),
+            [
+                "1:title t9999",
+                "1:HoveredLink(Some(\"l9999\"))",
+                "2:title b9999",
+                "1:Committed { url: \"https://a.test/\", security: Insecure }",
+                "1:title after99",
+            ]
+        );
+        // And what is sent to a tab that was forgotten is not kept for it.
+        sink.send(a, EngineEvent::TitleChanged("gone".into()));
+        rx.forget(a);
+        sink.send(b, EngineEvent::LoadFinished);
+        let batch = block_on(rx.next_batch()).unwrap_or_default();
+        assert_eq!(describe(&batch), ["2:LoadFinished"]);
+    }
+
+    #[test]
     fn coalesced_frames_merge_damage() {
         let (sink, mut rx) = event_channel();
         let t = TabId(7);
@@ -426,8 +572,9 @@ mod tests {
     #[test]
     fn batches_are_bounded_and_end_when_sinks_drop() {
         let (sink, mut rx) = event_channel();
+        // Events that all count (titles would coalesce into one).
         for i in 0..(MAX_BATCH + 10) {
-            sink.send(TabId(1), EngineEvent::TitleChanged(i.to_string()));
+            sink.send(TabId(1), EngineEvent::LoadProgress(i as f32 / 1000.0));
         }
         let first = block_on(rx.next_batch()).unwrap_or_default();
         assert_eq!(first.len(), MAX_BATCH);

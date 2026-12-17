@@ -186,6 +186,26 @@ this is in.
   event loop. After a few seconds without an answer the UI offers to wait or
   to close the page, and closing kills the process. A process that ends
   becomes `EngineEvent::Crashed`, as a panic does today.
+- **What the browser decides, and what it cannot (pass 5).** The browser
+  makes what it can know itself: it tells the UI of a commit when it accepts
+  the renderer's `Commit` (URL, and the lock from the response head it saw;
+  the renderer's own `Committed` is dropped), it makes the `storage` notices
+  for the other tabs from the writes it executed, and it chooses the URL of
+  `document.cookie` (the document's, moved by `pushState`). A document has an
+  origin, and with it `localStorage`, cookies and `Origin`, only if the
+  browser delivered a response head for its URL in a navigation of this tab;
+  an error page has an opaque origin. Local pages (`file:`, `data:`,
+  `ferrite:`) open only after a user command that leads there, once per
+  command. A cross-origin `no-cors` request has the methods and headers that
+  Fetch allows without a preflight, and a document's own navigation is a
+  plain `GET` with no author headers. **The limit:** a tab keeps its process
+  when it goes to another site, so a renderer that has been taken over can
+  navigate to any `http(s)` URL, get that site's response head, and then show
+  its own content there, with that site's `localStorage` and script-visible
+  cookies; the browser never sees the document being built, only what crosses
+  the pipe. The remedy is a new process for a cross-site navigation. Likewise
+  the body of a `no-cors` response is opaque to the page but does reach the
+  renderer process. See `crates/ferrite-engine/src/process/policy.rs`.
 - **Open with the owner:** a compact binary format for messages (the crates
   named so far offer only JSON), and an operating system sandbox for the
   renderer, which needs `unsafe` platform calls.

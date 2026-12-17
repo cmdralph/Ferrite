@@ -12,6 +12,8 @@
 //!   module (compat changes and entries, header maps, URLs).
 //! - The ids that name things (`TabId`, the tab of a storage notice) are
 //!   never read from a message: the connection says whose message it is.
+//!   What the browser can know it makes itself: the `Committed` event, the
+//!   storage notices, the URL of a document's cookies.
 //!
 //! What a message *means* is checked by the receiver: `host` runs it through
 //! `Policy`.
@@ -28,8 +30,6 @@ use super::frames::FrameMessage;
 use crate::messages::{CursorKind, EngineCommand, EngineEvent, InputEvent, SecurityState, TabId};
 use crate::web_storage::{StorageNotice, StorageOp, StorageReply};
 
-/// Most bytes of strings in a storage notice a renderer may broadcast.
-pub(crate) const MAX_NOTICE_BYTES: usize = 16 << 20;
 /// Longest value of a `document.cookie` assignment the browser passes on
 /// (a cookie is at most 4,096 bytes; some slack for what the jar tolerates).
 pub(crate) const MAX_COOKIE_BYTES: usize = 64 << 10;
@@ -85,13 +85,12 @@ pub(crate) enum FromRenderer {
     /// can ask for anything.
     Commit { url: String },
     /// A question the tab thread waits for the answer to; `call` grows by
-    /// one with every call.
+    /// one with every call. A change to `localStorage` is a call too: the
+    /// browser makes the notice for the other tabs from what it executed.
     Call { call: u64, op: CallOp },
     /// The serialized origin of the committed document's `localStorage`
     /// (`None`: it has none).
     StorageOrigin(Option<String>),
-    /// This tab changed `localStorage`: tell the others.
-    StorageBroadcast(StorageNotice),
     /// What the renderer's compat log recorded since the last time.
     Compat(#[serde(with = "ferrite_gfx::compat::wire_changes")] Vec<CompatChange>),
     /// The answer to [`ToRenderer::Ping`] `n` (and every earlier one).
@@ -113,11 +112,13 @@ pub(crate) struct FetchRequest {
 pub(crate) enum CallOp {
     /// `localStorage` of the committed document's origin.
     Storage { origin: String, op: StorageOp },
-    /// `document.cookie`, read: for the committed document (the browser
-    /// knows it; no URL crosses).
-    Cookies,
-    /// `document.cookie = value`.
-    SetCookie(String),
+    /// `document.cookie`, read, for the document at `url`. The browser uses
+    /// the URL only if it is of the committed document's origin (after a
+    /// `pushState` the engine's URL is ahead of the browser's); else the
+    /// committed document's own.
+    Cookies { url: String },
+    /// `document.cookie = value`, for the document at `url` (as above).
+    SetCookie { url: String, cookie: String },
     /// The browser's compat log, for `ferrite://compat`.
     CompatSnapshot,
 }
@@ -289,10 +290,25 @@ pub(crate) fn token_cost(message: &FromRenderer) -> u32 {
     match message {
         FromRenderer::Frame(_) => 0,
         // A call waits for its answer; the renderer asking faster than the
-        // browser answers only fills its own pipe.
+        // browser answers only fills its own pipe. (A write to
+        // `localStorage` is one call and nothing more: the browser makes the
+        // notice for the other tabs.)
         FromRenderer::Call { .. } => 100,
         _ => 1000,
     }
+}
+
+/// How many bytes make a token of the byte limit.
+pub(crate) const BYTES_PER_TOKEN: usize = 4096;
+
+/// What a message of `len` encoded bytes costs the byte limit, in thousandths
+/// of a token (of [`BYTES_PER_TOKEN`] bytes). Frames cost nothing (the
+/// renderer's outbox paces them, and their images have their own limit).
+pub(crate) fn byte_cost(message: &FromRenderer, len: usize) -> u32 {
+    if matches!(message, FromRenderer::Frame(_)) {
+        return 0;
+    }
+    u32::try_from(len.saturating_mul(1000) / BYTES_PER_TOKEN).unwrap_or(u32::MAX)
 }
 
 /// Bytes of memory a queued message holds on to, about; for the bound of
@@ -487,7 +503,10 @@ mod tests {
             },
             FromRenderer::Call {
                 call: 2,
-                op: CallOp::SetCookie("a=b".into()),
+                op: CallOp::SetCookie {
+                    url: "https://a.test/".into(),
+                    cookie: "a=b".into(),
+                },
             },
             FromRenderer::StorageOrigin(Some("https://a.test".into())),
             FromRenderer::Compat(Vec::new()),
@@ -524,10 +543,10 @@ mod tests {
         }
         // A string announcing 2^60 bytes, and a compat list announcing as
         // many changes.
-        let mut huge = vec![0x04, 0x00]; // StorageBroadcast? any variant: the length follows
+        let mut huge = vec![0x04, 0x00]; // any variant: the length follows
         huge.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10]);
         let _ = ferrite_ipc::from_bytes::<FromRenderer>(&huge);
-        let mut compat = vec![0x08];
+        let mut compat = vec![0x07];
         compat.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f]);
         assert!(ferrite_ipc::from_bytes::<FromRenderer>(&compat).is_err());
     }
@@ -538,7 +557,9 @@ mod tests {
         assert_eq!(
             token_cost(&FromRenderer::Call {
                 call: 1,
-                op: CallOp::Cookies
+                op: CallOp::Cookies {
+                    url: "https://a.test/".into()
+                }
             }),
             100
         );
