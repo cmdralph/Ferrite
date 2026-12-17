@@ -6,11 +6,16 @@
 //! the engine's [`GpuiTextSystem`], so the font ids layout produces are the
 //! ones the window paints with (ARCHITECTURE.md §3, "Text across threads").
 //!
-//! It then builds the [`EngineConfig`] every tab shares (network service,
-//! text system, search URL, initial viewport, compat log) and opens the
-//! browser window. Each tab's engine is started by the window through
-//! [`RealEngine`] (`ferrite_engine::spawn_tab`), or [`DemoEngine`] with
-//! `--demo`.
+//! It then builds the [`ProcessConfig`] every tab shares (network service,
+//! text system, search URL, compat log, scripting) and opens the browser
+//! window. Each tab's engine is started by the window through
+//! [`ProcessEngine`]: a renderer process of its own (this executable again,
+//! `--renderer`; see `ferrite::renderer`), or [`DemoEngine`] with `--demo`.
+//! A tab whose process cannot start shows the crash page; there is no
+//! fallback to a thread.
+//!
+//! `--renderer` is dispatched first, before anything else could write to
+//! standard output, which belongs to the pipe to the browser.
 //!
 //! The headless and comparison modes live in the `ferrite` library
 //! (`ferrite::headless`, `ferrite::compare`).
@@ -22,15 +27,17 @@ use std::sync::Arc;
 use ferrite::cli::{self, Command, Options};
 use ferrite::{EXIT_ERROR, EXIT_USAGE, SEARCH_URL};
 use ferrite_compositor::gpui_backend::GpuiTextSystem;
-use ferrite_engine::{EngineConfig, WebStorage};
-use ferrite_gfx::{CompatLog, Size, TextMeasurer};
+use ferrite_engine::{ProcessConfig, ProcessLimits, RendererCommand, WebStorage, end_renderers};
+use ferrite_gfx::{CompatLog, TextMeasurer};
 use ferrite_net::{NetConfig, NetService};
-use ferrite_ui::theme::metrics;
-use ferrite_ui::{BrowserWindowOptions, DemoEngine, EngineFactory, RealEngine};
+use ferrite_ui::{BrowserWindowOptions, DemoEngine, EngineFactory, ProcessEngine};
 use gpui::{App, Application, px, size};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
+    if ferrite::renderer::requested(std::env::args_os().nth(1).as_deref()) {
+        return ferrite::renderer::run();
+    }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
@@ -87,28 +94,29 @@ fn compare_backends(_options: cli::CompareOptions) -> ExitCode {
     ExitCode::from(EXIT_USAGE)
 }
 
-/// The configuration every tab shares. The viewport is an estimate (the
-/// window minus the chrome); each tab is started with the real content size
-/// and the window's scale factor, and is told about every change.
-fn engine_config(
+/// What every tab's process shares: the program to start (this executable
+/// as a renderer), the network service, the text system, the search URL, the
+/// compat log and whether scripts run. Each tab is started with the real
+/// content size and the window's scale factor, and is told about every
+/// change.
+fn process_config(
     net: Arc<NetService>,
     text: Arc<dyn TextMeasurer>,
     compat: CompatLog,
-    window: (f32, f32),
-) -> EngineConfig {
-    let chrome = f32::from(metrics::tab_strip_height() + metrics::toolbar_height());
-    EngineConfig {
+    scripting: bool,
+) -> std::io::Result<ProcessConfig> {
+    Ok(ProcessConfig {
+        command: RendererCommand::current_exe([ferrite::renderer::ARGUMENT])?,
         net,
         text,
         search_url: SEARCH_URL.to_owned(),
-        viewport: Size::new(window.0, (window.1 - chrome).max(1.0)),
-        device_pixel_ratio: 1.0,
         compat,
-        script: None,
         // Profiles (and with them an on-disk `localStorage`) arrive in
         // Milestone 6: until then `WebStorage::open(path)` is the only change.
         storage: WebStorage::in_memory(),
-    }
+        scripting,
+        limits: ProcessLimits::default(),
+    })
 }
 
 fn run(options: Options) -> ExitCode {
@@ -119,15 +127,17 @@ fn run(options: Options) -> ExitCode {
     let engine: Rc<dyn EngineFactory> = if options.demo {
         Rc::new(DemoEngine::new(text_system.clone()))
     } else {
-        match NetService::new(NetConfig::default()) {
-            Ok(net) => Rc::new(RealEngine::new(engine_config(
-                net,
-                text_system.clone(),
-                compat.clone(),
-                options.size,
-            ))),
+        let net = match NetService::new(NetConfig::default()) {
+            Ok(net) => net,
             Err(err) => {
                 eprintln!("ferrite: cannot start the network service: {err}");
+                return ExitCode::from(EXIT_ERROR);
+            }
+        };
+        match process_config(net, text_system.clone(), compat.clone(), options.scripting) {
+            Ok(config) => Rc::new(ProcessEngine::new(config)),
+            Err(err) => {
+                eprintln!("ferrite: cannot find this program to start the tabs: {err}");
                 return ExitCode::from(EXIT_ERROR);
             }
         }
@@ -137,6 +147,13 @@ fn run(options: Options) -> ExitCode {
         .with_assets(ferrite_ui::Assets)
         .run(move |cx: &mut App| {
             ferrite_ui::init(cx);
+            // Quitting gives every tab's process the grace period of a closed
+            // tab (its storage writes and keepalive requests still count),
+            // and none outlives the browser. The windows are gone by then
+            // (GPUI drops them before it runs this); this waits for the
+            // processes for QUIT_GRACE at most, less when they all end.
+            cx.on_app_quit(|_| async { end_renderers(QUIT_GRACE) })
+                .detach();
             // Closing the last window quits (on every platform: there is no
             // way to open a new window from the dock or a menu yet).
             cx.on_window_closed(|cx, _| {
@@ -171,8 +188,15 @@ fn run(options: Options) -> ExitCode {
             #[cfg(not(feature = "gpui-capture"))]
             let _ = window;
         });
+    // Not reached when the platform ends the process itself on quitting (the
+    // quit handler above has run by then); a no-op when it has run.
+    end_renderers(QUIT_GRACE);
     ExitCode::SUCCESS
 }
+
+/// How long quitting waits for the tabs' processes to finish what they were
+/// doing, at most: the grace period of a closed tab.
+const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `--capture`: wait until every tab has loaded and painted, render
 /// `frames` more frames (re-rendering the whole window each time, to measure

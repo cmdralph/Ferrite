@@ -3,9 +3,10 @@
 //! fallback to raw RFC 1951 deflate as sent by some servers), brotli (RFC
 //! 7932), and stacked codings such as `gzip, br`.
 //!
-//! Output is produced in bounded chunks through a callback so that a
-//! compression bomb is caught by the caller's body-size limit instead of
-//! exhausting memory. Like mainstream browsers, truncated streams are
+//! The caller pulls the output in bounded chunks ([`ContentDecoder::pull`]),
+//! at its own pace: a compression bomb is caught by the caller's body-size
+//! limit, and a reader without room holds one chunk, however much a few
+//! bytes of input decode to. Like mainstream browsers, truncated streams are
 //! accepted (their decoded prefix is delivered) and gzip CRCs are not
 //! verified; corrupt data is an error.
 
@@ -13,72 +14,82 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use brotli::enc::StandardAlloc;
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState};
+use bytes::Bytes;
 use flate2::{Decompress, FlushDecompress, Status};
 use http::HeaderMap;
 
 use crate::error::NetError;
 use crate::util::combined_header;
 
-/// Size of each decoded output chunk.
+/// The most decoded bytes one [`ContentDecoder::pull`] returns.
+const OUTPUT: usize = 64 * 1024;
+/// The most bytes passed from one stage to the next at a time.
 const CHUNK: usize = 32 * 1024;
 /// More stacked codings than this is treated as hostile.
 const MAX_CODINGS: usize = 8;
 /// Upper bound on buffered gzip header bytes (extra field, name, comment).
 const MAX_GZIP_HEADER: usize = 128 * 1024;
 
-/// The output callback: receives decoded bytes, may fail (size limits).
-pub(crate) type Sink<'a> = dyn FnMut(&[u8]) -> Result<(), NetError> + 'a;
+/// Input that was handed to a stage and not consumed yet.
+#[derive(Default)]
+struct Input {
+    bytes: Vec<u8>,
+    pos: usize,
+}
 
-/// Runs `body` with `out` called for every produced chunk of `buf`.
-fn emit(buf: &[u8], produced: usize, out: &mut Sink<'_>) -> Result<(), NetError> {
-    match buf.get(..produced) {
-        Some(chunk) if !chunk.is_empty() => out(chunk),
-        _ => Ok(()),
+impl Input {
+    fn push(&mut self, more: &[u8]) {
+        self.bytes.drain(..self.pos);
+        self.pos = 0;
+        self.bytes.extend_from_slice(more);
+    }
+
+    fn rest(&self) -> &[u8] {
+        self.bytes.get(self.pos..).unwrap_or(&[])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.bytes.len());
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.pos = 0;
     }
 }
 
-/// Inflates `input` with `inflater`, emitting output. Sets `*done` at the
-/// end of the deflate stream and returns how many input bytes were
-/// consumed (fewer than `input.len()` only when the stream ended).
+/// Inflates into `out` until it has some output, the input is used up or
+/// the deflate stream ends (`*done`). Returns the number of bytes produced;
+/// zero means that it needs more input, or is done.
 fn inflate(
     inflater: &mut Decompress,
-    mut input: &[u8],
-    buf: &mut [u8],
+    input: &mut Input,
+    out: &mut [u8],
     done: &mut bool,
-    out: &mut Sink<'_>,
 ) -> Result<usize, NetError> {
-    let total = input.len();
-    loop {
-        if *done {
-            break;
-        }
+    while !*done {
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
         let status = inflater
-            .decompress(input, buf, FlushDecompress::None)
+            .decompress(input.rest(), out, FlushDecompress::None)
             .map_err(|e| NetError::Decoding(format!("invalid deflate data: {e}")))?;
-        let consumed = usize::try_from(inflater.total_in() - before_in).unwrap_or(input.len());
+        let consumed = usize::try_from(inflater.total_in() - before_in).unwrap_or(usize::MAX);
         let produced = usize::try_from(inflater.total_out() - before_out).unwrap_or(0);
-        input = input.get(consumed..).unwrap_or(&[]);
-        emit(buf, produced, out)?;
-        if status == Status::StreamEnd {
-            *done = true;
-            break;
-        }
-        // Continue while there is input left or the output buffer filled
-        // up (more output may be pending).
-        if (input.is_empty() && produced < buf.len()) || (consumed == 0 && produced == 0) {
-            break;
+        input.consume(consumed);
+        *done = status == Status::StreamEnd;
+        if produced > 0 || consumed == 0 {
+            return Ok(produced);
         }
     }
-    Ok(total - input.len())
+    Ok(0)
 }
 
 /// `deflate`: zlib-wrapped, or raw deflate when the first two bytes are not
 /// a valid zlib header.
+#[derive(Default)]
 struct DeflateStage {
+    input: Input,
     inflater: Option<Decompress>,
-    pending: Vec<u8>,
     done: bool,
 }
 
@@ -87,62 +98,37 @@ fn looks_like_zlib(cmf: u8, flg: u8) -> bool {
 }
 
 impl DeflateStage {
-    fn new() -> Self {
-        Self {
-            inflater: None,
-            pending: Vec::new(),
-            done: false,
-        }
-    }
-
-    fn feed(&mut self, input: &[u8], buf: &mut [u8], out: &mut Sink<'_>) -> Result<(), NetError> {
-        if self.done {
-            return Ok(());
-        }
-        let data: Vec<u8>;
-        let input = if self.inflater.is_none() {
-            self.pending.extend_from_slice(input);
-            if self.pending.len() < 2 {
-                return Ok(());
-            }
-            let zlib = match (self.pending.first(), self.pending.get(1)) {
-                (Some(&cmf), Some(&flg)) => looks_like_zlib(cmf, flg),
-                _ => false,
+    fn pull(&mut self, out: &mut [u8]) -> Result<usize, NetError> {
+        if self.inflater.is_none() {
+            let &[cmf, flg, ..] = self.input.rest() else {
+                return Ok(0);
             };
-            self.inflater = Some(Decompress::new(zlib));
-            data = std::mem::take(&mut self.pending);
-            data.as_slice()
-        } else {
-            input
-        };
-        if let Some(inflater) = &mut self.inflater {
-            let consumed = inflate(inflater, input, buf, &mut self.done, out)?;
-            if consumed < input.len() {
-                tracing::debug!(
-                    "ignoring {} bytes after deflate stream",
-                    input.len() - consumed
-                );
-            }
+            self.inflater = Some(Decompress::new(looks_like_zlib(cmf, flg)));
         }
-        Ok(())
+        let Some(inflater) = &mut self.inflater else {
+            return Ok(0);
+        };
+        let produced = inflate(inflater, &mut self.input, out, &mut self.done)?;
+        if self.done {
+            // What follows the stream is ignored.
+            self.input.clear();
+        }
+        Ok(produced)
     }
 
     /// Whether the deflate stream ended (or there was no input at all).
     fn is_complete(&self) -> bool {
-        self.done || (self.inflater.is_none() && self.pending.is_empty())
+        self.done || (self.inflater.is_none() && self.input.rest().is_empty())
     }
 
-    fn finish(&mut self, buf: &mut [u8], out: &mut Sink<'_>) -> Result<(), NetError> {
-        if self.inflater.is_none() && !self.pending.is_empty() {
+    fn finish(&mut self) {
+        if self.inflater.is_none() && !self.input.rest().is_empty() {
             // A single byte cannot be a zlib header; try raw deflate.
-            let mut inflater = Decompress::new(false);
-            let pending = std::mem::take(&mut self.pending);
-            inflate(&mut inflater, &pending, buf, &mut self.done, out)?;
+            self.inflater = Some(Decompress::new(false));
         }
         if !self.done && self.inflater.is_some() {
             tracing::debug!("deflate stream truncated; delivering decoded prefix");
         }
-        Ok(())
     }
 }
 
@@ -159,7 +145,7 @@ enum GzipState {
 /// `gzip` / `x-gzip`, possibly multi-member.
 struct GzipStage {
     state: GzipState,
-    buffer: Vec<u8>,
+    input: Input,
     members: usize,
 }
 
@@ -224,81 +210,57 @@ impl GzipStage {
     fn new() -> Self {
         Self {
             state: GzipState::Header,
-            buffer: Vec::new(),
+            input: Input::default(),
             members: 0,
         }
     }
 
-    fn feed(&mut self, input: &[u8], buf: &mut [u8], out: &mut Sink<'_>) -> Result<(), NetError> {
-        if matches!(self.state, GzipState::Garbage) {
-            return Ok(());
-        }
-        // All unconsumed bytes live in `buffer`; `offset` marks how far the
-        // state machine got. Consumed bytes are dropped afterwards.
-        self.buffer.extend_from_slice(input);
-        let mut offset = 0usize;
-        let result = self.process(&mut offset, buf, out);
-        let consumed = offset.min(self.buffer.len());
-        self.buffer.drain(..consumed);
-        result
-    }
-
-    fn process(
-        &mut self,
-        offset: &mut usize,
-        buf: &mut [u8],
-        out: &mut Sink<'_>,
-    ) -> Result<(), NetError> {
+    fn pull(&mut self, out: &mut [u8]) -> Result<usize, NetError> {
         loop {
-            let data = self.buffer.get(*offset..).unwrap_or(&[]);
+            let data = self.input.rest();
             match &mut self.state {
                 GzipState::Garbage => {
-                    *offset = self.buffer.len();
-                    return Ok(());
+                    self.input.clear();
+                    return Ok(0);
                 }
                 GzipState::Header | GzipState::BetweenMembers => {
                     if data.is_empty() {
-                        return Ok(());
+                        return Ok(0);
                     }
-                    let between = matches!(self.state, GzipState::BetweenMembers);
                     match parse_gzip_header(data) {
                         Ok(Some(len)) => {
-                            *offset += len;
+                            self.input.consume(len);
                             self.state = GzipState::Body(Box::new(Decompress::new(false)));
                             self.members += 1;
                         }
-                        Ok(None) => {
-                            if data.len() > MAX_GZIP_HEADER {
-                                return Err(NetError::Decoding("gzip header too large".into()));
-                            }
-                            return Ok(());
+                        Ok(None) if data.len() > MAX_GZIP_HEADER => {
+                            return Err(NetError::Decoding("gzip header too large".into()));
                         }
-                        Err(e) => {
-                            if between {
-                                tracing::debug!("ignoring trailing data after gzip member");
-                                self.state = GzipState::Garbage;
-                                continue;
-                            }
-                            return Err(e);
+                        Ok(None) => return Ok(0),
+                        Err(_) if matches!(self.state, GzipState::BetweenMembers) => {
+                            tracing::debug!("ignoring trailing data after gzip member");
+                            self.state = GzipState::Garbage;
                         }
+                        Err(e) => return Err(e),
                     }
                 }
                 GzipState::Body(inflater) => {
                     let mut done = false;
-                    let consumed = inflate(inflater, data, buf, &mut done, out)?;
-                    *offset += consumed;
-                    if !done {
-                        return Ok(());
+                    let produced = inflate(inflater, &mut self.input, out, &mut done)?;
+                    if done {
+                        self.state = GzipState::Trailer;
                     }
-                    self.state = GzipState::Trailer;
+                    if produced > 0 || !done {
+                        return Ok(produced);
+                    }
                 }
                 GzipState::Trailer => {
                     // CRC32 and ISIZE (8 bytes); not verified (browsers
                     // accept mismatches).
                     if data.len() < 8 {
-                        return Ok(());
+                        return Ok(0);
                     }
-                    *offset += 8;
+                    self.input.consume(8);
                     self.state = GzipState::BetweenMembers;
                 }
             }
@@ -310,16 +272,16 @@ impl GzipStage {
     fn is_complete(&self) -> bool {
         match self.state {
             GzipState::BetweenMembers | GzipState::Garbage => true,
-            GzipState::Header => self.members == 0 && self.buffer.is_empty(),
+            GzipState::Header => self.members == 0 && self.input.rest().is_empty(),
             GzipState::Body(_) | GzipState::Trailer => false,
         }
     }
 
     fn finish(&mut self) -> Result<(), NetError> {
         match &self.state {
-            GzipState::Header if !self.buffer.is_empty() && self.members == 0 => {
+            GzipState::Header if !self.input.rest().is_empty() && self.members == 0 => {
                 // A partial header is either a truncated stream or not gzip.
-                parse_gzip_header(&self.buffer).map(|_| ())
+                parse_gzip_header(self.input.rest()).map(|_| ())
             }
             GzipState::Body(_) | GzipState::Trailer => {
                 tracing::debug!("gzip stream truncated; delivering decoded prefix");
@@ -333,8 +295,12 @@ impl GzipStage {
 /// `br`.
 struct BrotliStage {
     state: BrotliState<StandardAlloc, StandardAlloc, StandardAlloc>,
+    input: Input,
     done: bool,
+    /// The decoder was given input.
     started: bool,
+    /// The decoder may have more output without more input.
+    more: bool,
 }
 
 impl BrotliStage {
@@ -345,48 +311,53 @@ impl BrotliStage {
                 StandardAlloc::default(),
                 StandardAlloc::default(),
             ),
+            input: Input::default(),
             done: false,
             started: false,
+            more: false,
         }
     }
 
-    fn feed(&mut self, input: &[u8], buf: &mut [u8], out: &mut Sink<'_>) -> Result<(), NetError> {
-        if self.done || input.is_empty() {
-            return Ok(());
+    fn pull(&mut self, out: &mut [u8]) -> Result<usize, NetError> {
+        if self.done {
+            // What follows the stream is ignored.
+            self.input.clear();
+            return Ok(0);
         }
-        self.started = true;
-        let mut available_in = input.len();
-        let mut input_offset = 0usize;
-        let mut total_out = 0usize;
-        loop {
-            let mut available_out = buf.len();
+        while self.more || !self.input.rest().is_empty() {
+            self.started = true;
+            let input = self.input.rest();
+            let mut available_in = input.len();
+            let mut input_offset = 0usize;
+            let mut available_out = out.len();
             let mut output_offset = 0usize;
+            let mut total_out = 0usize;
             let result = BrotliDecompressStream(
                 &mut available_in,
                 &mut input_offset,
                 input,
                 &mut available_out,
                 &mut output_offset,
-                buf,
+                out,
                 &mut total_out,
                 &mut self.state,
             );
-            emit(buf, output_offset, out)?;
+            self.input.consume(input_offset);
+            self.more = matches!(result, BrotliResult::NeedsMoreOutput);
             match result {
-                BrotliResult::NeedsMoreOutput => continue,
-                BrotliResult::NeedsMoreInput => return Ok(()),
-                BrotliResult::ResultSuccess => {
-                    self.done = true;
-                    if available_in > 0 {
-                        tracing::debug!("ignoring {available_in} bytes after brotli stream");
-                    }
-                    return Ok(());
-                }
                 BrotliResult::ResultFailure => {
                     return Err(NetError::Decoding("invalid brotli data".into()));
                 }
+                BrotliResult::ResultSuccess => {
+                    self.done = true;
+                    return Ok(output_offset);
+                }
+                BrotliResult::NeedsMoreInput => return Ok(output_offset),
+                BrotliResult::NeedsMoreOutput if output_offset > 0 => return Ok(output_offset),
+                BrotliResult::NeedsMoreOutput => {}
             }
         }
+        Ok(0)
     }
 
     /// Whether the brotli stream ended (or there was no input at all).
@@ -394,11 +365,10 @@ impl BrotliStage {
         self.done || !self.started
     }
 
-    fn finish(&mut self) -> Result<(), NetError> {
+    fn finish(&self) {
         if self.started && !self.done {
             tracing::debug!("brotli stream truncated; delivering decoded prefix");
         }
-        Ok(())
     }
 }
 
@@ -409,20 +379,31 @@ enum Stage {
 }
 
 impl Stage {
-    fn feed(&mut self, input: &[u8], buf: &mut [u8], out: &mut Sink<'_>) -> Result<(), NetError> {
+    fn push(&mut self, input: &[u8]) {
         match self {
-            Self::Gzip(s) => s.feed(input, buf, out),
-            Self::Deflate(s) => s.feed(input, buf, out),
-            Self::Brotli(s) => s.feed(input, buf, out),
+            Self::Gzip(s) => s.input.push(input),
+            Self::Deflate(s) => s.input.push(input),
+            Self::Brotli(s) => s.input.push(input),
         }
     }
 
-    fn finish(&mut self, buf: &mut [u8], out: &mut Sink<'_>) -> Result<(), NetError> {
+    /// Some output, at most `out.len()` bytes. Zero: it needs more input.
+    fn pull(&mut self, out: &mut [u8]) -> Result<usize, NetError> {
         match self {
-            Self::Gzip(s) => s.finish(),
-            Self::Deflate(s) => s.finish(buf, out),
+            Self::Gzip(s) => s.pull(out),
+            Self::Deflate(s) => s.pull(out),
+            Self::Brotli(s) => s.pull(out),
+        }
+    }
+
+    /// No input follows (there may be output after this).
+    fn finish(&mut self) -> Result<(), NetError> {
+        match self {
+            Self::Gzip(s) => s.finish()?,
+            Self::Deflate(s) => s.finish(),
             Self::Brotli(s) => s.finish(),
         }
+        Ok(())
     }
 
     fn is_complete(&self) -> bool {
@@ -434,38 +415,45 @@ impl Stage {
     }
 }
 
-/// One output buffer per stage so that a stage's output can be fed into the
-/// next stage while the stage keeps its own buffer borrowed.
 struct StageSlot {
     stage: Stage,
+    /// Output of the stage before this one, on its way in.
     buf: Vec<u8>,
+    finished: bool,
 }
 
-fn feed_chain(slots: &mut [StageSlot], input: &[u8], out: &mut Sink<'_>) -> Result<(), NetError> {
-    match slots.split_first_mut() {
-        None => out(input),
-        Some((first, rest)) => {
-            let StageSlot { stage, buf } = first;
-            stage.feed(input, buf, &mut |chunk: &[u8]| feed_chain(rest, chunk, out))
+/// Some output of the last stage, which takes its input from the one before
+/// it, and so on. Zero: the first stage needs more input, or (`ended`) all
+/// is decoded.
+fn pull_chain(slots: &mut [StageSlot], ended: bool, out: &mut [u8]) -> Result<usize, NetError> {
+    let Some((last, before)) = slots.split_last_mut() else {
+        return Ok(0);
+    };
+    loop {
+        let produced = last.stage.pull(out)?;
+        if produced > 0 {
+            return Ok(produced);
+        }
+        let n = pull_chain(before, ended, &mut last.buf)?;
+        if n > 0 {
+            last.stage.push(last.buf.get(..n).unwrap_or(&[]));
+        } else if ended && !last.finished {
+            last.finished = true;
+            last.stage.finish()?;
+        } else {
+            return Ok(0);
         }
     }
 }
 
-fn finish_chain(slots: &mut [StageSlot], out: &mut Sink<'_>) -> Result<(), NetError> {
-    match slots.split_first_mut() {
-        None => Ok(()),
-        Some((first, rest)) => {
-            let StageSlot { stage, buf } = first;
-            stage.finish(buf, &mut |chunk: &[u8]| feed_chain(rest, chunk, out))?;
-            finish_chain(rest, out)
-        }
-    }
-}
-
-/// A streaming decoder for a response's content codings.
+/// A streaming decoder for a response's content codings: [`push`](Self::push)
+/// input, then [`pull`](Self::pull) until it gives nothing; after the last
+/// input call [`end`](Self::end) and pull once more.
 pub(crate) struct ContentDecoder {
     /// Stages in decoding order (the reverse of the header's order).
     slots: Vec<StageSlot>,
+    out: Vec<u8>,
+    ended: bool,
     failed: bool,
 }
 
@@ -483,7 +471,7 @@ impl ContentDecoder {
             let stage = match coding.as_str() {
                 "" | "identity" => continue,
                 "gzip" | "x-gzip" => Stage::Gzip(GzipStage::new()),
-                "deflate" => Stage::Deflate(DeflateStage::new()),
+                "deflate" => Stage::Deflate(DeflateStage::default()),
                 "br" => Stage::Brotli(Box::new(BrotliStage::new())),
                 other => {
                     tracing::debug!("unknown content coding {other:?}; passing body through");
@@ -508,30 +496,64 @@ impl ContentDecoder {
                 .map(|stage| StageSlot {
                     stage,
                     buf: vec![0; CHUNK],
+                    finished: false,
                 })
                 .collect(),
+            out: vec![0; OUTPUT],
+            ended: false,
             failed: false,
         }))
     }
 
-    /// Decodes another chunk of the encoded body.
-    pub(crate) fn feed(&mut self, input: &[u8], out: &mut Sink<'_>) -> Result<(), NetError> {
-        if self.failed {
-            return Err(NetError::Decoding("decoder already failed".into()));
+    /// Hands over another chunk of the encoded body.
+    pub(crate) fn push(&mut self, input: &[u8]) {
+        if let Some(first) = self.slots.first_mut() {
+            first.stage.push(input);
         }
-        let slots = &mut self.slots;
-        let result = catch_unwind(AssertUnwindSafe(|| feed_chain(slots, input, out)));
-        self.check(result)
     }
 
-    /// Flushes the decoder at the end of the body.
-    pub(crate) fn finish(&mut self, out: &mut Sink<'_>) -> Result<(), NetError> {
+    /// The encoded body is over.
+    pub(crate) fn end(&mut self) {
+        self.ended = true;
+    }
+
+    /// The next piece of the decoded body, at most [`OUTPUT`] bytes, or
+    /// `None` when the decoder needs more input.
+    pub(crate) fn pull(&mut self) -> Result<Option<Bytes>, NetError> {
         if self.failed {
             return Err(NetError::Decoding("decoder already failed".into()));
         }
-        let slots = &mut self.slots;
-        let result = catch_unwind(AssertUnwindSafe(|| finish_chain(slots, out)));
-        self.check(result)
+        let Self {
+            slots, out, ended, ..
+        } = self;
+        // A decoder panic is a bug in a third-party decoder on hostile
+        // input: a decoding error, after which the decoder is not used.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut filled = 0;
+            while let Some(room) = out.get_mut(filled..).filter(|room| !room.is_empty()) {
+                match pull_chain(slots, *ended, room)? {
+                    0 => break,
+                    n => filled += n,
+                }
+            }
+            Ok(filled)
+        }))
+        .unwrap_or_else(|_| {
+            Err(NetError::Decoding(
+                "decoder failed on malformed input".into(),
+            ))
+        });
+        match result {
+            Ok(filled) => Ok(self
+                .out
+                .get(..filled)
+                .filter(|decoded| !decoded.is_empty())
+                .map(Bytes::copy_from_slice)),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
     }
 
     /// Whether every coding's stream reached its end. A truncated stream is
@@ -539,24 +561,6 @@ impl ContentDecoder {
     /// as if it were the complete response.
     pub(crate) fn is_complete(&self) -> bool {
         !self.failed && self.slots.iter().all(|slot| slot.stage.is_complete())
-    }
-
-    /// Converts a decoder panic (a bug in a third-party decoder on hostile
-    /// input) into a decoding error and poisons the decoder.
-    fn check(&mut self, result: std::thread::Result<Result<(), NetError>>) -> Result<(), NetError> {
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                self.failed = true;
-                Err(e)
-            }
-            Err(_) => {
-                self.failed = true;
-                Err(NetError::Decoding(
-                    "decoder failed on malformed input".into(),
-                ))
-            }
-        }
     }
 }
 
@@ -601,15 +605,15 @@ mod tests {
         };
         let mut out = Vec::new();
         for piece in body.chunks(chunk.max(1)) {
-            decoder.feed(piece, &mut |c: &[u8]| {
-                out.extend_from_slice(c);
-                Ok(())
-            })?;
+            decoder.push(piece);
+            while let Some(c) = decoder.pull()? {
+                out.extend_from_slice(&c);
+            }
         }
-        decoder.finish(&mut |c: &[u8]| {
-            out.extend_from_slice(c);
-            Ok(())
-        })?;
+        decoder.end();
+        while let Some(c) = decoder.pull()? {
+            out.extend_from_slice(&c);
+        }
         Ok(out)
     }
 
@@ -697,9 +701,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("content-encoding", HeaderValue::from_str(encoding).unwrap());
         let mut decoder = ContentDecoder::from_headers(&headers).unwrap().unwrap();
-        let mut sink = |_: &[u8]| Ok(());
-        decoder.feed(body, &mut sink).unwrap();
-        decoder.finish(&mut sink).unwrap();
+        decoder.push(body);
+        while decoder.pull().unwrap().is_some() {}
+        decoder.end();
+        while decoder.pull().unwrap().is_some() {}
         decoder.is_complete()
     }
 
@@ -744,27 +749,30 @@ mod tests {
         assert_eq!(decode_with("identity", b"raw", 1).unwrap(), b"raw");
     }
 
+    /// Whatever a few bytes decode to, the caller gets (and holds) one
+    /// piece at a time, and all of it if it wants: long runs are honest.
     #[test]
-    fn output_limit_stops_bombs() {
+    fn long_runs_come_in_bounded_pieces() {
         let zeros = vec![0u8; 50 << 20];
-        let bomb = gzip(&zeros);
-        assert!(bomb.len() < 100_000);
-        let mut headers = HeaderMap::new();
-        headers.insert("content-encoding", HeaderValue::from_static("gzip"));
-        let mut decoder = ContentDecoder::from_headers(&headers).unwrap().unwrap();
-        let mut total = 0usize;
-        let limit = 1 << 20;
-        let result = decoder.feed(&bomb, &mut |c: &[u8]| {
-            total += c.len();
-            if total > limit {
-                Err(NetError::BodyTooLarge {
-                    limit: limit as u64,
-                })
-            } else {
-                Ok(())
+        for (encoding, bomb) in [
+            ("gzip", gzip(&zeros)),
+            ("deflate", zlib(&zeros)),
+            ("br", brotli(&zeros)),
+            ("gzip, br", brotli(&gzip(&zeros))),
+        ] {
+            assert!(bomb.len() < 100_000);
+            let mut headers = HeaderMap::new();
+            headers.insert("content-encoding", HeaderValue::from_static(encoding));
+            let mut decoder = ContentDecoder::from_headers(&headers).unwrap().unwrap();
+            decoder.push(&bomb);
+            decoder.end();
+            let mut total = 0usize;
+            while let Some(piece) = decoder.pull().unwrap() {
+                assert!(piece.len() <= OUTPUT && piece.iter().all(|b| *b == 0));
+                total += piece.len();
             }
-        });
-        assert!(matches!(result, Err(NetError::BodyTooLarge { .. })));
-        assert!(total <= limit + CHUNK);
+            assert_eq!(total, zeros.len(), "{encoding}");
+            assert!(decoder.is_complete());
+        }
     }
 }

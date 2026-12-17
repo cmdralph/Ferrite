@@ -6,6 +6,16 @@
 //! (`gpui_platform::current_platform(true)`), wrapped in [`GpuiTextSystem`]
 //! as both the layout's `TextMeasurer` and the compositor's
 //! `GlyphRasterizer`, so the PNG shows the same fonts as the window.
+//!
+//! Scripts run (the Boa engine) unless `--no-javascript` says otherwise.
+//! These pages live and end with the process, and nothing watches them: an
+//! endless loop is ended by the engine's iteration limit
+//! ([`ferrite_script::Limits::loop_iterations`]; about 4 s in a release
+//! build, then the script gets an error), but a script that never yields
+//! inside a native function (an endless regular expression such as
+//! `/(a+)+$/.test("aaaa...b")`, measured on 2026-12-17) holds a
+//! `--screenshot` or `--compare-backends` process until it is killed. Only a
+//! tab in its own process has a watchdog.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,6 +30,7 @@ use ferrite_gfx::{GlyphRasterizer, Point, Rect, Size, TextMeasurer};
 use ferrite_net::{NetConfig, NetService, Url};
 use ferrite_paint::DisplayList;
 use ferrite_paint::demo::demo_display_list;
+use ferrite_script::BoaEngine;
 
 use crate::cli::ScreenshotOptions;
 
@@ -65,7 +76,8 @@ pub struct LoadedPage {
 
 /// Load `input` (see [`resolve_input`]) with a [`HeadlessPage`] whose
 /// viewport is `size` CSS px at `device_pixel_ratio` (used for `srcset`
-/// and resolution media queries), and paint the whole canvas.
+/// and resolution media queries), and paint the whole canvas. `scripting`
+/// runs the page's scripts.
 ///
 /// Runs on a thread with the engine's tab stack size
 /// ([`ferrite_engine::TAB_STACK_SIZE`]): layout recurses once per box-tree
@@ -75,12 +87,13 @@ pub fn load_page(
     text: Arc<dyn TextMeasurer>,
     size: (f32, f32),
     device_pixel_ratio: f32,
+    scripting: bool,
 ) -> anyhow::Result<LoadedPage> {
     let input = input.to_owned();
     std::thread::Builder::new()
         .name("ferrite-headless".into())
         .stack_size(ferrite_engine::TAB_STACK_SIZE)
-        .spawn(move || load_page_on_this_thread(&input, text, size, device_pixel_ratio))
+        .spawn(move || load_page_on_this_thread(&input, text, size, device_pixel_ratio, scripting))
         .context("spawning the headless page thread")?
         .join()
         .map_err(|_| anyhow::anyhow!("the headless page thread panicked"))?
@@ -91,6 +104,7 @@ fn load_page_on_this_thread(
     text: Arc<dyn TextMeasurer>,
     size: (f32, f32),
     device_pixel_ratio: f32,
+    scripting: bool,
 ) -> anyhow::Result<LoadedPage> {
     let url = resolve_input(input);
     let net = NetService::new(NetConfig::default())
@@ -99,6 +113,9 @@ fn load_page_on_this_thread(
     let mut page = HeadlessPage::new(text, Some(net), Size::new(width, height));
     if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
         page.set_device_pixel_ratio(device_pixel_ratio);
+    }
+    if scripting {
+        page.set_script_engine(Some(Arc::new(BoaEngine)));
     }
     let started = Instant::now();
     page.load_url(&url)
@@ -190,7 +207,13 @@ pub fn screenshot(options: &ScreenshotOptions) -> anyhow::Result<(u32, u32)> {
     let text = Arc::new(GpuiTextSystem::new(platform.text_system()));
     let (list, scroll) = match &options.url {
         Some(input) => {
-            let page = load_page(input, text.clone(), options.size, options.scale)?;
+            let page = load_page(
+                input,
+                text.clone(),
+                options.size,
+                options.scale,
+                options.scripting,
+            )?;
             (page.list, page.scroll)
         }
         None => (
@@ -227,6 +250,7 @@ mod tests {
             scale: 1.0,
             scroll_y,
             full_page,
+            scripting: true,
         }
     }
 

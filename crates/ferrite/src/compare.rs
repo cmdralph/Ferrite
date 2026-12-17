@@ -117,7 +117,7 @@ fn source(options: &CompareOptions, text: &Arc<GpuiTextSystem>) -> anyhow::Resul
     };
     // Both backends draw the same display list, so the DPR only affects
     // `srcset` choice here; 1 keeps runs comparable across displays.
-    let page = load_page(input, text.clone(), options.size, 1.0)?;
+    let page = load_page(input, text.clone(), options.size, 1.0, options.scripting)?;
     let description = format!(
         "{} ({}) laid out for {width} CSS px by HeadlessPage, device pixel ratio 1; loaded in {:.0} ms, \
          styled, laid out and painted in {:.0} ms",

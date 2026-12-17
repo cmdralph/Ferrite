@@ -15,6 +15,7 @@ ferrite-css.workspace = true
 ferrite-layout.workspace = true
 ferrite-paint.workspace = true
 ferrite-gfx.workspace = true
+ferrite-ipc.workspace = true
 ferrite-net.workspace = true
 ferrite-script.workspace = true
 ferrite-store.workspace = true
@@ -23,9 +24,15 @@ image = { workspace = true, features = ["ico"] }
 url.workspace = true
 encoding_rs.workspace = true
 rayon.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 tracing.workspace = true
 thiserror.workspace = true
+
+# Real renderer processes: the test binary starts itself again as the
+# renderer (or as a misbehaving one), so it brings its own `main`.
+[[test]]
+name = "processes"
+harness = false
 
 [lints]
 workspace = true

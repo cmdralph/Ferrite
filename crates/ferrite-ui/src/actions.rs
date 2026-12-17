@@ -71,6 +71,11 @@ actions!(
         ZoomOut,
         /// Reset the page zoom to 100%.
         ZoomReset,
+        /// Keep waiting for a page that is not responding (hides the bar
+        /// until the page is reported unresponsive again).
+        WaitForPage,
+        /// End a page that is not responding and show the crash page.
+        ClosePage,
         /// Quit Ferrite.
         Quit,
     ]

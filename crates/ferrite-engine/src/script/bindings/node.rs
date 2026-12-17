@@ -19,6 +19,7 @@
 
 mod base;
 mod character_data;
+mod cookie;
 mod document;
 mod fields;
 mod implementation;

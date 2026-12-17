@@ -1634,12 +1634,15 @@ dependencies = [
  "ferrite-compositor",
  "ferrite-engine",
  "ferrite-gfx",
+ "ferrite-ipc",
  "ferrite-net",
  "ferrite-paint",
+ "ferrite-script",
  "ferrite-ui",
  "gpui",
  "gpui_platform",
  "image",
+ "rayon",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1652,6 +1655,7 @@ version = "0.1.0"
 name = "ferrite-compositor"
 version = "0.1.0"
 dependencies = [
+ "ferrite-engine",
  "ferrite-gfx",
  "ferrite-paint",
  "gpui",
@@ -1696,6 +1700,7 @@ dependencies = [
  "ferrite-dom",
  "ferrite-gfx",
  "ferrite-html",
+ "ferrite-ipc",
  "ferrite-layout",
  "ferrite-net",
  "ferrite-paint",
@@ -1714,6 +1719,7 @@ dependencies = [
 name = "ferrite-gfx"
 version = "0.1.0"
 dependencies = [
+ "ferrite-ipc",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -1727,6 +1733,14 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "ferrite-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1750,6 +1764,7 @@ version = "0.1.0"
 dependencies = [
  "brotli",
  "bytes",
+ "ferrite-ipc",
  "flate2",
  "futures",
  "h2",
@@ -1758,6 +1773,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -1795,7 +1811,9 @@ dependencies = [
 name = "ferrite-store"
 version = "0.1.0"
 dependencies = [
+ "ferrite-ipc",
  "rusqlite",
+ "serde",
  "thiserror 2.0.21",
  "tracing",
 ]

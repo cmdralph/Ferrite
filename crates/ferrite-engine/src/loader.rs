@@ -14,8 +14,8 @@ use std::sync::mpsc::Sender;
 
 use ferrite_gfx::ImageData;
 use ferrite_net::{
-    Bytes, Canceller, FetchEvent, FetchEventSink, NetError, NetService, Request, Response,
-    ResponseHead, StatusCode, process_data_url,
+    Bytes, Canceller, FetchEvent, FetchEventSink, Fetcher, NetError, Request, Response,
+    ResponseHead, StatusCode, Url, process_data_url,
 };
 
 use crate::images::{self, DecodeError, Decoded};
@@ -85,6 +85,11 @@ pub(crate) enum Msg {
     /// Notices for this tab's document were dropped because too many wait
     /// (see `WebStorage::broadcast`); sent once per document.
     StorageOverflow,
+    /// A liveness check from the browser side of a tab in its own process:
+    /// the tab loop answers with [`EventSink::pong`](crate::EventSink::pong)
+    /// once it has handled everything sent before. The answer therefore
+    /// proves that the event loop turns, not only that the process lives.
+    Ping(u64),
 }
 
 /// One step of a script-initiated fetch, in order: the head, then any
@@ -221,6 +226,14 @@ impl CollectSink {
 }
 
 impl FetchEventSink for CollectSink {
+    fn keepalive(&self) -> bool {
+        self.keepalive.is_some()
+    }
+
+    fn body_limit(&self) -> Option<u64> {
+        Some(self.max_bytes as u64)
+    }
+
     fn deliver(&mut self, event: FetchEvent) -> bool {
         if self.finished {
             return false;
@@ -287,7 +300,7 @@ impl FetchEventSink for CollectSink {
 /// completion for a page that is gone never matches a live token.
 #[derive(Clone)]
 pub(crate) struct Loader {
-    net: Option<Arc<NetService>>,
+    net: Option<Arc<dyn Fetcher>>,
     tx: Sender<Msg>,
     tokens: Arc<AtomicU64>,
     /// Keepalive fetches that outlive their document ([`Keepalive`]).
@@ -295,12 +308,29 @@ pub(crate) struct Loader {
 }
 
 impl Loader {
-    pub(crate) fn new(net: Option<Arc<NetService>>, tx: Sender<Msg>) -> Self {
+    pub(crate) fn new(net: Option<Arc<dyn Fetcher>>, tx: Sender<Msg>) -> Self {
         Self {
             net,
             tx,
             tokens: Arc::new(AtomicU64::new(1)),
             outliving: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// `document.cookie` of the document at `url` (HTML §3.1.5): empty
+    /// without a network service, which keeps no cookies.
+    pub(crate) fn document_cookies(&self, url: &Url) -> String {
+        self.net
+            .as_ref()
+            .map(|net| net.document_cookies(url))
+            .unwrap_or_default()
+    }
+
+    /// An assignment to `document.cookie` in the document at `url`; nothing
+    /// without a network service.
+    pub(crate) fn set_document_cookie(&self, url: &Url, cookie: &str) {
+        if let Some(net) = &self.net {
+            net.set_document_cookie(url, cookie);
         }
     }
 
@@ -366,7 +396,7 @@ impl Loader {
             finished: false,
             keepalive: shared.clone(),
         };
-        let (_, canceller) = net.fetch_with_sink(request, sink);
+        let canceller = net.fetch(request, Box::new(sink));
         let keepalive = shared.map(|shared| Keepalive {
             canceller: canceller.clone(),
             shared,

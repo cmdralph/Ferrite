@@ -22,12 +22,15 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::ops::Range;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use ferrite_gfx::text::{MAX_RECIPE_TEXT, METRICS_SIZE, RECIPE_SIZE, sample_glyphs};
 use ferrite_gfx::{
-    FamilyName, FontDescriptor, FontError, FontId, FontMetrics, FontStyle, GenericFamily,
-    GlyphBitmap, GlyphId, GlyphRasterRequest, GlyphRasterizer, ShapedGlyph, ShapedText,
-    TextMeasurer,
+    FamilyName, FontAnnouncement, FontDescriptor, FontError, FontId, FontMetrics, FontRecipe,
+    FontStretch, FontStyle, FontWeight, GenericFamily, GlyphBitmap, GlyphId, GlyphRasterRequest,
+    GlyphRasterizer, ShapedGlyph, ShapedText, TextMeasurer,
 };
 use gpui::{
     DevicePixels, FontFeatures, FontRun, PlatformTextSystem, RenderGlyphParams,
@@ -166,6 +169,34 @@ struct FaceMetrics {
     zero_advance: Option<f32>,
 }
 
+/// How the platform first issued a face, so that [`TextMeasurer::announce`]
+/// can name it for another process. See [`GpuiTextSystem::announce`].
+#[derive(Clone, Debug)]
+enum Origin {
+    /// `resolve_face` asked for this concrete family, weight and style.
+    Face {
+        family: String,
+        weight: u16,
+        style: FontStyle,
+    },
+    /// The face came as a fallback while shaping text in `base`.
+    Fallback(FallbackOrigin),
+}
+
+/// The text that led to a fallback face: `window` is a piece of the shaped
+/// text (whole clusters, at most [`MAX_RECIPE_TEXT`] bytes) around the first
+/// cluster the face shaped, which is `focus` within the window.
+#[derive(Clone, Debug)]
+struct FallbackOrigin {
+    base: FontId,
+    window: String,
+    focus: Range<usize>,
+}
+
+/// A cluster before the first one a fallback face shaped, as context, may be
+/// at most this many bytes.
+const MAX_CONTEXT_BYTES: usize = 16;
+
 #[derive(Default)]
 struct State {
     /// Descriptor → resolved face.
@@ -176,6 +207,9 @@ struct State {
     /// Every font id the platform issued to us (font matching and shaping
     /// fallback), with metrics once they have been read.
     known: HashMap<u32, Option<FaceMetrics>>,
+    /// How each known face was first issued (faces without an entry cannot
+    /// be announced).
+    origins: HashMap<u32, Origin>,
 }
 
 /// [`TextMeasurer`] and [`GlyphRasterizer`] backed by GPUI's platform text
@@ -237,6 +271,53 @@ fn plausible_family_name(name: &str) -> bool {
         && !name.chars().any(|c| c.is_control())
 }
 
+/// Where a fallback `font` first showed up in `text` shaped in `base`: the
+/// first cluster that `font` shaped, with the cluster before it when that is
+/// short, and as many whole clusters after it as fit in
+/// [`MAX_RECIPE_TEXT`] bytes. `starts` are all cluster starts of the shaped
+/// text, sorted. `None` when that first cluster alone is longer than the
+/// limit.
+fn fallback_origin(
+    text: &str,
+    base: FontId,
+    starts: &[usize],
+    glyphs: &[ShapedGlyph],
+    font: FontId,
+) -> Option<FallbackOrigin> {
+    let first = glyphs
+        .iter()
+        .filter(|g| g.font == font)
+        .map(|g| g.cluster as usize)
+        .filter(|c| starts.binary_search(c).is_ok())
+        .min()?;
+    let i = starts.binary_search(&first).ok()?;
+    let end = starts.get(i + 1).copied().unwrap_or(text.len());
+    if end - first > MAX_RECIPE_TEXT {
+        return None;
+    }
+    let from = match i.checked_sub(1).and_then(|p| starts.get(p)) {
+        Some(&before) if first - before <= MAX_CONTEXT_BYTES && end - before <= MAX_RECIPE_TEXT => {
+            before
+        }
+        _ => first,
+    };
+    let mut to = end;
+    let mut next = i + 1;
+    while next < starts.len() {
+        let cluster_end = starts.get(next + 1).copied().unwrap_or(text.len());
+        if cluster_end - from > MAX_RECIPE_TEXT {
+            break;
+        }
+        to = cluster_end;
+        next += 1;
+    }
+    Some(FallbackOrigin {
+        base,
+        window: text.get(from..to)?.to_owned(),
+        focus: first - from..end - from,
+    })
+}
+
 /// Straight-alpha BGRA (GPUI's color glyph format) → premultiplied RGBA
 /// (the [`GlyphBitmap`] contract), in place.
 fn bgra_straight_to_rgba_premultiplied(pixels: &mut [u8]) {
@@ -289,8 +370,30 @@ impl GpuiTextSystem {
         self.state.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn remember(&self, id: FontId) {
-        self.write().known.entry(id.0).or_insert(None);
+    /// Record the fallback faces that shaping `text` in `base` issued for the
+    /// first time (`fresh`), with the smallest piece of text that led to
+    /// each. `glyphs` are the shaped glyphs. Runs once per new face, never
+    /// for text that needs only faces seen before.
+    fn note_fallbacks(&self, text: &str, base: FontId, glyphs: &[ShapedGlyph], fresh: &[FontId]) {
+        // Cluster starts, from all glyphs: runs are in visual order, so
+        // neighbours in the glyph list are not neighbours in the text.
+        let mut starts: Vec<usize> = glyphs
+            .iter()
+            .map(|g| g.cluster as usize)
+            .filter(|&c| c < text.len() && text.is_char_boundary(c))
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut state = self.write();
+        for &font in fresh {
+            // Another thread may have been first.
+            if let Entry::Vacant(known) = state.known.entry(font.0) {
+                known.insert(None);
+                if let Some(origin) = fallback_origin(text, base, &starts, glyphs, font) {
+                    state.origins.insert(font.0, Origin::Fallback(origin));
+                }
+            }
+        }
     }
 
     /// Resolve one concrete family at the descriptor's weight and style.
@@ -320,14 +423,25 @@ impl GpuiTextSystem {
                 None
             }
         };
-        let mut state = self.write();
+        let mut guard = self.write();
+        let state = &mut *guard;
         if state.faces.len() >= MAX_CACHE_ENTRIES {
             state.faces.clear();
         }
-        state.faces.insert(key, resolved);
-        if let Some(id) = resolved {
-            state.known.entry(id.0).or_insert(None);
+        if let Some(id) = resolved
+            && let Entry::Vacant(known) = state.known.entry(id.0)
+        {
+            known.insert(None);
+            state.origins.insert(
+                id.0,
+                Origin::Face {
+                    family: key.family.clone(),
+                    weight: key.weight,
+                    style: key.style,
+                },
+            );
         }
+        state.faces.insert(key, resolved);
         resolved
     }
 
@@ -457,12 +571,15 @@ impl TextMeasurer for GpuiTextSystem {
         if text.is_empty() {
             return ShapedText::default();
         }
-        let Some(gpui_id) = self
-            .gpui_font_id(font)
-            .or_else(|| self.default_font().and_then(|f| self.gpui_font_id(f)))
+        // The face shaped in: the requested one, else the default.
+        let Some(base) = self
+            .is_known_font(font)
+            .then_some(font)
+            .or_else(|| self.default_font())
         else {
             return ShapedText::default();
         };
+        let gpui_id = gpui::FontId(base.0 as usize);
         let size = sanitize_size(size);
         let (shape_size, k) = if size > 0.0 {
             (size, 1.0)
@@ -478,6 +595,22 @@ impl TextMeasurer for GpuiTextSystem {
             }],
         );
 
+        // Faces the platform issues for the first time (fallbacks): almost
+        // never. One read lock and a lookup per run is all the others cost.
+        let mut fresh: Vec<FontId> = Vec::new();
+        {
+            let state = self.read();
+            for run in &layout.runs {
+                if let Some(run_font) = to_gfx_id(run.font_id)
+                    && run_font != base
+                    && !state.known.contains_key(&run_font.0)
+                    && !fresh.contains(&run_font)
+                {
+                    fresh.push(run_font);
+                }
+            }
+        }
+
         // Flatten the runs (each run is one face; fallback faces get their
         // own runs and ids).
         let mut glyphs: Vec<ShapedGlyph> = Vec::with_capacity(text.len());
@@ -485,7 +618,6 @@ impl TextMeasurer for GpuiTextSystem {
             let Some(run_font) = to_gfx_id(run.font_id) else {
                 continue;
             };
-            self.remember(run_font);
             for glyph in &run.glyphs {
                 let x = f32::from(glyph.position.x);
                 let y = f32::from(glyph.position.y);
@@ -520,7 +652,79 @@ impl TextMeasurer for GpuiTextSystem {
                 g.advance = if advance.is_finite() { advance } else { 0.0 };
             }
         }
+        if !fresh.is_empty() {
+            self.note_fallbacks(text, base, &glyphs, &fresh);
+        }
         ShapedText { glyphs, width }
+    }
+
+    /// Names a face that came from `resolve_face` by its family, weight and
+    /// style, and one that came as a fallback by the text that led to it, in
+    /// its base face. Either is checked here: the recipe must lead back to
+    /// `font` in this very text system, or the face is not announced
+    /// (faces from [`TextMeasurer::register_font_data`] have no recipe at
+    /// all; a fallback that depends on more than 64 bytes of context, or on
+    /// a cluster longer than that, has none that works).
+    fn announce(&self, font: FontId) -> Option<FontAnnouncement> {
+        let origin = self.read().origins.get(&font.0).cloned()?;
+        let recipe = match origin {
+            Origin::Face {
+                family,
+                weight,
+                style,
+            } => {
+                let desc = FontDescriptor {
+                    families: vec![FamilyName::Named(family)],
+                    weight: FontWeight(weight),
+                    style,
+                    stretch: FontStretch::NORMAL,
+                };
+                if self.resolve_font(&desc) != font {
+                    return None;
+                }
+                FontRecipe::Descriptor(desc)
+            }
+            Origin::Fallback(origin) => {
+                let whole = 0..origin.window.len();
+                let focus = origin.focus.clone();
+                // The smallest piece first: the cluster itself, then with
+                // what follows, then with the cluster before, then all.
+                let pieces = [
+                    focus.clone(),
+                    focus.start..whole.end,
+                    whole.start..focus.end,
+                    whole,
+                ];
+                let mut found = None;
+                for (i, piece) in pieces.iter().enumerate() {
+                    if piece.is_empty() || pieces[..i].contains(piece) {
+                        continue;
+                    }
+                    let Some(text) = origin.window.get(piece.clone()) else {
+                        continue;
+                    };
+                    let shaped = self.shape(text, origin.base, RECIPE_SIZE);
+                    if shaped.glyphs.iter().any(|g| g.font == font) {
+                        found = Some(text.to_owned());
+                        break;
+                    }
+                }
+                FontRecipe::Fallback {
+                    base: origin.base,
+                    text: found?,
+                }
+            }
+        };
+        let sample = sample_glyphs(self, &recipe, font);
+        if sample.is_empty() {
+            return None;
+        }
+        Some(FontAnnouncement {
+            font,
+            metrics: self.metrics(font, METRICS_SIZE),
+            sample,
+            recipe,
+        })
     }
 
     fn register_font_data(&self, data: Vec<u8>) -> Result<Vec<String>, FontError> {
@@ -852,6 +1056,67 @@ mod tests {
         assert_eq!(sanitize_size(f32::INFINITY), 0.0);
         assert_eq!(sanitize_size(1e9), MAX_FONT_SIZE);
         assert_eq!(sanitize_size(16.0), 16.0);
+    }
+
+    fn glyph(cluster: u32, font: u32) -> ShapedGlyph {
+        ShapedGlyph {
+            id: GlyphId(1),
+            font: FontId(font),
+            x: 0.0,
+            y: 0.0,
+            advance: 0.0,
+            cluster,
+            is_color: false,
+        }
+    }
+
+    /// The text that led to a fallback face: its cluster, one short cluster
+    /// before it as context, and whole clusters after it, at most 64 bytes.
+    #[test]
+    fn fallback_origins_are_small_windows_of_whole_clusters() {
+        let origin = |text: &str, glyphs: &[ShapedGlyph], font| {
+            let mut starts: Vec<usize> = glyphs.iter().map(|g| g.cluster as usize).collect();
+            starts.sort_unstable();
+            starts.dedup();
+            fallback_origin(text, FontId(0), &starts, glyphs, FontId(font))
+        };
+        // "ab漢cd": the Han character is bytes 2..5.
+        let text = "ab\u{6f22}cd";
+        let glyphs = [
+            glyph(0, 0),
+            glyph(1, 0),
+            glyph(2, 9),
+            glyph(5, 0),
+            glyph(6, 0),
+        ];
+        let o = origin(text, &glyphs, 9).expect("an origin");
+        assert_eq!(o.window, "b\u{6f22}cd");
+        assert_eq!(&o.window[o.focus.clone()], "\u{6f22}");
+        assert_eq!(o.base, FontId(0));
+
+        // Runs come in visual order: the first cluster is the lowest.
+        let rtl = [glyph(5, 0), glyph(2, 9), glyph(1, 9), glyph(0, 0)];
+        let o = origin("ab\u{6f22}cd", &rtl, 9).expect("an origin");
+        assert_eq!(&o.window[o.focus.clone()], "b");
+
+        // 100 one-byte clusters: 64 bytes at most, the face's cluster inside.
+        let long = "x".repeat(100);
+        let all: Vec<ShapedGlyph> = (0..100)
+            .map(|i| glyph(i, if i == 10 { 9 } else { 0 }))
+            .collect();
+        let o = origin(&long, &all, 9).expect("an origin");
+        assert_eq!(o.window.len(), MAX_RECIPE_TEXT);
+        assert_eq!(o.focus, 1..2);
+
+        // A cluster of more than 64 bytes has no recipe.
+        let zalgo = format!("a{}", "x".repeat(70));
+        assert!(origin(&zalgo, &[glyph(0, 0), glyph(1, 9)], 9).is_none());
+        // Context longer than 16 bytes is left out.
+        let wide = format!("{}\u{6f22}", "x".repeat(20));
+        let o = origin(&wide, &[glyph(0, 0), glyph(20, 9)], 9).expect("an origin");
+        assert_eq!(o.window, "\u{6f22}");
+        // A face none of the glyphs belong to has none.
+        assert!(origin(text, &glyphs, 5).is_none());
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::error::NetError;
@@ -13,12 +14,15 @@ use crate::response::{FetchSummary, RequestId, Response, ResponseHead};
 
 /// One step of a streamed fetch. Every fetch delivers at most one `Head`,
 /// any number of `Data` chunks, then exactly one `Done`.
-#[derive(Debug)]
+///
+/// Serialized as it is (`Data` chunks as byte strings), for the pipe to a
+/// renderer process; decoding re-validates the head.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum FetchEvent {
     /// The final response's status and headers.
     Head(Box<ResponseHead>),
     /// A chunk of the decoded body.
-    Data(Bytes),
+    Data(#[serde(with = "crate::wire::bytes_string")] Bytes),
     /// The fetch finished. On error, no further events follow (a `Head`
     /// may have preceded the error).
     Done(Result<Box<FetchSummary>, NetError>),
@@ -31,11 +35,82 @@ pub trait FetchEventSink: Send + 'static {
     /// Delivers an event. Returning `false` means the receiver is gone, and
     /// the fetch is cancelled.
     fn deliver(&mut self, event: FetchEvent) -> bool;
+
+    /// Whether the fetch is one that keeps running after the document that
+    /// started it is gone (Fetch §5.6 `keepalive`). A fetch that is carried
+    /// to another process needs to know; the default is no.
+    fn keepalive(&self) -> bool {
+        false
+    }
+
+    /// The most body bytes this sink takes; a fetch carried to another
+    /// process stops there. The default is no limit of its own.
+    fn body_limit(&self) -> Option<u64> {
+        None
+    }
+
+    /// Whether the sink has room for body data now. While it has not, the
+    /// fetch's task waits (and holds up no thread) before it delivers more:
+    /// the sink wakes the task through `cx` when there is room again, or when
+    /// it is gone. `deliver` itself must not wait. The default is room
+    /// always: a sink that never waits.
+    fn poll_room(&mut self, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        std::task::Poll::Ready(())
+    }
+}
+
+/// Descriptors are created in two steps on macOS (and wherever the system
+/// lacks an atomic close-on-exec): the socket or pipe first, its
+/// close-on-exec flag a moment later. A child started in between inherits it:
+/// the socket of another tab's connection, or the pipe of another renderer.
+/// So a process is started only while no socket is being created
+/// ([`starting_process`], exclusive) and a socket is created only while no
+/// process is being started ([`creating_socket`], shared with the other
+/// socket creations).
+static DESCRIPTOR_CREATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Run `create`, which makes a socket, while no child process is being started
+/// (see [`starting_process`]). `create` must only create the socket: it must
+/// not wait.
+pub fn creating_socket<R>(create: impl FnOnce() -> R) -> R {
+    let _shared = DESCRIPTOR_CREATION
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    create()
+}
+
+/// Run `start`, which starts a child process (and creates the pipes it
+/// needs), while no socket of this crate is being created and no other
+/// process is being started: the child inherits no descriptor that is not
+/// yet marked close-on-exec. `start` must only spawn: it must not wait.
+pub fn starting_process<R>(start: impl FnOnce() -> R) -> R {
+    let _exclusive = DESCRIPTOR_CREATION
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    start()
 }
 
 impl FetchEventSink for Sender<FetchEvent> {
     fn deliver(&mut self, event: FetchEvent) -> bool {
         self.send(event).is_ok()
+    }
+}
+
+impl FetchEventSink for Box<dyn FetchEventSink> {
+    fn deliver(&mut self, event: FetchEvent) -> bool {
+        (**self).deliver(event)
+    }
+
+    fn keepalive(&self) -> bool {
+        (**self).keepalive()
+    }
+
+    fn body_limit(&self) -> Option<u64> {
+        (**self).body_limit()
+    }
+
+    fn poll_room(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        (**self).poll_room(cx)
     }
 }
 
@@ -45,10 +120,21 @@ impl FetchEventSink for Box<dyn FnMut(FetchEvent) -> bool + Send> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CancelState {
     cancelled: AtomicBool,
     notify: Notify,
+    /// Run once, by the first `cancel`.
+    hook: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for CancelState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelState")
+            .field("cancelled", &self.cancelled)
+            .field("hook", &self.hook.is_some())
+            .finish()
+    }
 }
 
 /// Cancels a running fetch. Cloneable and usable from any thread.
@@ -58,10 +144,25 @@ pub struct Canceller {
 }
 
 impl Canceller {
+    /// A canceller that also runs `hook`, once, when cancelled (a fetch
+    /// that is carried over a pipe tells the other end).
+    pub fn with_hook(hook: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            state: Arc::new(CancelState {
+                hook: Some(Box::new(hook)),
+                ..CancelState::default()
+            }),
+        }
+    }
+
     /// Requests cancellation; the fetch ends with [`NetError::Cancelled`].
+    /// Only the first call runs the hook of [`Canceller::with_hook`].
     pub fn cancel(&self) {
-        self.state.cancelled.store(true, Ordering::SeqCst);
+        let first = !self.state.cancelled.swap(true, Ordering::SeqCst);
         self.state.notify.notify_waiters();
+        if first && let Some(hook) = &self.state.hook {
+            hook();
+        }
     }
 
     /// Whether cancellation was requested.

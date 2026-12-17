@@ -360,8 +360,75 @@ fn deep_markup_renders_on_a_tab_sized_stack() {
                 page.load_html(&deep_markup(open, 1000), "https://example.test/");
                 let list = page.render();
                 assert!(list.validate().is_ok(), "{open}");
+                // What a tab in its own process accepts (nothing honest is refused).
+                assert!(list.validate_untrusted().is_ok(), "{open}");
                 assert!(page.content_size().height > 0.0, "{open}");
                 assert!(!page.dump_layout().is_empty());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// How deep the open clips, stacking contexts, scroll frames and sticky
+/// frames of a display list get.
+fn nesting(list: &ferrite_paint::DisplayList) -> usize {
+    use ferrite_paint::DisplayItem::*;
+    let (mut open, mut deepest) = (0usize, 0usize);
+    for item in &list.items {
+        match item {
+            PushClip { .. }
+            | PushClipPath(_)
+            | PushTextClip { .. }
+            | PushStackingContext(_)
+            | PushScrollFrame { .. }
+            | PushStickyFrame(_) => {
+                open += 1;
+                deepest = deepest.max(open);
+            }
+            PopClip | PopStackingContext | PopScrollFrame | PopStickyFrame => {
+                open = open.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// The deepest documents the engine can paint nest well below the limit
+/// (three times) a list from a renderer process may have
+/// (`ferrite_paint::display_list::MAX_NESTING`): box trees stop at 1,000
+/// levels, the parser at 512, painting nodes at 128 and clip chains at 256.
+/// Worst case measured: 638 levels, with every effect on every box.
+#[test]
+fn deep_documents_stay_within_the_nesting_limit() {
+    let every_effect = "opacity:.9;overflow:hidden;border-radius:5px;position:sticky;top:0;\
+        clip-path:circle(50%);transform:translateX(1px);filter:blur(1px);\
+        mix-blend-mode:multiply;isolation:isolate;background:red;\
+        -webkit-background-clip:text;background-clip:text;color:transparent";
+    let openers = [
+        format!("<div style='{every_effect}'>"),
+        format!("<span style='{every_effect}'><div style='{every_effect}'>"),
+        format!("<table style='{every_effect}'><tr><td style='{every_effect}'>"),
+        format!("<div style='{every_effect};position:absolute;z-index:1'>"),
+        format!("<div style='{every_effect};overflow:auto;max-height:400px'>"),
+        "<div style='overflow:auto;max-height:400px'>".to_owned(),
+        "<div style='position:absolute;opacity:.9;overflow:hidden'>".to_owned(),
+    ];
+    std::thread::Builder::new()
+        .stack_size(ferrite_engine::TAB_STACK_SIZE)
+        .spawn(move || {
+            for open in &openers {
+                let mut page = offline();
+                page.load_html(&deep_markup(open, 1000), "https://example.test/");
+                let list = page.render();
+                let depth = nesting(&list);
+                assert!(
+                    depth * 3 <= ferrite_paint::display_list::MAX_NESTING,
+                    "{depth} levels for {open}"
+                );
+                assert!(list.validate_untrusted().is_ok(), "{open}");
             }
         })
         .unwrap()
@@ -544,4 +611,172 @@ fn fragments_scroll_headless_pages() {
     page.render();
     assert_eq!(page.scroll_position(), ferrite_gfx::Point::new(0.0, 1000.0));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What the largest lists of an item look like, in a display list.
+#[derive(Default, Debug)]
+struct Extent {
+    stops: usize,
+    verbs: usize,
+    filters: usize,
+}
+
+fn extent(list: &ferrite_paint::DisplayList) -> Extent {
+    use ferrite_paint::DisplayItem::*;
+    let mut e = Extent::default();
+    for item in &list.items {
+        match item {
+            LinearGradient(g) => e.stops = e.stops.max(g.stops.len()),
+            RadialGradient(g) => e.stops = e.stops.max(g.stops.len()),
+            ConicGradient(g) => e.stops = e.stops.max(g.stops.len()),
+            PushClipPath(p) => e.verbs = e.verbs.max(p.verbs.len()),
+            PushStackingContext(c) => e.filters = e.filters.max(c.filters.len()),
+            _ => {}
+        }
+    }
+    e
+}
+
+/// Legal but extreme CSS: what the engine emits for it must pass what a tab
+/// in its own process is held to (`validate_untrusted`), or its renderer
+/// would be ended for a page that is merely odd. Long lists are made as long
+/// as the CSS parser lets them be (gradients stop at about a thousand
+/// stops, paths at 65,536 commands, `filter` is cut at 64 functions by
+/// paint), and every number property is given values at the edge of `f32`.
+#[test]
+fn extreme_css_passes_the_untrusted_checks() {
+    let stops = |n: usize| {
+        let mut s = String::from("linear-gradient(red");
+        for i in 0..n {
+            s.push_str(&format!(",{}", ["blue", "lime", "red"][i % 3]));
+        }
+        s.push(')');
+        s
+    };
+    let arcs = |n: usize| {
+        let mut s = String::from("path(\"M 0 0");
+        for _ in 0..n {
+            s.push_str(" a 5 5 0 0 1 10 0");
+        }
+        s.push_str(" v 50 H 0 z\")");
+        s
+    };
+    let points = |n: usize| {
+        let mut s = String::from("polygon(0 0");
+        for i in 0..n {
+            s.push_str(&format!(",{}px {}px", i % 100, (i / 100) % 100));
+        }
+        s.push(')');
+        s
+    };
+    // (style, a list that must reach this length: stops, verbs or filters).
+    let mut cases: Vec<(String, Option<(&str, usize)>)> = vec![
+        (format!("background:{}", stops(1000)), Some(("stops", 1000))),
+        (format!("background:{}", stops(70_000)), None),
+        (
+            format!("background:repeating-{}", stops(1000)),
+            Some(("stops", 1000)),
+        ),
+        (
+            format!("clip-path:{};background:red", arcs(30_000)),
+            Some(("verbs", 60_000)),
+        ),
+        (format!("clip-path:{};background:red", arcs(70_000)), None),
+        (
+            format!("clip-path:{};background:red", points(60_000)),
+            Some(("verbs", 60_000)),
+        ),
+        (format!("clip-path:{};background:red", points(70_000)), None),
+        (
+            format!("filter:{};background:red", "blur(1px) ".repeat(200)),
+            Some(("filters", 64)),
+        ),
+        (
+            format!("box-shadow:{}1px 1px red", "1px 1px red,".repeat(5_000)),
+            None,
+        ),
+    ];
+    let templates = [
+        "transform:scale({v})",
+        "transform:scale({v}) scale({v}) translate({v}px,{v}px)",
+        "transform:rotate({v}deg) skewX({v}deg)",
+        "transform:matrix({v},0,0,{v},{v},{v})",
+        "width:{v}px;height:{v}px",
+        "margin:{v}px;padding:{v}px",
+        "position:relative;top:{v}px;left:{v}px",
+        "position:absolute;top:{v}px;right:{v}px;width:{v}px",
+        "position:sticky;top:{v}px;left:{v}px;bottom:{v}px",
+        "border:{v}px solid red;border-radius:{v}px",
+        "outline:{v}px solid red;outline-offset:{v}px",
+        "opacity:{v}",
+        "filter:blur({v}px)",
+        "filter:brightness({v}) contrast({v}) saturate({v})",
+        "filter:hue-rotate({v}deg) drop-shadow({v}px {v}px {v}px red)",
+        "box-shadow:{v}px {v}px {v}px {v}px red, inset {v}px {v}px {v}px red",
+        "text-shadow:{v}px {v}px {v}px red",
+        "font-size:{v}px;line-height:{v}px;letter-spacing:{v}px;word-spacing:{v}px",
+        "background:linear-gradient({v}deg, red {v}px, blue {v}%)",
+        "background:radial-gradient(circle {v}px at {v}px {v}px, red, blue)",
+        "background:conic-gradient(from {v}deg at {v}px {v}px, red, blue)",
+        "background:red;background-size:{v}px {v}px;background-position:{v}px {v}px",
+        "clip-path:circle({v}px at {v}px {v}px)",
+        "clip-path:inset({v}px round {v}px)",
+        "clip-path:polygon({v}px {v}px, 0 0, 10px 10px)",
+        "background:rgb({v} {v} {v} / {v});color:rgb({v} {v} {v})",
+        "overflow:auto;border-radius:{v}px",
+        "mix-blend-mode:multiply;opacity:{v}",
+    ];
+    let values = [
+        "1e30",
+        "3.4e38",
+        "-3.4e38",
+        "1e-40",
+        "0.0000001",
+        "16777217",
+        "calc(1e38*1e38)",
+    ];
+    for template in templates {
+        for v in values {
+            cases.push((template.replace("{v}", v), None));
+        }
+    }
+    std::thread::Builder::new()
+        .stack_size(ferrite_engine::TAB_STACK_SIZE)
+        .spawn(move || {
+            let mut failures = Vec::new();
+            for (style, wanted) in &cases {
+                // Nested, so that composed transforms and bounds can overflow.
+                for nest in [1usize, 12] {
+                    let mut html = String::from("<!DOCTYPE html><body>");
+                    for _ in 0..nest {
+                        html.push_str(&format!(
+                            "<div style='width:100px;height:100px;background:red;{style}'>"
+                        ));
+                    }
+                    html.push_str("text");
+                    let mut page = offline();
+                    page.load_html(&html, "https://example.test/");
+                    let list = page.render();
+                    let short = |s: &str| s.chars().take(60).collect::<String>();
+                    if let Err(e) = list.validate_untrusted() {
+                        failures.push(format!("{} (x{nest}): {e}", short(style)));
+                    }
+                    if let (Some((what, at_least)), 1) = (wanted, nest) {
+                        let e = extent(&list);
+                        let got = match *what {
+                            "stops" => e.stops,
+                            "verbs" => e.verbs,
+                            _ => e.filters,
+                        };
+                        if got < *at_least {
+                            failures.push(format!("{}: only {got} {what}", short(style)));
+                        }
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

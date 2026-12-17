@@ -2,8 +2,10 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Which deadline expired for a [`NetError::Timeout`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TimeoutPhase {
     /// DNS resolution, TCP connect and TLS handshake together exceeded
     /// [`crate::NetConfig::connect_timeout`].
@@ -30,7 +32,7 @@ impl fmt::Display for TimeoutPhase {
 
 /// A network error. In Fetch terms every variant is a "network error"; the
 /// variants exist so the UI and devtools can explain what went wrong.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum NetError {
     /// The URL could not be parsed or is not usable for the request.

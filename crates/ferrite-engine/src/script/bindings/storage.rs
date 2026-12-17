@@ -9,7 +9,8 @@
 //! stores the key.
 //!
 //! The areas live outside the document: `localStorage` in the shared
-//! [`WebStorage`] (one area per origin, every tab), `sessionStorage` in the
+//! [`WebStorage`] (one area per origin, every tab; for a tab in its own
+//! process the browser's, behind a pipe), `sessionStorage` in the
 //! tab's [`SessionStorage`] (one area per origin, surviving navigations
 //! and a crash recovery). The engine hands the document its
 //! [`StorageEnv`] when it commits ([`attach`]); a change to `localStorage`
@@ -87,28 +88,28 @@ pub(crate) struct StorageData {
 impl StorageEnv {
     fn get(&self, data: &StorageData, key: &str) -> Option<String> {
         match data.kind {
-            Kind::Local => self.web.local().get(&data.origin, key),
+            Kind::Local => self.web.get(&data.origin, key),
             Kind::Session => self.session.borrow().get(&data.origin, key),
         }
     }
 
     fn len(&self, data: &StorageData) -> usize {
         match data.kind {
-            Kind::Local => self.web.local().len(&data.origin),
+            Kind::Local => self.web.len(&data.origin),
             Kind::Session => self.session.borrow().len(&data.origin),
         }
     }
 
     fn key(&self, data: &StorageData, index: usize) -> Option<String> {
         match data.kind {
-            Kind::Local => self.web.local().key(&data.origin, index),
+            Kind::Local => self.web.key(&data.origin, index),
             Kind::Session => self.session.borrow().key(&data.origin, index),
         }
     }
 
     fn keys(&self, data: &StorageData) -> Vec<String> {
         match data.kind {
-            Kind::Local => self.web.local().keys(&data.origin),
+            Kind::Local => self.web.keys(&data.origin),
             Kind::Session => self.session.borrow().keys(&data.origin),
         }
     }
@@ -120,21 +121,21 @@ impl StorageEnv {
         value: &str,
     ) -> Result<Option<StorageChange>, StorageError> {
         match data.kind {
-            Kind::Local => self.web.local().set(&data.origin, key, value),
+            Kind::Local => self.web.set(&data.origin, key, value),
             Kind::Session => self.session.borrow_mut().set(&data.origin, key, value),
         }
     }
 
     fn remove(&self, data: &StorageData, key: &str) -> Option<StorageChange> {
         match data.kind {
-            Kind::Local => self.web.local().remove(&data.origin, key),
+            Kind::Local => self.web.remove(&data.origin, key),
             Kind::Session => self.session.borrow_mut().remove(&data.origin, key),
         }
     }
 
     fn clear(&self, data: &StorageData) -> Option<StorageChange> {
         match data.kind {
-            Kind::Local => self.web.local().clear(&data.origin),
+            Kind::Local => self.web.clear(&data.origin),
             Kind::Session => self.session.borrow_mut().clear(&data.origin),
         }
     }

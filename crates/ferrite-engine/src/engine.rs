@@ -16,7 +16,7 @@ use ferrite_dom::ElementState;
 use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_gfx::{CompatLog, Point, Rect, Size, TextMeasurer};
 use ferrite_net::{
-    CacheMode, Canceller, Destination, HeaderMap, HeaderName, HeaderValue, NetError, NetService,
+    CacheMode, Canceller, Destination, Fetcher, HeaderMap, HeaderName, HeaderValue, NetError,
     Origin, Referrer, ReferrerPolicy, Request, Response, ResponseHead, SecurityInfo, StatusCode,
 };
 use ferrite_paint::DisplayList;
@@ -104,7 +104,7 @@ pub(crate) struct DocExtras {
 /// What the engine needs besides the event sink.
 #[derive(Clone)]
 pub(crate) struct EngineSetup {
-    pub net: Option<Arc<NetService>>,
+    pub net: Option<Arc<dyn Fetcher>>,
     pub text: Arc<dyn TextMeasurer>,
     pub search_url: String,
     pub viewport: Size,
@@ -405,6 +405,8 @@ impl Engine {
                 }
             }
             Msg::StorageOverflow => crate::script::bindings::storage::report_overflow(),
+            // Answered by the tab loop before it reaches the engine.
+            Msg::Ping(_) => {}
         }
     }
 
@@ -746,7 +748,7 @@ impl Engine {
     /// viewport.
     fn attach_script_runtime(&mut self) {
         let navigator = match &self.setup.net {
-            Some(net) => NavigatorInfo::from_config(net.config()),
+            Some(net) => NavigatorInfo::from_client(&net.client()),
             None => NavigatorInfo::default(),
         };
         let clock = self.clock.clone();
@@ -1090,6 +1092,15 @@ impl Engine {
         }
     }
 
+    /// A press or release is meant for what the page is now, not for the
+    /// last frame: right after a load there is no layout to hit yet, and a
+    /// click there would be lost.
+    fn flush_for_hit_test(&mut self) {
+        let log = self.setup.compat.clone();
+        let url = self.page.borrow().url_arc();
+        log.scope(Some(url), || self.page.borrow_mut().flush_layout());
+    }
+
     /// The element under `position` (text hits report their parent).
     fn hit_element_at(&self, position: Point) -> Option<ferrite_dom::NodeId> {
         let page = self.page.borrow();
@@ -1215,6 +1226,7 @@ impl Engine {
         modifiers: Modifiers,
         click_count: u32,
     ) {
+        self.flush_for_hit_test();
         let element = self.hit_element_at(position);
         if self.script.is_some() {
             let page_id = self.page.borrow().id;
@@ -1275,6 +1287,7 @@ impl Engine {
                 .move_state(&old, &[], ElementState::ACTIVE);
         }
         let pressed_link = self.pressed_link.take();
+        self.flush_for_hit_test();
         let element = self.hit_element_at(position);
         if self.script.is_some() {
             let page_id = self.page.borrow().id;
@@ -1510,6 +1523,7 @@ impl Engine {
             parser: None,
         };
         self.script = None;
+        self.sink.committing(self.tab, &init.url);
         self.page = PageRef::new(Page::new(init, self.env.clone()));
         self.publish_storage_origin();
         self.reset_document_state();
@@ -1531,6 +1545,7 @@ impl Engine {
     pub(crate) fn fresh(&self) -> Self {
         let tx = self.env.loader.sender().clone();
         let mut engine = Self::new(self.tab, self.setup.clone(), self.sink.clone(), tx);
+        engine.sink.committing(engine.tab, &about_blank());
         engine.clock = self.clock.clone();
         engine.session = self.session.clone();
         engine.publish_storage_origin();

@@ -25,6 +25,9 @@ gpui = { workspace = true, optional = true }
 # `examples/composite_bench.rs` opens a real window to measure GPUI scene
 # building (same platform features as the `ferrite` binary).
 gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
+# `tests/honest_html.rs` renders pages written in HTML (the engine does not
+# depend on this crate, so there is no cycle).
+ferrite-engine.workspace = true
 
 [lints]
 workspace = true

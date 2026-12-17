@@ -28,6 +28,9 @@ pub const MAX_STATUS_LEN: usize = 2048;
 pub const MAX_DISPLAY_URL_LEN: usize = 4096;
 /// Title of a tab with neither a title nor a URL.
 pub const NEW_TAB_TITLE: &str = "New Tab";
+/// What the crash overlay says after the user ended a page that did not
+/// respond ([`PageState::close_unresponsive`]).
+pub const CLOSED_UNRESPONSIVE_REASON: &str = "You closed this page because it stopped responding.";
 
 /// An ordered list of tabs with one active tab (when not empty).
 #[derive(Clone, Debug)]
@@ -254,6 +257,16 @@ pub struct PageState {
     /// yet. Several requests coalesce into one; it stays set while the tab
     /// is hidden. Taken with [`PageState::take_animation_frame_request`].
     pub animation_frame_requested: bool,
+    /// The engine reported [`EngineEvent::Unresponsive`] and neither
+    /// [`EngineEvent::Responsive`], a crash nor a new engine has ended that
+    /// since. Set whether or not the user chose to wait.
+    pub unresponsive: bool,
+    /// The user chose Wait for the current unresponsive spell: the bar stays
+    /// hidden until the next [`EngineEvent::Unresponsive`].
+    pub waiting: bool,
+    /// The overlay is there because the user ended the page
+    /// ([`PageState::close_unresponsive`]), not because it crashed.
+    pub closed_by_user: bool,
 }
 
 impl Default for PageState {
@@ -276,6 +289,9 @@ impl Default for PageState {
             load_error: None,
             crashed: None,
             animation_frame_requested: false,
+            unresponsive: false,
+            waiting: false,
+            closed_by_user: false,
         }
     }
 }
@@ -337,6 +353,11 @@ impl PageState {
                 // document on screen.
                 if browser_initiated && self.url != url {
                     self.url = url;
+                    // The lock belongs to the document that was committed,
+                    // not to a page that is still to come: whenever the bar
+                    // shows another URL than the document's, it shows no
+                    // lock (`DocumentUrlChanged` brings it back).
+                    self.security = None;
                     changes.url = true;
                     changes.title = self.title.is_empty();
                 }
@@ -403,11 +424,11 @@ impl PageState {
                 }
             }
             EngineEvent::LoadFailed { url, error } => {
+                // The address bar already shows the page that failed (its
+                // error page was committed first): what a failure names is
+                // never put there, or a lock could stand next to a URL of
+                // another document.
                 self.loading = false;
-                if self.url != url {
-                    self.url = url.clone();
-                    changes.url = true;
-                }
                 self.load_error = Some(LoadError {
                     url,
                     error: sanitize_title(&error),
@@ -453,6 +474,9 @@ impl PageState {
                 changes.chrome = true;
             }
             EngineEvent::Crashed { reason } => {
+                self.unresponsive = false;
+                self.waiting = false;
+                self.closed_by_user = false;
                 self.loading = false;
                 self.animation_frame_requested = false;
                 self.hovered_link = None;
@@ -460,6 +484,22 @@ impl PageState {
                 self.crashed = Some(sanitize_title(&reason));
                 changes.crashed = true;
                 changes.chrome = true;
+            }
+            EngineEvent::Unresponsive => {
+                // A tab that is already gone cannot be waited for. A report
+                // of a new spell shows the bar again, also after Wait.
+                if self.crashed.is_none() && (!self.unresponsive || self.waiting) {
+                    self.unresponsive = true;
+                    self.waiting = false;
+                    changes.chrome = true;
+                }
+            }
+            EngineEvent::Responsive => {
+                if self.unresponsive {
+                    self.unresponsive = false;
+                    self.waiting = false;
+                    changes.chrome = true;
+                }
             }
             EngineEvent::AnimationFrameRequested => {
                 // Nothing to redraw: the window answers at its next frame
@@ -470,6 +510,34 @@ impl PageState {
             }
         }
         changes
+    }
+
+    /// Whether the bar "This page isn't responding." is due above the page.
+    pub fn shows_unresponsive_bar(&self) -> bool {
+        self.unresponsive && !self.waiting && self.crashed.is_none()
+    }
+
+    /// The user chose Wait. Returns whether the bar was showing.
+    pub fn wait_for_page(&mut self) -> bool {
+        let showing = self.shows_unresponsive_bar();
+        if showing {
+            self.waiting = true;
+        }
+        showing
+    }
+
+    /// The user ended an unresponsive page (the window has killed its
+    /// engine): the crash overlay says so. Returns whether the page was
+    /// unresponsive; if not, nothing changes.
+    pub fn close_unresponsive(&mut self) -> bool {
+        if !self.unresponsive || self.crashed.is_some() {
+            return false;
+        }
+        self.apply(EngineEvent::Crashed {
+            reason: CLOSED_UNRESPONSIVE_REASON.to_owned(),
+        });
+        self.closed_by_user = true;
+        true
     }
 
     /// Whether an animation frame is owed to the engine, clearing the
@@ -863,6 +931,70 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_never_puts_its_url_in_the_address_bar() {
+        // A renderer that was taken over names another site in its failure:
+        // the bar keeps the document, and the lock stays with it.
+        let mut p = PageState::new("https://evil.test/");
+        p.apply(EngineEvent::Committed {
+            url: "https://evil.test/".into(),
+            security: SecurityState::Secure {
+                protocol: "TLSv1.3".into(),
+                cipher: "c".into(),
+                certificate_subject: Some("evil.test".into()),
+            },
+        });
+        let before = p.security.clone();
+        let c = p.apply(EngineEvent::LoadFailed {
+            url: "https://bank.example/login".into(),
+            error: "down".into(),
+        });
+        assert!(!c.url);
+        assert_eq!(p.url, "https://evil.test/");
+        assert_eq!(p.security, before);
+    }
+
+    #[test]
+    fn the_lock_goes_when_the_bar_shows_a_url_that_is_not_the_documents() {
+        let secure = SecurityState::Secure {
+            protocol: "TLSv1.3".into(),
+            cipher: "c".into(),
+            certificate_subject: Some("a.test".into()),
+        };
+        let mut p = PageState::new("https://a.test/");
+        p.apply(EngineEvent::Committed {
+            url: "https://a.test/".into(),
+            security: secure.clone(),
+        });
+        // A reload of the document: the bar and the document agree.
+        p.apply(EngineEvent::NavigationStarted {
+            url: "https://a.test/".into(),
+            browser_initiated: true,
+        });
+        assert_eq!(p.security, Some(secure.clone()));
+        // The user's navigation to another URL: its URL, and no lock of
+        // the document that is still on screen.
+        p.apply(EngineEvent::NavigationStarted {
+            url: "https://b.test/".into(),
+            browser_initiated: true,
+        });
+        assert_eq!(p.url, "https://b.test/");
+        assert_eq!(p.security, None);
+        // It came to nothing (Stop, `204`): the document and its lock.
+        p.apply(EngineEvent::DocumentUrlChanged {
+            url: "https://a.test/".into(),
+            security: secure.clone(),
+        });
+        assert_eq!(p.security, Some(secure.clone()));
+        // A page's own navigation changes neither.
+        p.apply(EngineEvent::NavigationStarted {
+            url: "https://c.test/".into(),
+            browser_initiated: false,
+        });
+        assert_eq!(p.url, "https://a.test/");
+        assert_eq!(p.security, Some(secure));
+    }
+
+    #[test]
     fn load_failure_and_crash() {
         let mut p = PageState::new("https://a.test/");
         p.apply(EngineEvent::NavigationStarted {
@@ -870,15 +1002,17 @@ mod tests {
             browser_initiated: true,
         });
         let c = p.apply(EngineEvent::LoadFailed {
-            url: "https://c.test/".into(),
+            url: "https://b.test/".into(),
             error: "connection\nrefused".into(),
         });
-        assert!(c.url);
+        // The bar already shows the page that failed.
+        assert!(!c.url);
+        assert_eq!(p.url, "https://b.test/");
         assert!(!p.loading);
         assert_eq!(
             p.load_error,
             Some(LoadError {
-                url: "https://c.test/".into(),
+                url: "https://b.test/".into(),
                 error: "connection refused".into()
             })
         );
@@ -893,6 +1027,79 @@ mod tests {
         assert!(c.crashed);
         assert_eq!(p.crashed.as_deref(), Some("panic"));
         assert!(!p.loading);
+    }
+
+    #[test]
+    fn the_unresponsive_bar_follows_the_events() {
+        let mut p = PageState::new("https://a.test/");
+        assert!(!p.shows_unresponsive_bar());
+        // Responsive without a spell changes nothing.
+        assert!(!p.apply(EngineEvent::Responsive).any());
+
+        let c = p.apply(EngineEvent::Unresponsive);
+        assert!(c.chrome);
+        assert!(p.shows_unresponsive_bar());
+        // A second report while the bar is up is not news.
+        assert!(!p.apply(EngineEvent::Unresponsive).any());
+
+        let c = p.apply(EngineEvent::Responsive);
+        assert!(c.chrome);
+        assert!(!p.shows_unresponsive_bar());
+        assert!(!p.unresponsive);
+
+        // Wait hides the bar, the page stays unresponsive, and only the next
+        // Unresponsive brings the bar back.
+        p.apply(EngineEvent::Unresponsive);
+        assert!(p.wait_for_page());
+        assert!(!p.shows_unresponsive_bar());
+        assert!(p.unresponsive);
+        assert!(!p.wait_for_page(), "nothing to wait for twice");
+        let c = p.apply(EngineEvent::Unresponsive);
+        assert!(c.chrome);
+        assert!(p.shows_unresponsive_bar());
+
+        // Responsive after Wait ends the spell for good.
+        p.wait_for_page();
+        p.apply(EngineEvent::Responsive);
+        assert!(!p.unresponsive && !p.waiting);
+        p.apply(EngineEvent::Unresponsive);
+        assert!(
+            p.shows_unresponsive_bar(),
+            "a new spell shows the bar again"
+        );
+    }
+
+    #[test]
+    fn a_crash_ends_the_unresponsive_state_and_ignores_late_reports() {
+        let mut p = PageState::new("https://a.test/");
+        p.apply(EngineEvent::Unresponsive);
+        let c = p.apply(EngineEvent::Crashed {
+            reason: "gone".into(),
+        });
+        assert!(c.crashed);
+        assert!(!p.unresponsive && !p.shows_unresponsive_bar());
+        assert!(!p.apply(EngineEvent::Unresponsive).any());
+        assert!(!p.unresponsive);
+        assert!(
+            !p.close_unresponsive(),
+            "a crashed page is not closed again"
+        );
+        assert_eq!(p.crashed.as_deref(), Some("gone"));
+        assert!(!p.closed_by_user);
+    }
+
+    #[test]
+    fn closing_an_unresponsive_page_shows_the_crash_overlay() {
+        let mut p = PageState::new("https://a.test/");
+        assert!(!p.close_unresponsive(), "responsive pages are not closed");
+        assert_eq!(p.crashed, None);
+        p.apply(EngineEvent::Unresponsive);
+        p.apply(EngineEvent::LoadProgress(0.5));
+        assert!(p.close_unresponsive());
+        assert_eq!(p.crashed.as_deref(), Some(CLOSED_UNRESPONSIVE_REASON));
+        assert!(p.closed_by_user);
+        assert!(!p.unresponsive && !p.waiting && !p.loading);
+        assert!(!p.shows_unresponsive_bar());
     }
 
     #[test]

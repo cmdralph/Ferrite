@@ -745,6 +745,11 @@ impl Page {
         self.header_policy
     }
 
+    /// The network layer's side of `document.cookie`.
+    pub(crate) fn loader(&self) -> &Loader {
+        &self.env.loader
+    }
+
     /// The cache mode the document was loaded with.
     pub(crate) fn cache_mode(&self) -> CacheMode {
         self.cache_mode

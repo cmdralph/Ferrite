@@ -38,7 +38,7 @@ pub mod theme;
 pub use assets::Assets;
 pub use browser_window::{BrowserWindow, BrowserWindowOptions, open_browser_window};
 pub use demo_engine::DemoEngine;
-pub use engine_bridge::{EngineFactory, RealEngine, SpawnRequest, TabEngine};
+pub use engine_bridge::{EngineFactory, ProcessEngine, RealEngine, SpawnRequest, TabEngine};
 
 /// Install the chrome's key bindings and application-level action handlers.
 /// Call once at startup, before opening windows.

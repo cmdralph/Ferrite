@@ -5,15 +5,20 @@
 //! worker threads are not, so this test has its own `main` (`harness =
 //! false`) and runs each check in sequence, reporting failures by name.
 
+use std::collections::HashMap;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
 
 use ferrite_compositor::gpui_backend::GpuiTextSystem;
 use ferrite_gfx::{
-    FamilyName, FontDescriptor, FontId, FontStretch, FontStyle, FontWeight, GenericFamily,
-    GlyphRasterRequest, GlyphRasterizer, TextMeasurer,
+    FamilyName, FontAnnouncement, FontDescriptor, FontId, FontRecipe, FontStretch, FontStyle,
+    FontWeight, GenericFamily, GlyphRasterRequest, GlyphRasterizer, TextMeasurer, find_announced,
 };
 
 type Check = fn(&GpuiTextSystem) -> Result<(), String>;
+/// A check that makes platforms of its own.
+type Standalone = fn() -> Result<(), String>;
 
 fn desc(families: Vec<FamilyName>, weight: FontWeight, style: FontStyle) -> FontDescriptor {
     FontDescriptor {
@@ -334,6 +339,247 @@ fn invalid_font_data_is_rejected(t: &GpuiTextSystem) -> Result<(), String> {
     )
 }
 
+/// Texts in the scripts a browser meets, and mixtures that need fallback
+/// faces the base face does not have.
+const SCRIPTS: &[(&str, &str)] = &[
+    ("latin", "Hello, Ferrite! The quick brown fox: fi ffl 0123"),
+    ("han", "漢字仮名遣い 中文测试 日本語"),
+    ("kana", "ひらがな カタカナ ﾊﾝｶｸ"),
+    ("hangul", "한국어 텍스트 안녕하세요"),
+    ("arabic", "مرحبا بالعالم العربية"),
+    ("devanagari", "नमस्ते दुनिया हिन्दी"),
+    (
+        "emoji",
+        "👨\u{200d}👩\u{200d}👧\u{200d}👦 🏳\u{fe0f}\u{200d}🌈 👍🏽 😀 🇯🇵",
+    ),
+    ("math", "∑ ∫ ∂ √ ∞ ≠ ℝ ⟨x⟩ 𝔸 ⊕"),
+    ("mixed", "Latin 漢字 Ελληνικά العربية 😀 ∑ नमस्ते 한국어"),
+];
+
+/// Finds the faces of one text system in another through announcements that
+/// went through the renderer message format.
+struct Importer<'a> {
+    from: &'a GpuiTextSystem,
+    to: &'a GpuiTextSystem,
+    found: HashMap<FontId, FontId>,
+}
+
+impl Importer<'_> {
+    fn import(&mut self, font: FontId) -> Result<FontId, String> {
+        if let Some(local) = self.found.get(&font) {
+            return Ok(*local);
+        }
+        let announced = self
+            .from
+            .announce(font)
+            .ok_or_else(|| format!("{font:?} cannot be announced"))?;
+        ensure(announced.font == font, || {
+            format!("{font:?} announced as {:?}", announced.font)
+        })?;
+        let bytes = ferrite_ipc::to_bytes(&announced).map_err(|e| e.to_string())?;
+        let mut received: FontAnnouncement =
+            ferrite_ipc::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        ensure(received == announced, || {
+            format!("announcement changed in transit: {announced:?} vs {received:?}")
+        })?;
+        // The receiver translates the base of a fallback recipe first.
+        if let FontRecipe::Fallback { base, .. } = &mut received.recipe {
+            *base = self.import(*base)?;
+        }
+        let local = find_announced(self.to, &received)
+            .ok_or_else(|| format!("{font:?} not found by {:?}", received.recipe))?;
+        self.found.insert(font, local);
+        Ok(local)
+    }
+}
+
+fn announced_faces_are_found_in_another_text_system() -> Result<(), String> {
+    let platform_a = gpui_platform::current_platform(true);
+    let platform_b = gpui_platform::current_platform(true);
+    let (system_a, system_b) = (platform_a.text_system(), platform_b.text_system());
+    ensure(!Arc::ptr_eq(&system_a, &system_b), || {
+        "the two platforms share one text system".into()
+    })?;
+    let (a, b) = (GpuiTextSystem::new(system_a), GpuiTextSystem::new(system_b));
+
+    // B has loaded other faces first, so the same face has another id there.
+    for g in [
+        GenericFamily::Monospace,
+        GenericFamily::Cursive,
+        GenericFamily::Fantasy,
+        GenericFamily::Math,
+        GenericFamily::Emoji,
+        GenericFamily::SystemUi,
+    ] {
+        let font = b.resolve_font(&generic(g));
+        for (_, text) in SCRIPTS.iter().rev() {
+            b.shape(text, font, 20.0);
+        }
+    }
+
+    let mut importer = Importer {
+        from: &a,
+        to: &b,
+        found: HashMap::new(),
+    };
+    for (name, g) in [
+        ("serif", GenericFamily::Serif),
+        ("sans-serif", GenericFamily::SansSerif),
+        ("monospace", GenericFamily::Monospace),
+        ("system-ui", GenericFamily::SystemUi),
+    ] {
+        for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
+            let d = desc(vec![FamilyName::Generic(g)], weight, FontStyle::Normal);
+            let base_a = a.resolve_font(&d);
+            let base_b = importer
+                .import(base_a)
+                .map_err(|e| format!("{name} {}: {e}", weight.0))?;
+            ensure(base_b == b.resolve_font(&d), || {
+                format!(
+                    "{name} {}: found {base_b:?}, B resolves another face",
+                    weight.0
+                )
+            })?;
+            for (script, text) in SCRIPTS {
+                let what = format!("{name} {} {script}", weight.0);
+                let in_a = a.shape(text, base_a, 16.0);
+                // Announce what A used, after A has shaped.
+                let mut mapped = Vec::new();
+                for glyph in &in_a.glyphs {
+                    mapped.push(
+                        importer
+                            .import(glyph.font)
+                            .map_err(|e| format!("{what}: {e}"))?,
+                    );
+                }
+                let in_b = b.shape(text, base_b, 16.0);
+                ensure(in_a.glyphs.len() == in_b.glyphs.len(), || {
+                    format!(
+                        "{what}: {} glyphs in A, {} in B",
+                        in_a.glyphs.len(),
+                        in_b.glyphs.len()
+                    )
+                })?;
+                for (i, (ga, gb)) in in_a.glyphs.iter().zip(&in_b.glyphs).enumerate() {
+                    ensure(ga.id == gb.id, || {
+                        format!("{what}: glyph {i} is {:?} in A, {:?} in B", ga.id, gb.id)
+                    })?;
+                    ensure(mapped[i] == gb.font, || {
+                        format!(
+                            "{what}: glyph {i}: A's face found as {:?}, B shaped with {:?}",
+                            mapped[i], gb.font
+                        )
+                    })?;
+                    ensure(
+                        (ga.x - gb.x).abs() < 1e-3 && (ga.advance - gb.advance).abs() < 1e-3,
+                        || format!("{what}: glyph {i} is at {} in A, {} in B", ga.x, gb.x),
+                    )?;
+                }
+            }
+        }
+    }
+    let differing = importer
+        .found
+        .iter()
+        .filter(|(from, to)| from != to)
+        .count();
+    println!(
+        "    {} faces found, {differing} with another id in B",
+        importer.found.len()
+    );
+    ensure(differing > 0, || {
+        "every id is the same in both systems: the test proves nothing".into()
+    })?;
+    ensure(importer.found.len() >= 6, || {
+        format!("only {} faces were used", importer.found.len())
+    })
+}
+
+fn hostile_and_stale_announcements_find_nothing() -> Result<(), String> {
+    let platform = gpui_platform::current_platform(true);
+    let t = GpuiTextSystem::new(platform.text_system());
+    let sans = t.resolve_font(&generic(GenericFamily::SansSerif));
+    let mut announced = t.announce(sans).ok_or("sans cannot be announced")?;
+    ensure(find_announced(&t, &announced) == Some(sans), || {
+        "a face is not found again in its own system".into()
+    })?;
+    ensure(t.announce(FontId(u32::MAX - 9)).is_none(), || {
+        "an id the platform never issued was announced".into()
+    })?;
+    let mut wrong_metrics = announced.clone();
+    wrong_metrics.metrics.ascent += 1.0;
+    ensure(find_announced(&t, &wrong_metrics).is_none(), || {
+        "other metrics matched".into()
+    })?;
+    let mut wrong_sample = announced.clone();
+    wrong_sample.sample.reverse();
+    wrong_sample.sample.push(ferrite_gfx::GlyphId(7));
+    ensure(find_announced(&t, &wrong_sample).is_none(), || {
+        "another sample matched".into()
+    })?;
+    let mut empty_sample = announced.clone();
+    empty_sample.sample.clear();
+    ensure(find_announced(&t, &empty_sample).is_none(), || {
+        "an empty sample matched".into()
+    })?;
+    // Many families, long names, long texts.
+    if let FontRecipe::Descriptor(d) = &mut announced.recipe {
+        d.families = (0..5000)
+            .map(|i| FamilyName::Named(format!("Ferrite Missing {i}")))
+            .collect();
+    }
+    ensure(find_announced(&t, &announced).is_none(), || {
+        "thousands of families matched".into()
+    })?;
+    let genuine = t.announce(sans).ok_or("sans cannot be announced")?;
+    let fallback = |text: String, base: FontId| FontAnnouncement {
+        recipe: FontRecipe::Fallback { base, text },
+        ..genuine.clone()
+    };
+    ensure(
+        find_announced(&t, &fallback("é".repeat(40), sans)).is_none(),
+        || "a recipe text over 64 bytes matched".into(),
+    )?;
+    ensure(
+        find_announced(&t, &fallback("x".into(), FontId(u32::MAX - 3))).is_none(),
+        || "a recipe on an unknown base matched".into(),
+    )?;
+    ensure(
+        find_announced(&t, &fallback(String::new(), sans)).is_none(),
+        || "an empty recipe text matched".into(),
+    )?;
+    // The unresolvable marker must not be taken for a face.
+    let sentinel = FontAnnouncement {
+        recipe: FontRecipe::Descriptor(FontDescriptor {
+            families: vec![FamilyName::Named("Ferrite Missing Font 3".into())],
+            ..FontDescriptor::default()
+        }),
+        ..genuine.clone()
+    };
+    ensure(
+        find_announced(&t, &sentinel) != Some(FontId(u32::MAX)),
+        || "the unresolvable marker was returned".into(),
+    )
+}
+
+/// Learning how a face was obtained costs nothing for text that needs no new
+/// face: shaping stays a few microseconds.
+fn shaping_known_faces_stays_fast(t: &GpuiTextSystem) -> Result<(), String> {
+    let font = t.resolve_font(&generic(GenericFamily::SansSerif));
+    let _ = t.shape("warm up", font, 16.0);
+    let calls = 20_000;
+    let start = Instant::now();
+    let mut glyphs = 0;
+    for _ in 0..calls {
+        glyphs += t.shape("Hello, Ferrite", font, 16.0).glyphs.len();
+    }
+    let per_call = start.elapsed().as_secs_f64() * 1e6 / f64::from(calls);
+    println!("    shape(): {per_call:.2} us a call ({glyphs} glyphs)");
+    ensure(per_call < 100.0, || {
+        format!("shape() takes {per_call:.1} us")
+    })
+}
+
 fn main() -> ExitCode {
     let platform = gpui_platform::current_platform(true);
     let text = GpuiTextSystem::new(platform.text_system());
@@ -376,11 +622,42 @@ fn main() -> ExitCode {
             "invalid font data is rejected",
             invalid_font_data_is_rejected,
         ),
+        (
+            "shaping known faces stays fast",
+            shaping_known_faces_stays_fast,
+        ),
+    ];
+    // These make platforms of their own.
+    let standalone: &[(&str, Standalone)] = &[
+        (
+            "announced faces are found in another text system",
+            announced_faces_are_found_in_another_text_system,
+        ),
+        (
+            "hostile and stale announcements find nothing",
+            hostile_and_stale_announcements_find_nothing,
+        ),
     ];
     let mut failed = 0;
+    let mut passed = 0;
+    for (name, check) in standalone {
+        match check() {
+            Ok(()) => {
+                passed += 1;
+                println!("test {name} ... ok");
+            }
+            Err(msg) => {
+                failed += 1;
+                println!("test {name} ... FAILED: {msg}");
+            }
+        }
+    }
     for (name, check) in checks {
         match check(&text) {
-            Ok(()) => println!("test {name} ... ok"),
+            Ok(()) => {
+                passed += 1;
+                println!("test {name} ... ok");
+            }
             Err(msg) => {
                 failed += 1;
                 println!("test {name} ... FAILED: {msg}");
@@ -388,9 +665,8 @@ fn main() -> ExitCode {
         }
     }
     println!(
-        "\ntest result: {}. {} passed; {failed} failed",
+        "\ntest result: {}. {passed} passed; {failed} failed",
         if failed == 0 { "ok" } else { "FAILED" },
-        checks.len() - failed
     );
     if failed == 0 {
         ExitCode::SUCCESS

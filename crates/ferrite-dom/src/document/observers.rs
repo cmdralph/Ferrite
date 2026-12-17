@@ -874,16 +874,11 @@ mod tests {
         assert!(d.take_observer_events().overflow);
     }
 
-    /// Time `f`, best of two runs.
-    fn best_of_two(mut f: impl FnMut()) -> std::time::Duration {
-        (0..2)
-            .map(|_| {
-                let start = std::time::Instant::now();
-                f();
-                start.elapsed()
-            })
-            .min()
-            .unwrap_or_default()
+    /// Time one run of `f`.
+    fn timed(mut f: impl FnMut()) -> std::time::Duration {
+        let start = std::time::Instant::now();
+        f();
+        start.elapsed()
     }
 
     /// Timing tests and the tests of the byte limit run one at a time, so
@@ -891,15 +886,30 @@ mod tests {
     static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Work that is linear in `n` must take about four times as long for
-    /// `4n`; quadratic work takes sixteen times as long.
+    /// `4n`; quadratic work takes sixteen times as long, so ten is the line.
+    ///
+    /// A busy machine slows a run down at random, and never speeds it up:
+    /// the fastest run of each size is the one that is closest to the work
+    /// itself. The two sizes run alternately (a burst of load that lasts a
+    /// while hits both). The fastest runs are compared after at least
+    /// `MIN_ROUNDS` rounds (one round could pass a quadratic by luck, when
+    /// only the small run was slowed down) and then after every round up to
+    /// `MAX_ROUNDS`: linear work passes as soon as the machine allows it,
+    /// and quadratic work is out of proportion in every round.
     fn assert_linear(mut run: impl FnMut(usize)) {
+        const MIN_ROUNDS: usize = 5;
+        const MAX_ROUNDS: usize = 12;
         let _serial = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
-        let small = best_of_two(|| run(2_000)).max(std::time::Duration::from_millis(4));
-        let large = best_of_two(|| run(8_000));
-        assert!(
-            large < small * 10,
-            "4x the input took {large:?}, 1x took {small:?}"
-        );
+        let mut small = std::time::Duration::MAX;
+        let mut large = std::time::Duration::MAX;
+        for round in 1..=MAX_ROUNDS {
+            small = small.min(timed(|| run(2_000)));
+            large = large.min(timed(|| run(8_000)));
+            if round >= MIN_ROUNDS && large < small * 10 {
+                return;
+            }
+        }
+        panic!("4x the input took {large:?}, 1x took {small:?} (fastest of {MAX_ROUNDS} runs)");
     }
 
     #[test]

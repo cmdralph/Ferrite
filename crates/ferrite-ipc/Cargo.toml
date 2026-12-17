@@ -1,0 +1,15 @@
+[package]
+name = "ferrite-ipc"
+description = "Messages between the browser and its renderer processes: a compact serde format and framing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -369,7 +369,17 @@ fn discovery_rules() {
         "d/long.html",
         &page("<meta name=timeout content=long>"),
     );
-    write(wpt, "d/x.sub.html", &page(""));
+    // `.sub.` files run when the server can substitute what they use.
+    write(
+        wpt,
+        "d/x.sub.html",
+        &page("<script>var p = '{{ports[http][0]}}';</script>"),
+    );
+    write(
+        wpt,
+        "d/y.sub.html",
+        &page("<iframe src='//{{domains[www1]}}:{{ports[http][0]}}/'></iframe>"),
+    );
     write(wpt, "d/x.https.html", &page(""));
     write(
         wpt,
@@ -393,7 +403,16 @@ fn discovery_rules() {
         "d/e.any.js",
         "// META: global=!window\ntest(() => {});",
     );
-    write(wpt, "d/f.sub.any.js", "test(() => {});");
+    write(
+        wpt,
+        "d/f.sub.any.js",
+        "var h = '{{host}}'; test(() => {}, '{{GET[x]}}');",
+    );
+    write(
+        wpt,
+        "d/g.sub.window.js",
+        "// META: title={{hosts[alt][]}}\ntest(() => { var u = '{{hosts[alt][]}}'; });",
+    );
     write(wpt, "d/support/g.any.js", "test(() => {});");
     write(
         wpt,
@@ -421,7 +440,11 @@ fn discovery_rules() {
                 Some("missing script /resources/testdriver.js")
             ),
             ("d/e.any.worker.html", Some("needs a worker global")),
-            ("d/f.sub.any.html", Some("needs wptserve (.sub.)")),
+            ("d/f.sub.any.html", None),
+            (
+                "d/g.sub.window.html",
+                Some("needs wptserve substitution {{hosts[alt][]}}")
+            ),
             ("d/h.any.html", None),
             ("d/long.html", None),
             ("d/ok.html", None),
@@ -429,13 +452,18 @@ fn discovery_rules() {
             ("d/ref.html", None),
             ("d/svg.svg", Some("SVG document")),
             ("d/x.https.html", Some("needs wptserve (.https.)")),
-            ("d/x.sub.html", Some("needs wptserve (.sub.)")),
+            ("d/x.sub.html", None),
+            (
+                "d/y.sub.html",
+                Some("needs wptserve substitution {{domains[www1]}}")
+            ),
         ]
     );
     let by_id = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
-    assert_eq!(by_id("d/ok.html").doc.load, Load::PreprocessHtml);
-    assert_eq!(by_id("d/ok.xhtml").doc.load, Load::PreprocessXhtml);
-    assert_eq!(by_id("d/a.any.html").doc.load, Load::Wrapper);
+    // Every testharness.js test is served by the loopback server.
+    for id in ["d/ok.html", "d/ok.xhtml", "d/a.any.html", "d/x.sub.html"] {
+        assert_eq!(by_id(id).doc.load, Load::Http, "{id}");
+    }
     assert!(
         entries
             .iter()
@@ -457,7 +485,7 @@ fn discovery_rules() {
         ["d/b.window.html", "d/ok.html"]
     );
     assert_eq!(ids(&["d/a.any"]).len(), 0);
-    assert_eq!(ids(&["d"]).len(), 14);
+    assert_eq!(ids(&["d"]).len(), 16);
     // A worker test is selected by its own id, by its script's wrapper id
     // and by the script's id, and cannot run in a window.
     assert_eq!(ids(&["d/c.worker.html"]), ["d/c.worker.html"]);
@@ -825,8 +853,10 @@ fn reports_do_not_show_the_checkout() {
     );
     let results = run_all(&locations);
     let r = find(&results, "n/where.html");
+    // The page is served from the loopback server, whose port changes from
+    // run to run: the name is its WPT-style address.
     assert_eq!(
-        r.subtests[0].name, "Check file:///wpt/n/where.html",
+        r.subtests[0].name, "Check http://web-platform.test:8000/n/where.html",
         "{r:?}"
     );
     assert_eq!(r.subtests[1].name, "plain file:///wpt/n/x", "{r:?}");
@@ -835,11 +865,102 @@ fn reports_do_not_show_the_checkout() {
     assert_eq!(
         long,
         &cap_name(&format!(
-            "long {} file:///wpt/n/where.html",
+            "long {} http://web-platform.test:8000/n/where.html",
             "x".repeat(190)
         ))
     );
     let shown = format!("{r:?}");
     assert!(!shown.contains(&root) && !shown.contains(&path), "{shown}");
+    assert!(!shown.contains("127.0.0.1"), "{shown}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Tests are served over HTTP from the loopback server: they have an HTTP
+/// origin, `fetch()` and XHR of their own files work, `.sub.` files and
+/// `.headers` files are applied, `.any.js` documents are built by the
+/// server, and a Python handler is a 404 that the test's notes name.
+#[test]
+fn tests_are_served_over_http() {
+    let (dir, locations) = scratch("http");
+    let wpt = &locations.wpt_root;
+    let page = |body: &str| format!("<!DOCTYPE html>{SCRIPTS}<script>{body}</script>");
+    write(wpt, "h/data.txt", "hello");
+    write(
+        wpt,
+        "h/fetch.html",
+        &page(
+            "test(() => {
+               assert_equals(location.protocol, 'http:');
+               assert_equals(location.hostname, '127.0.0.1');
+               assert_equals(location.origin, 'http://127.0.0.1:' + location.port);
+             }, 'http origin');
+             promise_test(async () => {
+               const r = await fetch('data.txt');
+               assert_equals(r.status, 200);
+               assert_equals(await r.text(), 'hello');
+               assert_equals((await fetch('/h/data.txt')).status, 200);
+             }, 'fetch');
+             promise_test(async () => {
+               const r = await fetch('/h/missing.py?x=1');
+               assert_equals(r.status, 404);
+             }, 'python handler');
+             async_test(t => {
+               const x = new XMLHttpRequest();
+               x.open('GET', 'data.txt');
+               x.onload = t.step_func_done(() => assert_equals(x.responseText, 'hello'));
+               x.send();
+             }, 'xhr');
+             promise_test(async () => {
+               const r = await fetch(location.href);
+               assert_equals(r.headers.get('x-test'), 'yes');
+               assert_equals(r.headers.get('content-type'), 'text/html');
+             }, 'headers file');",
+        ),
+    );
+    write(wpt, "h/fetch.html.headers", "X-Test: yes\n");
+    write(
+        wpt,
+        "h/sub.sub.html",
+        &format!(
+            "<!DOCTYPE html>{SCRIPTS}<meta name=variant content='?a=x'><script>\
+             test(() => {{
+               assert_equals('{{{{ports[http][0]}}}}', location.port);
+               assert_equals('{{{{host}}}}', location.hostname);
+               assert_equals('{{{{location[path]}}}}', location.pathname);
+               assert_equals('{{{{GET[a]}}}}', 'x');
+             }}, 'substitution');</script>"
+        ),
+    );
+    write(
+        wpt,
+        "h/w.any.js",
+        "test(() => assert_equals(location.pathname.split('/').pop(), 'w.any.html'), 'wrapper');",
+    );
+    write(wpt, "h/z-missing.html", &page("test(() => {}, 'x');"));
+    let results = run_all(&locations);
+    for id in [
+        "h/fetch.html",
+        "h/sub.sub.html?a=x",
+        "h/w.any.html",
+        "h/z-missing.html",
+    ] {
+        let r = find(&results, id);
+        assert_eq!(r.status, Status::Pass, "{id}: {r:?}");
+    }
+    let r = find(&results, "h/fetch.html");
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n == "server: no Python handler for /h/missing.py"),
+        "{:?}",
+        r.notes
+    );
+    // What the server found missing is told once, to the test that asked.
+    assert!(
+        !find(&results, "h/z-missing.html")
+            .notes
+            .iter()
+            .any(|n| n.starts_with("server:"))
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

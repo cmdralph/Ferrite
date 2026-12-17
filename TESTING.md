@@ -42,21 +42,21 @@ fragment scrolls the page as Acid2 instructs).
 
 ## Reftests (WPT and Ferrite)
 
-Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 9135 tests in 11 s. Every font is Ahem; 800×600 viewport; software compositor.
+Last full run: 2026-12-17 (UTC) at `7cd88e3a`, release build, 3 workers, 9135 tests in 17 s. Every font is Ahem; 800×600 viewport; software compositor.
 
 Engine canary: paints. 25 PASS rest on blank-vs-blank equality (legitimate for "no red" references; sanity-check with `wpt show`).
 
 | Directory | Tests | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | all blank | PASS / run |
 |---|---|---|---|---|---|---|---|---|
 | acid | 1 | **0** | 0 | 0 | 0 | 1 | 0 | - |
-| css/CSS2 | 6257 | **6032** | 210 | 0 | 0 | 15 | 1 | 96.6% |
+| css/CSS2 | 6257 | **6044** | 198 | 0 | 0 | 15 | 1 | 96.8% |
 | css/css-flexbox | 1029 | **831** | 192 | 0 | 0 | 6 | 15 | 81.2% |
 | css/css-grid | 1799 | **812** | 964 | 0 | 0 | 23 | 9 | 45.7% |
 | css/reference | 3 | **2** | 1 | 0 | 0 | 0 | 0 | 66.7% |
 | dom | 5 | **0** | 3 | 0 | 0 | 2 | 0 | 0.0% |
 | ferrite | 19 | **19** | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | html/syntax | 22 | **12** | 10 | 0 | 0 | 0 | 0 | 54.5% |
-| **Total** | 9135 | **7708** | 1380 | 0 | 0 | 47 | 25 | 84.8% |
+| **Total** | 9135 | **7720** | 1368 | 0 | 0 | 47 | 25 | 84.9% |
 
 <details><summary>Per subdirectory</summary>
 
@@ -90,7 +90,7 @@ Engine canary: paints. 25 PASS rest on blank-vs-blank equality (legitimate for "
 | css/CSS2/sec5 | 23 | **22** | 1 | 0 | 0 | 0 | 0 | 95.7% |
 | css/CSS2/selectors | 479 | **475** | 4 | 0 | 0 | 0 | 1 | 99.2% |
 | css/CSS2/stacking-context | 7 | **3** | 0 | 0 | 0 | 4 | 0 | 100.0% |
-| css/CSS2/syntax | 275 | **258** | 17 | 0 | 0 | 0 | 0 | 93.8% |
+| css/CSS2/syntax | 275 | **270** | 5 | 0 | 0 | 0 | 0 | 98.2% |
 | css/CSS2/tables | 373 | **360** | 10 | 0 | 0 | 3 | 0 | 97.3% |
 | css/CSS2/text | 410 | **406** | 4 | 0 | 0 | 0 | 0 | 99.0% |
 | css/CSS2/ui | 52 | **52** | 0 | 0 | 0 | 0 | 0 | 100.0% |
@@ -141,7 +141,7 @@ NOTRUN reasons: missing script /common/reftest-wait.js (20), missing reference (
 
 Most frequent `ferrite://compat` reports in non-passing tests: `css: value of display` (815), `css: property fit-tolerance` (311), `css: vertical writing modes` (272), `css: property grid-lanes-direction` (134), `layout: grid in a vertical writing mode` (116), `css: property grid-lanes-pack` (92), `css: text-orientation` (65), `layout: flex container in a vertical writing mode (laid out as a block container)` (64), `css: safe alignment` (55), `layout: inline <svg> (placeholder box)` (51).
 
-Baseline: `tests/baselines/wpt-reftests.txt` (7708 PASS). `wpt run` exits non-zero when one of them does not pass.
+Baseline: `tests/baselines/wpt-reftests.txt` (7720 PASS). `wpt run` exits non-zero when one of them does not pass.
 
 How to run (release build recommended; see `tests/README.md`):
 
@@ -159,16 +159,18 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenera
 
 ## testharness.js tests (WPT)
 
-Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 2428 tests in 66 s. Every font is Ahem; the page runs on a virtual clock; results come from `tests/resources/testharnessreport.js`. A test PASSes when its harness status is OK and every subtest passed.
+Last full run: 2026-12-17 (UTC) at `01f18a34`, release build, 9 workers, 2428 tests in 68 s. Every font is Ahem; the page runs on a virtual clock; results come from `tests/resources/testharnessreport.js`. A test PASSes when its harness status is OK and every subtest passed.
+
+The tests are loaded from a loopback HTTP server (`tests/src/server.rs`: `http://127.0.0.1:<port>`, shown in names and messages as `http://web-platform.test:8000`), as WPT's server serves them (reftests are loaded from `file:` URLs, except those that need HTTP). The server serves the files below the vendored WPT root with WPT's MIME types and `.headers` files, builds the wrapper documents of `.any.js` and `.window.js` files, and substitutes `{{host}}`, `{{ports[http][0]}}`, `{{location[...]}}` and `{{GET[...]}}` in `.sub.` files. It has no Python handlers (a request for one is a 404: 1 tests that ran asked for one), no other host names and no TLS, so tests that need those are NOTRUN or fail.
 
 | Directory | Tests run | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | PASS / run | Subtests passed / total | subtest % |
 |---|---|---|---|---|---|---|---|---|---|
 | css/CSS2 | 58 | **38** | 20 | 0 | 0 | 18 | 65.5% | **1859** / 2469 | 75.3% |
 | css/css-flexbox | 156 | **116** | 40 | 0 | 0 | 235 | 74.4% | **631** / 1387 | 45.5% |
 | css/css-grid | 203 | **66** | 136 | 1 | 0 | 574 | 32.5% | **3078** / 6442 | 47.8% |
-| dom | 633 | **309** | 254 | 70 | 0 | 144 | 48.8% | **5357** / 8652 | 61.9% |
-| html/syntax | 258 | **37** | 203 | 18 | 0 | 149 | 14.3% | **2643** / 2941 | 89.9% |
-| **Total** | 1308 | **566** | 653 | 89 | 0 | 1120 | 43.3% | **13568** / 21891 | 62.0% |
+| dom | 634 | **310** | 255 | 69 | 0 | 143 | 48.9% | **5358** / 8653 | 61.9% |
+| html/syntax | 258 | **54** | 187 | 17 | 0 | 149 | 20.9% | **2861** / 8213 | 34.8% |
+| **Total** | 1309 | **584** | 638 | 87 | 0 | 1119 | 44.6% | **13787** / 27164 | 50.8% |
 
 <details><summary>Per subdirectory</summary>
 
@@ -211,13 +213,13 @@ Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 2428 te
 | dom/collections | 11 | **11** | 0 | 0 | 0 | 1 | 100.0% | **55** / 55 | 100.0% |
 | dom/events | 100 | **63** | 24 | 13 | 0 | 107 | 63.0% | **467** / 680 | 68.7% |
 | dom/lists | 5 | **4** | 1 | 0 | 0 | 0 | 80.0% | **187** / 189 | 98.9% |
-| dom/nodes | 394 | **223** | 119 | 52 | 0 | 24 | 56.6% | **4496** / 6963 | 64.6% |
+| dom/nodes | 395 | **224** | 120 | 51 | 0 | 23 | 56.7% | **4497** / 6964 | 64.6% |
 | dom/observable | 26 | **0** | 22 | 4 | 0 | 3 | 0.0% | **0** / 241 | 0.0% |
 | dom/ranges | 65 | **0** | 65 | 0 | 0 | 4 | 0.0% | **1** / 290 | 0.3% |
 | dom/traversal | 18 | **0** | 17 | 1 | 0 | 0 | 0.0% | **1** / 56 | 1.8% |
-| html/syntax/charset | 12 | **1** | 9 | 2 | 0 | 1 | 8.3% | **1** / 55 | 1.8% |
-| html/syntax/parsing | 217 | **19** | 182 | 16 | 0 | 20 | 8.8% | **2358** / 2587 | 91.1% |
-| html/syntax/parsing-html-fragments | 16 | **12** | 4 | 0 | 0 | 0 | 75.0% | **24** / 29 | 82.8% |
+| html/syntax/charset | 12 | **8** | 3 | 1 | 0 | 1 | 66.7% | **8** / 77 | 10.4% |
+| html/syntax/parsing | 217 | **26** | 175 | 16 | 0 | 20 | 12.0% | **2566** / 7837 | 32.7% |
+| html/syntax/parsing-html-fragments | 16 | **15** | 1 | 0 | 0 | 0 | 93.8% | **27** / 29 | 93.1% |
 | html/syntax/parsing-xml-fragments | 1 | **1** | 0 | 0 | 0 | 0 | 100.0% | **5** / 5 | 100.0% |
 | html/syntax/serializing-html-fragments | 8 | **4** | 4 | 0 | 0 | 0 | 50.0% | **255** / 264 | 96.6% |
 | html/syntax/serializing-xml-fragments | 1 | **0** | 1 | 0 | 0 | 0 | 0.0% | **0** / 1 | 0.0% |
@@ -227,11 +229,11 @@ Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 2428 te
 
 </details>
 
-NOTRUN reasons: missing script /resources/check-layout-th.js (827), missing script /resources/testdriver.js (111), needs wptserve (.sub.) (67), missing script /common/utils.js (65), missing script /html/resources/common.js (20), SVG document (13), missing script /common/get-host-info.sub.js (6), needs a worker global (4), missing script /resources/WebIDLParser.js (3), needs wptserve (.https.) (2), missing script /common/gc.js (1), missing script /common/rendering-utils.js (1).
+NOTRUN reasons: missing script /resources/check-layout-th.js (827), missing script /common/utils.js (125), missing script /resources/testdriver.js (111), missing script /html/resources/common.js (20), SVG document (13), missing script /common/get-host-info.sub.js (6), needs a worker global (4), missing script /resources/WebIDLParser.js (3), needs wptserve substitution {{domains[www1]}} (3), needs wptserve (.https.) (2), needs wptserve substitution {{domains[nonexistent]}} (2), missing script /common/gc.js (1), missing script /common/rendering-utils.js (1), needs wptserve substitution {{hosts[alt][]}} (1).
 
-Most frequent causes of failing subtests: `assert_equals: expected "…" but got "…"` (2695), `assert_true: Web Animations should be supported expected true got false` (1044), `(NOTRUN without a message)` (732), `not a callable function` (677), `cannot convert '…' or '…' to object` (641), `DOMParser is not defined` (493), `assert_true: '…' value should be supported expected true got false` (264), `Failed to fetch` (173), `assert_throws_dom: function "…"` (147), `Observable is not defined` (134).
+Most frequent causes of failing subtests: `cannot convert '…' or '…' to object` (4120), `assert_equals: expected "…" but got "…"` (2686), `not a callable function` (2438), `assert_true: Web Animations should be supported expected true got false` (1044), `(NOTRUN without a message)` (732), `DOMParser is not defined` (493), `assert_true: '…' value should be supported expected true got false` (264), `assert_throws_dom: function "…"` (147), `Observable is not defined` (134), `Test timed out` (130).
 
-Baseline: `tests/baselines/wpt-testharness.txt` (1308 tests, with every failing subtest). `wpt run` exits non-zero when a test regresses: it is now NOTRUN, crashes or times out, its harness status stops being OK, fewer subtests pass, a subtest fails that the baseline does not list, or (for a test whose harness was not OK) a listed passing subtest stops passing; and when a baselined test is not found any more.
+Baseline: `tests/baselines/wpt-testharness.txt` (1309 tests, with every failing subtest). `wpt run` exits non-zero when a test regresses: it is now NOTRUN, crashes or times out, its harness status stops being OK, fewer subtests pass, a subtest fails that the baseline does not list, or (for a test whose harness was not OK) a listed passing subtest stops passing; and when a baselined test is not found any more.
 
 How to run (release build recommended; see `tests/README.md`):
 
@@ -502,6 +504,42 @@ stacking context held an absolutely positioned box, which is nearly every
 real page. Paint now keys only the boxes being sorted by their ancestor
 paths, falling back to the document walk past a budget of twice the
 document size; the display lists are identical.
+
+## A process per tab (Milestone 4 pass 5)
+
+Every tab of the browser runs in `ferrite --renderer` (hidden first
+argument; refused when standard input is not a pipe). Containment tests
+against the real executable, without a window, `crates/ferrite/tests/
+renderer_processes.rs` (own `main`, macOS and Linux): `kill -9` of one of
+two tabs (Crashed with "signal: 9 (SIGKILL)", the other answers, collected);
+`while (true) {}` (Unresponsive, then kill and reap, the other unaffected;
+nothing reaches the UI after an ended-on-purpose kill); a page that fills
+memory over a configured 160 MiB limit (ended, "too much memory", the other
+unaffected); endless recursion (RangeError the page catches) and a 20,000
+deep DOM built by script (the tab still answers); an endless regular
+expression (`/(a+)+$/`: Unresponsive, then killed); a browser killed with
+`kill -9` leaves no renderer; `--renderer` on a null device or a file prints
+a plain message (status 2, nothing on standard output) and is not in the
+help; a page with Latin, CJK, Arabic, Hebrew, Devanagari, Thai, emoji,
+missing-font fallback and three kinds of images is **pixel-identical**
+(800x897, software backend) through a renderer and headless; `--screenshot`
+runs scripts and `--no-javascript` turns them off. On macOS a renderer is a
+"BackgroundOnly" process (`lsappinfo`, System Events): no Dock icon, never the
+front application.
+
+`cargo test --release -p ferrite --test renderer_measure -- --measure`
+prints the cost (macOS arm64, 10 cores, release, 2026-12-17, a machine shared
+with other builds, so the medians move by a few ms between runs):
+
+| Measure | Thread in the browser | Renderer process |
+|---|---|---|
+| Spawn to the first frame (blank page) / load finished, small page | 0.6 ms / 9 ms | 61-64 ms / 65-68 ms; the first process of a run 310-415 ms |
+| Idle tab, memory charged (`footprint`) | +4.2 MB in the browser | 11.4 MB in the renderer, +0 in the browser (resident size 28-33 MB, which counts shared pages) |
+| 8 idle tabs, CPU over 20 s | 0.00 % | browser 0.10-0.15 % of a core, renderers 0.00-0.01 % (the `ps` run every 5 s for the memory limit, under 10 ms of CPU each, is not counted) |
+| Window (GUI) with 3 idle tabs, CPU over 20 s | 0.05-0.10 % | 0.15-0.30 % (0.55-0.80 % before the watchdog fix below) |
+| Hover over a card of a long page (10,385 display items) to the new frame, median of 100 (two to three alternating rounds, noisy: the machine was shared) | 1.3-7.9 ms | 2.5-16.7 ms; about 4 ms more in the rounds taken together |
+| The wheel over a nested scroller of that page to the new frame, median of 100 (the one scroll that crosses the boundary) | 2.1 / 5.2 ms | 8.5 / 10.6 ms |
+| Scrolling a page of 80,000 px (`--capture --frames 240 --scroll-by 40`, frame build) | mean 0.28-0.82 ms, p95 0.40-1.10 | mean 0.13-0.83 ms, p95 0.20-1.12 (scrolling the root never crosses the boundary: no `ScrollTo` makes the engine send a frame, the window composites the whole canvas; the two columns differ by noise, the process column is the same code path) |
 
 ## Release build
 

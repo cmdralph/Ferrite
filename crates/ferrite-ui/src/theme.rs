@@ -42,6 +42,12 @@ pub struct Theme {
     pub overlay_button_bg: Hsla,
     pub overlay_button_hover_bg: Hsla,
     pub overlay_button_text: Hsla,
+    /// The bar above the page for a page that is not responding.
+    pub notice_bg: Hsla,
+    pub notice_border: Hsla,
+    pub notice_text: Hsla,
+    pub notice_button_bg: Hsla,
+    pub notice_button_hover_bg: Hsla,
     /// The hovered-link status bubble.
     pub status_bg: Hsla,
     pub status_border: Hsla,
@@ -77,6 +83,11 @@ impl Theme {
             overlay_button_bg: c(0x2f6fdb),
             overlay_button_hover_bg: c(0x255fc2),
             overlay_button_text: c(0xffffff),
+            notice_bg: c(0x3a3222),
+            notice_border: c(0x15171a),
+            notice_text: c(0xf0e6d0),
+            notice_button_bg: ca(0xffffff, 0.10),
+            notice_button_hover_bg: ca(0xffffff, 0.18),
             status_bg: c(0x2a2d34),
             status_border: c(0x15171a),
             status_text: c(0xdde1e7),
@@ -120,6 +131,10 @@ pub mod metrics {
     }
     pub fn address_bar_height() -> Pixels {
         px(30.)
+    }
+    /// Height of the bar for a page that is not responding.
+    pub fn notice_bar_height() -> Pixels {
+        px(38.)
     }
     pub fn progress_height() -> Pixels {
         px(2.)

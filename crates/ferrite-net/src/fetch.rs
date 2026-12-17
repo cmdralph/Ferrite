@@ -1439,18 +1439,46 @@ fn response_head(
     }
 }
 
+/// The most body bytes in one `Data` event: a larger chunk is cut, so that a
+/// sink with little room is not handed (and does not queue) more than a
+/// piece at once.
+const BODY_PIECE: usize = 64 * 1024;
+
 /// Delivers decoded body chunks, enforcing the size limit and teeing into
 /// the cache buffer.
+///
+/// A sink that has no room ([`FetchEventSink::poll_room`]) does not make the
+/// fetch wait on a thread: [`write`](Self::write) only queues, and the
+/// fetch's task awaits room in [`flush`](Self::flush), which the caller runs
+/// after each `write`.
 struct BodyWriter<'a> {
     sink: &'a mut dyn FetchEventSink,
     decoded: u64,
     max: u64,
     tee: Option<BytesMut>,
     tee_limit: usize,
+    /// What has not been delivered yet, in order.
+    pending: std::collections::VecDeque<Bytes>,
 }
 
-impl BodyWriter<'_> {
-    fn write(&mut self, chunk: Bytes) -> Result<(), NetError> {
+impl<'a> BodyWriter<'a> {
+    fn new(
+        sink: &'a mut dyn FetchEventSink,
+        max: u64,
+        tee: Option<BytesMut>,
+        tee_limit: usize,
+    ) -> Self {
+        Self {
+            sink,
+            decoded: 0,
+            max,
+            tee,
+            tee_limit,
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn write(&mut self, mut chunk: Bytes) -> Result<(), NetError> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -1466,11 +1494,26 @@ impl BodyWriter<'_> {
                 tee.extend_from_slice(&chunk);
             }
         }
-        if self.sink.deliver(FetchEvent::Data(chunk)) {
-            Ok(())
-        } else {
-            Err(NetError::Cancelled)
+        while !chunk.is_empty() {
+            self.pending
+                .push_back(chunk.split_to(BODY_PIECE.min(chunk.len())));
         }
+        Ok(())
+    }
+
+    /// Deliver what is queued, waiting (as a task) for room before each
+    /// piece.
+    async fn flush(&mut self) -> Result<(), NetError> {
+        while !self.pending.is_empty() {
+            std::future::poll_fn(|cx| self.sink.poll_room(cx)).await;
+            let Some(piece) = self.pending.pop_front() else {
+                break;
+            };
+            if !self.sink.deliver(FetchEvent::Data(piece)) {
+                return Err(NetError::Cancelled);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1536,15 +1579,10 @@ async fn deliver_http(
     let max = inner.config.max_body_size;
     match body {
         HopBody::Stored(bytes) => {
-            let mut writer = BodyWriter {
-                sink,
-                decoded: 0,
-                max,
-                tee: None,
-                tee_limit: 0,
-            };
+            let mut writer = BodyWriter::new(sink, max, None, 0);
             if !no_body {
                 writer.write(bytes)?;
+                writer.flush().await?;
             }
             rec.decoded = writer.decoded;
             Ok(())
@@ -1566,13 +1604,12 @@ async fn deliver_http(
             {
                 return Err(NetError::BodyTooLarge { limit: max });
             }
-            let mut writer = BodyWriter {
+            let mut writer = BodyWriter::new(
                 sink,
-                decoded: 0,
                 max,
-                tee: store.as_ref().map(|_| BytesMut::new()),
-                tee_limit: inner.cache.max_entry_bytes(),
-            };
+                store.as_ref().map(|_| BytesMut::new()),
+                inner.cache.max_entry_bytes(),
+            );
             let idle_timeout = inner.config.body_idle_timeout;
             loop {
                 let frame = match tokio::time::timeout(idle_timeout, incoming.frame()).await {
@@ -1591,15 +1628,26 @@ async fn deliver_http(
                 };
                 rec.encoded += data.len() as u64;
                 match &mut decoder {
-                    None => writer.write(data)?,
-                    Some(decoder) => decoder.feed(&data, &mut |chunk: &[u8]| {
-                        writer.write(Bytes::copy_from_slice(chunk))
-                    })?,
+                    None => {
+                        writer.write(data)?;
+                        writer.flush().await?;
+                    }
+                    Some(decoder) => {
+                        decoder.push(&data);
+                        while let Some(piece) = decoder.pull()? {
+                            writer.write(piece)?;
+                            writer.flush().await?;
+                        }
+                    }
                 }
                 rec.decoded = writer.decoded;
             }
             if let Some(decoder) = &mut decoder {
-                decoder.finish(&mut |chunk: &[u8]| writer.write(Bytes::copy_from_slice(chunk)))?;
+                decoder.end();
+                while let Some(piece) = decoder.pull()? {
+                    writer.write(piece)?;
+                    writer.flush().await?;
+                }
             }
             rec.decoded = writer.decoded;
             if connection_reusable(&headers) {
@@ -1650,18 +1698,13 @@ async fn deliver_local(
     if !sink.deliver(FetchEvent::Head(Box::new(head))) {
         return Err(NetError::Cancelled);
     }
-    let mut writer = BodyWriter {
-        sink,
-        decoded: 0,
-        max: inner.config.max_body_size,
-        tee: None,
-        tee_limit: 0,
-    };
+    let mut writer = BodyWriter::new(sink, inner.config.max_body_size, None, 0);
     let head_only = st.method == Method::HEAD;
     match local.body {
         LocalBody::Bytes(bytes) => {
             if !head_only {
                 writer.write(bytes)?;
+                writer.flush().await?;
             }
         }
         LocalBody::File(mut file) => {
@@ -1673,6 +1716,7 @@ async fn deliver_local(
                         break;
                     }
                     writer.write(buf.freeze())?;
+                    writer.flush().await?;
                 }
             }
         }

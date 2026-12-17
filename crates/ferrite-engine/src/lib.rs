@@ -15,6 +15,7 @@
 //! - `script`: the per-document script runtime, the streaming HTML parser
 //!   driver (`script::parse`) and script elements (`script::loading`)
 //! - `web_storage`: `localStorage` and the `storage` events between tabs
+//! - `process`: tabs in their own processes
 //! - `loader`: the single event channel; fetches and off-thread decodes
 //! - [`fixup`]: address-bar input → URL
 //! - `documents`, `internal_pages`: documents built from responses, and
@@ -35,6 +36,7 @@ mod images;
 mod internal_pages;
 mod loader;
 mod page;
+mod process;
 mod script;
 mod srcset;
 mod tab;
@@ -44,11 +46,15 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use ferrite_gfx::{CompatLog, Size, TextMeasurer};
-use ferrite_net::NetService;
+use ferrite_net::Fetcher;
 
 pub use headless::{DEFAULT_LOAD_TIMEOUT, HeadlessPage};
 pub use messages::{EngineCommand, EngineEvent, Frame, InputEvent, SecurityState, TabId};
 pub use page::{FailedLoad, PageTimings};
+pub use process::{
+    ProcessConfig, ProcessLimits, ProcessTab, RendererCommand, end_renderers, run_renderer,
+    spawn_tab_process, stdio,
+};
 pub use script::{
     ConsoleEntry, ConsoleLevel, DocumentReadyState, DocumentWriteError, MAX_CONSOLE_ENTRIES,
 };
@@ -77,12 +83,24 @@ use loader::Msg;
 /// (the UI implementation pushes into an async channel and wakes GPUI).
 pub trait EventSink: Send + Sync {
     fn send(&self, tab: TabId, event: EngineEvent);
+
+    /// The tab's event loop answers a `Msg::Ping(n)`: it has handled
+    /// everything sent before it. Only a tab that is watched in its own
+    /// process is pinged; the default does nothing.
+    fn pong(&self, _tab: TabId, _n: u64) {}
+
+    /// The engine is about to commit the document at `url` (or its crash
+    /// page, or the blank page of a fresh engine): after the previous
+    /// document has been unloaded and before the new one can load
+    /// anything. A tab in its own process tells the browser, which then
+    /// knows whose requests follow; the default does nothing.
+    fn committing(&self, _tab: TabId, _url: &url::Url) {}
 }
 
 /// Shared services every tab uses.
 #[derive(Clone)]
 pub struct EngineConfig {
-    pub net: Arc<NetService>,
+    pub net: Arc<dyn Fetcher>,
     pub text: Arc<dyn TextMeasurer>,
     /// Template for non-URL address bar input; `%s` is the percent-encoded query.
     pub search_url: String,
@@ -152,6 +170,73 @@ pub fn spawn_tab(
 /// Test support. Not part of the browser's API.
 #[doc(hidden)]
 pub mod testing {
+    use std::io;
+    use std::sync::Arc;
+
+    use ferrite_gfx::{Size, TextMeasurer};
+
+    use crate::{EventSink, ProcessConfig, ProcessTab, TabId};
+
+    /// A tab whose renderer runs in a thread of this process, joined to the
+    /// browser's side by in-memory pipes of `pipe_capacity` bytes (a small one
+    /// pushes back as an operating system's pipe does). The renderer uses
+    /// `renderer_text`, and the Boa engine for scripts. `config.command` is
+    /// not used.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors `spawn_tab_process` plus the two knobs of the test"
+    )]
+    pub fn spawn_tab_over_pipes(
+        id: TabId,
+        config: &ProcessConfig,
+        viewport: Size,
+        device_pixel_ratio: f32,
+        initial: Option<String>,
+        events: Arc<dyn EventSink>,
+        renderer_text: Arc<dyn TextMeasurer>,
+        pipe_capacity: usize,
+    ) -> io::Result<ProcessTab> {
+        crate::process::spawn_over_pipes(
+            id,
+            config,
+            viewport,
+            device_pixel_ratio,
+            initial,
+            events,
+            crate::process::Watchdog::shared(),
+            renderer_text,
+            None,
+            pipe_capacity,
+        )
+    }
+
+    /// Threads of renderer connections (readers, writers, spawners and
+    /// in-process renderers) that are running now.
+    pub fn live_connection_threads() -> usize {
+        crate::process::live_threads()
+    }
+
+    /// Renderer processes that were started and have not been collected.
+    pub fn unreaped_renderers() -> usize {
+        crate::process::unreaped_children()
+    }
+
+    /// The bytes a renderer's stream starts with.
+    pub fn handshake_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let _ = ferrite_ipc::write_handshake(&mut bytes);
+        bytes
+    }
+
+    /// One framed message of a renderer saying the title changed: for
+    /// scripted renderers that flood the browser.
+    pub fn title_event_message(title: &str) -> Vec<u8> {
+        let message = crate::process::testing_title_event(title);
+        let mut bytes = Vec::new();
+        let _ = ferrite_ipc::write_message(&mut bytes, &message);
+        bytes
+    }
+
     /// Make every navigation whose final URL contains `trigger` panic
     /// while its response is processed (crash-recovery tests). `None`
     /// clears it. Process-wide.

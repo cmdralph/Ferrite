@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ferrite",
     "crates/ferrite-gfx",
+    "crates/ferrite-ipc",
     "crates/ferrite-net",
     "crates/ferrite-html",
     "crates/ferrite-xml",
@@ -33,6 +34,7 @@ publish = false
 [workspace.dependencies]
 # --- our crates -------------------------------------------------------------
 ferrite-gfx = { path = "crates/ferrite-gfx" }
+ferrite-ipc = { path = "crates/ferrite-ipc" }
 ferrite-net = { path = "crates/ferrite-net" }
 ferrite-html = { path = "crates/ferrite-html" }
 ferrite-xml = { path = "crates/ferrite-xml" }

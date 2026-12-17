@@ -3,13 +3,15 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 /// Per-origin quota, in UTF-16 code units of keys plus values: 5 MiB worth
 /// (the de-facto limit of every engine; Storage §4.2 leaves the "quota" of a
 /// bottle to the user agent).
 pub const QUOTA_CODE_UNITS: usize = 5 * 1024 * 1024;
 
 /// Web Storage failures surfaced to script.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum StorageError {
     /// HTML §12.2.1 `setItem()` step 4: the new value does not fit; the
     /// bindings throw a "QuotaExceededError" DOMException. Nothing changed.
@@ -20,7 +22,7 @@ pub enum StorageError {
 /// A change to an area, carrying what HTML §12.2.4 "broadcast" needs to
 /// fire `storage` events at other same-origin documents. `clear()` reports
 /// all three fields as `None`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageChange {
     pub key: Option<String>,
     pub old: Option<String>,
@@ -359,5 +361,35 @@ mod tests {
         assert_eq!(change.old.as_deref(), Some("1"));
         assert_eq!(change.new.as_deref(), Some("3"));
         assert_eq!(a.keys().collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
+    fn changes_and_errors_survive_the_message_format() {
+        let changes = [
+            StorageChange {
+                key: Some("k".into()),
+                old: None,
+                new: Some("v".into()),
+            },
+            StorageChange {
+                key: None,
+                old: None,
+                new: None,
+            },
+        ];
+        for change in changes {
+            let bytes = ferrite_ipc::to_bytes(&change).unwrap();
+            assert_eq!(
+                ferrite_ipc::from_bytes::<StorageChange>(&bytes).unwrap(),
+                change
+            );
+        }
+        let bytes = ferrite_ipc::to_bytes(&StorageError::QuotaExceeded).unwrap();
+        assert_eq!(
+            ferrite_ipc::from_bytes::<StorageError>(&bytes).unwrap(),
+            StorageError::QuotaExceeded
+        );
+        // A variant that does not exist is an error, not a panic.
+        assert!(ferrite_ipc::from_bytes::<StorageError>(&[7]).is_err());
     }
 }
