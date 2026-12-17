@@ -61,14 +61,39 @@ mod unix {
                 sleep_forever()
             }
             "memory" => {
-                // 200 MB that are really used.
-                let hog = vec![0xa5_u8; 200 << 20];
+                // 200 MB that are really used, and that the system cannot
+                // compress when memory is short (a constant byte would
+                // shrink to nothing, and leave the resident size small).
+                let mut hog = vec![0_u8; 200 << 20];
+                fill_incompressible(&mut hog);
                 std::hint::black_box(&hog);
                 std::mem::forget(hog);
                 real()
             }
             "exit3" => std::process::exit(3),
             other => panic!("no renderer scenario {other}"),
+        }
+    }
+
+    /// Pseudo-random bytes: one block of xorshift output, copied to every
+    /// 16 KiB page with the page's number mixed into its first word, so
+    /// that no page equals another and none can be compressed.
+    fn fill_incompressible(buffer: &mut [u8]) {
+        const PAGE: usize = 16 << 10;
+        let mut block = [0_u8; PAGE];
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        for word in block.chunks_exact_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            word.copy_from_slice(&x.to_le_bytes());
+        }
+        for (number, page) in buffer.chunks_mut(PAGE).enumerate() {
+            page.copy_from_slice(&block[..page.len()]);
+            let mixed = (number as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            for (byte, mix) in page.iter_mut().zip(mixed.to_le_bytes()) {
+                *byte ^= mix;
+            }
         }
     }
 
@@ -154,7 +179,7 @@ mod unix {
 
     /// `ps`'s state of a process: `None` when there is no such process.
     fn state_of(pid: u32) -> Option<String> {
-        let out = Command::new("ps")
+        let out = Command::new("/bin/ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
             .output()
             .unwrap();
@@ -195,8 +220,15 @@ mod unix {
             .collect()
     }
 
+    /// `LoadFinished`, with the generous wait of tests of processes.
+    fn wait_finished(sink: &FakeSink) {
+        sink.wait_for_within(WAIT, "LoadFinished", |e| {
+            e.iter().any(|e| matches!(e, EngineEvent::LoadFinished))
+        });
+    }
+
     fn wait_crash(sink: &FakeSink) -> String {
-        let events = sink.wait_for("a crash", |e| {
+        let events = sink.wait_for_within(WAIT, "a crash", |e| {
             e.iter().any(|e| matches!(e, EngineEvent::Crashed { .. }))
         });
         events
@@ -258,8 +290,8 @@ mod unix {
         let config = process_config("real", ProcessLimits::default());
         let tab = start(&config, 1, &sink);
         navigate(&tab, &server.url("/"));
-        sink.wait_finished();
-        sink.wait_for("the fetched text in a frame", |e| glyphs(e) >= 12);
+        wait_finished(&sink);
+        sink.wait_for_within(WAIT, "the fetched text in a frame", |e| glyphs(e) >= 12);
         let down = |x| {
             EngineCommand::Input(InputEvent::MouseDown {
                 position: Point::new(x, 10.0),
@@ -277,7 +309,7 @@ mod unix {
         };
         assert!(tab.send(down(10.0)));
         assert!(tab.send(up(10.0)));
-        sink.wait_for("the click", |e| {
+        sink.wait_for_within(WAIT, "the click", |e| {
             e.iter()
                 .any(|e| matches!(e, EngineEvent::TitleChanged(t) if t == "clicked"))
         });
@@ -286,7 +318,7 @@ mod unix {
             modifiers: Modifiers::default(),
             repeat: false,
         })));
-        sink.wait_for("the key", |e| {
+        sink.wait_for_within(WAIT, "the key", |e| {
             e.iter()
                 .any(|e| matches!(e, EngineEvent::TitleChanged(t) if t == "key q"))
         });
@@ -305,7 +337,7 @@ mod unix {
         let tab = start(&config, 2, &sink);
         let pid = wait_for_pid(&tab);
         navigate(&tab, "about:blank");
-        sink.wait_finished();
+        wait_finished(&sink);
         let status = Command::new("kill")
             .args(["-9", &pid.to_string()])
             .status()
@@ -328,7 +360,7 @@ mod unix {
         let tab = start(&config, 3, &sink);
         let pid = wait_for_pid(&tab);
         navigate(&tab, "about:blank");
-        sink.wait_finished();
+        wait_finished(&sink);
         let begun = Instant::now();
         tab.kill();
         assert!(begun.elapsed() < Duration::from_secs(1));
@@ -355,7 +387,7 @@ mod unix {
         let tab = start(&config, 4, &sink);
         let pid = wait_for_pid(&tab);
         navigate(&tab, &server.url("/"));
-        sink.wait_for("unresponsive", |e| {
+        sink.wait_for_within(WAIT, "unresponsive", |e| {
             e.iter().any(|e| matches!(e, EngineEvent::Unresponsive))
         });
         // The UI offers to close the page: the process goes, hung or not.
@@ -391,7 +423,7 @@ mod unix {
         );
         let begun = Instant::now();
         let tab = start(&config, 6, &sink);
-        let events = sink.wait_for("3000 titles", |e| {
+        let events = sink.wait_for_within(WAIT, "3000 titles", |e| {
             e.iter()
                 .filter(|e| matches!(e, EngineEvent::TitleChanged(_)))
                 .count()
@@ -510,7 +542,7 @@ mod unix {
         for tab in &tabs {
             navigate(tab, "about:blank");
         }
-        sink.wait_for("six loads", |e| {
+        sink.wait_for_within(WAIT, "six loads", |e| {
             e.iter()
                 .filter(|e| matches!(e, EngineEvent::LoadFinished))
                 .count()
@@ -543,16 +575,16 @@ mod unix {
         let tab_a = start(&config, 31, &a);
         let tab_b = start(&config, 32, &b);
         navigate(&tab_a, &server.url("/listen"));
-        a.wait_for("ready", |e| {
+        a.wait_for_within(WAIT, "ready", |e| {
             e.iter()
                 .any(|e| matches!(e, EngineEvent::TitleChanged(t) if t == "ready null"))
         });
         navigate(&tab_b, &server.url("/write"));
-        b.wait_for("the write", |e| {
+        b.wait_for_within(WAIT, "the write", |e| {
             e.iter()
                 .any(|e| matches!(e, EngineEvent::TitleChanged(t) if t == "wrote"))
         });
-        a.wait_for("the storage event", |e| {
+        a.wait_for_within(WAIT, "the storage event", |e| {
             e.iter()
                 .any(|e| matches!(e, EngineEvent::TitleChanged(t) if t == "storage k=v"))
         });

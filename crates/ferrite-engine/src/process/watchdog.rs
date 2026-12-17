@@ -342,7 +342,7 @@ impl Watchdog {
     /// The browser's watchdog, started the first time it is asked for.
     pub(crate) fn shared() -> Arc<Self> {
         static SHARED: OnceLock<Arc<Watchdog>> = OnceLock::new();
-        Arc::clone(SHARED.get_or_init(|| Self::new(Arc::new(SystemSampler))))
+        Arc::clone(SHARED.get_or_init(|| Self::new(Arc::new(SystemSampler::default()))))
     }
 
     fn send(&self, command: Command) {

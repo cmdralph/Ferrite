@@ -251,7 +251,18 @@ impl FakeSink {
 
     /// Wait until `pred` holds for the recorded events (10 s).
     pub fn wait_for(&self, what: &str, pred: impl Fn(&[EngineEvent]) -> bool) -> Vec<EngineEvent> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        self.wait_for_within(Duration::from_secs(10), what, pred)
+    }
+
+    /// Wait until `pred` holds for the recorded events, at most `timeout`
+    /// (tests of processes on a busy machine).
+    pub fn wait_for_within(
+        &self,
+        timeout: Duration,
+        what: &str,
+        pred: impl Fn(&[EngineEvent]) -> bool,
+    ) -> Vec<EngineEvent> {
+        let deadline = Instant::now() + timeout;
         let mut events = self.events.lock().unwrap();
         loop {
             if pred(&events) {
