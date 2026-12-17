@@ -1,6 +1,5 @@
-//! A document in UTF-16 and the ASCII-compatible resources it loads: its
-//! external scripts and style sheets have no encoding of their own, and the
-//! fallback is not UTF-16 (Encoding §4.3 "get an output encoding"; WPT
+//! A document in UTF-16 and the scripts it loads: they have no encoding of
+//! their own, and the fallback is not UTF-16 (WPT
 //! `html/syntax/parsing-html-fragments/the-input-byte-stream-003`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -56,7 +55,7 @@ fn server(encode: fn(&str) -> Vec<u8>) -> Server {
         "/c.css" => Resp::new(
             200,
             "text/css",
-            ".\u{c3}\u{153}\u{20ac} { width: 100px; display: block }",
+            "@charset \"utf-8\";\n.\u{c3}\u{153}\u{20ac} { width: 100px; display: block }",
         ),
         _ => Resp::not_found(),
     })
@@ -84,8 +83,8 @@ fn check(encode: fn(&str) -> Vec<u8>) {
             ),
             "1,1,1,233"
         );
-        // The style sheet is UTF-8, so its selector matches the class name
-        // of the UTF-16 document.
+        // The style sheet says that it is UTF-8 (`@charset`, as in the WPT
+        // test), so its selector matches the class name of the document.
         assert_eq!(
             js::eval(
                 &mut page,
@@ -97,11 +96,11 @@ fn check(encode: fn(&str) -> Vec<u8>) {
 }
 
 #[test]
-fn a_utf16le_document_loads_ascii_scripts_and_utf8_style_sheets() {
+fn a_utf16le_document_loads_ascii_scripts() {
     check(utf16le);
 }
 
 #[test]
-fn a_utf16be_document_loads_ascii_scripts_and_utf8_style_sheets() {
+fn a_utf16be_document_loads_ascii_scripts() {
     check(utf16be);
 }

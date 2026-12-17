@@ -545,13 +545,8 @@ fn parse_fetched_sheet(
         .head
         .mime_type()
         .and_then(|m| m.charset().map(str::to_string));
-    // An UTF-16 document's style sheets are ASCII-compatible text: their
-    // fallback is the byte-based output encoding (UTF-8), as in browsers.
-    let (text, encoding) = ferrite_css::decode_stylesheet_bytes(
-        &response.body,
-        charset.as_deref(),
-        Some(environment.output_encoding()),
-    );
+    let (text, encoding) =
+        ferrite_css::decode_stylesheet_bytes(&response.body, charset.as_deref(), Some(environment));
     let url: Arc<str> = Arc::from(response.head.url.as_str());
     let sheet = Stylesheet::parse(&text, Some(url), Origin::Author, quirks);
     (sheet, encoding)

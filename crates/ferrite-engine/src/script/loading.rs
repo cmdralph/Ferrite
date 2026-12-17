@@ -568,11 +568,14 @@ impl Page {
                 return Prepared::Nothing;
             }
         }
-        // Step 23: the `charset` attribute's encoding, else the document's,
-        // as a byte-based one: scripts and style sheets are ASCII-compatible
-        // text, so an UTF-16 document's fallback is UTF-8 (Encoding §4.3
-        // "get an output encoding"; what browsers do). Only a BOM or the
-        // response's `charset` makes a script UTF-16.
+        // Step 23: the `charset` attribute's encoding, else the document's.
+        // A deliberate departure from the letter of HTML, which would make
+        // an external script of a UTF-16 document UTF-16 too: browsers use
+        // the byte-based equivalent of the document's encoding (UTF-16 gives
+        // UTF-8, Encoding "get an output encoding"), because a script is
+        // ASCII-compatible text; WPT `the-input-byte-stream-003` and `-004`
+        // load `testharness.js` this way. Only a BOM, the `charset`
+        // attribute or the response's `charset` make a script UTF-16.
         let encoding = charset
             .and_then(|c| Encoding::for_label(c.trim().as_bytes()))
             .unwrap_or(self.encoding().output_encoding());

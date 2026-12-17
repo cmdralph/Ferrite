@@ -17,8 +17,8 @@ use crate::script::bindings::with_page;
 
 /// What a document's cookie access comes to (HTML §3.1.5 steps 1 and 2).
 enum Access {
-    /// "Cookie-averse": no browsing context, or a URL that is not of a
-    /// network scheme (`about:`, `data:`, `file:`, `blob:`, `ferrite:`).
+    /// "Cookie-averse": no browsing context, or a URL that is not
+    /// `http(s):` (`about:`, `data:`, `file:`, `blob:`, `ferrite:`).
     Averse,
     /// An opaque origin: `SecurityError`.
     Opaque,
@@ -27,10 +27,13 @@ enum Access {
 }
 
 /// A cookie-averse document: one without a browsing context or whose URL's
-/// scheme is not a network scheme (HTML §3.1.5).
+/// scheme is not a network scheme (HTML §3.1.5; the engine loads no `ftp:`).
+/// An `http(s):` URL's origin is always a tuple, and the engine has no
+/// sandboxed documents, so [`Access::Opaque`] is not reachable today; it is
+/// what the day sandboxing arrives needs.
 fn access(realm: &mut dyn Realm, document: ferrite_dom::NodeId) -> Result<Access, Throw> {
     with_page(realm, |page| {
-        if document != page.doc.root() || !matches!(page.url.scheme(), "http" | "https" | "ftp") {
+        if document != page.doc.root() || !matches!(page.url.scheme(), "http" | "https") {
             Access::Averse
         } else if page.url.origin().is_tuple() {
             Access::Allowed(page.url.clone())
