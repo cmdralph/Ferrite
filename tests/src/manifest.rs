@@ -33,8 +33,7 @@
 //!   `META: script=` include that is not vendored: `/resources/testdriver.js`,
 //!   `/common/*.js`, ...), except that a `.sub.` file is run when the
 //!   harness's server can substitute every `{{…}}` in it. Every testharness.js
-//!   test is loaded from that server ([`Load::Http`], [`crate::server`]);
-//!   reftests are loaded from `file:` URLs.
+//!   test is loaded from that server ([`Load::Http`], [`crate::server`]).
 //! - **NOTRUN** (discovered and counted, but not rendered): print reftests
 //!   (`-print` files or a `print` directory: they need paged rendering),
 //!   `<meta name=flags>` containing `paged`, `interact`, `userstyle` or
@@ -42,6 +41,9 @@
 //!   wptserve); SVG documents (no SVG support); missing or non-local
 //!   references; a root-relative `<script src>` (WPT's shared helpers, such
 //!   as `/common/reftest-wait.js`) that is not in the vendored subset.
+//! - Reftest documents that need HTTP (`<meta name=flags content=http>`, or
+//!   a `.headers` file next to the document) are loaded from the loopback
+//!   server ([`Load::Http`]); every other reftest document from a `file:` URL.
 //! - **Fuzzy** annotations: [`crate::fuzzy`]; a per-reference annotation
 //!   applies to the reference whose resolved URL equals the resolved
 //!   prefix, an unprefixed one to every other reference of the file.
@@ -127,8 +129,9 @@ pub enum Load {
     /// `HeadlessPage::load_bytes` with its XML content type (the engine's
     /// XML parser).
     PreprocessXhtml,
-    /// A testharness.js test: `HeadlessPage::load_url` with its URL on the
-    /// harness's loopback HTTP server ([`crate::server`]), which resolves
+    /// A testharness.js test or a reftest document that needs HTTP:
+    /// `HeadlessPage::load_url` with its URL on the harness's loopback HTTP
+    /// server ([`crate::server`]), which resolves
     /// root-relative URLs as WPT's server does, and builds the wrapper
     /// document of a `.any.js` / `.window.js` file
     /// ([`crate::testharness::any_wrapper`]; the document id names the
@@ -225,6 +228,9 @@ struct FileInfo {
     fuzzy: Vec<(Option<Result<String, String>>, Fuzzy)>,
     invalid_fuzzy: Vec<String>,
     flags: Vec<String>,
+    /// A `.headers` file sits next to the document (its response headers
+    /// only exist on a server).
+    headers_file: bool,
     testharness: bool,
     /// `<meta name=timeout content=long>`.
     timeout_long: bool,
@@ -239,7 +245,15 @@ struct FileInfo {
 }
 
 impl FileInfo {
+    /// How a reftest document is loaded. A document that declares
+    /// `<meta name=flags content=http>` (WPT: "requires HTTP", as opposed to
+    /// `file:`), or has a `.headers` file, is served by the loopback server:
+    /// its transport charset, language or `Link` header cannot be seen on a
+    /// `file:` URL, and the test would be about something else.
     fn load(&self) -> Load {
+        if self.flags.iter().any(|f| f == "http") || self.headers_file {
+            return Load::Http;
+        }
         match self.kind {
             Some(SourceKind::Xhtml) if self.needs_root_mapping => Load::PreprocessXhtml,
             Some(SourceKind::Html) if self.needs_root_mapping => Load::PreprocessHtml,
@@ -289,6 +303,9 @@ fn inspect(locations: &Locations, id: &str) -> FileInfo {
         return info;
     }
     info.exists = true;
+    let mut sidecar = path.clone().into_os_string();
+    sidecar.push(".headers");
+    info.headers_file = Path::new(&sidecar).is_file();
     if meta.len() > MAX_DOCUMENT_BYTES {
         info.too_large = true;
         return info;

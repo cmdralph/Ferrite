@@ -12,10 +12,12 @@
 //!   is the origin unless the document id carries a `#fragment` (the
 //!   navigation then scrolls to the indicated part, HTML §7.4.6.4, as a
 //!   browser window shows it; fixed content stays put against it);
-//! - reftests load from `file:` URLs ([`crate::paths`]) through a
-//!   [`NetService`] with no network access needed; testharness.js tests load
-//!   from the loopback HTTP server of [`crate::server`] (`Load::Http`), each
-//!   with an empty cookie jar and HTTP cache; XML documents (XHTML,
+//! - documents load from `file:` URLs ([`crate::paths`]) through a
+//!   [`NetService`] with no network access needed, except testharness.js
+//!   tests and the reftest documents that need HTTP (`<meta name=flags
+//!   content=http>`, a `.headers` file): those load from the loopback HTTP
+//!   server of [`crate::server`] (`Load::Http`); testharness.js tests get an
+//!   empty cookie jar and HTTP cache each; XML documents (XHTML,
 //!   `.xml`, `.svg`) go through the engine's XML parser like any `file:`
 //!   load, or, when their root-relative URLs need mapping, as bytes with
 //!   their XML content type ([`HeadlessPage::load_bytes`]);

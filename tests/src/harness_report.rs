@@ -630,7 +630,7 @@ pub fn testing_md_section(record: &RunRecord, baseline_len: usize) -> String {
         s,
         "The tests are loaded from a loopback HTTP server (`tests/src/server.rs`: \
          `http://127.0.0.1:<port>`, shown in names and messages as `http://web-platform.test:8000`), \
-         as WPT's server serves them; reftests are loaded from `file:` URLs. The server serves the \
+         as WPT's server serves them (reftests are loaded from `file:` URLs, except those that need HTTP). The server serves the \
          files below the vendored WPT root with WPT's MIME types and `.headers` files, builds the \
          wrapper documents of `.any.js` and `.window.js` files, and substitutes `{{{{host}}}}`, \
          `{{{{ports[http][0]}}}}`, `{{{{location[...]}}}}` and `{{{{GET[...]}}}}` in `.sub.` files. \

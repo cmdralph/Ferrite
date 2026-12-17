@@ -230,7 +230,11 @@ look at their URL, origin, MIME types and headers. Each worker process
 starts its own server (`EngineRenderer::new`) on a free port of `127.0.0.1`
 (and only there) and stops it when it ends; root-relative URLs resolve
 natively, so the document is not preprocessed. Reftests stay on `file:`
-URLs. Before each test the cookie jar and the HTTP cache are emptied (one
+URLs, except the documents that need HTTP: `<meta name=flags content=http>`
+(WPT: "requires HTTP"; 22 CSS2 documents: stylesheet and transport charsets,
+`Content-Language`, `Link`) or a `.headers` file next to the document; they
+are loaded from the server like a test (their references and the other
+documents are not). Before each test the cookie jar and the HTTP cache are emptied (one
 origin per worker).
 
 The server answers `GET` and `HEAD` (one request per connection, one thread

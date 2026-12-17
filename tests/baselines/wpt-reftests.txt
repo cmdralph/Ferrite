@@ -4787,6 +4787,11 @@ css/CSS2/stacking-context/opacity-affects-block-in-inline.html
 css/CSS2/stacking-context/root-element-creates-stacking-context.html
 css/CSS2/stacking-context/zindex-affects-block-in-inline.html
 css/CSS2/syntax/at-charset-001.xht
+css/CSS2/syntax/at-charset-002.xht
+css/CSS2/syntax/at-charset-003.xht
+css/CSS2/syntax/at-charset-004.xht
+css/CSS2/syntax/at-charset-005.xht
+css/CSS2/syntax/at-charset-006.xht
 css/CSS2/syntax/at-charset-007.xht
 css/CSS2/syntax/at-charset-008.xht
 css/CSS2/syntax/at-charset-009.xht
@@ -4886,6 +4891,12 @@ css/CSS2/syntax/case-sensitive-005.xht
 css/CSS2/syntax/case-sensitive-006.html
 css/CSS2/syntax/case-sensitive-007.xht
 css/CSS2/syntax/character-encoding-031.xht
+css/CSS2/syntax/character-encoding-032.xht
+css/CSS2/syntax/character-encoding-033.xht
+css/CSS2/syntax/character-encoding-034.xht
+css/CSS2/syntax/character-encoding-035.xht
+css/CSS2/syntax/character-encoding-036.xht
+css/CSS2/syntax/character-encoding-037.xht
 css/CSS2/syntax/character-encoding-041.xht
 css/CSS2/syntax/characters-0080-009F-001.xht
 css/CSS2/syntax/colors-001.xht
@@ -4903,6 +4914,7 @@ css/CSS2/syntax/comments-006.xht
 css/CSS2/syntax/comments-007.xht
 css/CSS2/syntax/comments-008.xht
 css/CSS2/syntax/comments-009.xht
+css/CSS2/syntax/content-type-000.xht
 css/CSS2/syntax/content-type-001.xht
 css/CSS2/syntax/core-syntax-001.xht
 css/CSS2/syntax/core-syntax-006.xht
