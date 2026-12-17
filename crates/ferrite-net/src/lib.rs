@@ -103,7 +103,9 @@ pub use data_url::{DataUrl, forgiving_base64_decode, process_data_url};
 pub use date::{format_http_date, parse_cookie_date, parse_http_date};
 pub use error::{NetError, TimeoutPhase};
 pub use fetcher::{ClientInfo, Fetcher};
-pub use handle::{Canceller, FetchEvent, FetchEventSink, FetchHandle};
+pub use handle::{
+    Canceller, FetchEvent, FetchEventSink, FetchHandle, creating_socket, starting_process,
+};
 pub use hooks::{
     InterceptDecision, NetObserver, RequestFinishedEvent, RequestInfo, RequestInterceptor,
     RequestRedirectedEvent, RequestStartedEvent, SchemeHandler,

@@ -49,12 +49,45 @@ pub trait FetchEventSink: Send + 'static {
         None
     }
 
-    /// Whether `deliver` would wait for room now. The network service then
-    /// runs it where waiting does not hold up other fetches. The default is
-    /// no: a sink that never waits.
-    fn congested(&self) -> bool {
-        false
+    /// Whether the sink has room for body data now. While it has not, the
+    /// fetch's task waits (and holds up no thread) before it delivers more:
+    /// the sink wakes the task through `cx` when there is room again, or when
+    /// it is gone. `deliver` itself must not wait. The default is room
+    /// always: a sink that never waits.
+    fn poll_room(&mut self, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        std::task::Poll::Ready(())
     }
+}
+
+/// Descriptors are created in two steps on macOS (and wherever the system
+/// lacks an atomic close-on-exec): the socket or pipe first, its
+/// close-on-exec flag a moment later. A child started in between inherits it:
+/// the socket of another tab's connection, or the pipe of another renderer.
+/// So a process is started only while no socket is being created
+/// ([`starting_process`], exclusive) and a socket is created only while no
+/// process is being started ([`creating_socket`], shared with the other
+/// socket creations).
+static DESCRIPTOR_CREATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Run `create`, which makes a socket, while no child process is being started
+/// (see [`starting_process`]). `create` must only create the socket: it must
+/// not wait.
+pub fn creating_socket<R>(create: impl FnOnce() -> R) -> R {
+    let _shared = DESCRIPTOR_CREATION
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    create()
+}
+
+/// Run `start`, which starts a child process (and creates the pipes it
+/// needs), while no socket of this crate is being created and no other
+/// process is being started: the child inherits no descriptor that is not
+/// yet marked close-on-exec. `start` must only spawn: it must not wait.
+pub fn starting_process<R>(start: impl FnOnce() -> R) -> R {
+    let _exclusive = DESCRIPTOR_CREATION
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    start()
 }
 
 impl FetchEventSink for Sender<FetchEvent> {
@@ -76,8 +109,8 @@ impl FetchEventSink for Box<dyn FetchEventSink> {
         (**self).body_limit()
     }
 
-    fn congested(&self) -> bool {
-        (**self).congested()
+    fn poll_room(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        (**self).poll_room(cx)
     }
 }
 

@@ -1439,30 +1439,72 @@ fn response_head(
     }
 }
 
-/// Run `f`, which may wait, so that the waiting does not take a worker of
-/// the runtime from other fetches: on a multi-threaded runtime the worker's
-/// other tasks move to another thread first.
-fn in_blocking_section<R>(f: impl FnOnce() -> R) -> R {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
-        }
-        _ => f(),
-    }
-}
+/// The most body bytes in one `Data` event: a larger chunk is cut, so that a
+/// sink with little room is not handed (and does not queue) more than a
+/// piece at once.
+const BODY_PIECE: usize = 64 * 1024;
+
+/// How much encoded input is fed to a content decoder at a time. The decoder
+/// hands its output to a callback that cannot wait, so the output of one
+/// slice is held until the sink has room: the less input, the less held.
+const DECODE_SLICE: usize = 1024;
+
+/// The most decoded bytes held at once for a sink that has no room, from one
+/// slice of input (a slice of an honest body decodes to a few KiB; the
+/// formats' own best ratios are about a thousand to one).
+const MAX_HELD_DECODED: usize = 16 << 20;
 
 /// Delivers decoded body chunks, enforcing the size limit and teeing into
 /// the cache buffer.
+///
+/// A sink that has no room ([`FetchEventSink::poll_room`]) does not make the
+/// fetch wait on a thread: [`write`](Self::write) only queues, and the
+/// fetch's task awaits room in [`flush`](Self::flush), which the caller runs
+/// after each `write` (the decoders call `write` from a callback that cannot
+/// await, which is why the two are apart).
 struct BodyWriter<'a> {
     sink: &'a mut dyn FetchEventSink,
     decoded: u64,
     max: u64,
     tee: Option<BytesMut>,
     tee_limit: usize,
+    /// What has not been delivered yet, in order.
+    pending: std::collections::VecDeque<Bytes>,
+    /// Bytes in `pending` that were copied out of a decoder.
+    held: usize,
 }
 
-impl BodyWriter<'_> {
-    fn write(&mut self, chunk: Bytes) -> Result<(), NetError> {
+impl<'a> BodyWriter<'a> {
+    fn new(
+        sink: &'a mut dyn FetchEventSink,
+        max: u64,
+        tee: Option<BytesMut>,
+        tee_limit: usize,
+    ) -> Self {
+        Self {
+            sink,
+            decoded: 0,
+            max,
+            tee,
+            tee_limit,
+            pending: std::collections::VecDeque::new(),
+            held: 0,
+        }
+    }
+
+    /// Queue what a decoder produced (a copy: it is held until the next
+    /// `flush`, so what one slice of input may produce is limited).
+    fn write_decoded(&mut self, chunk: &[u8]) -> Result<(), NetError> {
+        self.held += chunk.len();
+        if self.held > MAX_HELD_DECODED {
+            return Err(NetError::Decoding(
+                "a few bytes of the body decode to far too much".into(),
+            ));
+        }
+        self.write(Bytes::copy_from_slice(chunk))
+    }
+
+    fn write(&mut self, mut chunk: Bytes) -> Result<(), NetError> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -1478,20 +1520,29 @@ impl BodyWriter<'_> {
                 tee.extend_from_slice(&chunk);
             }
         }
-        let event = FetchEvent::Data(chunk);
-        let sink = &mut *self.sink;
-        // A sink that must wait (a reader that is slow to take the data)
-        // waits on a thread of its own, not on one of the service's workers.
-        let taken = if sink.congested() {
-            in_blocking_section(|| sink.deliver(event))
-        } else {
-            sink.deliver(event)
-        };
-        if taken {
-            Ok(())
-        } else {
-            Err(NetError::Cancelled)
+        while !chunk.is_empty() {
+            self.pending
+                .push_back(chunk.split_to(BODY_PIECE.min(chunk.len())));
         }
+        Ok(())
+    }
+
+    /// Deliver what is queued, waiting (as a task) for room before each
+    /// piece.
+    async fn flush(&mut self) -> Result<(), NetError> {
+        while let Some(piece) = self.pending.front() {
+            let length = piece.len();
+            std::future::poll_fn(|cx| self.sink.poll_room(cx)).await;
+            let Some(piece) = self.pending.pop_front() else {
+                break;
+            };
+            if !self.sink.deliver(FetchEvent::Data(piece)) {
+                return Err(NetError::Cancelled);
+            }
+            self.held = self.held.saturating_sub(length);
+        }
+        self.held = 0;
+        Ok(())
     }
 }
 
@@ -1557,15 +1608,10 @@ async fn deliver_http(
     let max = inner.config.max_body_size;
     match body {
         HopBody::Stored(bytes) => {
-            let mut writer = BodyWriter {
-                sink,
-                decoded: 0,
-                max,
-                tee: None,
-                tee_limit: 0,
-            };
+            let mut writer = BodyWriter::new(sink, max, None, 0);
             if !no_body {
                 writer.write(bytes)?;
+                writer.flush().await?;
             }
             rec.decoded = writer.decoded;
             Ok(())
@@ -1587,13 +1633,12 @@ async fn deliver_http(
             {
                 return Err(NetError::BodyTooLarge { limit: max });
             }
-            let mut writer = BodyWriter {
+            let mut writer = BodyWriter::new(
                 sink,
-                decoded: 0,
                 max,
-                tee: store.as_ref().map(|_| BytesMut::new()),
-                tee_limit: inner.cache.max_entry_bytes(),
-            };
+                store.as_ref().map(|_| BytesMut::new()),
+                inner.cache.max_entry_bytes(),
+            );
             let idle_timeout = inner.config.body_idle_timeout;
             loop {
                 let frame = match tokio::time::timeout(idle_timeout, incoming.frame()).await {
@@ -1612,15 +1657,25 @@ async fn deliver_http(
                 };
                 rec.encoded += data.len() as u64;
                 match &mut decoder {
-                    None => writer.write(data)?,
-                    Some(decoder) => decoder.feed(&data, &mut |chunk: &[u8]| {
-                        writer.write(Bytes::copy_from_slice(chunk))
-                    })?,
+                    None => {
+                        writer.write(data)?;
+                        writer.flush().await?;
+                    }
+                    Some(decoder) => {
+                        // In slices, with the sink's room awaited between
+                        // them: what a decoder makes of one slice is held
+                        // until then.
+                        for slice in data.chunks(DECODE_SLICE) {
+                            decoder.feed(slice, &mut |chunk: &[u8]| writer.write_decoded(chunk))?;
+                            writer.flush().await?;
+                        }
+                    }
                 }
                 rec.decoded = writer.decoded;
             }
             if let Some(decoder) = &mut decoder {
-                decoder.finish(&mut |chunk: &[u8]| writer.write(Bytes::copy_from_slice(chunk)))?;
+                decoder.finish(&mut |chunk: &[u8]| writer.write_decoded(chunk))?;
+                writer.flush().await?;
             }
             rec.decoded = writer.decoded;
             if connection_reusable(&headers) {
@@ -1671,18 +1726,13 @@ async fn deliver_local(
     if !sink.deliver(FetchEvent::Head(Box::new(head))) {
         return Err(NetError::Cancelled);
     }
-    let mut writer = BodyWriter {
-        sink,
-        decoded: 0,
-        max: inner.config.max_body_size,
-        tee: None,
-        tee_limit: 0,
-    };
+    let mut writer = BodyWriter::new(sink, inner.config.max_body_size, None, 0);
     let head_only = st.method == Method::HEAD;
     match local.body {
         LocalBody::Bytes(bytes) => {
             if !head_only {
                 writer.write(bytes)?;
+                writer.flush().await?;
             }
         }
         LocalBody::File(mut file) => {
@@ -1694,6 +1744,7 @@ async fn deliver_local(
                         break;
                     }
                     writer.write(buf.freeze())?;
+                    writer.flush().await?;
                 }
             }
         }

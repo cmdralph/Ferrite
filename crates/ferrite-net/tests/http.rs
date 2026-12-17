@@ -1355,3 +1355,159 @@ fn recorded_requests_helper_sanity() {
         "/p?a=1&b=%20"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A sink with no room holds no thread (SEC-7)
+// ---------------------------------------------------------------------------
+
+/// Room that a test opens and closes: a sink that has none makes the fetch's
+/// task wait, not a thread.
+#[derive(Default)]
+struct Gate {
+    open: std::sync::atomic::AtomicBool,
+    wakers: Mutex<Vec<std::task::Waker>>,
+}
+
+impl Gate {
+    fn open(&self) {
+        self.open.store(true, Ordering::SeqCst);
+        for waker in std::mem::take(&mut *self.wakers.lock().unwrap()) {
+            waker.wake();
+        }
+    }
+}
+
+struct GatedSink {
+    gate: Arc<Gate>,
+    delivered: Arc<AtomicUsize>,
+    done: std::sync::mpsc::Sender<Result<(), NetError>>,
+    waits: Arc<AtomicUsize>,
+}
+
+impl ferrite_net::FetchEventSink for GatedSink {
+    fn deliver(&mut self, event: FetchEvent) -> bool {
+        match event {
+            FetchEvent::Data(bytes) => {
+                self.delivered.fetch_add(bytes.len(), Ordering::SeqCst);
+            }
+            FetchEvent::Done(result) => {
+                let _ = self.done.send(result.map(|_| ()));
+            }
+            FetchEvent::Head(_) => {}
+        }
+        true
+    }
+
+    fn poll_room(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.gate.open.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(());
+        }
+        self.waits.fetch_add(1, Ordering::SeqCst);
+        self.gate.wakers.lock().unwrap().push(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+}
+
+/// Many fetches of big bodies that a sink cannot take yet wait without a
+/// thread, on a service with one worker: another fetch is answered at once,
+/// what was delivered is a piece or so each, and when there is room every
+/// body arrives whole.
+#[test]
+fn fetches_waiting_for_room_in_their_sink_hold_no_worker_and_complete_when_there_is_room() {
+    let net = service_with(NetConfig {
+        worker_threads: 1,
+        ..NetConfig::default()
+    });
+    let decoded = 3 * (1 << 19);
+    let url = format!(
+        "data:application/octet-stream;base64,{}",
+        "QUFB".repeat(decoded / 3)
+    );
+    let gate = Arc::new(Gate::default());
+    let waits = Arc::new(AtomicUsize::new(0));
+    let mut receivers = Vec::new();
+    let mut delivered = Vec::new();
+    for _ in 0..24 {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = net.fetch_with_sink(
+            Request::parse(&url).unwrap(),
+            GatedSink {
+                gate: gate.clone(),
+                delivered: count.clone(),
+                done: tx,
+                waits: waits.clone(),
+            },
+        );
+        delivered.push(count);
+        receivers.push(rx);
+    }
+    // They all reach the point where they wait.
+    let start = Instant::now();
+    while waits.load(Ordering::SeqCst) < 24 {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "they do not wait"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The single worker is free.
+    let begun = Instant::now();
+    assert_eq!(text(&get(&net, "data:text/plain,small").unwrap()), "small");
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    // Nothing but the first piece went to a sink that had no room.
+    for count in &delivered {
+        assert!(count.load(Ordering::SeqCst) <= 64 << 10);
+    }
+    gate.open();
+    for (rx, count) in receivers.iter().zip(&delivered) {
+        rx.recv_timeout(Duration::from_secs(60)).unwrap().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), decoded);
+    }
+}
+
+/// What a content decoder makes of the body is not all held at once for a
+/// sink that has no room: the decoder is fed in small slices, and the room is
+/// awaited between them. A gzip body that decodes to 64 MiB, with a sink that
+/// takes nothing, delivers a piece at most, is waiting (no error: nothing
+/// that an honest body does is too much to hold), and arrives whole when the
+/// sink has room.
+#[test]
+fn a_decoded_body_waits_for_a_sink_slice_by_slice() {
+    let total = 64 << 20;
+    let body = gzip(&vec![0u8; total]);
+    let server =
+        TestServer::start(move |_| Reply::ok(body.clone()).header("content-encoding", "gzip"));
+    let net = service_with(NetConfig {
+        worker_threads: 1,
+        ..NetConfig::default()
+    });
+    let gate = Arc::new(Gate::default());
+    let waits = Arc::new(AtomicUsize::new(0));
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = net.fetch_with_sink(
+        Request::parse(&server.url("/")).unwrap(),
+        GatedSink {
+            gate: gate.clone(),
+            delivered: delivered.clone(),
+            done: tx,
+            waits: waits.clone(),
+        },
+    );
+    let start = Instant::now();
+    while waits.load(Ordering::SeqCst) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "it does not wait"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // It waits, and is not failed for what one slice of the body decodes to.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rx.try_recv().is_err(), "ended while it waited");
+    assert!(delivered.load(Ordering::SeqCst) <= 64 << 10);
+    gate.open();
+    rx.recv_timeout(Duration::from_secs(120)).unwrap().unwrap();
+    assert_eq!(delivered.load(Ordering::SeqCst), total);
+}
