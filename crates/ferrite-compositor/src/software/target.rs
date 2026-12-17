@@ -42,6 +42,11 @@ pub(crate) struct ClipEntry {
     /// The cumulative clip is exactly `bounds` (every shape so far is a
     /// pixel-aligned rect), so no mask is needed for drawing inside `bounds`.
     pub exact: bool,
+    /// Layer pixels where the cumulative clip is known to cover fully (a
+    /// coverage of 255 in its mask, if it has one): the intersection of the
+    /// rectangles and the known-full interiors of the shapes so far; empty
+    /// when a shape has no such interior.
+    pub full: IRect,
     /// Lazily built cumulative coverage mask (layer-sized).
     pub mask: Option<Mask>,
 }
@@ -74,6 +79,11 @@ impl Layer {
             .map_or_else(|| self.extent(), |c| c.bounds)
     }
 
+    /// The layer pixels the current clip is known to cover fully.
+    pub fn full_rect(&self) -> IRect {
+        self.clips.last().map_or_else(|| self.extent(), |c| c.full)
+    }
+
     /// Bytes held by materialized masks of this layer.
     pub fn mask_bytes(&self) -> usize {
         self.clips
@@ -98,6 +108,12 @@ impl Layer {
     pub fn push_clip(&mut self, shape: ClipShape) {
         let prev_bounds = self.clip_bounds();
         let prev_exact = self.clips.last().is_none_or(|c| c.exact);
+        let prev_full = self.full_rect();
+        let full = match &shape {
+            ClipShape::Rect(r) => prev_full.intersect(r),
+            ClipShape::Path(_, _, interior) => prev_full.intersect(interior),
+            ClipShape::Coverage { .. } | ClipShape::Nothing => IRect::EMPTY,
+        };
         let (bounds, exact) = match &shape {
             ClipShape::Rect(r) => (prev_bounds.intersect(r), prev_exact),
             ClipShape::Path(p, _, _) => {
@@ -112,6 +128,7 @@ impl Layer {
             outer: prev_bounds,
             bounds,
             exact,
+            full,
             mask: None,
         });
     }

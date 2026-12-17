@@ -371,25 +371,25 @@ struct Coarse {
     level: usize,
     width: usize,
     height: usize,
-    pixels: Vec<[u8; 4]>,
+    /// The coarse pixels, each as the four channels of a `u32`.
+    pixels: Vec<u32>,
     /// Per column of the area: the coarse pixel to its left and the weight
     /// (of 256) of the one to its right.
     taps: Vec<(u32, u16)>,
     /// The last two coarse rows scaled up to the width of the area.
-    rows: RefCell<[(i64, Vec<[u8; 4]>); 2]>,
+    rows: RefCell<[(i64, Vec<u32>); 2]>,
 }
 
 /// `a + (b - a) * w / 256` per channel, rounded (`w` in `0..=256`): two
 /// channels at a time in 16-bit lanes of a `u32`.
 #[inline(always)]
-fn lerp(a: [u8; 4], b: [u8; 4], w: u32) -> [u8; 4] {
+fn lerp(a: u32, b: u32, w: u32) -> u32 {
     const LANES: u32 = 0x00FF_00FF;
     const HALF: u32 = 0x0080_0080;
-    let (a, b) = (u32::from_ne_bytes(a), u32::from_ne_bytes(b));
     let mix = |a: u32, b: u32| ((a * (256 - w) + b * w + HALF) >> 8) & LANES;
     let even = mix(a & LANES, b & LANES);
     let odd = mix((a >> 8) & LANES, (b >> 8) & LANES);
-    (even | (odd << 8)).to_ne_bytes()
+    even | (odd << 8)
 }
 
 impl Coarse {
@@ -431,24 +431,23 @@ impl Coarse {
     fn fill_row(&self, y: usize, x0: usize, out: &mut [[u8; 4]]) {
         let (j0, wy) = Self::tap(y, self.level, self.height);
         let j0 = j0 as usize;
-        let j1 = (j0 + 1).min(self.height - 1);
+        let j1 = (j0 + 1).min(self.height.saturating_sub(1));
         let a = self.row(j0, -1);
-        let rows = if wy == 0 {
-            None
-        } else {
-            let b = self.row(j1, j0 as i64);
-            // `row(j1)` may have replaced slot `a`'s neighbor only.
-            Some(b)
-        };
-        let guard = self.rows.borrow();
-        let top = guard[a].1.get(x0..x0 + out.len()).unwrap_or(&[]);
-        match rows {
-            None => out.copy_from_slice(top),
+        // Between two coarse rows: the next one too (never replacing the first).
+        let b = (wy != 0).then(|| self.row(j1, j0 as i64));
+        let rows = self.rows.borrow();
+        let from = |slot: usize| rows[slot].1.get(x0..).unwrap_or(&[]);
+        let top = from(a);
+        match b {
+            None => {
+                for (o, t) in out.iter_mut().zip(top) {
+                    *o = t.to_ne_bytes();
+                }
+            }
             Some(b) => {
-                let bot = guard[b].1.get(x0..x0 + out.len()).unwrap_or(&[]);
                 let w = u32::from(wy);
-                for ((o, t), b) in out.iter_mut().zip(top).zip(bot) {
-                    *o = lerp(*t, *b, w);
+                for ((o, t), b) in out.iter_mut().zip(top).zip(from(b)) {
+                    *o = lerp(*t, *b, w).to_ne_bytes();
                 }
             }
         }
@@ -661,10 +660,11 @@ impl<'a> Painter<'a> {
         );
         let coarse_area = IRect::new(0, 0, cw as i32, ch as i32);
         let painter = Self::new(&coarse_area, &coarse_inv, scale, ramp, geom);
-        let mut pixels = vec![[0u8; 4]; cw * ch];
-        for (j, row) in pixels.chunks_exact_mut(cw).enumerate() {
+        let mut bytes = vec![[0u8; 4]; cw * ch];
+        for (j, row) in bytes.chunks_exact_mut(cw).enumerate() {
             painter.fill_row(j as i32, 0, row);
         }
+        let pixels = bytes.into_iter().map(u32::from_ne_bytes).collect();
         let taps = (0..area.width() as usize)
             .map(|x| Coarse::tap(x, lv, cw))
             .collect();

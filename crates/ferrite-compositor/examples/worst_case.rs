@@ -834,8 +834,8 @@ fn run(sc: &Scenario, size: usize) {
 /// The whole list rasterized as one layer by the software backend with no
 /// cap: what the work really costs in time (min of `RUNS`, default 5) and
 /// what the counter says it costs, in ms-eq, for calibrating the weights.
-fn raw(sc: &Scenario) {
-    let dl = (sc.build)(sc.size);
+fn raw(sc: &Scenario, size: usize) {
+    let dl = (sc.build)(size);
     let runs: usize = std::env::var("RUNS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -874,11 +874,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let all = scenarios();
     if args.first().map(String::as_str) == Some("raw") {
+        let size = args.get(2).and_then(|a| a.parse().ok());
         for s in all.iter().filter(|s| {
             args.get(1)
                 .is_none_or(|n| n == "all" && s.name.starts_with("honest") || *n == s.name)
         }) {
-            raw(s);
+            raw(s, size.unwrap_or(s.size));
         }
         return;
     }

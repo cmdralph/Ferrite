@@ -251,6 +251,37 @@ impl Surface {
         Some(f(&mut layer.pixmap, mask))
     }
 
+    /// Like [`draw`](Self::draw) for a fill that writes `direct` pixels of
+    /// `bounds` itself, with full coverage: only the rest is charged as a
+    /// fill through the mask.
+    pub fn draw_split<R>(
+        &mut self,
+        bounds: IRect,
+        direct: u64,
+        f: impl FnOnce(&mut Pixmap, Option<&Mask>) -> R,
+    ) -> Option<R> {
+        let use_mask = self.prepare(&bounds)?;
+        let area = bounds.intersect(&self.clip_bounds()).area();
+        let rest = area.saturating_sub(direct);
+        let units = rest
+            .saturating_mul(if use_mask {
+                work::MASKED_FILL
+            } else {
+                work::FILL
+            })
+            .saturating_add(direct.saturating_mul(work::FILL));
+        if !self.work.draw(units, "drawing") {
+            return None;
+        }
+        let layer = self.top_mut()?;
+        let mask = if use_mask {
+            Some(layer.clips.last()?.mask.as_ref()?)
+        } else {
+            None
+        };
+        Some(f(&mut layer.pixmap, mask))
+    }
+
     /// Fill a path given in top-layer pixel coordinates.
     pub fn fill_device(&mut self, path: Path, paint: &Paint, rule: FillRule) {
         if self.discard_depth > 0 {
@@ -506,12 +537,28 @@ impl GradientCost {
     }
 }
 
-/// Write the gradient over `interior` straight into `pm` (source-over), and
-/// the rest of `area` (the edges and corners of the shape `dev`) through a
-/// fill with the gradient as a pattern, region by region.
-fn draw_gradient_rows(
+/// What a split fill writes (see [`draw_split`]).
+enum Fill<'a> {
+    /// One premultiplied color, with the paint that draws it at the edges.
+    Solid([u8; 4], &'a Paint<'static>),
+    /// A gradient.
+    Gradient(&'a gradient::Painter<'a>),
+}
+
+/// Fills at least this many pixels of full coverage are written straight to
+/// the layer ([`draw_split`]); smaller ones go through the rasterizer whole,
+/// as they always did.
+const DIRECT_MIN_PIXELS: u64 = 1 << 16;
+
+/// Fill the shape `dev` (whose pixels in `interior` all have full coverage
+/// and are not clipped, whatever the clip's mask says) with `fill`: the
+/// interior is written to `pm` straight (source-over), and the rest of
+/// `area` (the edges and corners of the shape, and where the clip's mask
+/// is not full) region by region through the rasterizer.
+fn draw_split(
     pm: &mut Pixmap,
-    painter: &gradient::Painter<'_>,
+    mask: Option<&Mask>,
+    fill: &Fill<'_>,
     interior: &IRect,
     area: &IRect,
     dev: &Path,
@@ -520,7 +567,11 @@ fn draw_gradient_rows(
     let interior = interior.intersect(&IRect::from_size(pm.width(), pm.height()));
     if !interior.is_empty() {
         let n = interior.width() as usize;
-        let mut scratch = vec![[0u8; 4]; if painter.is_opaque() { 0 } else { n }];
+        let opaque = match fill {
+            Fill::Solid(c, _) => c[3] == 255,
+            Fill::Gradient(p) => p.is_opaque(),
+        };
+        let mut scratch = vec![[0u8; 4]; if opaque { 0 } else { n }];
         let data = pm.data_mut();
         for y in interior.y0..interior.y1 {
             let start = (y as usize * width + interior.x0 as usize) * 4;
@@ -528,11 +579,17 @@ fn draw_gradient_rows(
                 continue;
             };
             let row = row.as_chunks_mut::<4>().0;
-            if painter.is_opaque() {
-                painter.fill_row(y, interior.x0, row);
+            match fill {
+                Fill::Solid(c, _) if opaque => row.fill(*c),
+                Fill::Gradient(p) if opaque => {
+                    p.fill_row(y, interior.x0, row);
+                }
+                Fill::Solid(c, _) => scratch.fill(*c),
+                Fill::Gradient(p) => p.fill_row(y, interior.x0, &mut scratch),
+            }
+            if opaque {
                 continue;
             }
-            painter.fill_row(y, interior.x0, &mut scratch);
             for (d, s) in row.iter_mut().zip(&scratch) {
                 let inv = 255 - u32::from(s[3]);
                 for ch in 0..4 {
@@ -548,14 +605,14 @@ fn draw_gradient_rows(
         IRect::new(interior.x1, interior.y0, area.x1, interior.y1),
     ];
     for region in regions {
-        fill_region(pm, painter, &region.intersect(area), dev);
+        fill_region(pm, mask, fill, &region.intersect(area), dev);
     }
 }
 
-/// Fill `dev` over `region` of `pm` with the gradient as a pattern: a copy
-/// of the region is filled and written back, so only the region is touched
-/// and the pattern covers just the region.
-fn fill_region(pm: &mut Pixmap, painter: &gradient::Painter<'_>, region: &IRect, dev: &Path) {
+/// Fill `dev` over `region` of `pm` with `fill`: a copy of the region is
+/// filled (through the part of `mask` over it) and written back, so only the
+/// region is touched, and its cost follows its size.
+fn fill_region(pm: &mut Pixmap, mask: Option<&Mask>, fill: &Fill<'_>, region: &IRect, dev: &Path) {
     if region.is_empty() {
         return;
     }
@@ -563,34 +620,46 @@ fn fill_region(pm: &mut Pixmap, painter: &gradient::Painter<'_>, region: &IRect,
     let Some(rect) = tiny_skia::IntRect::from_xywh(region.x0, region.y0, w, h) else {
         return;
     };
-    let (Some(mut scratch), Some(mut pattern)) = (pm.clone_rect(rect), Pixmap::new(w, h)) else {
+    let Some(mut scratch) = pm.clone_rect(rect) else {
         return;
     };
-    for (i, row) in pattern
-        .data_mut()
-        .chunks_exact_mut(w as usize * 4)
-        .enumerate()
-    {
-        painter.fill_row(region.y0 + i as i32, region.x0, row.as_chunks_mut::<4>().0);
-    }
-    let paint = Paint {
-        shader: Pattern::new(
-            pattern.as_ref(),
-            SpreadMode::Pad,
-            FilterQuality::Nearest,
-            1.0,
-            Transform::from_translate(region.x0 as f32, region.y0 as f32),
-        ),
-        anti_alias: true,
-        ..Paint::default()
+    let sub = match mask {
+        Some(m) => match sub_mask(m, region) {
+            Some(sub) => Some(sub),
+            None => return,
+        },
+        None => None,
     };
-    scratch.fill_path(
-        dev,
-        &paint,
-        FillRule::Winding,
-        Transform::from_translate(-(region.x0 as f32), -(region.y0 as f32)),
-        None,
-    );
+    let to_region = Transform::from_translate(-(region.x0 as f32), -(region.y0 as f32));
+    match fill {
+        Fill::Solid(_, paint) => {
+            scratch.fill_path(dev, paint, FillRule::Winding, to_region, sub.as_ref());
+        }
+        Fill::Gradient(painter) => {
+            let Some(mut pattern) = Pixmap::new(w, h) else {
+                return;
+            };
+            for (i, row) in pattern
+                .data_mut()
+                .chunks_exact_mut(w as usize * 4)
+                .enumerate()
+            {
+                painter.fill_row(region.y0 + i as i32, region.x0, row.as_chunks_mut::<4>().0);
+            }
+            let paint = Paint {
+                shader: Pattern::new(
+                    pattern.as_ref(),
+                    SpreadMode::Pad,
+                    FilterQuality::Nearest,
+                    1.0,
+                    Transform::from_translate(region.x0 as f32, region.y0 as f32),
+                ),
+                anti_alias: true,
+                ..Paint::default()
+            };
+            scratch.fill_path(dev, &paint, FillRule::Winding, to_region, sub.as_ref());
+        }
+    }
     let width = pm.width() as usize;
     let data = pm.data_mut();
     for (i, src) in scratch.data().chunks_exact(w as usize * 4).enumerate() {
@@ -599,6 +668,18 @@ fn fill_region(pm: &mut Pixmap, painter: &gradient::Painter<'_>, region: &IRect,
             dst.copy_from_slice(src);
         }
     }
+}
+
+/// The part of `mask` over `region` (inside the mask) as a mask of its own.
+fn sub_mask(mask: &Mask, region: &IRect) -> Option<Mask> {
+    let (w, h) = (region.width() as usize, region.height() as usize);
+    let stride = mask.width() as usize;
+    let mut data = Vec::with_capacity(w * h);
+    for y in region.y0..region.y1 {
+        let start = y as usize * stride + region.x0 as usize;
+        data.extend_from_slice(mask.data().get(start..start + w)?);
+    }
+    Mask::from_vec(data, tiny_skia::IntSize::from_wh(w as u32, h as u32)?)
 }
 
 /// Whether a linear gradient from `start` to `end` under `ts` is constant
@@ -787,6 +868,29 @@ impl SoftwareCompositor {
         }
     }
 
+    /// The pixels of `area` (a fill of `rect` rounded by `radii` under `ts`,
+    /// clipped) that are covered fully and not clipped, if there are enough
+    /// of them to write straight to the layer ([`draw_split`]); else empty.
+    fn direct_interior(
+        &self,
+        rect: &Rect,
+        radii: &CornerRadii,
+        ts: &Transform,
+        area: &IRect,
+    ) -> IRect {
+        let Some(top) = self.surface.top() else {
+            return IRect::EMPTY;
+        };
+        let interior = rounded_interior(rect, radii, ts)
+            .intersect(area)
+            .intersect(&top.full_rect());
+        if interior.area() >= DIRECT_MIN_PIXELS {
+            interior
+        } else {
+            IRect::EMPTY
+        }
+    }
+
     /// Fill `rect` (rounded by `radii`) with a gradient.
     fn fill_gradient(
         &mut self,
@@ -861,8 +965,8 @@ impl SoftwareCompositor {
         // interior's pixels are written straight to the layer, and only the
         // edges (and corners) go through the rasterizer.
         if !interior.is_empty() {
-            self.surface.draw(shape, |pm, _| {
-                draw_gradient_rows(pm, &painter, &interior, &area, &dev);
+            self.surface.draw_split(shape, interior.area(), |pm, mask| {
+                draw_split(pm, mask, &Fill::Gradient(&painter), &interior, &area, &dev);
             });
             return;
         }
@@ -1740,9 +1844,29 @@ impl Compositor for SoftwareCompositor {
             return;
         };
         let rect = snap_rect(&rect, &ts, Snap::Nearest);
-        if let Some(path) = rrect_path(&rect, radii) {
-            self.fill_local(path, &paint, FillRule::Winding, ts);
+        let Some(path) = rrect_path(&rect, radii) else {
+            return;
+        };
+        // A large fill with a lot of full coverage through a clip mask (a
+        // page inside a rounded container): the full part is written
+        // straight to the layer.
+        let visible = self.surface.clip_bounds();
+        if let Some(dev) = path.clone().transform(ts)
+            && let Some(dev) = safe_device_path(dev, &visible)
+            && let Some(shape) = IRect::from_ts_rect(&dev.bounds()).map(|b| b.inflate(1))
+            && let area = shape.intersect(&visible)
+            && !area.is_empty()
+        {
+            let interior = self.direct_interior(&rect, radii, &ts, &area);
+            if !interior.is_empty() {
+                let c = to_u8(premul(color));
+                self.surface.draw_split(shape, interior.area(), |pm, mask| {
+                    draw_split(pm, mask, &Fill::Solid(c, &paint), &interior, &area, &dev);
+                });
+                return;
+            }
         }
+        self.fill_local(path, &paint, FillRule::Winding, ts);
     }
 
     fn draw_border(&mut self, border: &Border) {
