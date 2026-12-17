@@ -57,18 +57,62 @@ vendor`).
 
 ### Errors in places that had none
 
-- `builtins/function/mod.rs`, `native_function/mod.rs` (`function_call`,
-  `function_construct`, `native_function_construct`): pop the operands when
-  a call is refused.
-- `object/operations.rs` (`call`, `construct`), `vm/mod.rs`
-  (`handle_throw`): truncate the value stack after an exception. Upstream
-  leaves the values of the frames that the exception left. They misaligned
-  the caller's operands (`f(1, new Promise(() => g()), 2)` where `g` calls
-  something that throws) and added up in a loop that catches exceptions.
+- `vm/mod.rs` (`handle_exception_at`): a handler is entered with nothing on
+  the value stack above the frame's registers. Upstream leaves the operands
+  that were pending (also those of a call that is refused) and the values of
+  the frames that the exception left. They added up in a loop that catches
+  exceptions, until the value stack was full, which scripts cannot catch, and
+  they could be taken for the value of a `return`. This relies on the
+  bytecompiler: **no operand may be in use across a handler.** `try`,
+  `for`-`of` and function bodies are statements, which have no operands
+  pending; array patterns, the only handlers inside expressions, always throw
+  again. The value of a `return`, which upstream keeps on the stack while
+  `finally` blocks run, is in a register of each `finally` block.
+- `object/operations.rs` (`call`, `construct`): truncate the value stack
+  after an exception, for natives that handle it and return. The leftovers
+  misaligned the caller's operands (`f(1, new Promise(() => g()), 2)` where
+  `g` calls something that throws).
 - `builtins/async_generator/mod.rs` (`resume`),
   `builtins/iterable/async_from_sync_iterator.rs` (`create`, and its two
   callers), `vm/opcode/call/mod.rs` (`ImportCall`): an error instead of a
   panic. (`vm/completion_record.rs`: a method this leaves unused.)
+- `builtins/async_generator/mod.rs`: a generator that a runtime limit ends
+  settles its requests in a promise job (`drain_later_if_refused`), and
+  `complete_step` keeps a request whose promise it could not settle.
+  Otherwise the generator's promises never settle.
+
+### Iterators and `finally` blocks
+
+Upstream closes the iterators of all loops that a `return()` leaves at once,
+before the `finally` blocks inside them, forgets others, and then panics
+("iterator stack should have at least an iterator") or closes the wrong one.
+The rule here: **each loop or array pattern closes its own iterator when
+control leaves it**, so that closes and `finally` blocks run from the inside
+out, as ECMA-262 orders them (§14.7.5.7, §14.15.3, §7.4.11).
+
+- `vm/code_block.rs` (`Handler::iterator_count`), `vm/mod.rs`
+  (`handle_exception_at`), `bytecompiler/mod.rs`
+  (`current_open_iterators_count`): a handler knows how many iterators of its
+  frame are open where its range begins, and drops the others. What throws
+  (`next()` in a pattern, the head of a `for`-`in`) need not clean up.
+- `bytecompiler/utils.rs` (`close_iterator_and_rethrow`, in place of
+  `close_active_iterators`): the handler of a `for`-`of` loop and of an array
+  pattern, for exceptions and for `return()`.
+- `bytecompiler/jump_control.rs` (`jump_record_actions`, in place of three
+  copies): what `break`, `continue` and `return` do on their way: `finally`
+  blocks, and closes behind the end of each loop, where its own handler does
+  not see their exceptions. The index into the jump table of a `finally`
+  block is known only when the jump is performed there; upstream takes
+  another jump's.
+- `bytecompiler/statement/try.rs`: one form of `finally` for `try` with and
+  without `catch`. It takes the exception out of the VM
+  (`pending_exception`) and the value of a `return()` out of the accumulator,
+  which a later `return()` or the end of the function would take for theirs.
+- `bytecompiler/expression/mod.rs`: `return()` at a `yield*` goes through the
+  handlers, as at a `yield`.
+- `vm/opcode/iteration/iterator.rs`: an iterator stays open in the VM if
+  `next()` or `value` throws, and one that is done is not stepped again
+  (`const [a, b] = …`, §8.6.2).
 
 ### Recursion that does not go through a check
 
@@ -111,14 +155,22 @@ vendor`).
   intermediate results are: `encodeURI`, `escape`, `RegExp.escape`,
   `normalize` (up to 18 times), `toUpperCase` (3), `anchor` and its like,
   `toString` of errors and regular expressions.
-- `builtins/json/mod.rs`: `JSON.stringify` builds one buffer instead of a
-  string for every level, and counts separators and indentation, too. An
-  array whose brackets and commas alone are too long is refused at once.
+- `builtins/json/mod.rs`: `JSON.stringify` writes all levels into one buffer
+  (upstream: a string for every level, and one for its indentation), whose
+  length is checked as it grows. An array whose brackets and commas alone are
+  too long for what is left is refused at once.
+- `vm/mod.rs` (`unfinished_strings`): the calls of `JSON.stringify` and
+  `Array.prototype.toLocaleString` that are active at one time count
+  together, so nested arrays, `toJSON` methods and getters cannot have each
+  level hold a long string of its own.
 - `bigint.rs`: shifts and multiplication have the limit that `pow` has; a
   shifted zero is zero, whatever the distance.
 - `vm/shadow_stack.rs`: `Error.stack` cuts the names of functions (1,024
   code units) and paths (65,536), which it repeats for every frame.
-- `builtins/regexp/mod.rs`: a pattern has at most 2^20 code units.
+- `builtins/regexp/mod.rs`: a pattern that is compiled has at most 2^20 code
+  units. This is too late for literals, which Boa's lexer has `regress`
+  compile, too: `crates/ferrite-script/src/boa/nesting.rs` refuses longer
+  ones before Boa sees the source.
 - `regress/src/classicalbacktrack.rs`: a match keeps at most 15 million
   entries for backtracking (600 MB), then `Matches::try_next`
   (`regress/src/exec.rs`) is an error, and `builtins/regexp/mod.rs` throws a
@@ -126,10 +178,31 @@ vendor`).
   character (`/(?:()){4294967295}x/`), so the length of the subject does not
   bound them. The check is in `run_loop`, the only way back in a program.
 
+### Panics of built-ins
+
+A panic ends the page. `no_builtin_panics` in
+`crates/ferrite-script/tests/boa_patches.rs` calls the functions of the
+standard library with arguments that change the receiver.
+
+- `builtins/temporal/`: `copy_of` in `mod.rs` replaces every
+  `JsObject::downcast_ref`, whose borrow was held while arguments and options
+  were converted, which runs page code. A mechanical replacement: in a new
+  version, do it again instead of merging.
+- `builtins/dataview/mod.rs` (`get_view_value`, `set_view_value`): the same.
+- `builtins/array_buffer/mod.rs` (`slice`): copies what is left if page code
+  shrinks the buffer during the call.
+- `builtins/object/mod.rs` (`__lookupSetter__`): an accessor may have no
+  [[Set]] field.
+- `builtins/typed_array/builtin.rs` (`filter`): a TypeError, not an engine
+  error, if the callback shrinks the buffer of a BigInt array.
+
 ## What the patch does not cover
 
 - Memory as such. Boa has no heap limit: a script can still fill the memory
   with many objects of any kind.
+- What other built-ins hold while page code runs inside them (the result so
+  far of `replace` with a function, `String.raw`, `join`): each call is
+  bounded, the calls around it do not count.
 - Modules. Loading, linking and evaluating modules recurses along the
   import graph and along chains of `export * from`, in seven functions of
   `module/source.rs`, mostly unchecked; a chain can be extended one
@@ -161,10 +234,13 @@ vendor`).
    functions that take no `Context` and call themselves, `assert!` and
    `expect` on results that can now be errors (`grep -n "\.expect("`),
    `with_capacity` and `reserve`, and new built-ins whose result is longer
-   than their input.
+   than their input. New `push_handler` calls in the bytecompiler, and new
+   values that it leaves on the value stack across statements (see
+   `handle_exception_at`).
 4. `regress` may have changed: measure the stack an alternative takes
    (`ALTERNATIVE_STACK` in `nesting.rs`), and a level of JSON
    (`JSON_LEVEL_STACK`).
 5. Run `cargo test -p ferrite-script -p ferrite-engine --test hostile_stack`
-   in debug and release (an overflow aborts the test process), and
+   in debug and release (an overflow aborts the test process), then all of
+   `cargo test -p ferrite-script`, which includes `boa_patches`, and
    `boa_speed` in `crates/ferrite-script/tests/` before and after.
