@@ -5,10 +5,11 @@
 //! commands, the IME input path, focus, engine events → chrome, viewport and
 //! device-pixel-ratio reporting, and input coordinates.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::actions::{ClosePage, WaitForPage};
 use ferrite_compositor::gpui_backend::GpuiTextSystem;
 use ferrite_engine::messages::MouseButton as PageButton;
 use ferrite_engine::{
@@ -36,6 +37,10 @@ struct Log {
     spawned: Vec<SpawnRequest>,
     commands: Vec<(TabId, EngineCommand)>,
     dropped: Vec<TabId>,
+    /// Engines `kill` was called on, in order (once per engine at most).
+    killed: Vec<TabId>,
+    /// Commands that reached an engine after `kill`.
+    sent_after_kill: Vec<(TabId, EngineCommand)>,
     sink: Option<Arc<dyn EventSink>>,
 }
 
@@ -46,12 +51,22 @@ struct FakeEngine(SharedLog);
 struct FakeTab {
     id: TabId,
     log: SharedLog,
+    killed: Cell<bool>,
 }
 
 impl TabEngine for FakeTab {
     fn send(&self, command: EngineCommand) -> bool {
-        self.log.borrow_mut().commands.push((self.id, command));
+        let mut log = self.log.borrow_mut();
+        if self.killed.get() {
+            log.sent_after_kill.push((self.id, command.clone()));
+        }
+        log.commands.push((self.id, command));
         true
+    }
+
+    fn kill(&self) {
+        self.killed.set(true);
+        self.log.borrow_mut().killed.push(self.id);
     }
 }
 
@@ -74,6 +89,7 @@ impl EngineFactory for FakeEngine {
         Ok(Box::new(FakeTab {
             id,
             log: self.0.clone(),
+            killed: Cell::new(false),
         }))
     }
 }
@@ -945,4 +961,377 @@ fn favicons_cursors_and_status_follow_the_engine() {
         entries.iter().any(|e| &*e.feature == "cursor: wait"),
         "{entries:?}"
     );
+}
+
+// --- pages that do not respond ------------------------------------------
+
+fn center(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Point<gpui::Pixels> {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not on screen"));
+    bounds.center()
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = center(cx, selector);
+    cx.simulate_click(at, Modifiers::default());
+}
+
+fn bar_shown(cx: &mut VisualTestContext) -> bool {
+    cx.debug_bounds("unresponsive-bar").is_some()
+}
+
+fn page_state<T>(
+    view: &Entity<BrowserWindow>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(&crate::tab_model::PageState) -> T,
+) -> T {
+    cx.update(|_, app| f(view.read(app).active_page().expect("an active tab")))
+}
+
+fn open_committed<'a>(
+    cx: &'a mut TestAppContext,
+    urls: &[&str],
+) -> (Entity<BrowserWindow>, &'a mut VisualTestContext, SharedLog) {
+    let (view, cx, log) = open(cx, urls);
+    for index in 0..urls.len() {
+        let id = tab_id(&log, index);
+        send(
+            &log,
+            id,
+            EngineEvent::Committed {
+                url: format!("https://{index}.test/"),
+                security: SecurityState::Insecure,
+            },
+            cx,
+        );
+    }
+    (view, cx, log)
+}
+
+#[test]
+fn the_bar_for_an_unresponsive_page_sits_above_the_page_and_goes_with_responsive() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open_committed(&mut cx, &["https://0.test/"]);
+    let id = tab_id(&log, 0);
+    assert!(!bar_shown(cx));
+    let top_before = cx.debug_bounds("content").expect("content area").top();
+
+    send(&log, id, EngineEvent::Unresponsive, cx);
+    let bar = cx.debug_bounds("unresponsive-bar").expect("the bar");
+    let content = cx.debug_bounds("content").expect("content area");
+    // Layout, not overlay: the page starts where the bar ends, and the bar
+    // is where the page started.
+    assert_eq!(bar.top(), top_before);
+    assert_eq!(content.top(), bar.bottom());
+    assert!(cx.debug_bounds("unresponsive-wait").is_some());
+    assert!(cx.debug_bounds("unresponsive-close").is_some());
+    assert!(cx.debug_bounds("page-overlay").is_none());
+
+    // The page is the engine's to tell: Responsive gives the room back.
+    send(&log, id, EngineEvent::Responsive, cx);
+    assert!(!bar_shown(cx));
+    assert_eq!(
+        cx.debug_bounds("content").map(|b| b.top()),
+        Some(top_before)
+    );
+    assert!(log.borrow().killed.is_empty());
+    assert!(!page_state(&view, cx, |p| p.unresponsive));
+}
+
+#[test]
+fn wait_hides_the_bar_until_the_next_unresponsive() {
+    let mut cx = TestAppContext::single();
+    let (_view, cx, log) = open_committed(&mut cx, &["https://0.test/"]);
+    let id = tab_id(&log, 0);
+    let top_before = cx.debug_bounds("content").expect("content area").top();
+
+    send(&log, id, EngineEvent::Unresponsive, cx);
+    click(cx, "unresponsive-wait");
+    assert!(!bar_shown(cx));
+    assert_eq!(
+        cx.debug_bounds("content").map(|b| b.top()),
+        Some(top_before)
+    );
+    assert!(log.borrow().killed.is_empty(), "Wait kills nothing");
+    assert!(log.borrow().sent_after_kill.is_empty());
+
+    // Other events do not bring it back, the next Unresponsive does.
+    send(&log, id, EngineEvent::TitleChanged("still here".into()), cx);
+    send(&log, id, EngineEvent::LoadProgress(0.5), cx);
+    assert!(!bar_shown(cx));
+    send(&log, id, EngineEvent::Unresponsive, cx);
+    assert!(bar_shown(cx));
+
+    // Wait, Responsive, and a new spell: the bar again.
+    cx.dispatch_action(WaitForPage);
+    assert!(!bar_shown(cx));
+    send(&log, id, EngineEvent::Responsive, cx);
+    send(&log, id, EngineEvent::Unresponsive, cx);
+    assert!(bar_shown(cx));
+    // Wait with no bar does nothing.
+    cx.dispatch_action(WaitForPage);
+    cx.dispatch_action(WaitForPage);
+    assert!(!bar_shown(cx));
+}
+
+#[test]
+fn close_page_kills_the_engine_once_and_shows_the_overlay() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open_committed(&mut cx, &["https://0.test/"]);
+    let id = tab_id(&log, 0);
+    send(&log, id, EngineEvent::Unresponsive, cx);
+    drain(&log, id);
+
+    click(cx, "unresponsive-close");
+    assert!(!bar_shown(cx));
+    assert!(cx.debug_bounds("page-overlay").is_some());
+    assert_eq!(log.borrow().killed, vec![id]);
+    assert_eq!(log.borrow().dropped, vec![id], "the engine is dropped too");
+    assert_eq!(
+        page_state(&view, cx, |p| p.crashed.clone()).as_deref(),
+        Some(crate::tab_model::CLOSED_UNRESPONSIVE_REASON)
+    );
+    assert!(page_state(&view, cx, |p| p.closed_by_user));
+
+    // Nothing is sent to the killed engine, whatever the user does; and
+    // nothing it still had in flight changes the page.
+    cx.dispatch_action(ClosePage);
+    cx.dispatch_action(WaitForPage);
+    cx.simulate_keystrokes(&format!("{P}-= {P}-- {P}-0 escape"));
+    cx.simulate_keystrokes("down pagedown home end");
+    cx.simulate_keystrokes(&format!("{P}-[ {P}-]"));
+    send(
+        &log,
+        id,
+        EngineEvent::Crashed {
+            reason: "killed by signal 9".into(),
+        },
+        cx,
+    );
+    send(&log, id, EngineEvent::Unresponsive, cx);
+    send(&log, id, frame(500.0, 9), cx);
+    send(&log, id, EngineEvent::TitleChanged("late".into()), cx);
+    assert!(!bar_shown(cx));
+    assert_eq!(
+        page_state(&view, cx, |p| p.crashed.clone()).as_deref(),
+        Some(crate::tab_model::CLOSED_UNRESPONSIVE_REASON)
+    );
+    assert_eq!(page_state(&view, cx, |p| p.title.clone()), "");
+    assert!(log.borrow().sent_after_kill.is_empty());
+    assert_eq!(log.borrow().killed, vec![id], "killed exactly once");
+
+    // Reload starts a new engine with a new id; the old one stays dead.
+    cx.simulate_keystrokes("f5");
+    {
+        let log = log.borrow();
+        assert_eq!(log.spawned.len(), 2);
+        assert_ne!(log.spawned[1].id, id);
+        assert_eq!(log.spawned[1].initial.as_deref(), Some("https://0.test/"));
+        assert_eq!(log.killed, vec![id]);
+    }
+    assert!(cx.debug_bounds("page-overlay").is_none());
+    assert!(page_state(&view, cx, |p| p.crashed.is_none() && !p.closed_by_user));
+}
+
+#[test]
+fn navigating_an_unresponsive_page_kills_it_and_starts_a_new_engine() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open_committed(&mut cx, &["https://0.test/"]);
+    let old = tab_id(&log, 0);
+    send(&log, old, EngineEvent::Unresponsive, cx);
+    drain(&log, old);
+
+    cx.simulate_keystrokes(&format!("{P}-l"));
+    cx.simulate_input("example.com");
+    cx.simulate_keystrokes("enter");
+    let new = {
+        let log = log.borrow();
+        assert_eq!(log.killed, vec![old], "killed once");
+        assert_eq!(log.dropped, vec![old]);
+        assert_eq!(log.spawned.len(), 2);
+        assert_eq!(log.spawned[1].initial.as_deref(), Some("example.com"));
+        assert!(log.sent_after_kill.is_empty());
+        assert!(
+            log.commands.iter().all(|(id, _)| *id != old),
+            "no Navigate for the old engine"
+        );
+        log.spawned[1].id
+    };
+    assert_ne!(new, old);
+    assert!(!bar_shown(cx));
+    assert!(!page_state(&view, cx, |p| p.unresponsive));
+    assert_eq!(bar_text(&view, cx), "example.com");
+
+    // What the old engine still sends reaches no tab, the new one least of all.
+    send(&log, old, EngineEvent::Unresponsive, cx);
+    assert!(!bar_shown(cx));
+    send(&log, old, EngineEvent::Responsive, cx);
+    send(
+        &log,
+        old,
+        EngineEvent::Crashed {
+            reason: "late".into(),
+        },
+        cx,
+    );
+    send(&log, old, EngineEvent::TitleChanged("old".into()), cx);
+    assert!(page_state(&view, cx, |p| p.crashed.is_none()));
+    assert_eq!(page_state(&view, cx, |p| p.title.clone()), "");
+    // The new engine's own reports do show.
+    send(&log, new, EngineEvent::Unresponsive, cx);
+    assert!(bar_shown(cx));
+    assert_eq!(log.borrow().killed, vec![old]);
+}
+
+#[test]
+fn reloading_an_unresponsive_page_starts_a_new_engine_also_after_wait() {
+    for (hard, keys) in [(false, "f5"), (true, "shift-f5")] {
+        let mut cx = TestAppContext::single();
+        let (_view, cx, log) = open_committed(&mut cx, &["https://0.test/"]);
+        let old = tab_id(&log, 0);
+        send(&log, old, EngineEvent::Unresponsive, cx);
+        click(cx, "unresponsive-wait");
+        assert!(!bar_shown(cx));
+        drain(&log, old);
+        cx.simulate_keystrokes(keys);
+        let log = log.borrow();
+        assert_eq!(log.killed, vec![old], "hard = {hard}");
+        assert_eq!(log.spawned.len(), 2, "hard = {hard}");
+        assert_eq!(log.spawned[1].initial.as_deref(), Some("https://0.test/"));
+        assert!(
+            log.commands
+                .iter()
+                .all(|(id, c)| *id != old || !matches!(c, EngineCommand::Reload { .. }))
+        );
+        assert!(log.sent_after_kill.is_empty());
+    }
+}
+
+#[test]
+fn a_background_tab_shows_its_bar_when_it_becomes_active() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open_committed(&mut cx, &["https://0.test/", "https://1.test/"]);
+    let (a, b) = (tab_id(&log, 0), tab_id(&log, 1));
+    assert_eq!(active(&view, cx), Some(0));
+
+    send(&log, b, EngineEvent::Unresponsive, cx);
+    assert!(!bar_shown(cx), "the active tab responds");
+    cx.simulate_keystrokes(&format!("{P}-2"));
+    assert_eq!(active(&view, cx), Some(1));
+    assert!(bar_shown(cx));
+
+    // And back: the first tab has none, the second keeps its bar.
+    cx.simulate_keystrokes(&format!("{P}-1"));
+    assert!(!bar_shown(cx));
+    cx.simulate_keystrokes(&format!("{P}-2"));
+    assert!(bar_shown(cx));
+
+    // Wait in one tab does not touch the other.
+    send(&log, a, EngineEvent::Unresponsive, cx);
+    click(cx, "unresponsive-wait");
+    assert!(!bar_shown(cx));
+    cx.simulate_keystrokes(&format!("{P}-1"));
+    assert!(bar_shown(cx));
+
+    // A background tab that recovers has no bar when it is shown.
+    send(&log, b, EngineEvent::Responsive, cx);
+    cx.simulate_keystrokes(&format!("{P}-2"));
+    assert!(!bar_shown(cx));
+    assert!(log.borrow().killed.is_empty());
+}
+
+#[test]
+fn a_crash_removes_the_bar_and_drops_the_engine() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open_committed(&mut cx, &["https://0.test/"]);
+    let id = tab_id(&log, 0);
+    send(&log, id, EngineEvent::Unresponsive, cx);
+    assert!(bar_shown(cx));
+    send(
+        &log,
+        id,
+        EngineEvent::Crashed {
+            reason: "the process ended".into(),
+        },
+        cx,
+    );
+    assert!(!bar_shown(cx));
+    assert!(cx.debug_bounds("page-overlay").is_some());
+    // The window let go of the engine, so that its process can end.
+    assert_eq!(log.borrow().dropped, vec![id]);
+    assert!(!page_state(&view, cx, |p| p.closed_by_user));
+    // A late report of the dead engine does not bring the bar back.
+    send(&log, id, EngineEvent::Unresponsive, cx);
+    assert!(!bar_shown(cx));
+    // A crash in a background tab drops its engine as well.
+    let mut cx2 = TestAppContext::single();
+    let (_view, cx2, log2) = open_committed(&mut cx2, &["https://0.test/", "https://1.test/"]);
+    let b = tab_id(&log2, 1);
+    send(&log2, b, EngineEvent::Unresponsive, cx2);
+    send(
+        &log2,
+        b,
+        EngineEvent::Crashed {
+            reason: "gone".into(),
+        },
+        cx2,
+    );
+    assert_eq!(log2.borrow().dropped, vec![b]);
+    cx2.simulate_keystrokes(&format!("{P}-2"));
+    assert!(!bar_shown(cx2));
+}
+
+#[test]
+fn closing_an_unresponsive_tab_removes_its_bar_and_ends_its_engine() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open_committed(&mut cx, &["https://0.test/", "https://1.test/"]);
+    let (a, b) = (tab_id(&log, 0), tab_id(&log, 1));
+    send(&log, a, EngineEvent::Unresponsive, cx);
+    assert!(bar_shown(cx));
+    cx.simulate_keystrokes(&format!("{P}-w"));
+    assert_eq!(tab_count(&view, cx), 1);
+    assert!(!bar_shown(cx), "the bar belongs to the closed tab");
+    assert_eq!(log.borrow().killed, vec![a]);
+    assert_eq!(log.borrow().dropped, vec![a]);
+    // The healthy tab is closed by dropping alone.
+    cx.simulate_keystrokes(&format!("{P}-w"));
+    assert_eq!(log.borrow().killed, vec![a]);
+    assert!(log.borrow().dropped.contains(&b));
+}
+
+#[test]
+fn closing_the_window_drops_every_engine() {
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open_committed(
+        &mut cx,
+        &["https://0.test/", "https://1.test/", "https://2.test/"],
+    );
+    let ids: Vec<TabId> = (0..3).map(|i| tab_id(&log, i)).collect();
+    // One tab crashed earlier, one does not answer.
+    send(
+        &log,
+        ids[0],
+        EngineEvent::Crashed {
+            reason: "gone".into(),
+        },
+        cx,
+    );
+    send(&log, ids[1], EngineEvent::Unresponsive, cx);
+    assert_eq!(log.borrow().dropped, vec![ids[0]]);
+
+    cx.simulate_keystrokes(&format!("{P}-shift-w"));
+    assert!(cx.cx.windows().is_empty());
+    {
+        let log = log.borrow();
+        let mut dropped = log.dropped.clone();
+        dropped.sort_by_key(|id| id.0);
+        assert_eq!(dropped, ids, "every engine is dropped, each once");
+        assert_eq!(log.killed, vec![ids[1]], "only the hung one is killed");
+        assert!(log.sent_after_kill.is_empty());
+    }
+    drop(view);
+    cx.run_until_parked();
+    assert_eq!(log.borrow().dropped.len(), 3);
+    assert_eq!(log.borrow().killed.len(), 1);
 }
