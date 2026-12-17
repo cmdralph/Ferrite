@@ -31,6 +31,8 @@ pub(crate) enum JumpRecordAction {
     PopEnvironments { count: u32 },
 
     /// Closes the an iterator.
+    ///
+    /// FERRITE: always after a transfer to its loop, see [`ByteCompiler::jump_record_actions()`].
     CloseIterator { r#async: bool },
 
     /// Handles finally, this needs to be done if we are in the try or catch section of a try statement that
@@ -58,7 +60,9 @@ pub(crate) enum JumpRecordAction {
     /// and the `break` goes to the end of the loop, this is solved by having a jump table (See [`crate::vm::opcode::Opcode::JumpTable`])
     /// at the end of finally (It is constructed in [`ByteCompiler::pop_try_with_finally_control_info()`]).
     HandleFinally {
-        /// Jump table index.
+        /// FERRITE: [`JumpControlInfo`] index of the try statement, to which the next action
+        /// transfers. (Upstream: the jump table index, which is wrong if another record gets to
+        /// the try statement before this one.)
         index: u32,
         /// Register for the flag that indicated if the finally block needs to re throw.
         finally_throw_flag: u32,
@@ -105,7 +109,7 @@ impl JumpRecord {
             match action {
                 JumpRecordAction::Transfer { index } => {
                     // FERRITE: the `finally` block has a register for the value of the `return`
-                    // it interrupts.
+                    // it interrupts, and so has a loop whose iterator closes before it goes on.
                     if let JumpRecordKind::Return { value: Some(value) } = &mut self.kind {
                         let allocator = &mut compiler.register_allocator;
                         let kept = compiler.jump_info[index as usize]
@@ -128,10 +132,11 @@ impl JumpRecord {
                     }
                 }
                 JumpRecordAction::HandleFinally {
-                    index: value,
+                    index,
                     finally_throw_flag,
                     finally_throw_index,
                 } => {
+                    let value = compiler.jump_info[index as usize].jumps.len();
                     // Note: +1 because 0 is reserved for the fallthrough entry of the
                     // jump table emitted in `pop_try_with_finally_control_info`.
                     let index = value as i32 + 1;
@@ -239,7 +244,8 @@ pub(crate) struct JumpControlInfo {
     pub(crate) jumps: Vec<JumpRecord>,
     current_open_environments_count: u32,
     pub(crate) finally_throw: Option<(u32, u32)>,
-    /// FERRITE: the value of the `return` that a `finally` block interrupts.
+    /// FERRITE: the value of the `return` that a `finally` block or the close of an iterator
+    /// interrupts.
     return_value: Option<Register>,
 }
 
@@ -421,6 +427,7 @@ impl ByteCompiler<'_> {
             start: start_address,
             end: Self::DUMMY_ADDRESS,
             environment_count,
+            iterator_count: self.current_open_iterators_count,
         });
 
         handler_index
@@ -549,7 +556,26 @@ impl ByteCompiler<'_> {
         assert!(info.is_loop());
 
         let start_address = info.start_address();
-        for jump_record in info.jumps {
+
+        // FERRITE: the jumps that leave the loop for a place outside go on from here, where no
+        // handler of the loop's body is active, and close the iterator.
+        let (leaving, ending): (Vec<_>, Vec<_>) = info
+            .jumps
+            .into_iter()
+            .partition(|record| !record.actions.is_empty());
+        if !leaving.is_empty() {
+            let skip = self.jump();
+            for jump_record in leaving {
+                self.patch_jump(jump_record.label);
+                jump_record.perform_actions(start_address, self);
+            }
+            self.patch_jump(skip);
+        }
+        if let Some(value) = info.return_value {
+            self.register_allocator.dealloc(value);
+        }
+
+        for jump_record in ending {
             jump_record.perform_actions(start_address, self);
         }
     }
@@ -655,6 +681,52 @@ impl ByteCompiler<'_> {
 
         self.bytecode
             .patch_jump_table(jump_table_index, &patch_jumps);
+    }
+
+    /// FERRITE: what a jump does on its way out of the statements inside `jump_info[target]`, or
+    /// of the whole function (`None`, a `return`), innermost first: the `finally` blocks run and
+    /// the iterators of the loops close in the order in which they are nested (the evaluation of
+    /// a `try` statement, <https://tc39.es/ecma262/#sec-try-statement-runtime-semantics-evaluation>,
+    /// and step 6.m of `ForIn/OfBodyEvaluation`,
+    /// <https://tc39.es/ecma262/#sec-runtime-semantics-forin-div-ofbodyevaluation-lhs-stmt-iterator-lhskind-labelset>).
+    ///
+    /// An iterator closes behind the end of its loop, not where the jump is: what its `return`
+    /// method throws is thrown by the loop, and no handler inside may catch it.
+    ///
+    /// Upstream has three copies of this. That of `break` closed no iterators, and the others
+    /// closed them in place.
+    pub(crate) fn jump_record_actions(&self, target: Option<usize>) -> Vec<JumpRecordAction> {
+        let mut actions = Vec::default();
+        for (i, info) in self.jump_info.iter().enumerate().rev() {
+            let count = self.jump_info_open_environment_count(i);
+            actions.push(JumpRecordAction::PopEnvironments { count });
+
+            if !info.in_finally()
+                && let Some((finally_throw_flag, finally_throw_index)) = info.finally_throw
+            {
+                actions.push(JumpRecordAction::HandleFinally {
+                    index: i as u32,
+                    finally_throw_flag,
+                    finally_throw_index,
+                });
+                actions.push(JumpRecordAction::Transfer { index: i as u32 });
+            }
+
+            if target == Some(i) {
+                actions.push(JumpRecordAction::Transfer { index: i as u32 });
+                break;
+            }
+
+            if info.iterator_loop() {
+                actions.push(JumpRecordAction::Transfer { index: i as u32 });
+                actions.push(JumpRecordAction::CloseIterator {
+                    r#async: info.for_await_of_loop(),
+                });
+            }
+        }
+
+        actions.reverse();
+        actions
     }
 
     pub(crate) fn jump_info_open_environment_count(&self, index: usize) -> u32 {

@@ -668,6 +668,11 @@ impl Vm {
         let catch_address = handler.handler();
         let environment_sp = frame.env_fp + handler.environment_count;
 
+        // FERRITE: drop the iterators of the loops and expressions that the exception left. A
+        // handler expects those of the loops and patterns around it, and nothing else.
+        let iterator_count = handler.iterator_count as usize;
+        frame.iterators.truncate(iterator_count);
+
         // Go to handler location.
         frame.pc = u32::from(catch_address);
 

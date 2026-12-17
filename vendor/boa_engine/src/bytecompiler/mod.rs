@@ -530,6 +530,10 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) lexical_scope: Scope,
 
     pub(crate) current_open_environments_count: u32,
+
+    /// FERRITE: the loops and patterns around the current position whose iterator is open,
+    /// see [`Handler`](crate::vm::Handler).
+    pub(crate) current_open_iterators_count: u32,
     code_block_flags: CodeBlockFlags,
     handlers: ThinVec<Handler>,
     pub(crate) ic: Vec<InlineCache>,
@@ -658,6 +662,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             params: FormalParameterList::default(),
             parameter_scope: Scope::default(),
             current_open_environments_count: 0,
+            current_open_iterators_count: 0,
 
             register_allocator,
             code_block_flags,

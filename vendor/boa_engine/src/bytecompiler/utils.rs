@@ -1,5 +1,8 @@
 use super::{ByteCompiler, Literal, Register};
-use crate::{js_string, vm::GeneratorResumeKind};
+use crate::{
+    js_string,
+    vm::{CallFrame, GeneratorResumeKind},
+};
 
 impl ByteCompiler<'_> {
     /// Closes an iterator
@@ -45,18 +48,54 @@ impl ByteCompiler<'_> {
         self.patch_jump(early_exit);
     }
 
-    /// Closes all active iterators in the current [`CallFrame`][crate::vm::CallFrame].
-    pub(super) fn close_active_iterators(&mut self) {
-        let start = self.next_opcode_location();
+    /// FERRITE: the handler of a loop or pattern that an exception or the `return()` of a
+    /// generator leaves: closes its iterator and throws the exception, or returns, again.
+    ///
+    /// Each loop and pattern has one and closes its own iterator, so that the iterators close in
+    /// the order of their nesting, between the `finally` blocks around them. (Upstream closes
+    /// all iterators of the function at the `yield*` that `return()` interrupts, before any
+    /// `finally` block runs, and none at a `yield`.)
+    ///
+    /// What the iterator throws as it closes replaces a return, but not an exception (steps 4 to
+    /// 6 of [`IteratorClose`][iter]).
+    ///
+    /// [iter]: https://tc39.es/ecma262/#sec-iteratorclose
+    pub(super) fn close_iterator_and_rethrow(&mut self, async_: bool) {
+        let has_exception = self.register_allocator.alloc();
+        let exception = self.register_allocator.alloc();
+        let value = self.register_allocator.alloc();
+        self.bytecode
+            .emit_maybe_exception(has_exception.variable(), exception.variable());
+        // The value of the `return()` is in the accumulator, where it must not stay if the
+        // iterator throws.
+        self.bytecode
+            .emit_set_register_from_accumulator(value.variable());
+        self.bytecode
+            .emit_set_accumulator(CallFrame::undefined_register().variable());
 
-        let empty = self.register_allocator.alloc();
-        self.bytecode.emit_iterator_stack_empty(empty.variable());
-        let exit = self.jump_if_true(&empty);
-        self.register_allocator.dealloc(empty);
+        // The iterator is off the stack when this handler runs.
+        self.current_open_iterators_count -= 1;
+        let close_handler = self.push_handler();
+        self.iterator_close(async_);
+        let closed = self.jump();
+        self.patch_handler(close_handler);
+        self.current_open_iterators_count += 1;
 
-        self.iterator_close(self.is_async_generator());
-        self.bytecode.emit_jump(start);
-        self.patch_jump(exit);
+        let throws = self.jump_if_true(&has_exception);
+        self.bytecode.emit_re_throw();
+
+        self.patch_jump(closed);
+        let returns = self.jump_if_false(&has_exception);
+        self.patch_jump(throws);
+        self.bytecode.emit_throw(exception.variable());
+
+        self.patch_jump(returns);
+        self.bytecode.emit_set_accumulator(value.variable());
+        self.bytecode.emit_re_throw();
+
+        self.register_allocator.dealloc(value);
+        self.register_allocator.dealloc(exception);
+        self.register_allocator.dealloc(has_exception);
     }
 
     /// Yields from the current generator.
