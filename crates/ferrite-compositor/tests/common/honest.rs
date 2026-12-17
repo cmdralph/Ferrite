@@ -281,6 +281,18 @@ pub fn filtered_image() -> DisplayList {
     dl
 }
 
+/// A page with several of the above at once, as real pages have: a
+/// gradient behind rounded cards with shadows, and a blurred box with a
+/// blended one over it. All layers are cold on the first frame.
+pub fn kitchen_sink() -> DisplayList {
+    let mut dl = single(radial());
+    for page in [cards(), blurred_backdrop()] {
+        dl.items.extend(page.items);
+        dl.images.extend(page.images);
+    }
+    dl
+}
+
 /// Every honest page: name and list.
 pub fn pages() -> Vec<(&'static str, DisplayList)> {
     vec![
@@ -294,5 +306,6 @@ pub fn pages() -> Vec<(&'static str, DisplayList)> {
         ("opacity_group", opacity_group()),
         ("blurred_backdrop", blurred_backdrop()),
         ("filtered_image", filtered_image()),
+        ("kitchen_sink", kitchen_sink()),
     ]
 }

@@ -737,6 +737,7 @@ honest_scenarios! {
     honest_opacity_group => honest::opacity_group(),
     honest_blurred_backdrop => honest::blurred_backdrop(),
     honest_filtered_image => honest::filtered_image(),
+    honest_kitchen_sink => honest::kitchen_sink(),
 }
 
 fn scenarios() -> Vec<Scenario> {
@@ -752,6 +753,7 @@ fn scenarios() -> Vec<Scenario> {
         s("honest_opacity_group", 1, honest_opacity_group),
         s("honest_blurred_backdrop", 1, honest_blurred_backdrop),
         s("honest_filtered_image", 1, honest_filtered_image),
+        s("honest_kitchen_sink", 1, honest_kitchen_sink),
         s("rounded_clips", 2000, rounded_clips),
         s("rounded_clips_same", 2000, rounded_clips_same),
         s("clip_paths", 2000, clip_paths),

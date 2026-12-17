@@ -224,7 +224,7 @@ impl Layer {
                         .saturating_sub(interior.intersect(&whole).area())
                 }
                 // Applied pixel by pixel over the whole mask.
-                ClipShape::Coverage { .. } => layer.saturating_mul(2),
+                ClipShape::Coverage { .. } => layer,
                 ClipShape::Rect(_) | ClipShape::Nothing => 0,
             };
             units = units.saturating_add(pixels.saturating_mul(work::MASK_SHAPE));

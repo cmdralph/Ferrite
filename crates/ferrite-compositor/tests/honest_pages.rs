@@ -149,3 +149,22 @@ fn honest_pages_are_drawn_in_full_on_a_cold_frame() {
     }
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+/// Why the frame budget is 120 ms and not 90: a busy honest page whose
+/// layers are all cold costs more than 90 together, and is drawn in full
+/// (its layers are reused for the frames after).
+#[test]
+fn a_busy_page_is_more_than_ninety_and_fits() {
+    let (stats, reported) = cold_frame(&honest::kitchen_sink());
+    let ms = stats.fallback_work / UNITS_PER_MS;
+    eprintln!(
+        "kitchen_sink: {ms} ms-eq in {} layers",
+        stats.layers_rasterized
+    );
+    assert!(
+        ms > 90,
+        "{ms}: lower FRAME_BUDGET if honest pages no longer need it"
+    );
+    assert_eq!((stats.degraded, reported), (0, 0), "{stats:?}");
+    assert!(stats.fallback_work <= FRAME_BUDGET, "{stats:?}");
+}

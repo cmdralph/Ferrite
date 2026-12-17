@@ -1589,10 +1589,7 @@ impl SoftwareCompositor {
         );
         let filter_units = filters
             .iter()
-            .map(|f| match f {
-                Filter::Blur(_) | Filter::DropShadow { .. } => work::BLUR,
-                _ => work::COLOR_FILTER,
-            })
+            .map(work::filter_per_pixel)
             .fold(0u64, u64::saturating_add)
             .saturating_mul(extent.area());
         if !self
@@ -1945,10 +1942,17 @@ impl Compositor for SoftwareCompositor {
             + shadow.offset.x.abs().max(shadow.offset.y.abs());
         let covered = device_bounds(&ts, &shadow.rect.inflate(reach, reach))
             .map_or(clip, |b| b.intersect(&clip));
+        // A large blur is made at a reduced resolution (see `shadow`).
+        let sigma = shadow.blur_radius.max(0.0) / 2.0 * uniform_scale(&ts);
+        let per_pixel = if sigma > super::shadow::LOW_RES_SIGMA {
+            work::SHADOW_LOW_RES
+        } else {
+            work::SHADOW
+        };
         if !self
             .surface
             .work
-            .effect(covered.area().saturating_mul(work::SHADOW), "box-shadow")
+            .effect(covered.area().saturating_mul(per_pixel), "box-shadow")
         {
             return;
         }
