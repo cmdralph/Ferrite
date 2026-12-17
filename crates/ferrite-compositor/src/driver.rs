@@ -47,6 +47,7 @@ use ferrite_paint::{
 };
 
 use crate::backend::{Capabilities, Compositor, FallbackRasterizer, FrameParams, RasterLayer};
+use crate::software::work::{self, LAYER_CAP, UNITS_PER_MS};
 
 mod backdrop;
 mod clip_path;
@@ -82,12 +83,39 @@ pub struct CompositeStats {
     pub items_culled: u32,
     pub layers_rasterized: u32,
     pub layers_reused: u32,
+    /// What the fallback layers this frame cost, in
+    /// [`software::work`](crate::software::work) units (reused layers count
+    /// what they cost when rasterized): the frame's share of
+    /// [`FRAME_BUDGET`].
+    pub fallback_work: u64,
+    /// Device pixels of the fallback layers this frame, reused or not.
+    pub fallback_pixels: u64,
+    /// Ranges (clips, stacking contexts, leaves) drawn in a simpler form
+    /// than the display list asks for, because the frame's budget was spent
+    /// ([`FRAME_BUDGET`], [`FRAME_LAYER_PIXELS`]) or one layer alone would
+    /// have exceeded [`LAYER_CAP`].
+    pub degraded: u32,
 }
+
+/// What the fallback layers of one frame may cost together, in
+/// [`software::work`](crate::software::work) units: 80 ms on the machine the
+/// weights come from. A layer's cost is predicted from its size and the
+/// nesting of clips and groups in it ([`Structure::level`]), and what it
+/// really cost is charged when that is more. Past it the remaining ranges
+/// are drawn natively in a simpler form ([`CompositeStats::degraded`]).
+pub const FRAME_BUDGET: u64 = 80 * UNITS_PER_MS;
+
+/// Most device pixels of fallback layers one frame may hold together
+/// (reused layers count): 64 Mpx, 256 MiB of RGBA, sixteen layers the size
+/// of a 1280x800 window at scale 2.
+pub const FRAME_LAYER_PIXELS: u64 = 64 << 20;
 
 struct CachedLayer {
     content_hash: u64,
     layer: RasterLayer,
     last_used: u64,
+    /// What rasterizing it cost, in work units.
+    work: u64,
 }
 
 /// Fallback-layer cache. Entries unused for `max_idle_frames` are evicted.
@@ -251,14 +279,52 @@ struct Structure {
     /// unclosed); `usize::MAX` elsewhere.
     pops: Vec<usize>,
     info: HashMap<usize, RangeInfo>,
+    /// For every push item, what the deepest chain of clips and groups from
+    /// it inward costs per device pixel of the layer it would be rasterized
+    /// into (see [`level_weight`]); zero elsewhere.
+    level: Vec<u32>,
+}
+
+/// Work units per device pixel that a clip or group adds to the layer that
+/// holds it, when the software backend draws it: copying the clip mask and
+/// drawing through it, or allocating, clearing and compositing the group's
+/// layer, and the filters on it. Nesting adds them up ([`Structure::level`]).
+fn level_weight(item: &DisplayItem) -> u32 {
+    const CLIP: u64 = work::MASK_COPY + work::MASKED_FILL + 6;
+    const TEXT_CLIP: u64 = work::TEXT_CLIP + CLIP;
+    let units = match item {
+        DisplayItem::PushClip { radii, .. } if needs_rounded(radii) => CLIP,
+        DisplayItem::PushClipPath(path)
+            if clip_path_as_rounded_rect(path).is_none_or(|(_, radii)| needs_rounded(&radii)) =>
+        {
+            CLIP
+        }
+        DisplayItem::PushTextClip { .. } => TEXT_CLIP,
+        DisplayItem::PushStackingContext(sc) if needs_group(sc, true) => {
+            let filters: u64 = sc
+                .filters
+                .iter()
+                .map(|f| match f {
+                    Filter::Blur(_) | Filter::DropShadow { .. } => work::BLUR,
+                    _ => work::COLOR_FILTER,
+                })
+                .sum();
+            work::GROUP + filters
+        }
+        _ => 0,
+    };
+    u32::try_from(units).unwrap_or(u32::MAX)
 }
 
 impl Structure {
     fn new(items: &[DisplayItem]) -> Self {
         let mut pops = vec![usize::MAX; items.len()];
+        let mut level = vec![0u32; items.len()];
         let mut info: HashMap<usize, RangeInfo> = HashMap::new();
-        // Open pushes, with what their content holds so far.
+        // Open pushes, with what their content holds so far, and the costliest
+        // chain of `level_weight`s below each.
         let mut stack: Vec<(usize, RangeInfo)> = Vec::new();
+        let mut below: Vec<u32> = Vec::new();
         let close = |open: usize,
                      inner: RangeInfo,
                      parent: Option<&mut (usize, RangeInfo)>,
@@ -290,6 +356,19 @@ impl Structure {
                 p.merge(out);
             }
         };
+        let close_level = |open: usize, below: &mut Vec<u32>, level: &mut Vec<u32>| {
+            let inner = below.pop().unwrap_or(0);
+            let total = items
+                .get(open)
+                .map_or(0, level_weight)
+                .saturating_add(inner);
+            if let Some(slot) = level.get_mut(open) {
+                *slot = total;
+            }
+            if let Some(parent) = below.last_mut() {
+                *parent = (*parent).max(total);
+            }
+        };
         for (i, item) in items.iter().enumerate() {
             match item {
                 DisplayItem::PushClip { .. }
@@ -297,7 +376,10 @@ impl Structure {
                 | DisplayItem::PushTextClip { .. }
                 | DisplayItem::PushStackingContext(_)
                 | DisplayItem::PushScrollFrame { .. }
-                | DisplayItem::PushStickyFrame(_) => stack.push((i, RangeInfo::default())),
+                | DisplayItem::PushStickyFrame(_) => {
+                    stack.push((i, RangeInfo::default()));
+                    below.push(0);
+                }
                 DisplayItem::PopClip
                 | DisplayItem::PopStackingContext
                 | DisplayItem::PopScrollFrame
@@ -305,6 +387,7 @@ impl Structure {
                     if let Some((open, inner)) = stack.pop() {
                         pops[open] = i;
                         close(open, inner, stack.last_mut(), &mut info);
+                        close_level(open, &mut below, &mut level);
                     }
                 }
                 _ => {}
@@ -313,8 +396,15 @@ impl Structure {
         while let Some((open, inner)) = stack.pop() {
             pops[open] = items.len();
             close(open, inner, stack.last_mut(), &mut info);
+            close_level(open, &mut below, &mut level);
         }
-        Structure { pops, info }
+        Structure { pops, info, level }
+    }
+
+    /// What the chain of clips and groups from the push `i` inward costs per
+    /// device pixel (see [`level_weight`]).
+    fn level(&self, i: usize) -> u32 {
+        self.level.get(i).copied().unwrap_or(0)
     }
 
     fn info(&self, i: usize) -> RangeInfo {
@@ -634,6 +724,7 @@ impl ListIndex {
             structure: Structure {
                 pops: Vec::new(),
                 info: HashMap::new(),
+                level: Vec::new(),
             },
         };
         // One open span per nesting level, and whether each nested level is a
@@ -961,6 +1052,197 @@ fn layer_bounds(extent: &Rect, viewport: &Rect, scale: f32) -> Option<Rect> {
     Some(if fits { wide } else { exact })
 }
 
+/// The geometry of the fallback layer for content with `extent` in `space`:
+/// its bounds (CSS px of the space) and the device scale it is rasterized at
+/// (reduced when it would be wider than [`MAX_LAYER_EDGE`]).
+fn layer_geometry(extent: &Rect, space: &Space, scale: f32) -> Option<(Rect, f32)> {
+    let current = space.to_root;
+    let space_scale = current.a.abs().max(current.d.abs()).max(f32::EPSILON);
+    let mut layer_scale = scale * space_scale;
+    let bounds = layer_bounds(extent, &space.viewport, layer_scale)?;
+    let longest = bounds.width().max(bounds.height()) * layer_scale;
+    if longest > MAX_LAYER_EDGE {
+        layer_scale *= MAX_LAYER_EDGE / longest;
+    }
+    (layer_scale.is_finite() && layer_scale > 0.0).then_some((bounds, layer_scale))
+}
+
+/// What a fallback layer for `extent` in `space` is predicted to cost, in
+/// work units, and how many device pixels it holds: its pixels times
+/// `per_pixel`, the work units one pixel of it costs ([`Structure::level`]
+/// for a clip or group, [`leaf_weight`] for a leaf, at least one fill).
+fn predict(per_pixel: u64, extent: &Rect, space: &Space, scale: f32) -> (u64, u64) {
+    let Some((bounds, layer_scale)) = layer_geometry(extent, space, scale) else {
+        return (0, 0);
+    };
+    let px = |len: f32| (len * layer_scale).ceil().max(1.0) as u64;
+    let pixels = px(bounds.width()).saturating_mul(px(bounds.height()));
+    (pixels.saturating_mul(per_pixel.max(work::FILL)), pixels)
+}
+
+/// Work units per pixel of rasterizing the leaf `item` in a fallback layer
+/// (the backend cannot draw it itself).
+fn leaf_weight(item: &DisplayItem) -> u64 {
+    let stops = |n: usize| work::PER_STOP_LEVEL * u64::from(n.max(1).ilog2());
+    match item {
+        DisplayItem::LinearGradient(g) => work::LINEAR + stops(g.stops.len()),
+        DisplayItem::RadialGradient(g) => work::GRADIENT + stops(g.stops.len()),
+        DisplayItem::ConicGradient(g) => work::CONIC + stops(g.stops.len()),
+        DisplayItem::Border(_) => work::BORDER,
+        DisplayItem::BoxShadow(_) => work::SHADOW,
+        DisplayItem::Image { .. } => work::IMAGE,
+        _ => work::FILL * 3,
+    }
+}
+
+/// What one frame's fallback layers may still cost: [`FRAME_BUDGET`] work
+/// units and [`FRAME_LAYER_PIXELS`] pixels.
+struct Meter {
+    left: u64,
+    pixels_left: u64,
+    /// The first simplification of the frame was reported to the compat log.
+    reported: bool,
+}
+
+impl Meter {
+    fn new() -> Self {
+        Self {
+            left: FRAME_BUDGET,
+            pixels_left: FRAME_LAYER_PIXELS,
+            reported: false,
+        }
+    }
+
+    /// Whether a layer predicted to cost `units` and hold `pixels` fits: it
+    /// must fit what is left of the frame, and one layer may not cost more
+    /// than [`LAYER_CAP`] (what it would do past that is left out anyway, so
+    /// the range is split instead, outermost clip or group first).
+    fn allows(&self, units: u64, pixels: u64) -> bool {
+        units <= self.left.min(LAYER_CAP) && pixels <= self.pixels_left
+    }
+
+    fn charge(&mut self, units: u64, pixels: u64) {
+        self.left = self.left.saturating_sub(units);
+        self.pixels_left = self.pixels_left.saturating_sub(pixels);
+    }
+
+    /// A range is drawn in a simpler form: count it, and report the first
+    /// of the frame (what the compat log shows says what was simplified).
+    fn degraded(&mut self, stats: &mut CompositeStats, what: &str) {
+        stats.degraded = stats.degraded.saturating_add(1);
+        if !self.reported {
+            self.reported = true;
+            ferrite_gfx::compat::report(
+                ferrite_gfx::CompatArea::Paint,
+                "paint budget exceeded (simplified)",
+                &format!(
+                    "{what}: the page's clips, effects and gradients cost more than a frame may; the rest is drawn without them"
+                ),
+            );
+        }
+    }
+}
+
+/// The nearest thing the backend draws itself to a leaf it cannot: a
+/// gradient as its average color, a border in the color of its first side,
+/// elliptical corners as circular ones. `None`: nothing.
+fn simple_leaf(item: &DisplayItem) -> Option<DisplayItem> {
+    let circular = |r: &CornerRadii| {
+        if r.is_circular() {
+            return *r;
+        }
+        let one = |s: ferrite_gfx::Size| {
+            let v = (s.width + s.height) * 0.5;
+            ferrite_gfx::Size::new(v, v)
+        };
+        CornerRadii {
+            top_left: one(r.top_left),
+            top_right: one(r.top_right),
+            bottom_right: one(r.bottom_right),
+            bottom_left: one(r.bottom_left),
+        }
+    };
+    let average = |stops: &[ferrite_paint::GradientStop]| {
+        let n = stops.len().max(1) as f32;
+        let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for s in stops {
+            let c = s.color.sanitized();
+            r += c.r * c.a;
+            g += c.g * c.a;
+            b += c.b * c.a;
+            a += c.a;
+        }
+        let alpha = a / n;
+        if a > 0.0 {
+            ferrite_gfx::Color::new(r / a, g / a, b / a, alpha)
+        } else {
+            ferrite_gfx::Color::TRANSPARENT
+        }
+    };
+    match item {
+        DisplayItem::Rect { rect, radii, color } => Some(DisplayItem::Rect {
+            rect: *rect,
+            radii: circular(radii),
+            color: *color,
+        }),
+        DisplayItem::LinearGradient(g) => Some(DisplayItem::Rect {
+            rect: g.rect,
+            radii: circular(&g.radii),
+            color: average(&g.stops),
+        }),
+        DisplayItem::RadialGradient(g) => Some(DisplayItem::Rect {
+            rect: g.rect,
+            radii: circular(&g.radii),
+            color: average(&g.stops),
+        }),
+        DisplayItem::ConicGradient(g) => Some(DisplayItem::Rect {
+            rect: g.rect,
+            radii: circular(&g.radii),
+            color: average(&g.stops),
+        }),
+        DisplayItem::Border(b) => {
+            let first = b.sides().into_iter().find(|s| side_paints(s))?;
+            let side = |s: &BorderSide| {
+                if side_paints(s) {
+                    BorderSide {
+                        style: BorderStyle::Solid,
+                        color: first.color,
+                        ..*s
+                    }
+                } else {
+                    *s
+                }
+            };
+            Some(DisplayItem::Border(ferrite_paint::Border {
+                rect: b.rect,
+                radii: circular(&b.radii),
+                top: side(&b.top),
+                right: side(&b.right),
+                bottom: side(&b.bottom),
+                left: side(&b.left),
+            }))
+        }
+        DisplayItem::BoxShadow(s) => Some(DisplayItem::BoxShadow(ferrite_paint::BoxShadow {
+            radii: circular(&s.radii),
+            ..*s
+        })),
+        DisplayItem::Image {
+            rect,
+            clip,
+            radii,
+            image,
+            rendering,
+        } => Some(DisplayItem::Image {
+            rect: *rect,
+            clip: *clip,
+            radii: circular(radii),
+            image: *image,
+            rendering: *rendering,
+        }),
+        _ => None,
+    }
+}
+
 impl Driver {
     pub fn new() -> Self {
         Self::default()
@@ -1126,6 +1408,8 @@ impl Driver {
             root: true,
         }];
 
+        let mut meter = Meter::new();
+
         let mut i = 0usize;
         while i < items.len() {
             let space = *spaces.last().unwrap_or(&root);
@@ -1163,7 +1447,7 @@ impl Driver {
                         }
                         _ => None,
                     };
-                    let Some((rect, radii)) = clip else {
+                    let Some((rect, mut radii)) = clip else {
                         // Any other path: clipped by the backend, or the
                         // whole range rasterized with the path clip.
                         let DisplayItem::PushClipPath(path) = item else {
@@ -1177,22 +1461,38 @@ impl Driver {
                                 ..Opened::default()
                             });
                         } else {
-                            self.draw_fallback(
-                                items,
-                                i,
-                                end,
-                                path.bounds,
+                            let (est, pixels) = predict(
+                                u64::from(structure.level(i)),
+                                &path.bounds,
                                 &space,
                                 scale,
-                                images,
-                                backend,
-                                fallback,
-                                &env,
-                                structure.info(i),
-                                &mut stats,
                             );
-                            i = end.saturating_add(1);
-                            continue;
+                            if meter.allows(est, pixels) {
+                                self.draw_fallback(
+                                    items,
+                                    i,
+                                    end,
+                                    path.bounds,
+                                    &space,
+                                    scale,
+                                    images,
+                                    backend,
+                                    fallback,
+                                    &env,
+                                    structure.info(i),
+                                    &mut stats,
+                                    (est, &mut meter),
+                                );
+                                i = end.saturating_add(1);
+                                continue;
+                            }
+                            // Over budget: the path is its bounding box.
+                            meter.degraded(&mut stats, "clip-path clipped to its bounds");
+                            backend.push_clip(path.bounds, &CornerRadii::ZERO);
+                            opened.push(Opened {
+                                clip: true,
+                                ..Opened::default()
+                            });
                         }
                         i += 1;
                         continue;
@@ -1216,22 +1516,31 @@ impl Driver {
                             i = end.saturating_add(1);
                             continue;
                         }
-                        self.draw_fallback(
-                            items,
-                            i,
-                            end,
-                            rect,
-                            &space,
-                            scale,
-                            images,
-                            backend,
-                            fallback,
-                            &env,
-                            structure.info(i),
-                            &mut stats,
-                        );
-                        i = end.saturating_add(1);
-                        continue;
+                        let (est, pixels) =
+                            predict(u64::from(structure.level(i)), &rect, &space, scale);
+                        if meter.allows(est, pixels) {
+                            self.draw_fallback(
+                                items,
+                                i,
+                                end,
+                                rect,
+                                &space,
+                                scale,
+                                images,
+                                backend,
+                                fallback,
+                                &env,
+                                structure.info(i),
+                                &mut stats,
+                                (est, &mut meter),
+                            );
+                            i = end.saturating_add(1);
+                            continue;
+                        }
+                        // Over budget: square corners, content drawn by the
+                        // backend (and the clips inside decide for themselves).
+                        meter.degraded(&mut stats, "rounded clip drawn square");
+                        radii = CornerRadii::ZERO;
                     }
                     backend.push_clip(rect, &radii);
                     opened.push(Opened {
@@ -1255,22 +1564,34 @@ impl Driver {
                             ..Opened::default()
                         });
                     } else {
-                        self.draw_fallback(
-                            items,
-                            i,
-                            end,
-                            *bounds,
-                            &space,
-                            scale,
-                            images,
-                            backend,
-                            fallback,
-                            &env,
-                            structure.info(i),
-                            &mut stats,
-                        );
-                        i = end.saturating_add(1);
-                        continue;
+                        let (est, pixels) =
+                            predict(u64::from(structure.level(i)), bounds, &space, scale);
+                        if meter.allows(est, pixels) {
+                            self.draw_fallback(
+                                items,
+                                i,
+                                end,
+                                *bounds,
+                                &space,
+                                scale,
+                                images,
+                                backend,
+                                fallback,
+                                &env,
+                                structure.info(i),
+                                &mut stats,
+                                (est, &mut meter),
+                            );
+                            i = end.saturating_add(1);
+                            continue;
+                        }
+                        // Over budget: the rectangle around the glyphs.
+                        meter.degraded(&mut stats, "background-clip: text clipped to its bounds");
+                        backend.push_clip(*bounds, &CornerRadii::ZERO);
+                        opened.push(Opened {
+                            clip: true,
+                            ..Opened::default()
+                        });
                     }
                 }
                 DisplayItem::PushStackingContext(sc) => {
@@ -1288,35 +1609,74 @@ impl Driver {
                     if fixed {
                         backend.push_viewport_transform(root_viewport.origin);
                     }
+                    // Past the budget a context the backend cannot draw is
+                    // drawn in a simple form: its content with the
+                    // translation of its transform, and no group.
+                    let mut simple = false;
                     if !stacking_supported(sc, &caps, info.blends) {
-                        // The context itself is drawn here, in its own
-                        // space (a fixed one already pinned above).
-                        let env = StickyEnv {
-                            root_scroll: outer.sticky_scroll,
-                            fixed_scroll: None,
-                            ..env
-                        };
-                        let with_backdrop = !fixed
-                            && sc.blend_mode != BlendMode::Normal
-                            && !caps.blend_modes
-                            && groups.last().is_some_and(|group| {
-                                self.draw_with_backdrop(
-                                    items, structure, i, end, extent, &outer, group, params, scale,
-                                    images, backend, fallback, &env, &mut stats,
-                                )
-                            });
-                        if !with_backdrop {
-                            self.draw_fallback(
-                                items, i, end, extent, &outer, scale, images, backend, fallback,
-                                &env, info, &mut stats,
-                            );
+                        let (est, pixels) =
+                            predict(u64::from(structure.level(i)), &extent, &outer, scale);
+                        if meter.allows(est, pixels) {
+                            // The context itself is drawn here, in its own
+                            // space (a fixed one already pinned above).
+                            let env = StickyEnv {
+                                root_scroll: outer.sticky_scroll,
+                                fixed_scroll: None,
+                                ..env
+                            };
+                            let with_backdrop = !fixed
+                                && sc.blend_mode != BlendMode::Normal
+                                && !caps.blend_modes
+                                && groups.last().is_some_and(|group| {
+                                    self.draw_with_backdrop(
+                                        items,
+                                        structure,
+                                        i,
+                                        end,
+                                        extent,
+                                        &outer,
+                                        group,
+                                        params,
+                                        scale,
+                                        images,
+                                        backend,
+                                        fallback,
+                                        &env,
+                                        &mut stats,
+                                        (est, &mut meter),
+                                    )
+                                });
+                            if !with_backdrop {
+                                self.draw_fallback(
+                                    items,
+                                    i,
+                                    end,
+                                    extent,
+                                    &outer,
+                                    scale,
+                                    images,
+                                    backend,
+                                    fallback,
+                                    &env,
+                                    info,
+                                    &mut stats,
+                                    (est, &mut meter),
+                                );
+                            }
+                            if fixed {
+                                backend.pop_transform();
+                            }
+                            i = end.saturating_add(1);
+                            continue;
                         }
-                        if fixed {
-                            backend.pop_transform();
-                        }
-                        i = end.saturating_add(1);
-                        continue;
+                        meter.degraded(&mut stats, "stacking context drawn without its effects");
+                        simple = true;
                     }
+                    let transform = if simple {
+                        Transform2D::translation(sc.transform.e, sc.transform.f)
+                    } else {
+                        sc.transform
+                    };
                     let mut o = Opened {
                         context: true,
                         ..Opened::default()
@@ -1326,13 +1686,13 @@ impl Driver {
                         o.transforms += 1;
                         o.spaces += 1;
                     }
-                    if !sc.transform.is_identity() {
-                        backend.push_transform(&sc.transform);
-                        spaces.push(outer.child(&sc.transform, &root_viewport));
+                    if !transform.is_identity() {
+                        backend.push_transform(&transform);
+                        spaces.push(outer.child(&transform, &root_viewport));
                         o.transforms += 1;
                         o.spaces += 1;
                     }
-                    if needs_group(sc, info.blends) {
+                    if !simple && needs_group(sc, info.blends) {
                         // Bounds of the content wherever its sticky frames
                         // move it, so the group's layer holds all of it.
                         backend.push_group(
@@ -1426,20 +1786,37 @@ impl Driver {
                         Self::draw_leaf(leaf, images, backend);
                         stats.items_drawn += 1;
                     } else {
-                        self.draw_fallback(
-                            items,
-                            i,
-                            i,
-                            bounds,
-                            &space,
-                            scale,
-                            images,
-                            backend,
-                            fallback,
-                            &env,
-                            RangeInfo::default(),
-                            &mut stats,
-                        );
+                        // A layer rasterizes a leaf in at most `LAYER_CAP`
+                        // (it draws gradients coarser, then in one color),
+                        // so a leaf alone never exceeds it; many of them do
+                        // exceed the frame.
+                        let (est, pixels) = predict(leaf_weight(leaf), &bounds, &space, scale);
+                        let est = est.min(LAYER_CAP);
+                        if meter.allows(est, pixels) {
+                            self.draw_fallback(
+                                items,
+                                i,
+                                i,
+                                bounds,
+                                &space,
+                                scale,
+                                images,
+                                backend,
+                                fallback,
+                                &env,
+                                RangeInfo::default(),
+                                &mut stats,
+                                (est, &mut meter),
+                            );
+                        } else {
+                            meter.degraded(&mut stats, "gradient, border or shadow drawn simply");
+                            if let Some(simple) = simple_leaf(leaf)
+                                && leaf_supported(&simple, &caps)
+                            {
+                                Self::draw_leaf(&simple, images, backend);
+                                stats.items_drawn += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -1538,6 +1915,7 @@ impl Driver {
         env: &StickyEnv<'_>,
         info: RangeInfo,
         stats: &mut CompositeStats,
+        cost: (u64, &mut Meter),
     ) {
         let end_incl = end.min(items.len().saturating_sub(1));
         let Some(range) = items.get(start..=end_incl) else {
@@ -1558,6 +1936,7 @@ impl Driver {
         };
         self.draw_layer(
             range, stable_id, layer_id, extent, space, scale, images, backend, fallback, stats,
+            cost,
         );
     }
 
@@ -1583,6 +1962,7 @@ impl Driver {
         fallback: &mut F,
         env: &StickyEnv<'_>,
         stats: &mut CompositeStats,
+        cost: (u64, &mut Meter),
     ) -> bool {
         let Some(to_group) = backdrop::to_group(outer, &group.space) else {
             return false;
@@ -1638,6 +2018,7 @@ impl Driver {
             backend,
             fallback,
             stats,
+            cost,
         );
         if moved {
             backend.pop_transform();
@@ -1661,22 +2042,13 @@ impl Driver {
         backend: &mut C,
         fallback: &mut F,
         stats: &mut CompositeStats,
+        (predicted, meter): (u64, &mut Meter),
     ) {
         // Device scale of the current space: CSS scale × any axis-aligned
         // scale already pushed on the backend.
-        let current = space.to_root;
-        let space_scale = current.a.abs().max(current.d.abs()).max(f32::EPSILON);
-        let mut layer_scale = scale * space_scale;
-        let Some(bounds) = layer_bounds(&extent, &space.viewport, layer_scale) else {
+        let Some((bounds, layer_scale)) = layer_geometry(&extent, space, scale) else {
             return;
         };
-        let longest = bounds.width().max(bounds.height()) * layer_scale;
-        if longest > MAX_LAYER_EDGE {
-            layer_scale *= MAX_LAYER_EDGE / longest;
-        }
-        if !(layer_scale.is_finite() && layer_scale > 0.0) {
-            return;
-        }
         let bits = |r: &Rect| {
             [
                 r.origin.x.to_bits() as u64,
@@ -1705,19 +2077,21 @@ impl Driver {
             .filter(|e| e.content_hash == content_hash)
             .map(|e| {
                 e.last_used = frame;
-                e.layer.clone()
+                (e.layer.clone(), e.work)
             });
-        let layer = match reuse {
-            Some(l) => {
+        let (layer, spent) = match reuse {
+            Some((l, spent)) => {
                 stats.layers_reused += 1;
-                l
+                (l, spent)
             }
             None => {
+                fallback.set_work_cap(LAYER_CAP);
                 let Some(mut l) =
                     fallback.rasterize(range, images, &Transform2D::IDENTITY, bounds, layer_scale)
                 else {
                     return;
                 };
+                let spent = fallback.work_done();
                 l.content_hash = content_hash;
                 stats.layers_rasterized += 1;
                 self.cache.entries.insert(
@@ -1726,11 +2100,20 @@ impl Driver {
                         content_hash,
                         layer: l.clone(),
                         last_used: frame,
+                        work: spent,
                     },
                 );
-                l
+                (l, spent)
             }
         };
+        // What the layer cost counts against the frame, whether it was
+        // rasterized now or earlier: the same page degrades the same way
+        // frame after frame.
+        let pixels = u64::from(layer.width) * u64::from(layer.height);
+        let charge = predicted.max(spent);
+        meter.charge(charge, pixels);
+        stats.fallback_work = stats.fallback_work.saturating_add(charge);
+        stats.fallback_pixels = stats.fallback_pixels.saturating_add(pixels);
         backend.draw_layer(layer_id, &layer, bounds, 1.0);
         stats.items_drawn += 1;
     }

@@ -1,0 +1,142 @@
+//! A budget on the work the software backend does for one frame (or one
+//! fallback layer), so that no display list a renderer can send keeps the
+//! thread that composites it busy for long.
+//!
+//! Work is counted in *units* of 0.1 ns of release-build time on the machine
+//! the weights were measured on (an Apple M-series laptop, 2026-12): one
+//! pixel of a plain fill is [`FILL`] unit, [`UNITS_PER_MS`] units are one
+//! millisecond. The count is a pure function of the list, the frame size and
+//! the scale (never of a clock), so the same input always degrades in the
+//! same way. The weights are the measured cost of the operation per pixel it
+//! touches, rounded up; see `examples/worst_case.rs` for the figures.
+//!
+//! Two caps follow from one number, `cap`:
+//! - past `cap` an *effect* that has to build something first (a clip mask, a
+//!   group layer, a filter, a text clip, a gradient) is not built: a clip
+//!   becomes the rectangle that bounds it, a group draws its content without
+//!   its effect, a gradient its average color. [`Work::effect`] says no;
+//! - past `2 * cap` nothing more is drawn at all. [`Work::draw`] says no.
+//!
+//! The first refusal of a frame is reported once to the compat log
+//! (`ferrite://compat`), never silently.
+
+use ferrite_gfx::CompatArea;
+
+/// Work units in one millisecond.
+pub const UNITS_PER_MS: u64 = 10_000_000;
+
+/// What one fallback layer (and a frame of the software backend inside a
+/// browser) may spend: 40 ms of the machine the weights come from. Twice
+/// that is the hard stop.
+pub const LAYER_CAP: u64 = 40 * UNITS_PER_MS;
+
+/// What a frame rendered straight with the software backend (`--screenshot`,
+/// reftests) may spend. Nothing on a user's screen waits for it, so it is
+/// generous: honest pages stay far below, a hostile one ends in seconds.
+pub const FRAME_CAP: u64 = 1_000 * UNITS_PER_MS;
+
+/// One pixel of a plain (solid, unmasked) fill.
+pub const FILL: u64 = 1;
+/// One pixel of a fill that goes through a clip mask.
+pub const MASKED_FILL: u64 = 3;
+/// One pixel of an offscreen group: allocating, clearing, compositing back.
+pub const GROUP: u64 = 40;
+/// One pixel of a clip mask copied from its parent.
+pub const MASK_COPY: u64 = 6;
+/// One pixel of the bounding box of a shape rasterized into a mask.
+pub const MASK_SHAPE: u64 = 40;
+/// One pixel of a linear gradient (with two stops).
+pub const LINEAR: u64 = 150;
+/// One pixel of a radial gradient.
+pub const GRADIENT: u64 = 280;
+/// One pixel of a conic gradient.
+pub const CONIC: u64 = 600;
+/// More per pixel for each doubling of the number of stops (a search).
+pub const PER_STOP_LEVEL: u64 = 35;
+/// One pixel of a box shadow's mask and blur.
+pub const SHADOW: u64 = 120;
+/// One pixel of a complex border (dashes, dots, double, groove...).
+pub const BORDER: u64 = 100;
+/// One pixel under a text clip's coverage bitmap (rasterizing, copying).
+pub const TEXT_CLIP: u64 = 40;
+/// One glyph drawn.
+pub const GLYPH: u64 = 2_000;
+/// One pixel of a glyph's em square, per glyph.
+pub const GLYPH_PX: u64 = 32;
+/// One path segment of a clip path.
+pub const VERB: u64 = 2_000;
+/// One pixel of a blur pass (`blur_large` and the box blurs), per filter.
+pub const BLUR: u64 = 150;
+/// One pixel of a color filter function.
+pub const COLOR_FILTER: u64 = 25;
+/// One pixel of a scaled image (sampling), and of the source it is
+/// resampled from the first time.
+pub const IMAGE: u64 = 85;
+
+/// The work of one frame or layer.
+#[derive(Debug, Clone)]
+pub(crate) struct Work {
+    spent: u64,
+    cap: u64,
+    /// The refusal was reported to the compat log.
+    reported: bool,
+    /// Something was refused.
+    refused: bool,
+}
+
+impl Work {
+    pub fn new(cap: u64) -> Self {
+        Self {
+            spent: 0,
+            cap,
+            reported: false,
+            refused: false,
+        }
+    }
+
+    pub fn spent(&self) -> u64 {
+        self.spent
+    }
+
+    /// Whether anything was simplified or dropped.
+    pub fn refused(&self) -> bool {
+        self.refused
+    }
+
+    /// Charge `units` for an effect, if it fits under the cap. When it does
+    /// not, nothing is charged, `what` is reported (once per frame) and the
+    /// caller does the simple thing.
+    pub fn effect(&mut self, units: u64, what: &str) -> bool {
+        if self.spent.saturating_add(units) <= self.cap {
+            self.spent += units;
+            return true;
+        }
+        self.refuse(what);
+        false
+    }
+
+    /// Charge `units` for drawing. Drawing goes on past the cap (the simple
+    /// forms of everything else still draw) until twice the cap is spent.
+    pub fn draw(&mut self, units: u64, what: &str) -> bool {
+        if self.spent.saturating_add(units) <= self.cap.saturating_mul(2) {
+            self.spent += units;
+            return true;
+        }
+        self.refuse(what);
+        false
+    }
+
+    fn refuse(&mut self, what: &str) {
+        self.refused = true;
+        if !self.reported {
+            self.reported = true;
+            ferrite_gfx::compat::report(
+                CompatArea::Paint,
+                "paint budget exceeded (simplified)",
+                &format!(
+                    "{what}: effects and then content past the work budget are drawn in a simpler way or not at all"
+                ),
+            );
+        }
+    }
+}

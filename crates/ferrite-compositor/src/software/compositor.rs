@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use ferrite_gfx::{Color, CornerRadii, GlyphRasterizer, Rect};
+use ferrite_gfx::{Color, CornerRadii, GlyphRasterizer, Point, Rect};
 use ferrite_paint::display_list::ClipPath;
 use ferrite_paint::{
     BlendMode, Border, BoxShadow, ConicGradient, Filter, GlyphRun, ImageData, ImageKey,
@@ -35,6 +35,7 @@ use super::geom::{
 use super::gradient::{self, Geometry, Ramp, premul, to_u8};
 use super::image_cache::ImageCache;
 use super::target::{ClipShape, Layer, blend_coverage, blend_rgba};
+use super::work::{self, Work};
 use super::text::{CachedGlyph, GlyphCache, quantize_glyph_x, quantize_y};
 use super::{MAX_SURFACE_EDGE, MAX_SURFACE_PIXELS};
 
@@ -143,15 +144,18 @@ pub(crate) struct Surface {
     mask_bytes: usize,
     /// > 0 while inside a group that is invisible (opacity 0, clipped out).
     pub discard_depth: usize,
+    /// What the frame may still spend (see [`work`]).
+    pub work: Work,
 }
 
 impl Surface {
-    fn new(root: Option<Layer>) -> Self {
+    fn new(root: Option<Layer>, work: Work) -> Self {
         Self {
             root,
             stack: Vec::new(),
             mask_bytes: 0,
             discard_depth: 0,
+            work,
         }
     }
 
@@ -197,6 +201,21 @@ impl Surface {
         }
         if top.top_mask().is_none() {
             let need = top.extent().area() as usize;
+            let units = top.mask_cost();
+            // Past the budget the shapes still to apply become the
+            // rectangles that bound them: no path is rasterized, and a
+            // clip of nothing but rectangles needs no mask at all.
+            if !self.work.effect(units, "clip masks") {
+                self.top_mut()?.degrade_unmasked_clips();
+                let top = self.top()?;
+                if !top.needs_mask(draw)? {
+                    return Some(false);
+                }
+                let copy = top.extent().area().saturating_mul(work::MASK_COPY);
+                if !self.work.draw(copy, "clip masks") {
+                    return None;
+                }
+            }
             if self.mask_bytes + need > MASK_MEMORY_BUDGET {
                 self.evict_masks();
             }
@@ -214,6 +233,15 @@ impl Surface {
         f: impl FnOnce(&mut Pixmap, Option<&Mask>) -> R,
     ) -> Option<R> {
         let use_mask = self.prepare(&bounds)?;
+        let area = bounds.intersect(&self.clip_bounds()).area();
+        let units = area.saturating_mul(if use_mask {
+            work::MASKED_FILL
+        } else {
+            work::FILL
+        });
+        if !self.work.draw(units, "drawing") {
+            return None;
+        }
         let layer = self.top_mut()?;
         let mask = if use_mask {
             Some(layer.clips.last()?.mask.as_ref()?)
@@ -394,6 +422,56 @@ fn intersect_mask(mask: &mut Mask, path: Path, rule: FillRule) {
     }
 }
 
+/// Whether a linear gradient from `start` to `end` under `ts` is constant
+/// along the rows or the columns of the layer (what [`gradient::rasterize`]
+/// computes once per row or column).
+fn linear_along_axis(ts: &Transform, start: Point, end: Point) -> bool {
+    let Some(inv) = ts.invert() else { return false };
+    let dx = f64::from(end.x) - f64::from(start.x);
+    let dy = f64::from(end.y) - f64::from(start.y);
+    let (a, b, c, d) = (
+        f64::from(inv.sx),
+        f64::from(inv.ky),
+        f64::from(inv.kx),
+        f64::from(inv.sy),
+    );
+    ((dx == 0.0 || a == 0.0) && (dy == 0.0 || b == 0.0))
+        || ((dx == 0.0 || c == 0.0) && (dy == 0.0 || d == 0.0))
+}
+
+/// The device pixels inside the rounded rectangle `rect` that no corner arc
+/// and no (anti-aliased) edge reaches: their coverage is full. Empty unless
+/// `ts` maps axis-aligned.
+fn rounded_interior(rect: &Rect, radii: &CornerRadii, ts: &Transform) -> IRect {
+    if !is_axis_aligned(ts) {
+        return IRect::EMPTY;
+    }
+    let (ax, ay) = map_point(ts, rect.min_x(), rect.min_y());
+    let (bx, by) = map_point(ts, rect.max_x(), rect.max_y());
+    let corners = [
+        radii.top_left,
+        radii.top_right,
+        radii.bottom_right,
+        radii.bottom_left,
+    ];
+    let rx = corners.iter().fold(0.0f32, |m, c| m.max(c.width)) * ts.sx.abs();
+    let ry = corners.iter().fold(0.0f32, |m, c| m.max(c.height)) * ts.sy.abs();
+    // Two more pixels than the arcs and the anti-aliased edges need.
+    let margin = 2.0;
+    let (x0, x1) = (ax.min(bx) + rx + margin, ax.max(bx) - rx - margin);
+    let (y0, y1) = (ay.min(by) + ry + margin, ay.max(by) - ry - margin);
+    if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
+        return IRect::EMPTY;
+    }
+    let lim = 1.0e8;
+    IRect::new(
+        x0.ceil().clamp(-lim, lim) as i32,
+        y0.ceil().clamp(-lim, lim) as i32,
+        x1.floor().clamp(-lim, lim) as i32,
+        y1.floor().clamp(-lim, lim) as i32,
+    )
+}
+
 /// The tiny-skia software backend. See the [module docs](super).
 pub struct SoftwareCompositor {
     surface: Surface,
@@ -403,18 +481,24 @@ pub struct SoftwareCompositor {
     glyphs: GlyphCache,
     images: ImageCache,
     frame: FrameSetup,
+    /// What each frame may spend, in [`work`] units.
+    work_cap: u64,
+    /// Images whose source pixels this frame already paid for.
+    images_charged: std::collections::HashSet<ImageKey>,
 }
 
 impl SoftwareCompositor {
     /// A compositor that rasterizes text through `glyphs`.
     pub fn new(glyphs: Arc<dyn GlyphRasterizer>) -> Self {
         Self {
-            surface: Surface::new(None),
+            surface: Surface::new(None, Work::new(work::FRAME_CAP)),
             transforms: vec![Transform::identity()],
             groups: Vec::new(),
             group_bytes: 0,
             glyphs: GlyphCache::new(glyphs),
             images: ImageCache::default(),
+            work_cap: work::FRAME_CAP,
+            images_charged: std::collections::HashSet::new(),
             frame: FrameSetup {
                 width: 1,
                 height: 1,
@@ -454,6 +538,25 @@ impl SoftwareCompositor {
         self.images.clear();
     }
 
+    /// What each following frame may spend, in [`work`] units (see the
+    /// module's docs: [`work::LAYER_CAP`], [`work::FRAME_CAP`]). The default
+    /// is [`work::FRAME_CAP`].
+    pub fn set_work_cap(&mut self, cap: u64) {
+        self.work_cap = cap;
+    }
+
+    /// What the current (or last) frame spent, in [`work`] units. A pure
+    /// function of what was drawn, never of a clock.
+    pub fn work_spent(&self) -> u64 {
+        self.surface.work.spent()
+    }
+
+    /// Whether the current (or last) frame left anything out or drew it in a
+    /// simpler way because it ran into its work cap.
+    pub fn work_refused(&self) -> bool {
+        self.surface.work.refused()
+    }
+
     /// Start a frame with explicit geometry (used by the fallback rasterizer).
     pub(crate) fn begin_frame_with(&mut self, setup: FrameSetup) {
         self.frame = setup;
@@ -471,7 +574,8 @@ impl SoftwareCompositor {
             }
             Layer::new(pm, (0, 0))
         });
-        self.surface = Surface::new(root);
+        self.surface = Surface::new(root, Work::new(self.work_cap));
+        self.images_charged.clear();
         self.transforms.clear();
         self.transforms.push(setup.base);
         self.groups.clear();
@@ -528,6 +632,38 @@ impl SoftwareCompositor {
         let shape = shape.inflate(1);
         let area = shape.intersect(&clip);
         if area.is_empty() {
+            return;
+        }
+        // The work budget: per pixel of the visible shape, more for
+        // gradients with many stops (a search per pixel). Past it the
+        // gradient is drawn in one color, its average.
+        let per_pixel = match geom {
+            // Along a pixel axis one color per row or column is computed.
+            Geometry::Linear { start, end } if linear_along_axis(&ts, start, end) => {
+                work::FILL * 2
+            }
+            Geometry::Linear { .. } => work::LINEAR,
+            Geometry::Radial { .. } => work::GRADIENT,
+            Geometry::Conic { .. } => work::CONIC,
+        } + work::PER_STOP_LEVEL * u64::from(ramp.stop_count().ilog2());
+        if !self.surface.work.effect(
+            area.area().saturating_mul(per_pixel),
+            "gradient",
+        ) {
+            let avg = ramp.weighted_average();
+            let alpha = avg[3];
+            if alpha > 0.0
+                && let Some(paint) = solid_paint(Color::new(
+                    avg[0] / alpha,
+                    avg[1] / alpha,
+                    avg[2] / alpha,
+                    alpha,
+                ))
+            {
+                self.surface.draw(shape, |pm, mask| {
+                    pm.fill_path(&dev, &paint, FillRule::Winding, Transform::identity(), mask)
+                });
+            }
             return;
         }
         let Some(inv) = ts.invert() else { return };
@@ -599,6 +735,24 @@ impl SoftwareCompositor {
         };
         let area = dev.inflate(1).intersect(&clip);
         if area.is_empty() {
+            return;
+        }
+        // The work budget: past it the border is one solid ring in the color
+        // of its first side.
+        if !self
+            .surface
+            .work
+            .effect(area.area().saturating_mul(work::BORDER), "border")
+        {
+            let first = SIDES
+                .iter()
+                .zip(sides)
+                .find(|(side, s)| g.width_of(**side) > 0.0 && s.style.is_visible());
+            if let Some((_, s)) = first
+                && let (Some(ring), Some(paint)) = (g.band(0.0, 1.0), solid_paint(s.color))
+            {
+                self.fill_local(ring, &paint, BAND_RULE, ts);
+            }
             return;
         }
         let (Some(mut scratch), Some(mut mask)) = (
@@ -684,6 +838,14 @@ impl SoftwareCompositor {
         let scale = if axis { ts.sx } else { uniform_scale(&ts) };
         let em = run.size * scale;
         if !(em.is_finite() && em > 0.0) {
+            return;
+        }
+        let units = (run.glyphs.len() as u64).saturating_mul(
+            work::GLYPH
+                + work::GLYPH_PX
+                    * (f64::from(em) * f64::from(em)).min(clip.area() as f64) as u64,
+        );
+        if !self.surface.work.draw(units, "text") {
             return;
         }
         let margin = (em * 2.0).min(1e6) as i32 + 4;
@@ -874,7 +1036,9 @@ impl SoftwareCompositor {
                         .and_then(|p| p.transform(ts))
                         .and_then(|p| safe_device_path(p, &extent))
                     {
-                        Some(p) => ClipShape::Path(p, FillRule::Winding),
+                        Some(p) => {
+                            ClipShape::Path(p, FillRule::Winding, rounded_interior(&rect, &radii, &ts))
+                        }
                         None => ClipShape::Nothing,
                     }
                 }
@@ -893,6 +1057,11 @@ impl SoftwareCompositor {
             ferrite_paint::display_list::FillRule::NonZero => FillRule::Winding,
             ferrite_paint::display_list::FillRule::EvenOdd => FillRule::EvenOdd,
         };
+        let units = (path.verbs.len() as u64).saturating_mul(work::VERB);
+        if !self.surface.work.effect(units, "clip-path") {
+            self.push_clip_impl(path.bounds, &CornerRadii::ZERO);
+            return;
+        }
         let shape = if path.verbs.len() > MAX_CLIP_PATH_VERBS {
             ferrite_gfx::compat::report(
                 ferrite_gfx::CompatArea::Paint,
@@ -909,7 +1078,7 @@ impl SoftwareCompositor {
                 .and_then(|p| p.transform(ts))
                 .and_then(|p| safe_device_path(p, &extent))
             {
-                Some(p) => ClipShape::Path(p, rule),
+                Some(p) => ClipShape::Path(p, rule, IRect::EMPTY),
                 None => ClipShape::Nothing,
             }
         };
@@ -951,6 +1120,14 @@ impl SoftwareCompositor {
             .sum();
         if held.saturating_add(extent.area() as usize) > COVERAGE_MEMORY_BUDGET {
             return None;
+        }
+        // Past the work budget the clip is the rectangle around the glyphs.
+        if !self
+            .surface
+            .work
+            .effect(extent.area().saturating_mul(work::TEXT_CLIP), "background-clip: text")
+        {
+            return Some(ClipShape::Rect(extent));
         }
         let pm = Pixmap::new(extent.width(), extent.height())?;
         let parent = self.surface.origin();
@@ -1013,7 +1190,7 @@ impl SoftwareCompositor {
         // `isolation: isolate`), so blend modes inside it mix with its own
         // content only, never with what lies behind it. The driver opens
         // such groups only when something inside blends.
-        let filters: Vec<Filter> = filters.iter().copied().filter(filter_is_finite).collect();
+        let mut filters: Vec<Filter> = filters.iter().copied().filter(filter_is_finite).collect();
         if self.surface.stack.len() >= MAX_GROUP_DEPTH {
             tracing::warn!(
                 "compositing groups nested deeper than {MAX_GROUP_DEPTH}; effect dropped"
@@ -1075,6 +1252,28 @@ impl SoftwareCompositor {
                 self.groups.push(GroupEntry::Passthrough);
                 return;
             }
+        }
+        // The work budget: the layer, and what each filter does to it. Past
+        // it the filters go first, then the group itself.
+        let layer_units = extent.area().saturating_mul(work::GROUP);
+        let filter_units = filters
+            .iter()
+            .map(|f| match f {
+                Filter::Blur(_) | Filter::DropShadow { .. } => work::BLUR,
+                _ => work::COLOR_FILTER,
+            })
+            .fold(0u64, u64::saturating_add)
+            .saturating_mul(extent.area());
+        if !self
+            .surface
+            .work
+            .effect(layer_units.saturating_add(filter_units), "group")
+        {
+            if filters.is_empty() || !self.surface.work.effect(layer_units, "group") {
+                self.groups.push(GroupEntry::Passthrough);
+                return;
+            }
+            filters.clear();
         }
         let Some(pm) = Pixmap::new(extent.width(), extent.height()) else {
             self.groups.push(GroupEntry::Passthrough);
@@ -1170,6 +1369,18 @@ impl SoftwareCompositor {
         };
         if image.width == 0 || image.height == 0 {
             return;
+        }
+        // The source's pixels are read once per frame (scaling it down, or
+        // building its enlarged copy), however often it is drawn.
+        if self.images_charged.insert(key) {
+            let pixels = u64::from(image.width).saturating_mul(u64::from(image.height));
+            if !self
+                .surface
+                .work
+                .effect(pixels.saturating_mul(work::IMAGE), "image")
+            {
+                return;
+            }
         }
         // Device length of the destination along each axis, and device
         // pixels per source pixel (for mip selection).
@@ -1376,6 +1587,20 @@ impl Compositor for SoftwareCompositor {
     fn draw_box_shadow(&mut self, shadow: &BoxShadow) {
         let Some(ts) = self.draw_ts() else { return };
         let clip = self.surface.clip_bounds();
+        // What the shadow can cover: the box grown by its blur, spread and
+        // offset, where the clip lets it show.
+        let reach = shadow.blur_radius.max(0.0) * 1.5
+            + shadow.spread.abs()
+            + shadow.offset.x.abs().max(shadow.offset.y.abs());
+        let covered = device_bounds(&ts, &shadow.rect.inflate(reach, reach))
+            .map_or(clip, |b| b.intersect(&clip));
+        if !self
+            .surface
+            .work
+            .effect(covered.area().saturating_mul(work::SHADOW), "box-shadow")
+        {
+            return;
+        }
         if let Some((pm, at)) = super::shadow::render(shadow, &ts, &clip) {
             self.surface
                 .composite(&pm, (at.x0, at.y0), &PixmapPaint::default());

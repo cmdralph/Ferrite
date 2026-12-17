@@ -220,4 +220,19 @@ pub trait FallbackRasterizer {
         bounds: Rect,
         scale: f32,
     ) -> Option<RasterLayer>;
+
+    /// What each following [`rasterize`](Self::rasterize) call may spend, in
+    /// [`software::work`](crate::software::work) units: past it effects are
+    /// drawn in a simpler way, and past twice that not at all. Rasterizers
+    /// that do not count ignore it.
+    fn set_work_cap(&mut self, cap: u64) {
+        let _ = cap;
+    }
+
+    /// What the last [`rasterize`](Self::rasterize) call spent, in the same
+    /// units: a pure function of its arguments and the cap. Rasterizers that
+    /// do not count return 0.
+    fn work_done(&self) -> u64 {
+        0
+    }
 }
