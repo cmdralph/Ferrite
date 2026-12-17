@@ -159,16 +159,18 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenera
 
 ## testharness.js tests (WPT)
 
-Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 2428 tests in 66 s. Every font is Ahem; the page runs on a virtual clock; results come from `tests/resources/testharnessreport.js`. A test PASSes when its harness status is OK and every subtest passed.
+Last full run: 2026-12-17 (UTC) at `9457c6dc`, release build, 3 workers, 2428 tests in 164 s. Every font is Ahem; the page runs on a virtual clock; results come from `tests/resources/testharnessreport.js`. A test PASSes when its harness status is OK and every subtest passed.
+
+The tests are loaded from a loopback HTTP server (`tests/src/server.rs`: `http://127.0.0.1:<port>`, shown in names and messages as `http://web-platform.test:8000`), as WPT's server serves them; reftests are loaded from `file:` URLs. The server serves the files below the vendored WPT root with WPT's MIME types and `.headers` files, builds the wrapper documents of `.any.js` and `.window.js` files, and substitutes `{{host}}`, `{{ports[http][0]}}`, `{{location[...]}}` and `{{GET[...]}}` in `.sub.` files. It has no Python handlers (a request for one is a 404: 1 tests that ran asked for one), no other host names and no TLS, so tests that need those are NOTRUN or fail.
 
 | Directory | Tests run | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | PASS / run | Subtests passed / total | subtest % |
 |---|---|---|---|---|---|---|---|---|---|
 | css/CSS2 | 58 | **38** | 20 | 0 | 0 | 18 | 65.5% | **1859** / 2469 | 75.3% |
 | css/css-flexbox | 156 | **116** | 40 | 0 | 0 | 235 | 74.4% | **631** / 1387 | 45.5% |
 | css/css-grid | 203 | **66** | 136 | 1 | 0 | 574 | 32.5% | **3078** / 6442 | 47.8% |
-| dom | 633 | **309** | 254 | 70 | 0 | 144 | 48.8% | **5357** / 8652 | 61.9% |
-| html/syntax | 258 | **37** | 203 | 18 | 0 | 149 | 14.3% | **2643** / 2941 | 89.9% |
-| **Total** | 1308 | **566** | 653 | 89 | 0 | 1120 | 43.3% | **13568** / 21891 | 62.0% |
+| dom | 634 | **310** | 255 | 69 | 0 | 143 | 48.9% | **5358** / 8653 | 61.9% |
+| html/syntax | 258 | **52** | 186 | 20 | 0 | 149 | 20.2% | **2859** / 8189 | 34.9% |
+| **Total** | 1309 | **582** | 637 | 90 | 0 | 1119 | 44.5% | **13785** / 27140 | 50.8% |
 
 <details><summary>Per subdirectory</summary>
 
@@ -211,13 +213,13 @@ Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 2428 te
 | dom/collections | 11 | **11** | 0 | 0 | 0 | 1 | 100.0% | **55** / 55 | 100.0% |
 | dom/events | 100 | **63** | 24 | 13 | 0 | 107 | 63.0% | **467** / 680 | 68.7% |
 | dom/lists | 5 | **4** | 1 | 0 | 0 | 0 | 80.0% | **187** / 189 | 98.9% |
-| dom/nodes | 394 | **223** | 119 | 52 | 0 | 24 | 56.6% | **4496** / 6963 | 64.6% |
+| dom/nodes | 395 | **224** | 120 | 51 | 0 | 23 | 56.7% | **4497** / 6964 | 64.6% |
 | dom/observable | 26 | **0** | 22 | 4 | 0 | 3 | 0.0% | **0** / 241 | 0.0% |
 | dom/ranges | 65 | **0** | 65 | 0 | 0 | 4 | 0.0% | **1** / 290 | 0.3% |
 | dom/traversal | 18 | **0** | 17 | 1 | 0 | 0 | 0.0% | **1** / 56 | 1.8% |
-| html/syntax/charset | 12 | **1** | 9 | 2 | 0 | 1 | 8.3% | **1** / 55 | 1.8% |
-| html/syntax/parsing | 217 | **19** | 182 | 16 | 0 | 20 | 8.8% | **2358** / 2587 | 91.1% |
-| html/syntax/parsing-html-fragments | 16 | **12** | 4 | 0 | 0 | 0 | 75.0% | **24** / 29 | 82.8% |
+| html/syntax/charset | 12 | **8** | 2 | 2 | 0 | 1 | 66.7% | **8** / 55 | 14.5% |
+| html/syntax/parsing | 217 | **26** | 175 | 16 | 0 | 20 | 12.0% | **2566** / 7837 | 32.7% |
+| html/syntax/parsing-html-fragments | 16 | **13** | 1 | 2 | 0 | 0 | 81.2% | **25** / 27 | 92.6% |
 | html/syntax/parsing-xml-fragments | 1 | **1** | 0 | 0 | 0 | 0 | 100.0% | **5** / 5 | 100.0% |
 | html/syntax/serializing-html-fragments | 8 | **4** | 4 | 0 | 0 | 0 | 50.0% | **255** / 264 | 96.6% |
 | html/syntax/serializing-xml-fragments | 1 | **0** | 1 | 0 | 0 | 0 | 0.0% | **0** / 1 | 0.0% |
@@ -227,11 +229,11 @@ Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 2428 te
 
 </details>
 
-NOTRUN reasons: missing script /resources/check-layout-th.js (827), missing script /resources/testdriver.js (111), needs wptserve (.sub.) (67), missing script /common/utils.js (65), missing script /html/resources/common.js (20), SVG document (13), missing script /common/get-host-info.sub.js (6), needs a worker global (4), missing script /resources/WebIDLParser.js (3), needs wptserve (.https.) (2), missing script /common/gc.js (1), missing script /common/rendering-utils.js (1).
+NOTRUN reasons: missing script /resources/check-layout-th.js (827), missing script /common/utils.js (125), missing script /resources/testdriver.js (111), missing script /html/resources/common.js (20), SVG document (13), missing script /common/get-host-info.sub.js (6), needs a worker global (4), missing script /resources/WebIDLParser.js (3), needs wptserve substitution {{domains[www1]}} (3), needs wptserve (.https.) (2), needs wptserve substitution {{domains[nonexistent]}} (2), missing script /common/gc.js (1), missing script /common/rendering-utils.js (1), needs wptserve substitution {{hosts[alt][]}} (1).
 
-Most frequent causes of failing subtests: `assert_equals: expected "…" but got "…"` (2695), `assert_true: Web Animations should be supported expected true got false` (1044), `(NOTRUN without a message)` (732), `not a callable function` (677), `cannot convert '…' or '…' to object` (641), `DOMParser is not defined` (493), `assert_true: '…' value should be supported expected true got false` (264), `Failed to fetch` (173), `assert_throws_dom: function "…"` (147), `Observable is not defined` (134).
+Most frequent causes of failing subtests: `cannot convert '…' or '…' to object` (4098), `assert_equals: expected "…" but got "…"` (2686), `not a callable function` (2438), `assert_true: Web Animations should be supported expected true got false` (1044), `(NOTRUN without a message)` (732), `DOMParser is not defined` (493), `assert_true: '…' value should be supported expected true got false` (264), `assert_throws_dom: function "…"` (147), `Observable is not defined` (134), `Test timed out` (130).
 
-Baseline: `tests/baselines/wpt-testharness.txt` (1308 tests, with every failing subtest). `wpt run` exits non-zero when a test regresses: it is now NOTRUN, crashes or times out, its harness status stops being OK, fewer subtests pass, a subtest fails that the baseline does not list, or (for a test whose harness was not OK) a listed passing subtest stops passing; and when a baselined test is not found any more.
+Baseline: `tests/baselines/wpt-testharness.txt` (1309 tests, with every failing subtest). `wpt run` exits non-zero when a test regresses: it is now NOTRUN, crashes or times out, its harness status stops being OK, fewer subtests pass, a subtest fails that the baseline does not list, or (for a test whose harness was not OK) a listed passing subtest stops passing; and when a baselined test is not found any more.
 
 How to run (release build recommended; see `tests/README.md`):
 

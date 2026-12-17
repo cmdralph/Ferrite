@@ -791,19 +791,29 @@ fn parse_expr(expr: &str) -> Option<Expr<'_>> {
 
 /// The `{{…}}` expressions of `text`, as wptserve's `{{([^}]*)}}` finds
 /// them: `(start, end, expression)` with `end` after the closing braces.
+/// Linear in the text.
 fn expressions(text: &[u8]) -> Vec<(usize, usize, &str)> {
     let mut found = Vec::new();
     let mut i = 0;
+    // The first `}` at or after the current position, once looked for.
+    let mut next_close: Option<usize> = None;
     while i + 1 < text.len() {
         if text[i] == b'{' && text[i + 1] == b'{' {
             let inner = i + 2;
-            let close = text[inner..].iter().position(|&b| b == b'}');
-            if let Some(len) = close
-                && text.get(inner + len + 1) == Some(&b'}')
-                && let Ok(expr) = std::str::from_utf8(&text[inner..inner + len])
+            let close = match next_close {
+                Some(c) if c >= inner => c,
+                _ => match text[inner..].iter().position(|&b| b == b'}') {
+                    Some(p) => inner + p,
+                    // No `}` anywhere after: no expression can follow.
+                    None => break,
+                },
+            };
+            next_close = Some(close);
+            if text.get(close + 1) == Some(&b'}')
+                && let Ok(expr) = std::str::from_utf8(&text[inner..close])
             {
-                found.push((i, inner + len + 2, expr));
-                i = inner + len + 2;
+                found.push((i, close + 2, expr));
+                i = close + 2;
                 continue;
             }
         }
@@ -860,6 +870,9 @@ pub fn substitute(text: &[u8], ctx: &SubContext<'_>) -> Result<Vec<u8>, String> 
         };
         out.extend_from_slice(value.as_bytes());
         last = end;
+        if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            return Err("the substituted file is too large".to_string());
+        }
     }
     out.extend_from_slice(&text[last..]);
     Ok(out)
@@ -1180,6 +1193,14 @@ mod tests {
             unsupported_substitution(b"{{hosts[alt][]}}").as_deref(),
             Some("{{hosts[alt][]}}")
         );
+        // Many opening braces: linear, and an expression only where wptserve
+        // finds one.
+        let many = "{{".repeat(200_000);
+        assert_eq!(unsupported_substitution(many.as_bytes()), None);
+        let braces = format!("{}x}}}}", "{{ ".repeat(100_000));
+        assert_eq!(expressions(braces.as_bytes()).len(), 1);
+        let unclosed = format!("{}}}", "{{ ".repeat(100_000));
+        assert!(expressions(unclosed.as_bytes()).is_empty());
     }
 
     #[test]
