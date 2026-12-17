@@ -289,7 +289,6 @@ Waiting for an answer:
 - **WPT helpers** (downloads): `check-layout-th.js` (827 tests),
   `testdriver.js` (113), `common/utils.js` (65), `common/reftest-wait.js` (20).
 - **The W3C XML suite** (download).
-- **Removing this pass's merged worktrees and branches** (section 12).
 
 Traps:
 - Do not `cd` into a worktree: the session's working directory moves there and
@@ -356,15 +355,9 @@ Checked 2026-12-17, macOS arm64, Rust 1.99.1.
   pushed.
 - **Last commits:** `9cf0154c` (last code change), the docs of the pass, the
   merge into `main`, then this file.
-- **Uncommitted changes:** none in the main checkout. One worktree
-  (`wf_5abc2eb8-738-3`) holds an uncommitted attack harness,
-  `crates/ferrite-engine/examples/attack.rs`: it runs a script file against a
-  page. A copy is in `.claude/handoff/attack.rs`.
-- **Leftovers, all merged; removal needs the owner's OK:** 12 worktrees in
-  `.claude/worktrees/` (`wf_d8764692-c34-1` to `-4`, `wf_c738e55d-ac8-1` to
-  `-3`, `wf_02e96770-c76-1` to `-3`, `wf_5abc2eb8-738-3`, `wf_feaad779-80b-1`)
-  with their branches, and the branches `m4-pass2-integration`, `m4-pass3`
-  and `m4-pass4`.
+- **Uncommitted changes:** none.
+- **Worktrees and branches:** only the main checkout and `main`; the merged
+  ones were removed on 2026-12-17 with the owner's OK.
 - **Results at `c298ec9b`:**
 
 | Check | Result |
