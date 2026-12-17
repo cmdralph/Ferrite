@@ -8,7 +8,9 @@
 //!   event loop turns. One ping is out at a time. No answer for
 //!   `unresponsive_after`: [`Watched::set_unresponsive`] (the UI offers to
 //!   wait or to close the page); an answer after that undoes it.
-//! - **Memory.** One question for all renderers ([`MemorySampler`]), every
+//! - **Memory.** One question for all renderers ([`MemorySampler`]: what a
+//!   process uses, swapped and compressed memory included where the system
+//!   says so, see `memory.rs`), every
 //!   `memory_interval`, or every second while a ping is unanswered (a page
 //!   that fills memory stops answering). Above `memory_bytes` the renderer
 //!   is ended: a brake, not a wall, as a page can overshoot between two
@@ -342,7 +344,7 @@ impl Watchdog {
     /// The browser's watchdog, started the first time it is asked for.
     pub(crate) fn shared() -> Arc<Self> {
         static SHARED: OnceLock<Arc<Watchdog>> = OnceLock::new();
-        Arc::clone(SHARED.get_or_init(|| Self::new(Arc::new(SystemSampler))))
+        Arc::clone(SHARED.get_or_init(|| Self::new(Arc::new(SystemSampler::default()))))
     }
 
     fn send(&self, command: Command) {

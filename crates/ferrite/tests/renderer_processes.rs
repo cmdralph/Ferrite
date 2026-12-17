@@ -379,15 +379,25 @@ mod unix {
             ..quick()
         };
         let config = env.config(limits, true);
-        // 8 MB a step (a string: arrays are filled element by element and
-        // would take minutes), 50 steps at most, some 400 MB in all: a limit
-        // that does not work shows as a test that fails and not as a machine
-        // that swaps. A renderer with a page loaded is about 65 MB.
+        // 8 M characters a step (a string: arrays are filled element by
+        // element and would take minutes), 50 steps at most, some 400 MB in
+        // all: a limit that does not work shows as a test that fails and not
+        // as a machine that swaps. A renderer with a page loaded is about
+        // 65 MB. The text is made of pseudo-random characters, a chunk of
+        // 20011 that repeats (no page of memory equals another or can be
+        // compressed): when the machine is short of memory, a string of
+        // one letter shrinks to nothing in the compressed memory and does
+        // not show in the resident size.
         let filler = env.page(
             "filler.html",
             "<!doctype html><title>filler</title><p>filling\
-             <script>var keep = [], n = 0;\
-             function step() { keep.push('x'.repeat(8 << 20) + n); n++;\
+             <script>var keep = [], n = 0, seed = 12345, chunk = '';\
+             for (var i = 0; i < 20011; i++) {\
+               seed = (seed * 48271) % 2147483647;\
+               chunk += String.fromCharCode((seed >> 8) & 255);\
+             }\
+             var big = chunk.repeat(400);\
+             function step() { keep.push(big.slice(n) + n); n++;\
                if (n < 50) setTimeout(step, 5); }\
              setTimeout(step, 300);</script>",
         );

@@ -420,12 +420,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn many_semicolons_in_a_header_cost_linear_time() {
+    /// The time to parse 8 parts whose `Content-Disposition` has
+    /// `semicolons` of them after the name.
+    fn time_of_semicolons(semicolons: usize) -> std::time::Duration {
         let mut body = Vec::new();
-        for _ in 0..64 {
+        for _ in 0..8 {
             body.extend_from_slice(b"--b\r\nContent-Disposition: form-data; name=n");
-            body.extend_from_slice(&b";".repeat(16_000));
+            body.extend_from_slice(&b";".repeat(semicolons));
             body.extend_from_slice(b"\r\n\r\nv\r\n");
         }
         body.extend_from_slice(b"--b--");
@@ -433,10 +434,33 @@ mod tests {
         let start = std::time::Instant::now();
         let parts = parse(&input, "b").unwrap();
         let elapsed = start.elapsed();
-        assert_eq!(parts.len(), 64);
-        assert!(
-            elapsed < std::time::Duration::from_millis(100),
-            "took {elapsed:?}"
+        assert_eq!(parts.len(), 8);
+        assert!(parts.iter().all(|p| p.name == "n"));
+        elapsed
+    }
+
+    /// Four times the semicolons must take about four times as long, not
+    /// sixteen. A busy machine slows a run down at random and never speeds
+    /// it up, so the fastest run of each size is compared, the two sizes
+    /// run alternately, after at least `MIN_ROUNDS` rounds (one round could
+    /// pass quadratic work by luck, when only the small run was slowed
+    /// down) and then after every round up to `MAX_ROUNDS`. Quadratic work
+    /// is out of proportion in every round.
+    #[test]
+    fn many_semicolons_in_a_header_cost_linear_time() {
+        const MIN_ROUNDS: usize = 5;
+        const MAX_ROUNDS: usize = 12;
+        let mut small = std::time::Duration::MAX;
+        let mut large = std::time::Duration::MAX;
+        for round in 1..=MAX_ROUNDS {
+            small = small.min(time_of_semicolons(4_000));
+            large = large.min(time_of_semicolons(16_000));
+            if round >= MIN_ROUNDS && large < small * 10 {
+                return;
+            }
+        }
+        panic!(
+            "4x the semicolons took {large:?}, 1x took {small:?} (fastest of {MAX_ROUNDS} runs)"
         );
     }
 
