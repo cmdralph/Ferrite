@@ -1660,3 +1660,566 @@ fn what_a_renderer_registered_with_the_storage_goes_with_it() {
     storage.broadcast(TabId(9), notice());
     assert_eq!(*hits.lock().unwrap(), 1, "nothing is sent to an ended tab");
 }
+
+// ---------------------------------------------------------------------------
+// Closing a tab is a grace period (P3)
+// ---------------------------------------------------------------------------
+
+/// A server that records the first line of every request it gets and
+/// answers "ok" after `delay`.
+fn serve_recording(delay: Duration) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let record = record.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => return,
+                    }
+                }
+                let line = String::from_utf8_lossy(&head);
+                record
+                    .lock()
+                    .unwrap()
+                    .push(line.lines().next().unwrap_or("").to_string());
+                std::thread::sleep(delay);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    (port, seen)
+}
+
+fn wait_requests(seen: &Mutex<Vec<String>>, n: usize) -> Vec<String> {
+    let start = Instant::now();
+    loop {
+        let now = seen.lock().unwrap().clone();
+        if now.len() >= n {
+            return now;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the server saw only {now:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The renderer of a tab that was closed is not cut off: its pipes stay
+/// open for the grace period, its storage calls are served and written, its
+/// keepalive fetch is made, and what it must not do while closing (an
+/// ordinary fetch, a frame) is dropped. Until the grace is over, nothing
+/// kills it.
+#[test]
+fn a_closing_tab_is_served_storage_and_keepalive_fetches_for_the_grace_period() {
+    let (port, seen) = serve_recording(Duration::ZERO);
+    let storage = WebStorage::in_memory();
+    let mut rig = Rig::with_storage(
+        ProcessLimits {
+            shutdown_grace: Duration::from_secs(60),
+            ..limits()
+        },
+        1 << 20,
+        storage.clone(),
+        TabId(1),
+    );
+    rig.open(SITE);
+    rig.say(&FromRenderer::StorageOrigin(Some(ORIGIN.into())));
+    drop(rig.tab.take());
+    let heard = rig.heard_until(|m| matches!(m, ToRenderer::Command(EngineCommand::Shutdown)));
+    assert!(!heard.is_empty());
+
+    // The page's handler goes on after the tab was closed.
+    let url = format!("http://127.0.0.1:{port}");
+    let mut ordinary = request(&format!("{url}/ordinary"), ORIGIN);
+    ordinary.timeout = Some(Duration::from_secs(5));
+    rig.say(&fetch_message(1, ordinary, false));
+    rig.say(&FromRenderer::Call {
+        call: 1,
+        op: CallOp::Storage {
+            origin: ORIGIN.into(),
+            op: StorageOp::Set("draft".into(), "saved".into()),
+        },
+    });
+    let mut beacon = request(&format!("{url}/beacon"), ORIGIN);
+    beacon.method = ferrite_net::Method::POST;
+    beacon.body = Some(ferrite_net::Bytes::from_static(b"bye"));
+    rig.say(&fetch_message(2, beacon, true));
+
+    // The reply to the call comes: the page is not left waiting for it.
+    let ToRenderer::Reply { call: 1, .. } = rig.heard() else {
+        panic!("no reply to the storage call of a closing tab");
+    };
+    assert_eq!(storage.get(ORIGIN, "draft").as_deref(), Some("saved"));
+    let requests = wait_requests(&seen, 1);
+    assert!(requests[0].starts_with("POST /beacon"), "{requests:?}");
+    // The ordinary fetch was dropped, not made.
+    rig.sync_closing();
+    assert_eq!(seen.lock().unwrap().len(), 1, "{:?}", seen.lock().unwrap());
+    assert!(!rig.child.was_killed(), "nothing ended it within the grace");
+
+    // The renderer says goodbye by itself.
+    rig.child.exited("exit status: 0");
+    drop(std::mem::replace(
+        &mut rig.output,
+        crate::process::pipe::pipe(1).1,
+    ));
+    no_threads();
+    assert!(rig.sink.crashes().is_empty(), "on purpose: no crash");
+}
+
+impl Rig {
+    /// `sync` for a tab that is closing (its handle is gone): the browser
+    /// has dealt with everything said so far when this returns, as the
+    /// reply of a storage call that follows shows.
+    fn sync_closing(&mut self) {
+        let call = 1_000_000;
+        self.say(&FromRenderer::Call {
+            call,
+            op: CallOp::Storage {
+                origin: ORIGIN.into(),
+                op: StorageOp::Len,
+            },
+        });
+        loop {
+            if let ToRenderer::Reply { call: c, .. } = self.heard()
+                && c == call
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// A renderer that is closing is held to the same rules as one that is not,
+/// and one that breaks them is killed (it has used up its grace).
+#[test]
+fn a_closing_renderer_that_breaks_the_rules_is_killed_without_a_crash() {
+    let mut rig = Rig::with(
+        ProcessLimits {
+            shutdown_grace: Duration::from_secs(60),
+            ..limits()
+        },
+        1 << 20,
+    );
+    rig.open(SITE);
+    drop(rig.tab.take());
+    rig.heard_until(|m| matches!(m, ToRenderer::Command(EngineCommand::Shutdown)));
+    rig.say(&FromRenderer::Pong(77));
+    let start = Instant::now();
+    while !rig.child.was_killed() {
+        assert!(start.elapsed() < Duration::from_secs(30), "never killed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    no_threads();
+    assert!(rig.sink.crashes().is_empty(), "on purpose: no crash");
+}
+
+/// A kill is not a grace period: the pipes close at once and what the
+/// renderer says after it is discarded (storage included).
+#[test]
+fn a_kill_discards_what_the_renderer_still_says() {
+    let storage = WebStorage::in_memory();
+    let mut rig = Rig::with_storage(limits(), 1 << 20, storage.clone(), TabId(1));
+    rig.open(SITE);
+    rig.say(&FromRenderer::StorageOrigin(Some(ORIGIN.into())));
+    rig.sync();
+    rig.tab().kill();
+    rig.say(&FromRenderer::Call {
+        call: 1,
+        op: CallOp::Storage {
+            origin: ORIGIN.into(),
+            op: StorageOp::Set("late".into(), "x".into()),
+        },
+    });
+    let start = Instant::now();
+    while !rig.tab().is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(storage.get(ORIGIN, "late"), None);
+}
+
+// ---------------------------------------------------------------------------
+// The reason shown is the real one (P5)
+// ---------------------------------------------------------------------------
+
+/// Between the moment the browser ends a renderer for a cause and the moment
+/// the UI is told, a command is not refused: the UI would show a text of its
+/// own and drop the tab, and the real reason would never arrive.
+#[test]
+fn a_command_while_the_renderer_is_being_ended_is_not_refused_before_its_crash() {
+    let mut rig = Rig::new();
+    rig.open(SITE);
+    // `finish` waits here, after the end was decided and before `Crashed`.
+    let held = lock(&rig.host.fetches);
+    rig.host.fail("This page used too much memory.");
+    // The reader sees the closed pipe and goes into `finish`; give it time
+    // to be stuck on the lock (the answer must not depend on that).
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        rig.tab().send(EngineCommand::Stop),
+        "refused while the reason is on its way"
+    );
+    drop(held);
+    assert_eq!(rig.sink.wait_crash(), "This page used too much memory.");
+    // Once the UI has been told, the tab is gone.
+    assert!(!rig.tab().send(EngineCommand::Stop));
+}
+
+/// The same when it is the writer that found the pipe closed first.
+#[test]
+fn a_command_that_finds_the_outbox_closed_is_not_refused_before_the_crash() {
+    let mut rig = Rig::new();
+    rig.open(SITE);
+    rig.host.outbox.close();
+    assert!(rig.tab().send(EngineCommand::Stop));
+    // The renderer is really gone: its crash arrives and then it is refused.
+    rig.child.exited("exit status: 1");
+    drop(std::mem::replace(
+        &mut rig.output,
+        crate::process::pipe::pipe(1).1,
+    ));
+    rig.sink.wait_crash();
+    assert!(!rig.tab().send(EngineCommand::Stop));
+}
+
+/// A tab ended on purpose is refused at once: the UI knows.
+#[test]
+fn a_command_to_a_tab_that_was_closed_on_purpose_is_refused() {
+    let mut rig = Rig::new();
+    rig.open(SITE);
+    rig.tab().kill();
+    assert!(!rig.tab().send(EngineCommand::Stop));
+}
+
+// ---------------------------------------------------------------------------
+// keepalive (P6)
+// ---------------------------------------------------------------------------
+
+/// A keepalive fetch of a page that stays open is not cut short at the grace
+/// period (30 s by default, 300 ms here): only an orphan is.
+#[test]
+fn a_keepalive_fetch_of_an_open_page_is_not_cut_short() {
+    let (port, _) = serve_recording(Duration::from_millis(900));
+    let mut rig = Rig::new();
+    rig.open("http://127.0.0.1/");
+    let mut slow = request(&format!("http://127.0.0.1:{port}/slow"), "http://127.0.0.1");
+    slow.timeout = None;
+    slow.mode = Some(ferrite_net::RequestMode::NoCors);
+    rig.say(&fetch_message(1, slow, true));
+    let heard = rig.heard_until(|m| {
+        matches!(
+            m,
+            ToRenderer::Fetch {
+                id: 1,
+                event: FetchEvent::Done(_)
+            }
+        )
+    });
+    let Some(ToRenderer::Fetch {
+        event: FetchEvent::Done(result),
+        ..
+    }) = heard.last()
+    else {
+        panic!("no end");
+    };
+    assert!(result.is_ok(), "{result:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Request bodies in flight (SEC-1)
+// ---------------------------------------------------------------------------
+
+fn post_with_body(port: u16, path: &str, bytes: usize) -> Request {
+    let mut post = request(
+        &format!("http://127.0.0.1:{port}{path}"),
+        "http://127.0.0.1",
+    );
+    post.method = ferrite_net::Method::POST;
+    post.mode = Some(ferrite_net::RequestMode::NoCors);
+    post.body = Some(ferrite_net::Bytes::from(vec![b'x'; bytes]));
+    post.timeout = Some(Duration::from_secs(3600));
+    post
+}
+
+/// Request bodies wait in the browser's memory while a server does not read:
+/// what one renderer has in flight is bounded, the fetch over the budget
+/// fails, and the budget comes back as fetches end.
+#[test]
+fn request_bodies_in_flight_are_bounded_per_renderer_and_come_back() {
+    // A server that accepts and never reads.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let held = accepted.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            held.lock().unwrap().push(stream);
+        }
+    });
+    let budget = 1 << 20;
+    let mut rig = Rig::with(
+        ProcessLimits {
+            request_body_bytes: budget,
+            ..limits()
+        },
+        1 << 20,
+    );
+    rig.open("http://127.0.0.1/");
+    let piece = 400 << 10;
+    for id in 1..=2 {
+        rig.say(&fetch_message(id, post_with_body(port, "/a", piece), false));
+    }
+    rig.sync();
+    assert_eq!(lock(&rig.host.fetches).body_bytes, 2 * piece);
+    // The third would take it over the budget.
+    rig.say(&fetch_message(3, post_with_body(port, "/a", piece), false));
+    let heard = rig.heard_until(|m| {
+        matches!(
+            m,
+            ToRenderer::Fetch {
+                id: 3,
+                event: FetchEvent::Done(_)
+            }
+        )
+    });
+    assert!(matches!(
+        heard.last(),
+        Some(ToRenderer::Fetch {
+            event: FetchEvent::Done(Err(NetError::Blocked { .. })),
+            ..
+        })
+    ));
+    assert_eq!(lock(&rig.host.fetches).body_bytes, 2 * piece, "not counted");
+    assert!(
+        rig.sink.crashes().is_empty(),
+        "an honest limit, not a crash"
+    );
+    // Cancelling one gives its bytes back, and then it fits.
+    rig.say(&FromRenderer::CancelFetch { id: 1 });
+    rig.sync();
+    assert_eq!(lock(&rig.host.fetches).body_bytes, piece);
+    rig.say(&fetch_message(4, post_with_body(port, "/a", piece), false));
+    rig.sync();
+    assert_eq!(lock(&rig.host.fetches).body_bytes, 2 * piece);
+    // One request is always admitted, however large (the policy's own limit
+    // is what bounds it), when nothing else is out.
+    rig.say(&FromRenderer::CancelFetch { id: 2 });
+    rig.say(&FromRenderer::CancelFetch { id: 4 });
+    rig.sync();
+    assert_eq!(lock(&rig.host.fetches).body_bytes, 0);
+    rig.say(&fetch_message(
+        5,
+        post_with_body(port, "/a", 2 * budget),
+        false,
+    ));
+    rig.sync();
+    assert_eq!(lock(&rig.host.fetches).body_bytes, 2 * budget);
+    // A renderer that ends gives all of it back.
+    rig.child.exited("exit status: 1");
+    drop(std::mem::replace(
+        &mut rig.output,
+        crate::process::pipe::pipe(1).1,
+    ));
+    rig.sink.wait_crash();
+    let start = Instant::now();
+    while !rig.tab().is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(lock(&rig.host.fetches).body_bytes, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Back pressure holds no thread (SEC-7)
+// ---------------------------------------------------------------------------
+
+/// A renderer that does not read, with big responses waiting for it: the
+/// network service's single worker is not held, however a chunk falls on
+/// the high-water mark (a `data:` body is one chunk of many pieces), and
+/// another renderer's fetch is answered at once.
+#[test]
+fn downloads_waiting_for_a_renderer_that_does_not_read_hold_no_worker() {
+    let limits = ProcessLimits {
+        outbox_bytes: 256 << 10,
+        write_stall: Duration::from_secs(3600),
+        ..limits()
+    };
+    let mut slow = Rig::with(limits.clone(), 4 << 10);
+    let mut other = Rig::sharing(&slow, limits, 1 << 20);
+    slow.open("http://127.0.0.1/");
+    other.open("http://127.0.0.1/");
+    let mut big = String::from("data:application/octet-stream;base64,");
+    big.push_str(&"QUFB".repeat(500_000));
+    let data = |id: u64, url: &str| {
+        let mut r = request(url, "http://127.0.0.1");
+        r.timeout = Some(Duration::from_secs(3600));
+        FromRenderer::Fetch(Box::new(FetchRequest {
+            id,
+            request: r,
+            max_bytes: 64 << 20,
+            keepalive: false,
+        }))
+    };
+    for id in 1..=6 {
+        slow.say(&data(id, &big));
+    }
+    // The renderer reads nothing. They wait without a thread.
+    let start = Instant::now();
+    while !slow.host.outbox.body_congested() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no congestion");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    other.say(&data(1, "data:text/plain,small"));
+    let start = Instant::now();
+    while lock(&other.host.fetches).contains(1) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "another tab's fetch is held up by downloads that wait"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // What waits is bounded by the high-water mark and a piece or two, not
+    // by what the renderer asked for (6 x 1.5 MB).
+    assert!(
+        slow.host.outbox.bytes() < 2 * (256 << 10),
+        "{} bytes waiting",
+        slow.host.outbox.bytes()
+    );
+    assert!(slow.sink.crashes().is_empty());
+    // Reading lets all of it through.
+    let mut done = 0;
+    while done < 6 {
+        if let ToRenderer::Fetch {
+            event: FetchEvent::Done(result),
+            ..
+        } = slow.heard()
+        {
+            result.unwrap();
+            done += 1;
+        }
+    }
+}
+
+/// Hundreds of downloads wait for a renderer that reads nothing, on a network
+/// service with one worker and with two: nobody blocks a thread for them,
+/// another renderer's fetch is answered at once, the UI's input to the tab
+/// that does not read goes on being queued without waiting, and everything
+/// arrives when the renderer reads.
+#[test]
+fn hundreds_of_congested_downloads_hold_no_thread_and_block_nobody() {
+    for workers in [1, 2] {
+        let limits = ProcessLimits {
+            // Room for the heads of all the fetches (2 KiB each) and for a
+            // few pieces of body; the bodies are 36 MB.
+            outbox_bytes: 8 << 20,
+            write_stall: Duration::from_secs(3600),
+            ..limits()
+        };
+        let mut slow_config = config(limits.clone(), WebStorage::in_memory());
+        slow_config.net = NetService::new(NetConfig {
+            worker_threads: workers,
+            ..NetConfig::default()
+        })
+        .unwrap();
+        let mut slow = Rig::build(Some(serial()), slow_config, 4 << 10, TabId(1));
+        let mut other = Rig::sharing(&slow, limits, 1 << 20);
+        slow.open("http://127.0.0.1/");
+        other.open("http://127.0.0.1/");
+        let mut body = String::from("data:application/octet-stream;base64,");
+        body.push_str(&"QUFB".repeat(20_000));
+        let count = 600u64;
+        let data = |id: u64, url: &str| {
+            let mut r = request(url, "http://127.0.0.1");
+            r.timeout = Some(Duration::from_secs(3600));
+            FromRenderer::Fetch(Box::new(FetchRequest {
+                id,
+                request: r,
+                max_bytes: 64 << 20,
+                keepalive: false,
+            }))
+        };
+        for id in 1..=count {
+            slow.say(&data(id, &body));
+        }
+        // The first few (the room is 4 MiB) are delivered whole; the rest
+        // wait. When the reader has dealt with all that was said, the number
+        // that wait stops changing.
+        let start = Instant::now();
+        let mut waiting = 0;
+        let mut since = Instant::now();
+        loop {
+            let now = lock(&slow.host.fetches).map.len();
+            if now != waiting {
+                waiting = now;
+                since = Instant::now();
+            }
+            if slow.host.outbox.body_congested() && since.elapsed() > Duration::from_millis(500) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{workers} workers: {waiting} wait, {} bytes queued, {:?}",
+                slow.host.outbox.bytes(),
+                slow.sink.crashes()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(waiting > 400, "{waiting} of {count} wait");
+        // Another tab is served at once.
+        other.say(&data(1, "data:text/plain,small"));
+        let begun = Instant::now();
+        while lock(&other.host.fetches).contains(1) {
+            assert!(
+                begun.elapsed() < Duration::from_secs(20),
+                "{workers} workers: another tab's fetch is held up"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The UI's input to the tab that does not read never waits.
+        let begun = Instant::now();
+        for i in 0..2000 {
+            slow.tab().send(EngineCommand::Input(InputEvent::MouseMove {
+                position: Point::new(i as f32 % 100.0, 5.0),
+                modifiers: Modifiers::default(),
+            }));
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert!(slow.sink.crashes().is_empty());
+        // Reading lets all of it through.
+        let mut done = 0;
+        let mut total = 0usize;
+        while done < count {
+            match slow.heard() {
+                ToRenderer::Fetch {
+                    event: FetchEvent::Done(result),
+                    ..
+                } => {
+                    result.unwrap();
+                    done += 1;
+                }
+                ToRenderer::Fetch {
+                    event: FetchEvent::Data(bytes),
+                    ..
+                } => total += bytes.len(),
+                _ => {}
+            }
+        }
+        assert_eq!(total, count as usize * 60_000);
+    }
+}

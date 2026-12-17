@@ -336,6 +336,80 @@ mod unix {
         b.answers()
     }
 
+    /// Closing a tab is a grace period for its page, not a kill: a click
+    /// handler that is still at work when the tab is closed saves its draft
+    /// and sends its beacon. (Before, the renderer was cut off 3 ms after the
+    /// close: the draft was lost and the beacon never sent.)
+    fn a_closed_tab_still_saves_its_draft_and_sends_its_beacon(env: &Env) -> Result<(), String> {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let beacons = Arc::new(AtomicU64::new(0));
+        let counted = beacons.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let counted = counted.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let (status, body): (&str, &str) = if head.starts_with("POST /beacon") {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        ("204 No Content", "")
+                    } else if head.starts_with("GET /write") {
+                        (
+                            "200 OK",
+                            "<!doctype html><title>write</title><p>x<script>\
+                             setTimeout(function () {\
+                               var end = Date.now() + 300; while (Date.now() < end) {}\
+                               localStorage.setItem('draft', 'saved');\
+                               fetch('/beacon', {method: 'POST', body: 'bye', keepalive: true});\
+                             }, 0)</script>",
+                        )
+                    } else if head.starts_with("GET /read") {
+                        (
+                            "200 OK",
+                            "<!doctype html><title>read</title><p>x<script>\
+                             document.title = 'draft=' + localStorage.getItem('draft')</script>",
+                        )
+                    } else {
+                        ("404 Not Found", "")
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        let config = env.config(quick(), true);
+        let writer = start(&config, Some(&format!("http://127.0.0.1:{port}/write")));
+        writer.sink.wait(0, "LoadFinished", |e| {
+            matches!(e, EngineEvent::LoadFinished).then_some(())
+        })?;
+        // The handler has begun its 300 ms of work: close the tab.
+        std::thread::sleep(Duration::from_millis(50));
+        let pid = writer.pid();
+        drop(writer);
+        until("the beacon", || beacons.load(Ordering::SeqCst) == 1)?;
+        until("the renderer to end", || !alive(pid))?;
+        // The draft is in the browser's storage.
+        let reader = start(&config, Some(&format!("http://127.0.0.1:{port}/read")));
+        reader.title(0, "draft=saved")?;
+        Ok(())
+    }
+
     fn a_script_that_never_ends_is_unresponsive_then_killed(env: &Env) -> Result<(), String> {
         let config = env.config(quick(), true);
         let hung = env.page(
@@ -801,6 +875,10 @@ mod unix {
             (
                 "kill_9_ends_one_tab_and_the_other_answers",
                 kill_9_ends_one_tab_and_the_other_answers,
+            ),
+            (
+                "a_closed_tab_still_saves_its_draft_and_sends_its_beacon",
+                a_closed_tab_still_saves_its_draft_and_sends_its_beacon,
             ),
             (
                 "a_script_that_never_ends_is_unresponsive_then_killed",

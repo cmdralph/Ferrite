@@ -71,6 +71,50 @@ mod unix {
                 real()
             }
             "exit3" => std::process::exit(3),
+            "hold" => {
+                // A renderer that starts a process of its own (as a
+                // compromised one could): it holds this process's standard
+                // streams too, so that the pipes stay open when this
+                // process is killed. Its process id is printed to the file
+                // named by the next argument.
+                let file = std::env::args().next_back().unwrap();
+                let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+                std::fs::write(&file, child.id().to_string()).unwrap();
+                // Never collected: the browser's test ends it by its id.
+                std::mem::forget(child);
+                real()
+            }
+            s if s.starts_with("fds:") => {
+                // Lists the pipe and socket descriptors above 2 that this
+                // process holds, to a file named by its process id.
+                use std::os::unix::fs::FileTypeExt;
+                let mut found = Vec::new();
+                for entry in std::fs::read_dir("/dev/fd").unwrap().flatten() {
+                    let Ok(number) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                        continue;
+                    };
+                    if number <= 2 {
+                        continue;
+                    }
+                    if let Ok(meta) = std::fs::metadata(format!("/dev/fd/{number}")) {
+                        let kind = meta.file_type();
+                        if kind.is_fifo() {
+                            found.push(format!("pipe {number}"));
+                        } else if kind.is_socket() {
+                            found.push(format!("socket {number}"));
+                        }
+                    }
+                }
+                let file = format!("{}/{}", &s["fds:".len()..], std::process::id());
+                std::fs::write(file, found.join("\n")).unwrap();
+                let (mut input, mut out) = stdio().unwrap();
+                out.write_all(&handshake_bytes()).unwrap();
+                // Ends with its browser (which ignores `Shutdown`: it is
+                // killed when the grace is over).
+                let mut sink = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut input, &mut sink);
+                std::process::exit(0)
+            }
             other => panic!("no renderer scenario {other}"),
         }
     }
@@ -272,6 +316,270 @@ mod unix {
     }
 
     // ----- the tests -----
+
+    /// What renderers started together hold above descriptor 2: `(pipes,
+    /// sockets)` summed over `rounds` rounds of `tabs` renderers, with
+    /// `strangers` threads that make network connections all the time (as
+    /// other tabs do).
+    fn inherited_descriptors(rounds: usize, tabs: u64, strangers: usize) -> (usize, usize) {
+        // The server is ours, and accepts under the same lock as the browser
+        // creates sockets (std's `accept` has the same two steps: the
+        // browser accepts no connections, so only a test has this to take
+        // care of).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/",
+            listener.local_addr().unwrap().port()
+        );
+        let serving = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let server = {
+            let serving = serving.clone();
+            std::thread::spawn(move || {
+                while serving.load(std::sync::atomic::Ordering::SeqCst) {
+                    match ferrite_net::creating_socket(|| listener.accept()) {
+                        Ok((mut stream, _)) => {
+                            std::thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let mut head = [0u8; 1024];
+                                let _ = std::io::Read::read(&mut stream, &mut head);
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                );
+                            });
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+            })
+        };
+        let net = net();
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let threads: Vec<_> = (0..strangers)
+            .map(|_| {
+                let (net, url, running) = (net.clone(), url.clone(), running.clone());
+                std::thread::spawn(move || {
+                    while running.load(std::sync::atomic::Ordering::SeqCst) {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let request = ferrite_net::Request::parse(&url).unwrap();
+                        let _ = ferrite_net::Fetcher::fetch(&*net, request, Box::new(tx));
+                        while let Ok(event) = rx.recv_timeout(Duration::from_secs(10)) {
+                            if matches!(event, ferrite_net::FetchEvent::Done(_)) {
+                                break;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let (mut pipes, mut sockets) = (0, 0);
+        for round in 0..rounds {
+            let dir = std::env::temp_dir().join(format!(
+                "ferrite-fds-{}-{round}-{strangers}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut config = process_config("real", ProcessLimits::default());
+            config.command = RendererCommand::current_exe([
+                "--ferrite-renderer".to_string(),
+                format!("fds:{}", dir.display()),
+            ])
+            .unwrap();
+            config.limits.shutdown_grace = Duration::from_millis(100);
+            let sink = FakeSink::new();
+            let started: Vec<ProcessTab> = (0..tabs).map(|id| start(&config, id, &sink)).collect();
+            wait_until("the renderers to list their descriptors", || {
+                std::fs::read_dir(&dir).unwrap().count() == tabs as usize
+            });
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let text = std::fs::read_to_string(entry.path()).unwrap();
+                pipes += text.lines().filter(|l| l.starts_with("pipe")).count();
+                sockets += text.lines().filter(|l| l.starts_with("socket")).count();
+            }
+            drop(started);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        serving.store(false, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        (pipes, sockets)
+    }
+
+    /// Renderers that start at the same time must not inherit each other's
+    /// pipes (macOS makes a pipe and only then marks it close-on-exec): an
+    /// inherited end keeps another tab's pipe open after its renderer died,
+    /// and shows one tab's input to another.
+    pub fn renderers_started_together_inherit_no_pipe_ends() {
+        let (pipes, _) = inherited_descriptors(30, 12, 0);
+        assert_eq!(pipes, 0, "{pipes} pipe ends were inherited");
+    }
+
+    /// The same while the browser's network layer makes connections, whose
+    /// sockets have the same two-step creation.
+    pub fn renderers_started_during_connections_inherit_no_pipe_or_socket() {
+        let (pipes, sockets) = inherited_descriptors(30, 12, 4);
+        assert_eq!(
+            (pipes, sockets),
+            (0, 0),
+            "pipe ends and sockets were inherited"
+        );
+    }
+
+    /// A process that holds a renderer's pipes open after the renderer was
+    /// killed (here one it started itself) must not hide the crash: the
+    /// watchdog asks the system whether the child is still there.
+    pub fn a_renderer_killed_while_another_process_holds_its_pipes_is_a_prompt_crash() {
+        let dir = std::env::temp_dir().join(format!("ferrite-hold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("grandchild");
+        let sink = FakeSink::new();
+        let mut config = process_config("real", ProcessLimits::default());
+        config.command = RendererCommand::current_exe([
+            "--ferrite-renderer".to_string(),
+            "hold".to_string(),
+            file.display().to_string(),
+        ])
+        .unwrap();
+        let tab = start(&config, 1, &sink);
+        let pid = wait_for_pid(&tab);
+        wait_until("the grandchild", || file.exists());
+        let grandchild: u32 = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+        assert!(state_of(grandchild).is_some());
+        Command::new("/bin/kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .unwrap();
+        // Prompt: the grandchild lives for a minute and does not matter.
+        let events = sink.wait_for_within(Duration::from_secs(15), "a prompt crash", |e| {
+            e.iter().any(|e| matches!(e, EngineEvent::Crashed { .. }))
+        });
+        let reason = events
+            .into_iter()
+            .find_map(|e| match e {
+                EngineEvent::Crashed { reason } => Some(reason),
+                _ => None,
+            })
+            .unwrap();
+        assert!(reason.contains("signal: 9"), "{reason}");
+        wait_until("the connection to close", || tab.is_finished());
+        wait_gone(pid);
+        // The strangers go away with the test.
+        Command::new("/bin/kill")
+            .args(["-9", &grandchild.to_string()])
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Closing many tabs at once gives each its grace period without a
+    /// thread or a process per tab for longer than that: the renderers here
+    /// ignore `Shutdown` (a hung page), so all of them are killed when the
+    /// grace is over, by the one watchdog, and every connection thread ends.
+    pub fn closing_fifty_tabs_at_once_leaves_no_thread_or_process_after_the_grace() {
+        let mut config = process_config("deaf", ProcessLimits::default());
+        config.limits.shutdown_grace = Duration::from_millis(500);
+        let sink = FakeSink::new();
+        let tabs: Vec<ProcessTab> = (0..50).map(|id| start(&config, id, &sink)).collect();
+        let pids: Vec<u32> = tabs.iter().map(wait_for_pid).collect();
+        wait_until("every connection thread", || {
+            live_connection_threads() >= 100
+        });
+        let start_closing = Instant::now();
+        drop(tabs);
+        // Never blocked on the way: the drop of 50 tabs is not 50 waits.
+        assert!(start_closing.elapsed() < Duration::from_secs(2));
+        // Within the grace and a little more everything is gone.
+        wait_until("the connection threads to end", || {
+            live_connection_threads() == 0
+        });
+        assert!(
+            start_closing.elapsed() < Duration::from_secs(20),
+            "took {:?}",
+            start_closing.elapsed()
+        );
+        wait_until("the processes to be collected", || {
+            unreaped_renderers() == 0
+        });
+        for pid in pids {
+            wait_gone(pid);
+        }
+        assert!(crashes(&sink).is_empty(), "on purpose: no crash");
+    }
+
+    /// Quitting: every renderer is told to shut down (as for a closed tab),
+    /// the ones that do are waited for, the ones that do not are killed when
+    /// the grace is over, and none is left, collected or not.
+    pub fn quitting_ends_every_renderer_and_leaves_none_behind() {
+        let sink = FakeSink::new();
+        let honest = process_config("real", ProcessLimits::default());
+        let deaf = process_config("deaf", ProcessLimits::default());
+        let mut tabs: Vec<ProcessTab> = (0..3).map(|id| start(&honest, id, &sink)).collect();
+        tabs.extend((3..5).map(|id| start(&deaf, id, &sink)));
+        let pids: Vec<u32> = tabs.iter().map(wait_for_pid).collect();
+        let begun = Instant::now();
+        ferrite_engine::end_renderers(Duration::from_millis(700));
+        let took = begun.elapsed();
+        // The deaf ones kept it waiting for the whole grace, and no more.
+        assert!(took >= Duration::from_millis(700), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        for pid in &pids {
+            assert_eq!(state_of(*pid), None, "process {pid} is left");
+        }
+        assert_eq!(unreaped_renderers(), 0);
+        // The user quit: nobody is told of a crash.
+        assert!(crashes(&sink).is_empty(), "{:?}", crashes(&sink));
+        drop(tabs);
+        assert_nothing_left();
+
+        // With only honest renderers it returns as soon as they have gone.
+        let tabs: Vec<ProcessTab> = (0..3).map(|id| start(&honest, id, &sink)).collect();
+        for tab in &tabs {
+            wait_for_pid(tab);
+        }
+        let begun = Instant::now();
+        ferrite_engine::end_renderers(Duration::from_secs(30));
+        assert!(
+            begun.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert_eq!(unreaped_renderers(), 0);
+        drop(tabs);
+        assert_nothing_left();
+    }
+
+    /// Quitting also waits (within the same grace) for the keepalive
+    /// requests the renderers left behind: they are the browser's to
+    /// finish, and they die with it.
+    pub fn quitting_waits_for_the_keepalive_requests_of_the_renderers() {
+        let server = Server::start(|req| match req.path.as_str() {
+            "/" => Resp::html(
+                "<!DOCTYPE html><title>t</title><script>\
+                 fetch('/slow', {method: 'POST', body: 'bye', keepalive: true});\
+                 </script>",
+            ),
+            "/slow" => Resp::new(200, "text/plain", "ok").delay(Duration::from_millis(1500)),
+            _ => Resp::not_found(),
+        });
+        let sink = FakeSink::new();
+        let config = process_config("real", ProcessLimits::default());
+        let tab = start(&config, 1, &sink);
+        navigate(&tab, &server.url("/"));
+        wait_until("the request", || server.count("/slow") == 1);
+        let begun = Instant::now();
+        ferrite_engine::end_renderers(Duration::from_secs(20));
+        let took = begun.elapsed();
+        // The renderer needs milliseconds to end; the request, a second or
+        // more.
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        assert_eq!(unreaped_renderers(), 0);
+        drop(tab);
+        assert_nothing_left();
+    }
 
     pub fn a_real_process_runs_a_page_with_input_and_scripts() {
         let server = Server::start(|req| match req.path.as_str() {
@@ -646,6 +954,12 @@ fn main() {
         starting_a_tab_costs_the_ui_thread_next_to_nothing,
         localstorage_and_storage_events_work_between_two_processes,
         a_renderer_ends_when_its_browser_dies,
+        closing_fifty_tabs_at_once_leaves_no_thread_or_process_after_the_grace,
+        quitting_ends_every_renderer_and_leaves_none_behind,
+        quitting_waits_for_the_keepalive_requests_of_the_renderers,
+        renderers_started_together_inherit_no_pipe_ends,
+        renderers_started_during_connections_inherit_no_pipe_or_socket,
+        a_renderer_killed_while_another_process_holds_its_pipes_is_a_prompt_crash,
     ];
     if args.iter().any(|a| a == "--list") {
         for (name, _) in &all {
