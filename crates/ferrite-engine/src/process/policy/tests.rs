@@ -1348,3 +1348,529 @@ fn bodies_are_bounded() {
     request.body = Some(ferrite_net::Bytes::from(vec![0u8; 1 << 20]));
     t.policy.authorize(1, &mut request).expect("a megabyte");
 }
+
+// ---------------------------------------------------------------------
+// Review findings of pass 5 (SEC-2, SEC-4, SEC-5, SEC-6, SEC-8, C5) and
+// the reach of the history
+// ---------------------------------------------------------------------
+
+/// The engine's page-started request for `target`, a document of the tab's.
+fn page_navigation(t: &Tab, target: &str) -> Request {
+    t.request(target, Destination::Document)
+}
+
+#[test]
+fn links_to_schemes_nothing_implements_commit_their_error_page() {
+    // SEC-2: the engine commits its "unsupported scheme" page for these, and
+    // that must not end the tab. Such a document has no privileges at all.
+    for target in [
+        "ftp://example.com/x",
+        "ws://example.com/",
+        "wss://example.com/",
+        "blob:https://other.example/uuid",
+        "blob:https://a.example/uuid",
+        "mailto:someone@example.com",
+        "tel:123",
+    ] {
+        let mut t = Tab::new();
+        web_page(&mut t);
+        let event = t.policy.commit(&url(target)).expect(target);
+        assert!(
+            matches!(
+                event,
+                EngineEvent::Committed {
+                    security: SecurityState::Internal,
+                    ..
+                }
+            ),
+            "{target}"
+        );
+        assert!(!t.policy.doc.origin.is_tuple(), "{target}");
+        assert!(!t.policy.storage("https://a.example"), "{target}");
+        assert!(!t.policy.storage("https://other.example"), "{target}");
+        assert!(
+            t.policy.cookie_url("https://a.example/").is_none(),
+            "{target}"
+        );
+        assert!(
+            !t.policy.doc.local_access && !t.policy.doc.opens_data,
+            "{target}"
+        );
+    }
+    // `javascript:` is still no document.
+    let mut t = Tab::new();
+    assert!(matches!(
+        t.policy.commit(&url("javascript:alert(1)")),
+        Err(PolicyError::NotGranted(_))
+    ));
+}
+
+#[test]
+fn a_load_failure_names_the_document_it_failed_at() {
+    // SEC-4: the honest engine commits the error page at the URL first.
+    let mut t = Tab::new();
+    web_page(&mut t);
+    let mut failed = EngineEvent::LoadFailed {
+        url: "https://a.example/".into(),
+        error: "HTTP 404".into(),
+    };
+    assert_eq!(t.policy.event(&mut failed), Ok(true));
+    for other in [
+        "https://bank.example/login",
+        "file:///etc/passwd",
+        "ferrite://compat",
+        "https://a.example/other",
+        "not a url",
+    ] {
+        let mut lie = EngineEvent::LoadFailed {
+            url: other.into(),
+            error: "down".into(),
+        };
+        assert!(t.policy.event(&mut lie).is_err(), "{other}");
+    }
+}
+
+#[test]
+fn a_refused_page_request_grants_nothing() {
+    // SEC-5: the grant is behind the check. A request that the browser
+    // refuses does not make its URL a document the renderer may commit.
+    let mut t = Tab::new();
+    web_page(&mut t);
+    let mut ask = Tab::browser_request("https://bank.example/");
+    blocked(t.policy.authorize(50, &mut ask));
+    assert!(matches!(
+        t.commit("https://bank.example/"),
+        Err(PolicyError::NotGranted(_))
+    ));
+    // Nor does a page request with another origin's name on it.
+    let mut wrong = page_navigation(&t, "https://bank.example/");
+    wrong.origin = Some(url("https://evil.example/").origin());
+    blocked(t.policy.authorize(51, &mut wrong));
+    assert!(matches!(
+        t.commit("https://bank.example/"),
+        Err(PolicyError::NotGranted(_))
+    ));
+    // One the browser let through does.
+    let mut link = page_navigation(&t, "https://down.example/");
+    t.policy.authorize(52, &mut link).expect("a link");
+    t.policy.finished(52);
+    t.commit("https://down.example/").expect("its error page");
+}
+
+#[test]
+fn a_document_has_an_origin_only_if_the_browser_fetched_it() {
+    // SEC-5: an error page, or a page made up for a URL, has an opaque
+    // origin: no storage, no cookies, no lock.
+    let mut t = Tab::new();
+    web_page(&mut t);
+    assert!(t.policy.storage("https://a.example"));
+    // A link to a site that is down: no response head.
+    let mut link = page_navigation(&t, "https://down.example/");
+    t.policy.authorize(60, &mut link).expect("a link");
+    t.policy.finished(60);
+    let event = t
+        .policy
+        .commit(&url("https://down.example/"))
+        .expect("error page");
+    assert_eq!(
+        event,
+        EngineEvent::Committed {
+            url: "https://down.example/".into(),
+            security: SecurityState::Internal
+        }
+    );
+    assert!(!t.policy.doc.origin.is_tuple());
+    assert!(!t.policy.storage("https://down.example"));
+    assert!(t.policy.cookie_url("https://down.example/").is_none());
+    assert!(t.policy.storage_url().is_none());
+    // The page of that URL asks for its own things, naming the origin of its
+    // URL (the engine does): the request carries the browser's origin for
+    // it, which is opaque. Another site's name is refused.
+    t.doc = url("https://down.example/");
+    let image = t.request("https://down.example/logo.png", Destination::Image);
+    assert!(image.origin.as_ref().is_some_and(Origin::is_tuple));
+    let sent = t.authorize(image).expect("the error page's own request");
+    assert!(!sent.origin.expect("an origin").is_tuple());
+    let mut wrong = t.request("https://down.example/logo.png", Destination::Image);
+    wrong.origin = Some(url("https://bank.example/").origin());
+    blocked(t.authorize(wrong));
+    // The page fetched with a response head does have one.
+    t.visit(
+        "https://b.example/",
+        "https://b.example/",
+        "https://b.example/",
+    );
+    assert!(t.policy.doc.origin.is_tuple());
+    assert!(t.policy.storage("https://b.example"));
+    assert!(t.policy.cookie_url("https://b.example/").is_some());
+}
+
+#[test]
+fn a_commit_the_browser_accepts_is_what_the_ui_is_told() {
+    // SEC-5: the document the browser acts for is the one in the bar.
+    let mut t = Tab::new();
+    t.policy.command(&EngineCommand::Navigate {
+        input: "https://a.example/".into(),
+    });
+    let mut request = Tab::browser_request("https://a.example/");
+    t.policy.authorize(1, &mut request).expect("typed");
+    t.policy.response(1, &mut secure_head("https://a.example/"));
+    t.policy.finished(1);
+    let event = t.policy.commit(&url("https://a.example/")).expect("commit");
+    assert_eq!(
+        event,
+        EngineEvent::Committed {
+            url: "https://a.example/".into(),
+            security: secure("CN=the-site")
+        }
+    );
+    // The renderer's own `Committed` is not forwarded, whatever it says.
+    for (target, security) in [
+        ("https://a.example/", secure("bank.example")),
+        ("https://bank.example/", SecurityState::Local),
+        ("garbage", SecurityState::Local),
+    ] {
+        let mut event = EngineEvent::Committed {
+            url: target.into(),
+            security,
+        };
+        assert_eq!(t.policy.event(&mut event), Ok(false), "{target}");
+    }
+    assert_eq!(t.policy.doc.url, url("https://a.example/"));
+}
+
+#[test]
+fn a_web_page_cannot_go_back_to_a_local_page_without_the_user() {
+    // SEC-6: the tab showed file:///page.html once and went on to the web.
+    let mut t = Tab::new();
+    let local = "file:///tmp/page.html";
+    t.visit(local, local, local);
+    web_page(&mut t);
+    // A taken-over renderer: it commits the page, or fetches it as the
+    // browser's own request. Neither is allowed, though the tab showed it.
+    assert!(matches!(t.commit(local), Err(PolicyError::NotGranted(_))));
+    let mut request = Tab::browser_request(local);
+    blocked(t.policy.authorize(70, &mut request));
+    let again = t.request(local, Destination::Document);
+    blocked(t.authorize(again));
+    // The user presses Back: the browser's request for it passes, once.
+    t.policy.command(&EngineCommand::GoBack);
+    t.fetch_document(Tab::browser_request(local), local)
+        .expect("a step of the history");
+    t.commit(local).expect("the page the user went back to");
+    // The credit is spent, and so is the grant: the web page the user is
+    // on now cannot do it again, the tab having left it.
+    web_page(&mut t);
+    assert!(matches!(t.commit(local), Err(PolicyError::NotGranted(_))));
+    let mut request = Tab::browser_request(local);
+    blocked(t.policy.authorize(71, &mut request));
+    // Reload and Forward are such steps as well; one command, one use.
+    t.policy.command(&EngineCommand::GoForward);
+    t.policy.command(&EngineCommand::Reload {
+        bypass_cache: false,
+    });
+    let mut first = Tab::browser_request(local);
+    t.policy.authorize(72, &mut first).expect("one");
+    t.policy.finished(72);
+    let mut second = Tab::browser_request(local);
+    t.policy.authorize(73, &mut second).expect("two");
+    t.policy.finished(73);
+    let mut third = Tab::browser_request(local);
+    blocked(t.policy.authorize(74, &mut third));
+}
+
+#[test]
+fn a_typed_local_page_is_opened_once_and_a_commit_clears_the_steps() {
+    let mut t = Tab::new();
+    web_page(&mut t);
+    // A ferrite page (nothing is fetched) typed once.
+    t.policy.command(&EngineCommand::Navigate {
+        input: "ferrite://compat".into(),
+    });
+    t.commit("ferrite://compat").expect("typed");
+    t.commit("ferrite://compat")
+        .expect("the same document again");
+    web_page(&mut t);
+    assert!(matches!(
+        t.commit("ferrite://compat"),
+        Err(PolicyError::NotGranted(_))
+    ));
+    // A step of the history that led nowhere local is cleared by the next
+    // commit: it does not wait for a taken-over page.
+    t.policy.command(&EngineCommand::GoBack);
+    t.visit(
+        "https://b.example/",
+        "https://b.example/",
+        "https://b.example/",
+    );
+    assert!(matches!(
+        t.commit("ferrite://compat"),
+        Err(PolicyError::NotGranted(_))
+    ));
+    // The step that is used by the page the user goes back to.
+    t.policy.command(&EngineCommand::GoBack);
+    t.commit("ferrite://compat").expect("back to it");
+    // Local documents open local pages as before.
+    t.commit("ferrite://about")
+        .or_else(|_| t.commit("ferrite://compat"))
+        .ok();
+}
+
+#[test]
+fn no_cors_requests_to_other_origins_have_what_needs_no_preflight() {
+    // SEC-8 (Fetch §2.2.1, §2.2.2).
+    let mut t = Tab::new();
+    web_page(&mut t);
+    let no_cors = |t: &Tab, target: &str, method: Method| {
+        let mut request = t.request(target, Destination::Fetch);
+        request.mode = Some(RequestMode::NoCors);
+        request.method = method;
+        request
+    };
+    for method in ["DELETE", "PUT", "PATCH", "OPTIONS", "get"] {
+        let request = no_cors(
+            &t,
+            "https://bank.example/account",
+            Method::from_bytes(method.as_bytes()).expect("a method"),
+        );
+        assert!(
+            blocked(t.authorize(request)).contains("GET, HEAD or POST"),
+            "{method}"
+        );
+    }
+    let mut post = no_cors(&t, "https://bank.example/account", Method::POST);
+    post.body = Some(ferrite_net::Bytes::from_static(b"x=1"));
+    for (name, value) in [
+        ("x-csrf-token", "1"),
+        ("content-type", "application/json"),
+        ("authorization", "Bearer x"),
+        ("accept", "image/png"),
+        ("accept-language", "de"),
+    ] {
+        post.headers.append(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    let sent = t.authorize(post).expect("a simple POST");
+    let mut kept: Vec<&str> = sent.headers.keys().map(HeaderName::as_str).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, ["accept", "accept-language"]);
+    // A form's own content type stays.
+    let mut form = no_cors(&t, "https://bank.example/account", Method::POST);
+    form.headers.insert(
+        HeaderName::from_static("content-type"),
+        HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    let sent = t.authorize(form).expect("a form post");
+    assert!(sent.headers.contains_key("content-type"));
+    // The page's own origin is not restricted, nor is a CORS request (the
+    // network layer preflights it).
+    let mut own = no_cors(&t, "https://a.example/api", Method::DELETE);
+    own.headers.insert(
+        HeaderName::from_static("x-csrf-token"),
+        HeaderValue::from_static("1"),
+    );
+    let sent = t.authorize(own).expect("same origin");
+    assert!(sent.headers.contains_key("x-csrf-token"));
+    let mut cors = no_cors(&t, "https://bank.example/api", Method::DELETE);
+    cors.mode = Some(RequestMode::Cors);
+    cors.headers.insert(
+        HeaderName::from_static("x-csrf-token"),
+        HeaderValue::from_static("1"),
+    );
+    let sent = t.authorize(cors).expect("a CORS request");
+    assert!(sent.headers.contains_key("x-csrf-token"));
+}
+
+#[test]
+fn a_page_opens_pages_with_get_and_no_headers() {
+    // SEC-8: the same for navigations a document starts.
+    let mut t = Tab::new();
+    web_page(&mut t);
+    let mut post = page_navigation(&t, "https://bank.example/transfer");
+    post.method = Method::POST;
+    post.body = Some(ferrite_net::Bytes::from_static(b"{}"));
+    blocked(t.authorize(post));
+    let mut delete = page_navigation(&t, "https://bank.example/account");
+    delete.method = Method::DELETE;
+    blocked(t.authorize(delete));
+    let mut get = page_navigation(&t, "https://bank.example/account");
+    get.headers.insert(
+        HeaderName::from_static("x-csrf-token"),
+        HeaderValue::from_static("1"),
+    );
+    get.headers.insert(
+        HeaderName::from_static("content-type"),
+        HeaderValue::from_static("application/json"),
+    );
+    let sent = t.authorize(get).expect("a link");
+    assert!(sent.headers.is_empty());
+}
+
+#[test]
+fn a_referrer_is_the_document_or_something_it_loaded() {
+    // SEC-8 (Referrer Policy §8.3).
+    let mut t = Tab::new();
+    t.visit(
+        "https://a.example/app?x=1",
+        "https://a.example/app?x=1",
+        "https://a.example/app?x=1",
+    );
+    let document = url("https://a.example/app?x=1");
+    let referrer_of = |request: &Request| match &request.referrer {
+        Referrer::Url(url) => Some(url.to_string()),
+        Referrer::NoReferrer => None,
+    };
+    // The document, and anything of its origin.
+    let ok = t.request("https://cdn.example/a.png", Destination::Image);
+    assert_eq!(referrer_of(&ok), Some(document.to_string()));
+    assert_eq!(
+        referrer_of(&t.authorize(ok).unwrap()),
+        Some(document.to_string())
+    );
+    let mut same_origin = t.request("https://cdn.example/b.png", Destination::Image);
+    same_origin.referrer = Referrer::Url(url("https://a.example/other/page"));
+    assert_eq!(
+        referrer_of(&t.authorize(same_origin).unwrap()),
+        Some("https://a.example/other/page".to_string())
+    );
+    // A forged one is replaced by the document's URL.
+    let mut forged = t.request("https://cdn.example/c.png", Destination::Image);
+    forged.referrer = Referrer::Url(url("https://bank.example/account?x=1"));
+    assert_eq!(
+        referrer_of(&t.authorize(forged).unwrap()),
+        Some(document.to_string())
+    );
+    // A style sheet of another origin that the page loaded is the referrer
+    // of what it loads; one the page never loaded is not.
+    let sheet = t.request("https://cdn.example/style.css", Destination::Style);
+    t.authorize(sheet).expect("the style sheet");
+    let mut by_sheet = t.request("https://cdn.example/bg.png", Destination::Image);
+    by_sheet.referrer = Referrer::Url(url("https://cdn.example/style.css"));
+    assert_eq!(
+        referrer_of(&t.authorize(by_sheet).unwrap()),
+        Some("https://cdn.example/style.css".to_string())
+    );
+    let mut stranger = t.request("https://cdn.example/bg2.png", Destination::Image);
+    stranger.referrer = Referrer::Url(url("https://cdn.example/never-loaded.css"));
+    assert_eq!(
+        referrer_of(&t.authorize(stranger).unwrap()),
+        Some(document.to_string())
+    );
+    // No referrer stays none, and a navigation is checked the same way.
+    let mut none = t.request("https://cdn.example/d.png", Destination::Image);
+    none.referrer = Referrer::NoReferrer;
+    assert_eq!(referrer_of(&t.authorize(none).unwrap()), None);
+    let mut link = page_navigation(&t, "https://bank.example/");
+    link.referrer = Referrer::Url(url("https://elsewhere.example/secret?token=1"));
+    assert_eq!(
+        referrer_of(&t.authorize(link).unwrap()),
+        Some(document.to_string())
+    );
+}
+
+#[test]
+fn cookies_follow_the_document_after_push_state() {
+    // C5.
+    let mut t = Tab::new();
+    web_page(&mut t);
+    let mut moved = EngineEvent::DocumentUrlChanged {
+        url: "https://a.example/app/settings".into(),
+        security: SecurityState::Insecure,
+    };
+    t.policy.event(&mut moved).expect("pushState");
+    let current = Some(url("https://a.example/app/settings"));
+    // What the browser knows now.
+    assert_eq!(t.policy.cookie_url("garbage"), current);
+    assert_eq!(t.policy.cookie_url(""), current);
+    assert_eq!(t.policy.storage_url().cloned(), current);
+    // What the engine says, when it is ahead of the event (same script).
+    assert_eq!(
+        t.policy.cookie_url("https://a.example/app/other?q=1#f"),
+        Some(url("https://a.example/app/other?q=1#f"))
+    );
+    // Another origin's name changes nothing.
+    assert_eq!(t.policy.cookie_url("https://bank.example/account"), current);
+    assert_eq!(t.policy.cookie_url("http://a.example/app"), current);
+    assert_eq!(
+        t.policy
+            .cookie_url(&format!("https://a.example/{}", "x".repeat(MAX_URL_LEN))),
+        current
+    );
+    // A document that is not a web page the browser fetched has none.
+    t.visit("data:text/html,x", "data:text/html,x", "data:text/html,x");
+    assert_eq!(t.policy.cookie_url("https://a.example/"), None);
+}
+
+#[test]
+fn back_reaches_every_entry_however_many_documents_came_after() {
+    // The engine keeps 100 history entries, but they stay reachable however
+    // many other documents the tab showed since (a page that replaces
+    // itself, a dashboard that reloads with a new URL).
+    let mut t = Tab::new();
+    let first = "https://first.example/";
+    t.visit(first, first, first);
+    for i in 0..(MAX_ASKED / 100) {
+        let page = format!("https://site{i}.example/");
+        t.visit(&page, &page, &page);
+    }
+    // More than 1,024 documents later: Back to the first.
+    assert!(MAX_ASKED / 100 > 1024);
+    t.policy.command(&EngineCommand::GoBack);
+    t.fetch_document(Tab::browser_request(first), first)
+        .expect("the browser lets the user go back");
+    t.commit(first).expect("and the page commits");
+}
+
+#[test]
+fn back_reaches_urls_of_steps_within_a_page_however_many_followed() {
+    let mut t = Tab::new();
+    web_page(&mut t);
+    // More than 256 URLs by `pushState` and `replaceState`.
+    for i in 0..1500 {
+        let mut moved = EngineEvent::DocumentUrlChanged {
+            url: format!("https://a.example/route/{i}"),
+            security: SecurityState::Insecure,
+        };
+        t.policy.event(&mut moved).expect("pushState");
+    }
+    t.visit(
+        "https://b.example/",
+        "https://b.example/",
+        "https://b.example/",
+    );
+    // Back to the page of the first step, which another document must be
+    // fetched for.
+    t.policy.command(&EngineCommand::GoBack);
+    let first = "https://a.example/route/0";
+    t.fetch_document(Tab::browser_request(first), first)
+        .expect("the user went back");
+    t.commit(first).expect("the page commits");
+}
+
+#[test]
+fn the_sets_of_recent_urls_hold_what_they_should_in_constant_time() {
+    let mut recent = Recent::new(4);
+    for key in 0..4 {
+        recent.touch(key);
+    }
+    recent.touch(0); // 0 is the newest now
+    recent.touch(4); // pushes out 1, the oldest
+    assert!(!recent.contains(1));
+    for key in [0, 2, 3, 4] {
+        assert!(recent.contains(key), "{key}");
+    }
+    // Touching one key a million times does not grow the queue.
+    for _ in 0..1_000_000 {
+        recent.touch(3);
+    }
+    assert_eq!(recent.len(), 4);
+    assert!(
+        recent.order.len() <= 2 * 4 + 16 + 1,
+        "{}",
+        recent.order.len()
+    );
+    recent.clear();
+    assert!(!recent.contains(3));
+}

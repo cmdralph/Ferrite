@@ -353,6 +353,11 @@ impl PageState {
                 // document on screen.
                 if browser_initiated && self.url != url {
                     self.url = url;
+                    // The lock belongs to the document that was committed,
+                    // not to a page that is still to come: whenever the bar
+                    // shows another URL than the document's, it shows no
+                    // lock (`DocumentUrlChanged` brings it back).
+                    self.security = None;
                     changes.url = true;
                     changes.title = self.title.is_empty();
                 }
@@ -419,11 +424,11 @@ impl PageState {
                 }
             }
             EngineEvent::LoadFailed { url, error } => {
+                // The address bar already shows the page that failed (its
+                // error page was committed first): what a failure names is
+                // never put there, or a lock could stand next to a URL of
+                // another document.
                 self.loading = false;
-                if self.url != url {
-                    self.url = url.clone();
-                    changes.url = true;
-                }
                 self.load_error = Some(LoadError {
                     url,
                     error: sanitize_title(&error),
@@ -926,6 +931,70 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_never_puts_its_url_in_the_address_bar() {
+        // A renderer that was taken over names another site in its failure:
+        // the bar keeps the document, and the lock stays with it.
+        let mut p = PageState::new("https://evil.test/");
+        p.apply(EngineEvent::Committed {
+            url: "https://evil.test/".into(),
+            security: SecurityState::Secure {
+                protocol: "TLSv1.3".into(),
+                cipher: "c".into(),
+                certificate_subject: Some("evil.test".into()),
+            },
+        });
+        let before = p.security.clone();
+        let c = p.apply(EngineEvent::LoadFailed {
+            url: "https://bank.example/login".into(),
+            error: "down".into(),
+        });
+        assert!(!c.url);
+        assert_eq!(p.url, "https://evil.test/");
+        assert_eq!(p.security, before);
+    }
+
+    #[test]
+    fn the_lock_goes_when_the_bar_shows_a_url_that_is_not_the_documents() {
+        let secure = SecurityState::Secure {
+            protocol: "TLSv1.3".into(),
+            cipher: "c".into(),
+            certificate_subject: Some("a.test".into()),
+        };
+        let mut p = PageState::new("https://a.test/");
+        p.apply(EngineEvent::Committed {
+            url: "https://a.test/".into(),
+            security: secure.clone(),
+        });
+        // A reload of the document: the bar and the document agree.
+        p.apply(EngineEvent::NavigationStarted {
+            url: "https://a.test/".into(),
+            browser_initiated: true,
+        });
+        assert_eq!(p.security, Some(secure.clone()));
+        // The user's navigation to another URL: its URL, and no lock of
+        // the document that is still on screen.
+        p.apply(EngineEvent::NavigationStarted {
+            url: "https://b.test/".into(),
+            browser_initiated: true,
+        });
+        assert_eq!(p.url, "https://b.test/");
+        assert_eq!(p.security, None);
+        // It came to nothing (Stop, `204`): the document and its lock.
+        p.apply(EngineEvent::DocumentUrlChanged {
+            url: "https://a.test/".into(),
+            security: secure.clone(),
+        });
+        assert_eq!(p.security, Some(secure.clone()));
+        // A page's own navigation changes neither.
+        p.apply(EngineEvent::NavigationStarted {
+            url: "https://c.test/".into(),
+            browser_initiated: false,
+        });
+        assert_eq!(p.url, "https://a.test/");
+        assert_eq!(p.security, Some(secure));
+    }
+
+    #[test]
     fn load_failure_and_crash() {
         let mut p = PageState::new("https://a.test/");
         p.apply(EngineEvent::NavigationStarted {
@@ -933,15 +1002,17 @@ mod tests {
             browser_initiated: true,
         });
         let c = p.apply(EngineEvent::LoadFailed {
-            url: "https://c.test/".into(),
+            url: "https://b.test/".into(),
             error: "connection\nrefused".into(),
         });
-        assert!(c.url);
+        // The bar already shows the page that failed.
+        assert!(!c.url);
+        assert_eq!(p.url, "https://b.test/");
         assert!(!p.loading);
         assert_eq!(
             p.load_error,
             Some(LoadError {
-                url: "https://c.test/".into(),
+                url: "https://b.test/".into(),
                 error: "connection refused".into()
             })
         );
