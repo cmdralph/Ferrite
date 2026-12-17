@@ -1655,6 +1655,7 @@ version = "0.1.0"
 name = "ferrite-compositor"
 version = "0.1.0"
 dependencies = [
+ "ferrite-engine",
  "ferrite-gfx",
  "ferrite-paint",
  "gpui",

@@ -49,11 +49,13 @@ use crate::backend::{Capabilities, Compositor, FallbackRasterizer, FrameParams, 
 use crate::software::work::{self, LAYER_CAP, UNITS_PER_MS};
 
 mod backdrop;
+mod budget;
 mod clip_path;
 mod content_hash;
 mod sticky;
 
 use backdrop::Group;
+use budget::{Meter, fade_item, predict_range};
 pub use clip_path::clip_path_as_rounded_rect;
 use content_hash::hash_items;
 pub use sticky::sticky_offset;
@@ -61,7 +63,7 @@ use sticky::{OpenScroll, Shift, StickyEnv};
 
 /// Largest fallback layer edge in device pixels; bigger layers are rasterized
 /// at a reduced scale (blurrier but bounded memory).
-pub const MAX_LAYER_EDGE: f32 = 4096.0;
+pub const MAX_LAYER_EDGE: f32 = 8192.0;
 
 /// Fallback layers cover their content's extent intersected with the
 /// viewport rounded out to this grid (CSS px of the layer's space), so that
@@ -99,36 +101,47 @@ pub struct CompositeStats {
 }
 
 /// What the fallback layers of one frame may cost together, in
-/// [`software::work`](crate::software::work) units: 120 ms on the machine the
-/// weights come from. A layer's cost is predicted from its size and the
-/// nesting of clips and groups in it ([`Structure::level`]), and what it
-/// really cost is charged when that is more. Past it the remaining ranges
-/// are drawn natively in a simpler form ([`CompositeStats::degraded`]).
-///
-/// It is what a *cold* frame may cost: a layer found in the cache is charged
-/// what it cost when it was made, so a page does not change look as layers
-/// come and go. 90 would have simplified honest pages that are all cold
-/// once (several full-viewport effects at once: `tests/honest_pages.rs`
-/// `kitchen_sink`), whose layers are reused for the frames after. It does
-/// not loosen the hostile bound: a page that makes every frame cold (new
-/// layer ids, new content) still stops at 1.25 times it, 150 ms, however the
-/// list is built.
-pub const FRAME_BUDGET: u64 = 120 * UNITS_PER_MS;
+/// [`software::work`](crate::software::work) units: 1,000 ms on the machine
+/// the weights come from. It exists against hostile lists only: an honest
+/// page needs a fraction of it (`tests/honest_html.rs` measures real pages
+/// at 1280x800, 1512x860, 1920x1080 and 2560x1440 at scale 2; the costliest
+/// needs about a seventh), and is never simplified. A layer is admitted when
+/// its predicted cost fits what is left (the prediction counts what is in
+/// the range, [`budget::predict_range`]), and what it really cost is
+/// charged when that is more. A layer found in the cache is charged what it
+/// cost when it was made, so a page does not change look as layers come and
+/// go. Past the budget the remaining ranges are drawn natively in a simple
+/// form ([`CompositeStats::degraded`]): opacity stays, clips become square,
+/// filters are left out, gradients are coarser and images sampled cheaply.
+/// Together with [`LAYER_CAP`] (one layer's cap, fixed, whatever the other
+/// layers cost, so that the cache keys on content alone) a list keeps the
+/// thread busy for about this long per frame and not much longer, however
+/// it is built.
+pub const FRAME_BUDGET: u64 = 1_000 * UNITS_PER_MS;
 
 /// Most device pixels of fallback layers one frame may hold together
-/// (reused layers count): 32 Mpx, 128 MiB of RGBA, eight layers the size
-/// of a 1280x800 window at scale 2.
-pub const FRAME_LAYER_PIXELS: u64 = 32 << 20;
+/// (reused layers count): 96 Mpx, 384 MiB of RGBA. An honest page at the
+/// largest window (2560x1440 at scale 2: 14.7 Mpx for one full-window
+/// layer) holds a third of that at most (`tests/honest_html.rs`).
+pub const FRAME_LAYER_PIXELS: u64 = 96 << 20;
 
+/// What the cache holds for a layer id and the content hash it was made
+/// from.
 struct CachedLayer {
     content_hash: u64,
-    layer: RasterLayer,
+    /// The layer, or `None`: rasterizing it lost content to the hard stop of
+    /// [`LAYER_CAP`], and the range is drawn natively in its simple form
+    /// instead (remembered, so the attempt is not repeated every frame).
+    layer: Option<RasterLayer>,
     last_used: u64,
-    /// What rasterizing it cost, in work units.
+    /// What it cost, in work units, charged to every frame that shows it.
     work: u64,
-    /// The cap it was rasterized under, and whether it ran into it.
-    cap: u64,
-    refused: bool,
+}
+
+impl CachedLayer {
+    fn bytes(&self) -> usize {
+        self.layer.as_ref().map_or(0, |l| l.pixels.len())
+    }
 }
 
 /// Fallback-layer cache. Entries unused for `max_idle_frames` are evicted.
@@ -145,7 +158,7 @@ impl Default for LayerCache {
             entries: HashMap::new(),
             frame: 0,
             max_idle_frames: 120,
-            max_bytes: 256 * 1024 * 1024,
+            max_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -160,7 +173,7 @@ impl LayerCache {
     }
 
     pub fn bytes(&self) -> usize {
-        self.entries.values().map(|e| e.layer.pixels.len()).sum()
+        self.entries.values().map(CachedLayer::bytes).sum()
     }
 
     pub fn clear(&mut self) {
@@ -178,7 +191,7 @@ impl LayerCache {
             let mut by_age: Vec<(u64, u64, usize)> = self
                 .entries
                 .iter()
-                .map(|(k, e)| (e.last_used, *k, e.layer.pixels.len()))
+                .map(|(k, e)| (e.last_used, *k, e.bytes()))
                 .collect();
             by_age.sort_unstable();
             for (_, k, len) in by_age {
@@ -231,6 +244,9 @@ struct Opened {
     context: bool,
     /// A scroll frame: an entry of the walk's open-scroll stack.
     scroll: bool,
+    /// A context drawn in its simple form whose opacity is part of the
+    /// walk's `fade`.
+    faded: bool,
 }
 
 /// A coordinate space while walking: the transform to root (page) space and
@@ -292,50 +308,14 @@ struct Structure {
     /// unclosed); `usize::MAX` elsewhere.
     pops: Vec<usize>,
     info: HashMap<usize, RangeInfo>,
-    /// For every push item, what the deepest chain of clips and groups from
-    /// it inward costs per device pixel of the layer it would be rasterized
-    /// into (see [`level_weight`]); zero elsewhere.
-    level: Vec<u32>,
-}
-
-/// Work units per device pixel that a clip or group adds to the layer that
-/// holds it, when the software backend draws it: copying the clip mask and
-/// drawing through it, or allocating, clearing and compositing the group's
-/// layer, and the filters on it. Nesting adds them up ([`Structure::level`]).
-fn level_weight(item: &DisplayItem) -> u32 {
-    const CLIP: u64 = work::MASK_COPY + work::MASK_SHAPE;
-    const TEXT_CLIP: u64 = work::TEXT_CLIP + CLIP;
-    let units = match item {
-        DisplayItem::PushClip { radii, .. } if needs_rounded(radii) => CLIP,
-        DisplayItem::PushClipPath(path)
-            if clip_path_as_rounded_rect(path).is_none_or(|(_, radii)| needs_rounded(&radii)) =>
-        {
-            CLIP
-        }
-        DisplayItem::PushTextClip { .. } => TEXT_CLIP,
-        DisplayItem::PushStackingContext(sc) if needs_group(sc, true) => {
-            let filters: u64 = sc.filters.iter().map(work::filter_per_pixel).sum();
-            let blend = if sc.blend_mode == BlendMode::Normal {
-                0
-            } else {
-                work::BLEND
-            };
-            work::GROUP + blend + filters
-        }
-        _ => 0,
-    };
-    u32::try_from(units).unwrap_or(u32::MAX)
 }
 
 impl Structure {
     fn new(items: &[DisplayItem]) -> Self {
         let mut pops = vec![usize::MAX; items.len()];
-        let mut level = vec![0u32; items.len()];
         let mut info: HashMap<usize, RangeInfo> = HashMap::new();
-        // Open pushes, with what their content holds so far, and the costliest
-        // chain of `level_weight`s below each.
+        // Open pushes, with what their content holds so far.
         let mut stack: Vec<(usize, RangeInfo)> = Vec::new();
-        let mut below: Vec<u32> = Vec::new();
         let close = |open: usize,
                      inner: RangeInfo,
                      parent: Option<&mut (usize, RangeInfo)>,
@@ -367,19 +347,6 @@ impl Structure {
                 p.merge(out);
             }
         };
-        let close_level = |open: usize, below: &mut Vec<u32>, level: &mut Vec<u32>| {
-            let inner = below.pop().unwrap_or(0);
-            let total = items
-                .get(open)
-                .map_or(0, level_weight)
-                .saturating_add(inner);
-            if let Some(slot) = level.get_mut(open) {
-                *slot = total;
-            }
-            if let Some(parent) = below.last_mut() {
-                *parent = (*parent).max(total);
-            }
-        };
         for (i, item) in items.iter().enumerate() {
             match item {
                 DisplayItem::PushClip { .. }
@@ -389,7 +356,6 @@ impl Structure {
                 | DisplayItem::PushScrollFrame { .. }
                 | DisplayItem::PushStickyFrame(_) => {
                     stack.push((i, RangeInfo::default()));
-                    below.push(0);
                 }
                 DisplayItem::PopClip
                 | DisplayItem::PopStackingContext
@@ -398,7 +364,6 @@ impl Structure {
                     if let Some((open, inner)) = stack.pop() {
                         pops[open] = i;
                         close(open, inner, stack.last_mut(), &mut info);
-                        close_level(open, &mut below, &mut level);
                     }
                 }
                 _ => {}
@@ -407,15 +372,8 @@ impl Structure {
         while let Some((open, inner)) = stack.pop() {
             pops[open] = items.len();
             close(open, inner, stack.last_mut(), &mut info);
-            close_level(open, &mut below, &mut level);
         }
-        Structure { pops, info, level }
-    }
-
-    /// What the chain of clips and groups from the push `i` inward costs per
-    /// device pixel (see [`level_weight`]).
-    fn level(&self, i: usize) -> u32 {
-        self.level.get(i).copied().unwrap_or(0)
+        Structure { pops, info }
     }
 
     fn info(&self, i: usize) -> RangeInfo {
@@ -715,7 +673,6 @@ impl ListIndex {
             structure: Structure {
                 pops: Vec::new(),
                 info: HashMap::new(),
-                level: Vec::new(),
             },
         };
         // One open span per nesting level, and whether each nested level is a
@@ -1058,84 +1015,6 @@ fn layer_geometry(extent: &Rect, space: &Space, scale: f32) -> Option<(Rect, f32
     (layer_scale.is_finite() && layer_scale > 0.0).then_some((bounds, layer_scale))
 }
 
-/// What a fallback layer for `extent` in `space` is predicted to cost, in
-/// work units, and how many device pixels it holds: its pixels times
-/// `per_pixel`, the work units one pixel of it costs ([`Structure::level`]
-/// for a clip or group, [`leaf_weight`] for a leaf, at least one fill).
-fn predict(per_pixel: u64, extent: &Rect, space: &Space, scale: f32) -> (u64, u64) {
-    let Some((bounds, layer_scale)) = layer_geometry(extent, space, scale) else {
-        return (0, 0);
-    };
-    let px = |len: f32| (len * layer_scale).ceil().max(1.0) as u64;
-    let pixels = px(bounds.width()).saturating_mul(px(bounds.height()));
-    let per_pixel = per_pixel.max(work::FILL) + work::LAYER_BASE;
-    (pixels.saturating_mul(per_pixel), pixels)
-}
-
-/// Work units per pixel of rasterizing the leaf `item` in a fallback layer
-/// (the backend cannot draw it itself).
-fn leaf_weight(item: &DisplayItem) -> u64 {
-    match item {
-        // The least a gradient costs: at a quarter of the resolution, which
-        // the backend falls back to before it draws one color.
-        DisplayItem::LinearGradient(_) => work::gradient_floor(work::TABLE_LINEAR),
-        DisplayItem::RadialGradient(_) => work::gradient_floor(work::TABLE_RADIAL),
-        DisplayItem::ConicGradient(_) => work::gradient_floor(work::TABLE_CONIC),
-        DisplayItem::Border(_) => work::BORDER,
-        DisplayItem::BoxShadow(_) => work::SHADOW,
-        DisplayItem::Image { .. } => work::IMAGE,
-        _ => work::FILL * 3,
-    }
-}
-
-/// What one frame's fallback layers may still cost: [`FRAME_BUDGET`] work
-/// units and [`FRAME_LAYER_PIXELS`] pixels.
-struct Meter {
-    left: u64,
-    pixels_left: u64,
-    /// The first simplification of the frame was reported to the compat log.
-    reported: bool,
-}
-
-impl Meter {
-    fn new() -> Self {
-        Self {
-            left: FRAME_BUDGET,
-            pixels_left: FRAME_LAYER_PIXELS,
-            reported: false,
-        }
-    }
-
-    /// Whether a layer predicted to cost `units` and hold `pixels` fits: it
-    /// must fit what is left of the frame, and one layer may not cost more
-    /// than [`LAYER_CAP`] (what it would do past that is left out anyway, so
-    /// the range is split instead, outermost clip or group first).
-    fn allows(&self, units: u64, pixels: u64) -> bool {
-        units <= self.left.min(LAYER_CAP) && pixels <= self.pixels_left
-    }
-
-    fn charge(&mut self, units: u64, pixels: u64) {
-        self.left = self.left.saturating_sub(units);
-        self.pixels_left = self.pixels_left.saturating_sub(pixels);
-    }
-
-    /// A range is drawn in a simpler form: count it, and report the first
-    /// of the frame (what the compat log shows says what was simplified).
-    fn degraded(&mut self, stats: &mut CompositeStats, what: &str) {
-        stats.degraded = stats.degraded.saturating_add(1);
-        if !self.reported {
-            self.reported = true;
-            ferrite_gfx::compat::report(
-                ferrite_gfx::CompatArea::Paint,
-                "paint budget exceeded (simplified)",
-                &format!(
-                    "{what}: the page's clips, effects and gradients cost more than a frame may; the rest is drawn without them"
-                ),
-            );
-        }
-    }
-}
-
 /// The nearest thing the backend draws itself to a leaf it cannot: a
 /// gradient as its average color, a border in the color of its first side,
 /// elliptical corners as circular ones. `None`: nothing.
@@ -1402,6 +1281,12 @@ impl Driver {
         }];
 
         let mut meter = Meter::new();
+        // Past the budget a context the backend cannot draw is drawn
+        // without its group: what its opacity does is multiplied into what
+        // is drawn inside instead. The product of the opacities of the open
+        // contexts drawn that way, and what it was before each.
+        let mut fade = 1.0f32;
+        let mut fades: Vec<f32> = Vec::new();
 
         let mut i = 0usize;
         while i < items.len() {
@@ -1454,24 +1339,22 @@ impl Driver {
                                 ..Opened::default()
                             });
                         } else {
-                            let (est, pixels) =
-                                predict(u64::from(structure.level(i)), &path.bounds, &space, scale);
-                            if meter.allows(est, pixels) {
-                                self.draw_fallback(
-                                    items,
-                                    i,
-                                    end,
-                                    path.bounds,
-                                    &space,
-                                    scale,
-                                    images,
-                                    backend,
-                                    fallback,
-                                    &env,
-                                    structure.info(i),
-                                    &mut stats,
-                                    (est, &mut meter),
-                                );
+                            if self.draw_fallback(
+                                items,
+                                i,
+                                end,
+                                path.bounds,
+                                &space,
+                                scale,
+                                images,
+                                backend,
+                                fallback,
+                                &env,
+                                structure.info(i),
+                                &mut stats,
+                                &mut meter,
+                                Mode::fade(fade),
+                            ) {
                                 i = end.saturating_add(1);
                                 continue;
                             }
@@ -1505,24 +1388,22 @@ impl Driver {
                             i = end.saturating_add(1);
                             continue;
                         }
-                        let (est, pixels) =
-                            predict(u64::from(structure.level(i)), &rect, &space, scale);
-                        if meter.allows(est, pixels) {
-                            self.draw_fallback(
-                                items,
-                                i,
-                                end,
-                                rect,
-                                &space,
-                                scale,
-                                images,
-                                backend,
-                                fallback,
-                                &env,
-                                structure.info(i),
-                                &mut stats,
-                                (est, &mut meter),
-                            );
+                        if self.draw_fallback(
+                            items,
+                            i,
+                            end,
+                            rect,
+                            &space,
+                            scale,
+                            images,
+                            backend,
+                            fallback,
+                            &env,
+                            structure.info(i),
+                            &mut stats,
+                            &mut meter,
+                            Mode::fade(fade),
+                        ) {
                             i = end.saturating_add(1);
                             continue;
                         }
@@ -1553,24 +1434,22 @@ impl Driver {
                             ..Opened::default()
                         });
                     } else {
-                        let (est, pixels) =
-                            predict(u64::from(structure.level(i)), bounds, &space, scale);
-                        if meter.allows(est, pixels) {
-                            self.draw_fallback(
-                                items,
-                                i,
-                                end,
-                                *bounds,
-                                &space,
-                                scale,
-                                images,
-                                backend,
-                                fallback,
-                                &env,
-                                structure.info(i),
-                                &mut stats,
-                                (est, &mut meter),
-                            );
+                        if self.draw_fallback(
+                            items,
+                            i,
+                            end,
+                            *bounds,
+                            &space,
+                            scale,
+                            images,
+                            backend,
+                            fallback,
+                            &env,
+                            structure.info(i),
+                            &mut stats,
+                            &mut meter,
+                            Mode::fade(fade),
+                        ) {
                             i = end.saturating_add(1);
                             continue;
                         }
@@ -1598,60 +1477,79 @@ impl Driver {
                     if fixed {
                         backend.push_viewport_transform(root_viewport.origin);
                     }
-                    // Past the budget a context the backend cannot draw is
-                    // drawn in a simple form: its content with the
-                    // translation of its transform, and no group.
+                    // What the backend cannot draw itself becomes a layer.
+                    // Past the budget the context is drawn in a simple
+                    // form: its content with the translation of its
+                    // transform, no filters, and its opacity multiplied
+                    // into the colors, images and layers drawn inside.
                     let mut simple = false;
                     if !stacking_supported(sc, &caps, info.blends) {
-                        let (est, pixels) =
-                            predict(u64::from(structure.level(i)), &extent, &outer, scale);
-                        if meter.allows(est, pixels) {
-                            // The context itself is drawn here, in its own
-                            // space (a fixed one already pinned above).
-                            let env = StickyEnv {
-                                root_scroll: outer.sticky_scroll,
-                                fixed_scroll: None,
-                                ..env
-                            };
-                            let with_backdrop = !fixed
-                                && sc.blend_mode != BlendMode::Normal
-                                && !caps.blend_modes
-                                && groups.last().is_some_and(|group| {
-                                    self.draw_with_backdrop(
-                                        items,
-                                        structure,
-                                        i,
-                                        end,
-                                        extent,
-                                        &outer,
-                                        group,
-                                        params,
-                                        scale,
-                                        images,
-                                        backend,
-                                        fallback,
-                                        &env,
-                                        &mut stats,
-                                        (est, &mut meter),
-                                    )
-                                });
-                            if !with_backdrop {
-                                self.draw_fallback(
-                                    items,
-                                    i,
-                                    end,
-                                    extent,
-                                    &outer,
-                                    scale,
-                                    images,
-                                    backend,
-                                    fallback,
-                                    &env,
-                                    info,
-                                    &mut stats,
-                                    (est, &mut meter),
-                                );
+                        if sc.opacity * fade < MIN_OPACITY {
+                            // Nothing of it shows (a click catcher at 1%
+                            // is not drawn at 100%).
+                            if fixed {
+                                backend.pop_transform();
                             }
+                            stats.items_culled += 1;
+                            i = end.saturating_add(1);
+                            continue;
+                        }
+                        // One thing with colors in it: opacity is its alpha.
+                        // The usual modal backdrop is this, and needs no
+                        // layer at all.
+                        if let Some(leaf) = fold_opacity(items, i, end, sc, &caps, fade) {
+                            let moved = !sc.transform.is_identity();
+                            if moved {
+                                backend.push_transform(&sc.transform);
+                            }
+                            Self::draw_leaf(&leaf, images, backend);
+                            if moved {
+                                backend.pop_transform();
+                            }
+                            if fixed {
+                                backend.pop_transform();
+                            }
+                            stats.items_drawn += 1;
+                            i = end.saturating_add(1);
+                            continue;
+                        }
+                        // The context itself is drawn here, in its own
+                        // space (a fixed one already pinned above).
+                        let env = StickyEnv {
+                            root_scroll: outer.sticky_scroll,
+                            fixed_scroll: None,
+                            ..env
+                        };
+                        let blending =
+                            !fixed && sc.blend_mode != BlendMode::Normal && !caps.blend_modes;
+                        let backdrop = match groups.last() {
+                            Some(group) if blending => self.draw_with_backdrop(
+                                items, structure, i, end, extent, &outer, group, params, scale,
+                                images, backend, fallback, &env, &mut stats, &mut meter, fade,
+                            ),
+                            _ => Backdrop::Unavailable,
+                        };
+                        let drawn = match backdrop {
+                            Backdrop::Drawn => true,
+                            Backdrop::Declined => false,
+                            Backdrop::Unavailable => self.draw_fallback(
+                                items,
+                                i,
+                                end,
+                                extent,
+                                &outer,
+                                scale,
+                                images,
+                                backend,
+                                fallback,
+                                &env,
+                                info,
+                                &mut stats,
+                                &mut meter,
+                                Mode::fade(fade),
+                            ),
+                        };
+                        if drawn {
                             if fixed {
                                 backend.pop_transform();
                             }
@@ -1681,14 +1579,23 @@ impl Driver {
                         o.transforms += 1;
                         o.spaces += 1;
                     }
-                    if !simple && needs_group(sc, info.blends) {
+                    // The group the backend is asked for: the effects of the
+                    // context, or, in the simple form, only its opacity, when
+                    // the backend can apply that.
+                    let group = if simple {
+                        (caps.group_opacity && sc.opacity < 1.0)
+                            .then_some((BlendMode::Normal, &[][..]))
+                    } else {
+                        needs_group(sc, info.blends).then_some((sc.blend_mode, &sc.filters[..]))
+                    };
+                    if let Some((blend, filters)) = group {
                         // Bounds of the content wherever its sticky frames
                         // move it, so the group's layer holds all of it.
                         backend.push_group(
                             context_bounds(sc, info.shift),
                             sc.opacity,
-                            sc.blend_mode,
-                            &sc.filters,
+                            blend,
+                            filters,
                         );
                         o.group = true;
                         groups.push(Group {
@@ -1697,6 +1604,10 @@ impl Driver {
                             scrolls: scrolls.len(),
                             root: false,
                         });
+                    } else if simple && sc.opacity < 1.0 {
+                        fades.push(fade);
+                        fade *= sc.opacity;
+                        o.faded = true;
                     }
                     opened.push(o);
                     contexts_open += 1;
@@ -1758,6 +1669,9 @@ impl Driver {
                         if o.group && groups.len() > 1 {
                             groups.pop();
                         }
+                        if o.faded {
+                            fade = fades.pop().unwrap_or(1.0);
+                        }
                         Self::close(o, backend, &mut spaces, &mut contexts_open, &mut scrolls);
                     }
                 }
@@ -1772,39 +1686,40 @@ impl Driver {
                         continue;
                     }
                     if leaf_supported(leaf, &caps) {
-                        Self::draw_leaf(leaf, images, backend);
+                        self.draw_leaf_faded(
+                            items, i, leaf, bounds, &space, scale, images, backend, fallback, &env,
+                            &mut stats, &mut meter, fade,
+                        );
                         stats.items_drawn += 1;
-                    } else {
-                        // A layer rasterizes a leaf in at most `LAYER_CAP`
-                        // (it draws gradients coarser, then in one color),
-                        // so a leaf alone never exceeds it; many of them do
-                        // exceed the frame.
-                        let (est, pixels) = predict(leaf_weight(leaf), &bounds, &space, scale);
-                        let est = est.min(LAYER_CAP);
-                        if meter.allows(est, pixels) {
-                            self.draw_fallback(
-                                items,
-                                i,
-                                i,
-                                bounds,
-                                &space,
-                                scale,
-                                images,
-                                backend,
-                                fallback,
-                                &env,
-                                RangeInfo::default(),
-                                &mut stats,
-                                (est, &mut meter),
+                    } else if !self.draw_fallback(
+                        items,
+                        i,
+                        i,
+                        bounds,
+                        &space,
+                        scale,
+                        images,
+                        backend,
+                        fallback,
+                        &env,
+                        RangeInfo::default(),
+                        &mut stats,
+                        &mut meter,
+                        Mode {
+                            fade,
+                            leaf: true,
+                            allowance: false,
+                        },
+                    ) {
+                        meter.degraded(&mut stats, "gradient, border or shadow drawn simply");
+                        if let Some(simple) = simple_leaf(leaf)
+                            && leaf_supported(&simple, &caps)
+                        {
+                            self.draw_leaf_faded(
+                                items, i, &simple, bounds, &space, scale, images, backend,
+                                fallback, &env, &mut stats, &mut meter, fade,
                             );
-                        } else {
-                            meter.degraded(&mut stats, "gradient, border or shadow drawn simply");
-                            if let Some(simple) = simple_leaf(leaf)
-                                && leaf_supported(&simple, &caps)
-                            {
-                                Self::draw_leaf(&simple, images, backend);
-                                stats.items_drawn += 1;
-                            }
+                            stats.items_drawn += 1;
                         }
                     }
                 }
@@ -1885,10 +1800,78 @@ impl Driver {
         }
     }
 
+    /// Draw a leaf the backend draws itself under the opacity `fade` of the
+    /// contexts drawn in their simple form around it: its colors carry the
+    /// opacity. An image has none to carry it: it is drawn as a layer of its
+    /// own with the opacity (within the allowance of the frame for these,
+    /// [`Meter::fade_layers`]), and whole or left out past that, whichever is nearer.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_leaf_faded<C: Compositor + ?Sized, F: FallbackRasterizer + ?Sized>(
+        &mut self,
+        _items: &[DisplayItem],
+        index: usize,
+        leaf: &DisplayItem,
+        bounds: Rect,
+        space: &Space,
+        scale: f32,
+        images: &BTreeMap<ImageKey, Arc<ImageData>>,
+        backend: &mut C,
+        fallback: &mut F,
+        _env: &StickyEnv<'_>,
+        stats: &mut CompositeStats,
+        meter: &mut Meter,
+        fade: f32,
+    ) {
+        if fade >= 1.0 {
+            Self::draw_leaf(leaf, images, backend);
+            return;
+        }
+        if let Some(faded) = fade_item(leaf, fade) {
+            Self::draw_leaf(&faded, images, backend);
+            return;
+        }
+        let layer_id = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (index, "faded image").hash(&mut h);
+            h.finish()
+        };
+        let shown = self.draw_layer(
+            std::slice::from_ref(leaf),
+            index as u64,
+            layer_id,
+            bounds,
+            space,
+            scale,
+            images,
+            backend,
+            fallback,
+            stats,
+            meter,
+            Mode {
+                fade,
+                leaf: true,
+                allowance: true,
+            },
+        );
+        if !shown {
+            // Past the allowance the opacity cannot be applied: the image is
+            // drawn whole when it is more than half there and left out when
+            // it is less (the nearer of the two, never a faint image at full
+            // strength).
+            meter.degraded(stats, "image drawn without its opacity");
+            if fade >= 0.5 {
+                Self::draw_leaf(leaf, images, backend);
+            }
+        }
+    }
+
     /// Rasterize `items[start..=end]` (in `space`) into a cached layer
-    /// covering `extent ∩ viewport` (grown to [`LAYER_GRID`]) and draw it.
-    /// `env` and `info` (the range's [`RangeInfo`]) resolve the sticky
-    /// frames and scroll frames inside for the current scroll position.
+    /// covering `extent ∩ viewport` (grown to [`LAYER_GRID`]) and draw it,
+    /// if the budget admits it (see [`Driver::draw_layer`]). `env` and
+    /// `info` (the range's [`RangeInfo`]) resolve the sticky frames and
+    /// scroll frames inside for the current scroll position. `false`: the
+    /// layer was not drawn and the range is the caller's to draw in a simple
+    /// form.
     #[allow(clippy::too_many_arguments)]
     fn draw_fallback<C: Compositor + ?Sized, F: FallbackRasterizer + ?Sized>(
         &mut self,
@@ -1904,12 +1887,18 @@ impl Driver {
         env: &StickyEnv<'_>,
         info: RangeInfo,
         stats: &mut CompositeStats,
-        cost: (u64, &mut Meter),
-    ) {
+        meter: &mut Meter,
+        mode: Mode,
+    ) -> bool {
         let end_incl = end.min(items.len().saturating_sub(1));
         let Some(range) = items.get(start..=end_incl) else {
-            return;
+            return true;
         };
+        // Resolving, hashing and predicting the range look at every item of
+        // it: what a frame may look at is bounded (see `budget`).
+        if !meter.scan(range.len()) {
+            return false;
+        }
         // Sticky frames and scroll offsets as they are this frame (the
         // fallback rasterizer knows nothing of the page's scroll position).
         let range = resolve_range(range, env, info.sticky);
@@ -1925,15 +1914,14 @@ impl Driver {
         };
         self.draw_layer(
             range, stable_id, layer_id, extent, space, scale, images, backend, fallback, stats,
-            cost,
-        );
+            meter, mode,
+        )
     }
 
     /// The layer for the blending stacking context `items[start]` (ending
     /// at `end`, with `extent` in `outer`) on a backend without blend
     /// modes, rasterized with its backdrop: the current `group`'s content
-    /// under it ([`backdrop::backdrop_range`]). `false` when that cannot
-    /// be built (the caller then rasterizes the context alone).
+    /// under it ([`backdrop::backdrop_range`]).
     #[allow(clippy::too_many_arguments)]
     fn draw_with_backdrop<C: Compositor + ?Sized, F: FallbackRasterizer + ?Sized>(
         &mut self,
@@ -1951,11 +1939,19 @@ impl Driver {
         fallback: &mut F,
         env: &StickyEnv<'_>,
         stats: &mut CompositeStats,
-        cost: (u64, &mut Meter),
-    ) -> bool {
+        meter: &mut Meter,
+        fade: f32,
+    ) -> Backdrop {
         let Some(to_group) = backdrop::to_group(outer, &group.space) else {
-            return false;
+            return Backdrop::Unavailable;
         };
+        // The layer holds the group's content up to the context: that is
+        // copied, resolved and hashed (and predicted), several looks at each
+        // item.
+        let held = end.saturating_add(1).saturating_sub(group.first);
+        if !meter.scan(held.saturating_mul(BACKDROP_LOOKS)) {
+            return Backdrop::Declined;
+        }
         let extent = to_group.outer_rect(&extent);
         // Sticky frames and scroll frames as they are this frame, measured
         // from outside the group (the range reopens the frames in between).
@@ -1978,7 +1974,7 @@ impl Driver {
             params.clear_color,
             &env,
         ) else {
-            return false;
+            return Backdrop::Unavailable;
         };
         let range = resolve_range(&range, &env, true);
         let stable_id = match items.get(start) {
@@ -1996,7 +1992,7 @@ impl Driver {
         if moved {
             backend.push_transform(&back);
         }
-        self.draw_layer(
+        let shown = self.draw_layer(
             range.as_ref(),
             stable_id,
             layer_id,
@@ -2007,17 +2003,38 @@ impl Driver {
             backend,
             fallback,
             stats,
-            cost,
+            meter,
+            Mode::fade(fade),
         );
         if moved {
             backend.pop_transform();
         }
-        true
+        if shown {
+            Backdrop::Drawn
+        } else {
+            Backdrop::Declined
+        }
     }
 
     /// Rasterize `range` (in `space`, already resolved for this frame) into
     /// the layer `layer_id`, cached across frames, covering `extent ∩
-    /// viewport` (grown to [`LAYER_GRID`]), and draw it.
+    /// viewport` (grown to [`LAYER_GRID`]), and draw it. `false`: it was
+    /// not drawn.
+    ///
+    /// - A layer is cached by content alone: while the range is the same
+    ///   the cached layer is drawn, whatever the frame's budget is at that
+    ///   moment and whatever was drawn before it. It is charged what it
+    ///   cost when it was made.
+    /// - A new layer is admitted when its prediction, from what is in the
+    ///   range ([`budget::predict_range`]), fits what is left of the frame
+    ///   and of one layer ([`LAYER_CAP`]), and is rasterized under the
+    ///   fixed [`LAYER_CAP`] (never under what is left, which would make
+    ///   the result depend on its neighbours and the cache useless for
+    ///   pages with an animation before a big layer).
+    /// - A layer that lost content to the hard stop of its cap is not shown:
+    ///   the range is drawn natively in its simple form, and the cache
+    ///   remembers it, so that this is not tried again while the content is
+    ///   the same.
     #[allow(clippy::too_many_arguments)]
     fn draw_layer<C: Compositor + ?Sized, F: FallbackRasterizer + ?Sized>(
         &mut self,
@@ -2031,12 +2048,13 @@ impl Driver {
         backend: &mut C,
         fallback: &mut F,
         stats: &mut CompositeStats,
-        (predicted, meter): (u64, &mut Meter),
-    ) {
+        meter: &mut Meter,
+        mode: Mode,
+    ) -> bool {
         // Device scale of the current space: CSS scale × any axis-aligned
         // scale already pushed on the backend.
         let Some((bounds, layer_scale)) = layer_geometry(&extent, space, scale) else {
-            return;
+            return true;
         };
         let bits = |r: &Rect| {
             [
@@ -2059,63 +2077,166 @@ impl Driver {
             ],
         );
         let frame = self.cache.frame;
-        // What this layer may spend: what is left of the frame (never more
-        // than one layer's cap). A layer that did not run into its own cap
-        // is the same under any cap it fits; one that did is only reused
-        // under the cap it was made with.
-        let cap = meter.left.min(LAYER_CAP);
-        let reuse = self
+        let px = |len: f32| (len * layer_scale).ceil().max(1.0) as u64;
+        let pixels = px(bounds.width()).saturating_mul(px(bounds.height()));
+        let cached = self
             .cache
             .entries
             .get_mut(&layer_id)
-            .filter(|e| {
-                e.content_hash == content_hash && (e.cap == cap || (!e.refused && e.work <= cap))
-            })
+            .filter(|e| e.content_hash == content_hash)
             .map(|e| {
                 e.last_used = frame;
                 (e.layer.clone(), e.work)
             });
-        let (layer, spent) = match reuse {
-            Some((l, spent)) => {
+        let (layer, charge) = match cached {
+            Some((Some(layer), work)) => {
                 stats.layers_reused += 1;
-                (l, spent)
+                (layer, work)
             }
+            Some((None, _)) => return false,
             None => {
-                fallback.set_work_cap(cap);
-                let Some(mut l) =
-                    fallback.rasterize(range, images, &Transform2D::IDENTITY, bounds, layer_scale)
-                else {
-                    return;
+                let predicted = if mode.allowance {
+                    // The layer of one faded image: its pixels, within the
+                    // allowance of the frame, outside the budget.
+                    if meter.fade_layers == 0 || pixels > meter.fade_pixels {
+                        return false;
+                    }
+                    meter.fade_layers -= 1;
+                    meter.fade_pixels -= pixels;
+                    pixels.saturating_mul(work::IMAGE_PIXEL + work::LAYER_BASE)
+                } else {
+                    let limit = meter.left.min(LAYER_CAP);
+                    let predicted = predict_range(
+                        range,
+                        &bounds,
+                        layer_scale,
+                        pixels,
+                        limit,
+                        &mut meter.scan_left,
+                    );
+                    // A leaf is rasterized in at most `LAYER_CAP`: the
+                    // backend draws gradients coarser and then in one color.
+                    let predicted = if mode.leaf {
+                        predicted.min(LAYER_CAP)
+                    } else {
+                        predicted
+                    };
+                    if !meter.allows(predicted, pixels) {
+                        return false;
+                    }
+                    predicted
                 };
+                fallback.set_work_cap(LAYER_CAP);
+                let rasterized =
+                    fallback.rasterize(range, images, &Transform2D::IDENTITY, bounds, layer_scale);
                 let spent = fallback.work_done();
-                let refused = fallback.work_refused();
-                l.content_hash = content_hash;
+                let lost = fallback.work_dropped();
+                let charge = predicted.max(spent);
                 stats.layers_rasterized += 1;
+                let layer = match rasterized {
+                    Some(mut l) if !lost => {
+                        l.content_hash = content_hash;
+                        Some(l)
+                    }
+                    _ => None,
+                };
                 self.cache.entries.insert(
                     layer_id,
                     CachedLayer {
                         content_hash,
-                        layer: l.clone(),
+                        layer: layer.clone(),
                         last_used: frame,
-                        work: spent,
-                        cap,
-                        refused,
+                        work: charge,
                     },
                 );
-                (l, spent)
+                let Some(layer) = layer else {
+                    // What the attempt cost is spent, shown or not.
+                    meter.charge(charge, 0);
+                    stats.fallback_work = stats.fallback_work.saturating_add(charge);
+                    return false;
+                };
+                (layer, charge)
             }
         };
         // What the layer cost counts against the frame, whether it was
         // rasterized now or earlier: the same page degrades the same way
         // frame after frame.
-        let pixels = u64::from(layer.width) * u64::from(layer.height);
-        let charge = predicted.max(spent);
-        meter.charge(charge, pixels);
+        let device = u64::from(layer.width) * u64::from(layer.height);
+        meter.charge(charge, device);
         stats.fallback_work = stats.fallback_work.saturating_add(charge);
-        stats.fallback_pixels = stats.fallback_pixels.saturating_add(pixels);
-        backend.draw_layer(layer_id, &layer, bounds, 1.0);
+        stats.fallback_pixels = stats.fallback_pixels.saturating_add(device);
+        backend.draw_layer(layer_id, &layer, bounds, mode.fade);
         stats.items_drawn += 1;
+        true
     }
+}
+
+/// How many times more than a plain range the content of a backdrop costs to
+/// look at (see [`Meter::scan`]).
+const BACKDROP_LOOKS: usize = 3;
+
+/// How a range is shown as a layer.
+#[derive(Clone, Copy)]
+struct Mode {
+    /// The opacity of the contexts drawn in their simple form around it.
+    fade: f32,
+    /// The range is one leaf (rasterized in at most [`LAYER_CAP`]).
+    leaf: bool,
+    /// Admitted by the frame's allowance for faded images, outside the
+    /// budget.
+    allowance: bool,
+}
+
+impl Mode {
+    fn fade(fade: f32) -> Mode {
+        Mode {
+            fade,
+            leaf: false,
+            allowance: false,
+        }
+    }
+}
+
+/// What came of asking for a blending context's layer with its backdrop.
+enum Backdrop {
+    /// It cannot be built: the caller rasterizes the context alone.
+    Unavailable,
+    Drawn,
+    /// It was not drawn (over budget, or it lost content).
+    Declined,
+}
+
+/// Opacities below this show nothing (less than half a level of 255).
+const MIN_OPACITY: f32 = 1.0 / 512.0;
+
+/// The one leaf of the context `items[start]..=items[end]`, with the
+/// context's opacity (times `fade`) multiplied into its colors, when that
+/// is exactly what the context draws: the leaf has colors (not an image),
+/// the context has no filter and no blend mode, the backend has its
+/// transform, and it draws the faded leaf itself. A modal's backdrop is this
+/// (`opacity: .5` on a black box), and needs no layer.
+fn fold_opacity(
+    items: &[DisplayItem],
+    start: usize,
+    end: usize,
+    sc: &StackingContext,
+    caps: &Capabilities,
+    fade: f32,
+) -> Option<DisplayItem> {
+    let t = &sc.transform;
+    let transform_ok = t.is_translation()
+        || (t.is_axis_aligned() && caps.scale_transforms)
+        || caps.non_axis_aligned_transforms;
+    if end != start.checked_add(2)?
+        || !matches!(items.get(end), Some(DisplayItem::PopStackingContext))
+        || sc.blend_mode != BlendMode::Normal
+        || !sc.filters.is_empty()
+        || !transform_ok
+    {
+        return None;
+    }
+    let faded = fade_item(items.get(start + 1)?, sc.opacity * fade)?;
+    leaf_supported(&faded, caps).then_some(faded)
 }
 
 #[cfg(test)]
@@ -2407,6 +2528,7 @@ mod tests {
         let mut faded = DisplayList::new(Size::new(100.0, 1000.0), Color::WHITE);
         faded.push(context(Rect::new(10.0, 0.0, 10.0, 10.0), true, 0.5, vec![]));
         faded.push(rect(10.0));
+        faded.push(rect(10.0));
         faded.push(DisplayItem::PopStackingContext);
         assert_eq!(
             log(&faded, &p, Capabilities::NONE),
@@ -2610,11 +2732,15 @@ mod tests {
             0.5,
             vec![],
         ));
-        dl.push(DisplayItem::Rect {
-            rect: Rect::new(0.0, 0.0, 100.0, 2000.0),
-            radii: CornerRadii::ZERO,
-            color: Color::BLACK,
-        });
+        // Two fills: a context holding one is folded into its alpha
+        // (`opacity_of_one_fill_is_its_alpha`) and has no layer.
+        for _ in 0..2 {
+            dl.push(DisplayItem::Rect {
+                rect: Rect::new(0.0, 0.0, 100.0, 2000.0),
+                radii: CornerRadii::ZERO,
+                color: Color::BLACK,
+            });
+        }
         dl.push(DisplayItem::PopStackingContext);
         let mut driver = Driver::new();
         let mut raster = CountingRaster(0);
@@ -3253,6 +3379,8 @@ mod tests {
         caps: Vec<u64>,
         /// Spend what the cap allows (one and a quarter times it).
         spend_all: bool,
+        /// Report content lost to the hard stop of the cap.
+        drop_all: bool,
     }
 
     impl Metered {
@@ -3264,6 +3392,7 @@ mod tests {
                 cap: u64::MAX,
                 caps: Vec::new(),
                 spend_all: false,
+                drop_all: false,
             }
         }
     }
@@ -3300,6 +3429,9 @@ mod tests {
         }
         fn work_refused(&self) -> bool {
             self.spend_all
+        }
+        fn work_dropped(&self) -> bool {
+            self.drop_all
         }
     }
 
@@ -3398,7 +3530,9 @@ mod tests {
         assert_eq!(cold.fallback_pixels, warm.fallback_pixels);
         assert_eq!(cold.degraded, warm.degraded);
         assert_eq!(warm.layers_rasterized, 0, "second frame reuses the layers");
-        assert!(layers <= 8, "{layers} layers");
+        // The frame's budget bounds the layers (a thousand-ms frame holds
+        // far more than the 120-ms one did, which allowed eight).
+        assert!(layers <= 64, "{layers} layers");
     }
 
     #[test]
@@ -3540,23 +3674,26 @@ mod tests {
         assert_eq!(cold.degraded, 0, "{cold:?}");
         assert_eq!(warm.degraded, 0);
         assert_eq!(budget_entries(&entries), 0, "{entries:?}");
-        assert!(layers >= 3, "the effects are still rasterized: {layers}");
+        // The rounded card and the rotated badge are layers; the overlay is
+        // one fill with an opacity, which is that fill's alpha and needs
+        // none.
+        assert_eq!(layers, 2, "the effects are still rasterized");
     }
 
     #[test]
     fn budget_degrades_outermost_clips_first() {
-        // Twenty-four nested rounded clips, more than the budget holds: the
+        // Four hundred nested rounded clips, more than the budget holds: the
         // outer ones are drawn square (natively), the inner ones keep their
         // corners.
         let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
-        for i in 0..24u32 {
+        for i in 0..400u32 {
             dl.push(DisplayItem::PushClip {
                 rect: view(),
                 radii: CornerRadii::uniform(24.0),
             });
-            dl.push(fill(view(), i as u8 * 10));
+            dl.push(fill(view(), (i % 20) as u8 * 10));
         }
-        for _ in 0..24 {
+        for _ in 0..400 {
             dl.push(DisplayItem::PopClip);
         }
         let mut driver = Driver::new();
@@ -3569,7 +3706,7 @@ mod tests {
         let stats = log.scope(None, || {
             driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
         });
-        assert!(stats.degraded >= 1 && stats.degraded < 24, "{stats:?}");
+        assert!(stats.degraded >= 1 && stats.degraded < 400, "{stats:?}");
         let square = rec
             .log
             .iter()
@@ -3613,8 +3750,12 @@ mod tests {
     /// Layers that look cheap but spend all they are given (a rasterizer
     /// that ends up doing far more than predicted): the cap each is given is
     /// what is left, so the frame stays within a quarter over its budget.
+    /// Every layer is rasterized under the same cap, whatever the frame has
+    /// left: the result of a layer then depends on its content alone, and
+    /// the cache can key on that. The frame budget decides only whether a
+    /// layer is admitted.
     #[test]
-    fn layers_are_given_what_is_left_of_the_frame() {
+    fn every_layer_is_made_under_the_same_cap() {
         let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
         for i in 0..6u32 {
             dl.push(DisplayItem::PushStackingContext(StackingContext {
@@ -3641,45 +3782,234 @@ mod tests {
         let stats = log.scope(None, || {
             driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
         });
-        assert_eq!(raster.caps.first(), Some(&LAYER_CAP.min(FRAME_BUDGET)));
+        assert!(raster.caps.len() >= 2, "{:?}", raster.caps);
         assert!(
-            raster.caps.windows(2).all(|w| w[1] <= w[0]),
+            raster.caps.iter().all(|c| *c == LAYER_CAP),
             "{:?}",
             raster.caps
         );
-        assert!(
-            stats.fallback_work <= FRAME_BUDGET + FRAME_BUDGET / 4,
-            "{stats:?}"
-        );
+        assert!(stats.fallback_work <= FRAME_BUDGET + LAYER_CAP, "{stats:?}");
         assert!(stats.degraded > 0, "{stats:?}");
+        // What was not admitted is still on screen, drawn natively.
+        assert_eq!(
+            rec.log.iter().filter(|l| l.starts_with("rect")).count() as u32,
+            stats.degraded,
+            "{:?}",
+            rec.log
+        );
     }
 
-    /// A layer made under a small cap that ran into it is made again when
-    /// more is left; one that did not run into its cap is reused as it is.
+    /// C4: a layer is cached by content alone. Another layer that changes
+    /// every frame, drawn before it (a spinner), changes what is left of
+    /// the frame and nothing else: the layers after it are not made again,
+    /// not even one that ran into its cap or lost content.
     #[test]
-    fn cached_layers_follow_the_cap_they_were_made_under() {
+    fn an_animated_layer_does_not_remake_the_ones_after_it() {
+        let rotated = |id: u64, angle: f32| {
+            [
+                DisplayItem::PushStackingContext(StackingContext {
+                    bounds: view(),
+                    transform: Transform2D::rotation(angle),
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    filters: vec![],
+                    id,
+                    fixed: false,
+                    isolate: false,
+                }),
+                fill(view(), 9),
+                DisplayItem::PopStackingContext,
+            ]
+        };
+        for (spend_all, drop_all) in [(false, false), (true, false), (true, true)] {
+            let mut driver = Driver::new();
+            let mut raster = Metered::new(1_000);
+            raster.spend_all = spend_all;
+            raster.drop_all = drop_all;
+            let mut still = 0;
+            let mut shown = Vec::new();
+            for frame in 0..4u32 {
+                let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+                dl.items.extend(rotated(1, 0.1 + frame as f32 * 0.1));
+                dl.items.extend(rotated(2, 0.5));
+                let before = raster.layers;
+                let mut rec = Recorder {
+                    caps: Some(gpui_like()),
+                    ..Default::default()
+                };
+                let log = ferrite_gfx::CompatLog::new();
+                let stats = log.scope(None, || {
+                    driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
+                });
+                if frame > 0 {
+                    still += raster.layers - before;
+                }
+                shown.push((stats.degraded, rec.log.len()));
+            }
+            // Frames 1..4: the spinner is made each time, the other once.
+            assert_eq!(
+                still, 3,
+                "spend_all {spend_all} drop_all {drop_all}: only the spinner is made again ({shown:?})"
+            );
+            assert!(
+                shown.windows(2).all(|w| w[0] == w[1]),
+                "the page looks the same every frame: {shown:?}"
+            );
+        }
+    }
+
+    /// A layer that lost content to the hard stop is not shown: its range
+    /// is drawn natively and counted, and the attempt is remembered.
+    #[test]
+    fn a_layer_that_lost_content_is_drawn_natively_and_remembered() {
         let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
-        dl.push(DisplayItem::PushStackingContext(StackingContext {
-            bounds: view(),
-            transform: Transform2D::rotation(0.2),
-            opacity: 1.0,
-            blend_mode: BlendMode::Normal,
-            filters: vec![],
-            id: 1,
-            fixed: false,
-            isolate: false,
-        }));
-        dl.push(fill(view(), 9));
-        dl.push(DisplayItem::PopStackingContext);
+        dl.push(DisplayItem::PushClip {
+            rect: view(),
+            radii: CornerRadii::uniform(24.0),
+        });
+        dl.push(fill(view(), 3));
+        dl.push(fill(view(), 4));
+        dl.push(DisplayItem::PopClip);
         let mut driver = Driver::new();
         let mut raster = Metered::new(1_000);
-        for _ in 0..3 {
+        raster.drop_all = true;
+        for frame in 0..3 {
             let mut rec = Recorder {
                 caps: Some(gpui_like()),
                 ..Default::default()
             };
-            driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster);
+            let log = ferrite_gfx::CompatLog::new();
+            let stats = log.scope(None, || {
+                driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
+            });
+            assert!(stats.degraded >= 1, "frame {frame}: {stats:?}");
+            assert_eq!(
+                rec.log.iter().filter(|l| l.starts_with("rect")).count(),
+                2,
+                "the content is there, with a square clip: {:?}",
+                rec.log
+            );
+            assert!(
+                !rec.log.iter().any(|l| l.starts_with("layer")),
+                "{:?}",
+                rec.log
+            );
         }
-        assert_eq!(raster.layers, 1, "cheap layers are made once");
+        assert_eq!(raster.layers, 1, "tried once");
+    }
+
+    /// C2 and C3: past the budget an image under an opacity is still
+    /// drawn with it (as a layer of its own) while the allowance for these
+    /// lasts, and after that whole or left out, whichever is nearer.
+    #[test]
+    fn images_under_opacity_past_the_budget() {
+        let key = ImageKey(1);
+        let build = |opacity: f32| {
+            let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+            dl.images.insert(
+                key,
+                Arc::new(ImageData::new(1, 1, vec![0, 0, 0, 255]).unwrap()),
+            );
+            // What spends the budget: rotated layers that run into their cap.
+            for i in 0..6u32 {
+                dl.push(DisplayItem::PushStackingContext(StackingContext {
+                    bounds: view(),
+                    transform: Transform2D::rotation(0.1 + i as f32 * 0.01),
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    filters: vec![],
+                    id: u64::from(i),
+                    fixed: false,
+                    isolate: false,
+                }));
+                dl.push(fill(view(), 9));
+                dl.push(DisplayItem::PopStackingContext);
+            }
+            // Contexts with an image and a fill: no fold, no group on a
+            // backend without group opacity.
+            for i in 0..100u32 {
+                let r = Rect::new((i % 10) as f32 * 20.0, (i / 10) as f32 * 20.0, 16.0, 16.0);
+                dl.push(context(r, false, opacity, vec![]));
+                dl.push(fill(r, 1));
+                dl.push(DisplayItem::Image {
+                    rect: r,
+                    clip: r,
+                    radii: CornerRadii::ZERO,
+                    image: key,
+                    rendering: ImageRendering::Auto,
+                });
+                dl.push(DisplayItem::PopStackingContext);
+            }
+            dl
+        };
+        let run = |opacity: f32| {
+            let dl = build(opacity);
+            let mut raster = Metered::new(0);
+            raster.spend_all = true;
+            let mut driver = Driver::new();
+            let mut rec = Recorder {
+                caps: Some(gpui_like()),
+                ..Default::default()
+            };
+            let log = ferrite_gfx::CompatLog::new();
+            let stats = log.scope(None, || {
+                driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
+            });
+            let count = |p: &str| rec.log.iter().filter(|l| l.starts_with(p)).count();
+            (stats, count("image"), count("layer"))
+        };
+        let (stats, images, layers) = run(0.8);
+        assert!(stats.degraded > 0, "{stats:?}");
+        assert!(
+            images > 0 && images < 100,
+            "whole past the allowance: {images}"
+        );
+        assert!(layers >= 60, "the first 64 are layers: {layers}");
+        let (_, images, layers) = run(0.3);
+        assert_eq!(images, 0, "left out past the allowance, not drawn whole");
+        assert!(layers >= 60, "{layers}");
+    }
+
+    /// Looking at a range (to resolve, hash and predict it) is bounded per
+    /// frame, not per level: a list that nests clips a thousand deep around
+    /// many fills is not looked at a thousand times over (measured in
+    /// release with 2,000 levels around 5 million fills: 328 s before, 0.3 s
+    /// after; `examples/worst_case.rs` `deep_clips_max_items`).
+    #[test]
+    fn deep_nesting_around_many_items_is_not_looked_at_per_level() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        let levels = 1_500usize;
+        for i in 0..levels {
+            dl.push(DisplayItem::PushClip {
+                rect: Rect::new(0.0, 0.0, 1280.0 - i as f32 * 0.1, 800.0),
+                radii: CornerRadii::uniform(8.0),
+            });
+        }
+        for i in 0..200_000usize {
+            dl.push(fill(
+                Rect::new((i % 1200) as f32, ((i / 1200) % 780) as f32, 4.0, 4.0),
+                (i % 200) as u8,
+            ));
+        }
+        for _ in 0..levels {
+            dl.push(DisplayItem::PopClip);
+        }
+        let mut driver = Driver::new();
+        let mut raster = Metered::new(0);
+        let mut rec = Recorder {
+            caps: Some(gpui_like()),
+            ..Default::default()
+        };
+        let log = ferrite_gfx::CompatLog::new();
+        let stats = log.scope(None, || {
+            driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
+        });
+        // 1,500 x 200,000 = 300 million looks without the bound.
+        assert!(stats.degraded > 0 && raster.layers <= 2, "{stats:?}");
+        assert_eq!(
+            rec.log.iter().filter(|l| l.starts_with("rect")).count(),
+            200_000,
+            "every fill is still drawn"
+        );
     }
 }

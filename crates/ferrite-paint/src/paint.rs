@@ -107,6 +107,9 @@ impl Painter<'_, '_> {
         let Some(node) = tree.nodes.get(n as usize) else {
             return;
         };
+        if self.em.is_stopped() {
+            return;
+        }
         self.em.set_clip(node.clip, tree);
         // Structural items opened here, innermost last.
         let mut opened: Vec<Opened> = Vec::new();
@@ -230,6 +233,11 @@ impl Painter<'_, '_> {
     }
 
     fn paint_item(&mut self, item: Item<'_>) {
+        // A list that reached its limit takes nothing more (the walk
+        // finishes, cheaply, and the structure stays balanced).
+        if self.em.is_stopped() {
+            return;
+        }
         let tree = self.tree;
         match item {
             Item::Box {

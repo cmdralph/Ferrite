@@ -243,4 +243,13 @@ pub trait FallbackRasterizer {
     fn work_refused(&self) -> bool {
         false
     }
+
+    /// Whether the last [`rasterize`](Self::rasterize) call *lost content*
+    /// (a drawing call ran into the hard stop of its cap, past one and a
+    /// quarter times it): the layer is then incomplete and the driver does
+    /// not show it. Simplified effects are not lost content
+    /// ([`work_refused`](Self::work_refused)).
+    fn work_dropped(&self) -> bool {
+        false
+    }
 }

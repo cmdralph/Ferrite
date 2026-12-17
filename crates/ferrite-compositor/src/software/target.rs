@@ -151,7 +151,11 @@ impl Layer {
         }
         match self.clips.last() {
             None => Some(false),
-            Some(top) => Some(!(top.exact && clip.contains(draw))),
+            // Inside what the clip is known to cover fully (the interior
+            // of a rounded rectangle, a rectangle), the mask holds 255
+            // everywhere: drawing through it changes nothing, and nothing
+            // needs to build it.
+            Some(top) => Some(!((top.exact && clip.contains(draw)) || top.full.contains(draw))),
         }
     }
 

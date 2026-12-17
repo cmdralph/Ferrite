@@ -61,7 +61,10 @@ fn deeply_nested_effects_do_not_overflow() {
         _ => St::block().position(Position::Relative).z(-(i as i32)),
     });
     let list = build(&t);
-    assert!(list.items.iter().any(|i| matches!(i, DisplayItem::Text(_))));
+    // What the painter emits is never more than a receiving process takes
+    // (clip chains and painting nodes are capped long before the limit of
+    // 2,048 levels; the emitter keeps to it as well, `emit::tests`).
+    assert_eq!(list.validate_untrusted(), Ok(()));
     drop_deep(t);
 }
 

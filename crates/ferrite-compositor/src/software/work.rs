@@ -22,18 +22,22 @@
 //! The first refusal of a frame is reported once to the compat log
 //! (`ferrite://compat`), never silently.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ferrite_gfx::CompatArea;
 
 /// Work units in one millisecond.
 pub const UNITS_PER_MS: u64 = 10_000_000;
 
-/// What one fallback layer (and a frame of the software backend inside a
-/// browser) may spend: 120 ms of the machine the weights come from. One and
-/// a quarter times that, 150 ms, is the hard stop and so the most any
-/// accepted list keeps a thread busy per frame, however many layers it has
-/// and whether or not any of them was cached before (see
-/// [`driver::FRAME_BUDGET`](crate::driver::FRAME_BUDGET)).
-pub const LAYER_CAP: u64 = 120 * UNITS_PER_MS;
+/// What one fallback layer may spend: 600 ms of the machine the weights
+/// come from, a fixed number that does not depend on what other layers cost
+/// (so the layer cache keys on content alone). One and a quarter times that
+/// is the hard stop. An honest page needs a fraction of it: the costliest
+/// single layer of the honest pages of `tests/honest_html.rs` at 2560x1440
+/// and scale 2 costs about 190 ms, a third. The frame budget
+/// ([`driver::FRAME_BUDGET`](crate::driver::FRAME_BUDGET)) decides how many
+/// layers are admitted, not how much each may spend.
+pub const LAYER_CAP: u64 = 600 * UNITS_PER_MS;
 
 /// What a frame rendered straight with the software backend (`--screenshot`,
 /// reftests) may spend. Nothing on a user's screen waits for it, so it is
@@ -145,7 +149,7 @@ pub const fn gradient_floor(table: u64) -> u64 {
 }
 
 /// The work of one frame or layer.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Work {
     spent: u64,
     cap: u64,
@@ -153,6 +157,10 @@ pub(crate) struct Work {
     reported: bool,
     /// Something was refused.
     refused: bool,
+    /// Content was lost: a drawing call was past the hard stop. Set through
+    /// `&self` too, because the places that notice (is there anything left
+    /// to draw?) only read the work.
+    dropped: AtomicBool,
 }
 
 impl Work {
@@ -162,6 +170,7 @@ impl Work {
             cap,
             reported: false,
             refused: false,
+            dropped: AtomicBool::new(false),
         }
     }
 
@@ -172,6 +181,12 @@ impl Work {
     /// Whether anything was simplified or dropped.
     pub fn refused(&self) -> bool {
         self.refused
+    }
+
+    /// Whether content was lost (not just simplified): a drawing call ran
+    /// into the hard stop.
+    pub fn dropped(&self) -> bool {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Charge `units` for an effect, if it fits under the cap. When it does
@@ -207,6 +222,7 @@ impl Work {
             self.spent += units;
             return true;
         }
+        self.dropped.store(true, Ordering::Relaxed);
         self.refuse(what);
         false
     }
@@ -215,7 +231,11 @@ impl Work {
     /// hard stop. The rest of a list is then skipped at once (a million
     /// items cost a third of a second just to be refused one by one).
     pub fn stopped(&self) -> bool {
-        self.spent.saturating_add(CALL) > self.cap.saturating_add(self.cap / 4)
+        let stopped = self.spent.saturating_add(CALL) > self.cap.saturating_add(self.cap / 4);
+        if stopped {
+            self.dropped.store(true, Ordering::Relaxed);
+        }
+        stopped
     }
 
     fn refuse(&mut self, what: &str) {

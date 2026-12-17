@@ -357,6 +357,68 @@ fn blend_groups(n: usize) -> DisplayList {
     dl
 }
 
+/// Thousands of levels of one kind of nesting around as many small fills as
+/// the list may hold: what each level costs when the frame cannot afford a
+/// layer for it (the content of every level is looked at, hashed and
+/// predicted, however deep the level is).
+fn deep_with_many_fills(
+    fills: usize,
+    open: impl Fn(usize) -> DisplayItem,
+    close: DisplayItem,
+) -> DisplayList {
+    const LEVELS: usize = 2000;
+    let mut dl = list();
+    for i in 0..LEVELS {
+        dl.push(open(i));
+    }
+    for i in 0..fills {
+        let x = (i % 1200) as f32;
+        dl.push(fill(
+            Rect::new(x, ((i / 1200) % 780) as f32, 4.0, 4.0),
+            color((i % 200) as u8, 90, 160),
+        ));
+    }
+    for _ in 0..LEVELS {
+        dl.push(close.clone());
+    }
+    dl
+}
+
+fn deep_clips_max_items(fills: usize) -> DisplayList {
+    deep_with_many_fills(
+        fills,
+        |i| DisplayItem::PushClip {
+            rect: inset(i),
+            radii: CornerRadii::uniform(24.0),
+        },
+        DisplayItem::PopClip,
+    )
+}
+
+fn deep_blend_max_items(fills: usize) -> DisplayList {
+    deep_with_many_fills(
+        fills,
+        |_| {
+            context(
+                VIEW,
+                Transform2D::IDENTITY,
+                1.0,
+                BlendMode::Multiply,
+                vec![],
+            )
+        },
+        DisplayItem::PopStackingContext,
+    )
+}
+
+fn deep_opacity_max_items(fills: usize) -> DisplayList {
+    deep_with_many_fills(
+        fills,
+        |_| context(VIEW, Transform2D::IDENTITY, 0.99, BlendMode::Normal, vec![]),
+        DisplayItem::PopStackingContext,
+    )
+}
+
 fn blur_nest(n: usize) -> DisplayList {
     let mut dl = list();
     for i in 0..n {
@@ -820,6 +882,21 @@ fn scenarios() -> Vec<Scenario> {
         s("opacity_groups", 2000, opacity_groups),
         s("blend_groups", 2000, blend_groups),
         s("blur_nest", 2000, blur_nest),
+        s(
+            "deep_clips_max_items",
+            MAX_ITEMS - 4002,
+            deep_clips_max_items,
+        ),
+        s(
+            "deep_blend_max_items",
+            MAX_ITEMS - 4002,
+            deep_blend_max_items,
+        ),
+        s(
+            "deep_opacity_max_items",
+            MAX_ITEMS - 4002,
+            deep_opacity_max_items,
+        ),
         s("filters_64", 64, filters_64),
         s("rotated_siblings", 4000, rotated_siblings),
         s("fills_two_layers", 6000, fills_two_layers),

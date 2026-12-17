@@ -575,6 +575,10 @@ enum Fill<'a> {
 /// as they always did.
 const DIRECT_MIN_PIXELS: u64 = 1 << 16;
 
+/// Longest edge of the nearest-neighbour copy an image is drawn from when
+/// the work for its mip levels is not there (device pixels).
+const MAX_SAMPLED_EDGE: u32 = 4096;
+
 /// Fill the shape `dev` (whose pixels in `interior` all have full coverage
 /// and are not clipped, whatever the clip's mask says) with `fill`: the
 /// interior is written to `pm` straight (source-over), and the rest of
@@ -768,8 +772,6 @@ pub struct SoftwareCompositor {
     frame: FrameSetup,
     /// What each frame may spend, in [`work`] units.
     work_cap: u64,
-    /// Images whose source pixels this frame already paid for.
-    images_charged: std::collections::HashSet<ImageKey>,
 }
 
 impl SoftwareCompositor {
@@ -783,7 +785,6 @@ impl SoftwareCompositor {
             glyphs: GlyphCache::new(glyphs),
             images: ImageCache::default(),
             work_cap: work::FRAME_CAP,
-            images_charged: std::collections::HashSet::new(),
             frame: FrameSetup {
                 width: 1,
                 height: 1,
@@ -842,6 +843,12 @@ impl SoftwareCompositor {
         self.surface.work.refused()
     }
 
+    /// Whether the current (or last) frame lost content (not just
+    /// simplified it) because it ran into the hard stop of its work cap.
+    pub fn work_dropped(&self) -> bool {
+        self.surface.work.dropped()
+    }
+
     /// Start a frame with explicit geometry (used by the fallback rasterizer).
     pub(crate) fn begin_frame_with(&mut self, setup: FrameSetup) {
         self.frame = setup;
@@ -860,7 +867,6 @@ impl SoftwareCompositor {
             Layer::new(pm, (0, 0))
         });
         self.surface = Surface::new(root, Work::new(self.work_cap));
-        self.images_charged.clear();
         self.transforms.clear();
         self.transforms.push(setup.base);
         self.groups.clear();
@@ -1706,18 +1712,6 @@ impl SoftwareCompositor {
         if image.width == 0 || image.height == 0 {
             return;
         }
-        // The source's pixels are read once per frame (scaling it down, or
-        // building its enlarged copy), however often it is drawn.
-        if self.images_charged.insert(key) {
-            let pixels = u64::from(image.width).saturating_mul(u64::from(image.height));
-            if !self
-                .surface
-                .work
-                .effect(pixels.saturating_mul(work::IMAGE), "image")
-            {
-                return;
-            }
-        }
         // Device length of the destination along each axis, and device
         // pixels per source pixel (for mip selection).
         let col = |x: f32, y: f32| (x * x + y * y).sqrt();
@@ -1736,10 +1730,47 @@ impl SoftwareCompositor {
         if rounded {
             self.push_clip_impl(rounded_clip, radii);
         }
-        let source = if kx > 1 || ky > 1 {
-            self.images.get_pixelated(key, image, kx, ky)
+        // What building the pixmap to sample costs (uploading the source,
+        // its mip levels, the pixelated copy) is charged when it is built
+        // and never again while the cache holds it. When the work for it
+        // is not there, the image is not left out: it is sampled by
+        // nearest neighbour into a copy the size of its destination, whose
+        // cost follows the destination (`image_cache::sampled`).
+        let smooth = kx <= 1 && ky <= 1;
+        let build = if smooth {
+            self.images.build_pixels(key, image, ratio, true)
         } else {
+            self.images.build_pixels_pixelated(key, image, kx, ky)
+        };
+        let affordable = build == 0
+            || self
+                .surface
+                .work
+                .effect(build.saturating_mul(work::IMAGE), "image");
+        let cheap = if affordable {
+            None
+        } else {
+            let edge = |device: f32, source: u32| {
+                (device.max(1.0).min(MAX_SAMPLED_EDGE as f32).ceil() as u32).min(source.max(1))
+            };
+            let (sw, sh) = (edge(device_w, image.width), edge(device_h, image.height));
+            if self.surface.work.draw(
+                u64::from(sw)
+                    .saturating_mul(u64::from(sh))
+                    .saturating_mul(work::IMAGE),
+                "image",
+            ) {
+                super::image_cache::sampled(image, sw, sh)
+            } else {
+                None
+            }
+        };
+        let source = if !affordable {
+            cheap.as_ref()
+        } else if smooth {
             self.images.get(key, image, ratio, true)
+        } else {
+            self.images.get_pixelated(key, image, kx, ky)
         };
         if let Some(pm) = source {
             // Fast path: scale + translate onto whole device pixels (the
