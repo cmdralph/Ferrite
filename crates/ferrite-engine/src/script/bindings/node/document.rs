@@ -18,6 +18,7 @@ use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_script::{CallArgs, ErrorKind, InterfaceDef, Realm, Throw, Value};
 
 use super::base::{Insertion, attributes, insert, methods};
+use super::cookie::{cookie_get, cookie_set};
 use super::{fields, implementation, mark_already_started, scripts};
 use crate::script::DocumentWriteError;
 use crate::script::bindings::collections::{self, ComputeMembers, Filter};
@@ -67,6 +68,7 @@ pub(crate) const DOCUMENT: InterfaceDef = InterfaceDef {
         "doctype" => doctype,
         "documentElement" => document_element,
         "domain" => domain_get / domain_set,
+        "cookie" => cookie_get / cookie_set,
         "referrer" => referrer,
         "lastModified" => last_modified,
         "readyState" => ready_state,
@@ -120,7 +122,7 @@ pub(crate) const XML_DOCUMENT: InterfaceDef = InterfaceDef {
 };
 
 /// The Document node `this` wraps: "Illegal invocation" for other nodes.
-fn this_document(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<NodeId, Throw> {
+pub(super) fn this_document(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<NodeId, Throw> {
     let node = this_node(realm, args)?;
     if with_doc(realm, |doc| doc.is_document(node))? {
         Ok(node)

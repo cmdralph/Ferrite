@@ -15,7 +15,7 @@ use std::sync::mpsc::Sender;
 use ferrite_gfx::ImageData;
 use ferrite_net::{
     Bytes, Canceller, FetchEvent, FetchEventSink, Fetcher, NetError, Request, Response,
-    ResponseHead, StatusCode, process_data_url,
+    ResponseHead, StatusCode, Url, process_data_url,
 };
 
 use crate::images::{self, DecodeError, Decoded};
@@ -310,6 +310,23 @@ impl Loader {
             tx,
             tokens: Arc::new(AtomicU64::new(1)),
             outliving: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// `document.cookie` of the document at `url` (HTML §3.1.5): empty
+    /// without a network service, which keeps no cookies.
+    pub(crate) fn document_cookies(&self, url: &Url) -> String {
+        self.net
+            .as_ref()
+            .map(|net| net.document_cookies(url))
+            .unwrap_or_default()
+    }
+
+    /// An assignment to `document.cookie` in the document at `url`; nothing
+    /// without a network service.
+    pub(crate) fn set_document_cookie(&self, url: &Url, cookie: &str) {
+        if let Some(net) = &self.net {
+            net.set_document_cookie(url, cookie);
         }
     }
 

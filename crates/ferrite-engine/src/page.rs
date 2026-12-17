@@ -545,8 +545,13 @@ fn parse_fetched_sheet(
         .head
         .mime_type()
         .and_then(|m| m.charset().map(str::to_string));
-    let (text, encoding) =
-        ferrite_css::decode_stylesheet_bytes(&response.body, charset.as_deref(), Some(environment));
+    // An UTF-16 document's style sheets are ASCII-compatible text: their
+    // fallback is the byte-based output encoding (UTF-8), as in browsers.
+    let (text, encoding) = ferrite_css::decode_stylesheet_bytes(
+        &response.body,
+        charset.as_deref(),
+        Some(environment.output_encoding()),
+    );
     let url: Arc<str> = Arc::from(response.head.url.as_str());
     let sheet = Stylesheet::parse(&text, Some(url), Origin::Author, quirks);
     (sheet, encoding)
@@ -743,6 +748,11 @@ impl Page {
     /// The `Referrer-Policy` header's policy.
     pub(crate) fn header_policy(&self) -> Option<ReferrerPolicy> {
         self.header_policy
+    }
+
+    /// The network layer's side of `document.cookie`.
+    pub(crate) fn loader(&self) -> &Loader {
+        &self.env.loader
     }
 
     /// The cache mode the document was loaded with.

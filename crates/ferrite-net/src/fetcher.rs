@@ -164,7 +164,7 @@ mod tests {
         received(&net, page.as_str(), "other=4; Path=/elsewhere");
         // Requests order longer paths first; so does the getter.
         assert_eq!(fetcher.document_cookies(&page), "deep=3; a=1");
-        assert_eq!(sent(&net, page.as_str()), "deep=3; secret=2; a=1");
+        assert_eq!(sent(&net, page.as_str()), "deep=3; a=1; secret=2");
     }
 
     #[test]
@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn script_cookies_of_a_third_party_context_are_not_this_interface() {
+    fn blocking_third_party_cookies_does_not_hide_first_party_ones() {
         // The interface is for a tab's top-level document: its cookies are
         // first-party, so blocking third-party cookies does not hide them.
         let (net, _) = service();

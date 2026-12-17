@@ -568,10 +568,14 @@ impl Page {
                 return Prepared::Nothing;
             }
         }
-        // Step 23: the `charset` attribute's encoding, else the document's.
+        // Step 23: the `charset` attribute's encoding, else the document's,
+        // as a byte-based one: scripts and style sheets are ASCII-compatible
+        // text, so an UTF-16 document's fallback is UTF-8 (Encoding §4.3
+        // "get an output encoding"; what browsers do). Only a BOM or the
+        // response's `charset` makes a script UTF-16.
         let encoding = charset
             .and_then(|c| Encoding::for_label(c.trim().as_bytes()))
-            .unwrap_or(self.encoding());
+            .unwrap_or(self.encoding().output_encoding());
         if integrity.as_deref().is_some_and(|i| !i.trim().is_empty()) {
             report(
                 CompatArea::Script,
