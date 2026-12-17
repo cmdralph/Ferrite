@@ -195,7 +195,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -222,7 +222,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -280,7 +280,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -320,7 +320,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -348,7 +348,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -383,7 +383,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -404,7 +404,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -444,7 +444,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -529,7 +529,7 @@ fn to_temporal_month_day(
     // 2. If item is a Object, then
     if let Some(obj) = item.as_object() {
         // a. If item has an [[InitializedTemporalMonthDay]] internal slot, then
-        if let Some(md) = obj.downcast_ref::<PlainMonthDay>() {
+        if let Some(md) = super::copy_of::<PlainMonthDay>(&obj) {
             // i. Let resolvedOptions be ? GetOptionsObject(options).
             let options = get_options_object(options)?;
             // ii. Perform ? GetTemporalOverflowOption(resolvedOptions).

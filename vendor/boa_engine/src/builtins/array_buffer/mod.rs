@@ -736,9 +736,14 @@ impl ArrayBuffer {
             };
 
             // 26. Perform CopyDataBlockBytes(toBuf, 0, fromBuf, first, newLen).
+            // FERRITE: of what page code has left of O since its length was read, as in the
+            // current specification.
             let first = first as usize;
             let new_len = new_len as usize;
-            to_buf[..new_len].copy_from_slice(&from_buf[first..first + new_len]);
+            if let Some(from_buf) = from_buf.get(first..) {
+                let count = new_len.min(from_buf.len());
+                to_buf[..count].copy_from_slice(&from_buf[..count]);
+            }
         }
 
         // 27. Return new.

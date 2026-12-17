@@ -452,6 +452,8 @@ impl DataView {
         let view = object
             .as_ref()
             .and_then(JsObject::downcast_ref::<Self>)
+            // FERRITE: a copy, since the conversions below run page code that may change `view`.
+            .map(|view| view.clone())
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 3. Let getIndex be ? ToIndex(requestIndex).
@@ -794,6 +796,8 @@ impl DataView {
         let view = object
             .as_ref()
             .and_then(JsObject::downcast_ref::<Self>)
+            // FERRITE: a copy, since the conversions below run page code that may change `view`.
+            .map(|view| view.clone())
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a DataView"))?;
 
         // 3. Let getIndex be ? ToIndex(requestIndex).

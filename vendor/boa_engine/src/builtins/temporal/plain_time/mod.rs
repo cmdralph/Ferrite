@@ -269,7 +269,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -295,7 +295,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -321,7 +321,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -347,7 +347,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -373,7 +373,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -399,7 +399,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -471,7 +471,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -500,7 +500,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -529,7 +529,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -575,7 +575,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -605,7 +605,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -637,7 +637,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -714,7 +714,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -746,7 +746,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -783,7 +783,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -807,7 +807,7 @@ impl PlainTime {
         let object = this.as_object();
         let time = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainTime object.")
             })?;
@@ -887,13 +887,13 @@ pub(crate) fn to_temporal_time(
     match value.variant() {
         JsVariant::Object(object) => {
             // a. If item has an [[InitializedTemporalTime]] internal slot, then
-            if let Some(time) = object.downcast_ref::<PlainTime>() {
+            if let Some(time) = super::copy_of::<PlainTime>(&object) {
                 // i. Return item.
                 let options = get_options_object(options)?;
                 let _overflow = get_option::<Overflow>(&options, js_string!("overflow"), context)?;
                 return Ok(time.inner);
             // b. If item has an [[InitializedTemporalZonedDateTime]] internal slot, then
-            } else if let Some(zdt) = object.downcast_ref::<ZonedDateTime>() {
+            } else if let Some(zdt) = super::copy_of::<ZonedDateTime>(&object) {
                 // i. Let instant be ! CreateTemporalInstant(item.[[Nanoseconds]]).
                 // ii. Let timeZoneRec be ? CreateTimeZoneMethodsRecord(item.[[TimeZone]], « get-offset-nanoseconds-for »).
                 // iii. Let plainDateTime be ? GetPlainDateTimeFor(timeZoneRec, instant, item.[[Calendar]]).
@@ -904,7 +904,7 @@ pub(crate) fn to_temporal_time(
                 let _overflow = get_option::<Overflow>(&options, js_string!("overflow"), context)?;
                 return Ok(zdt.inner.to_plain_time());
             // c. If item has an [[InitializedTemporalDateTime]] internal slot, then
-            } else if let Some(dt) = object.downcast_ref::<PlainDateTime>() {
+            } else if let Some(dt) = super::copy_of::<PlainDateTime>(&object) {
                 // i. Return ! CreateTemporalTime(item.[[ISOHour]], item.[[ISOMinute]],
                 // item.[[ISOSecond]], item.[[ISOMillisecond]], item.[[ISOMicrosecond]],
                 // item.[[ISONanosecond]]).

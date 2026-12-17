@@ -72,7 +72,10 @@ pub(crate) enum JumpRecordAction {
 pub(crate) enum JumpRecordKind {
     Break,
     Continue,
-    Return { return_value_on_stack: bool },
+    Return {
+        /// FERRITE: the register with the value; without one, it is in the accumulator.
+        value: Option<u32>,
+    },
 }
 
 /// This represents a local control flow handling. See [`JumpRecordKind`] for types.
@@ -101,6 +104,18 @@ impl JumpRecord {
         while let Some(action) = self.actions.pop() {
             match action {
                 JumpRecordAction::Transfer { index } => {
+                    // FERRITE: the `finally` block has a register for the value of the `return`
+                    // it interrupts.
+                    if let JumpRecordKind::Return { value: Some(value) } = &mut self.kind {
+                        let allocator = &mut compiler.register_allocator;
+                        let kept = compiler.jump_info[index as usize]
+                            .return_value
+                            .get_or_insert_with(|| allocator.alloc())
+                            .index();
+                        compiler.bytecode.emit_move(kept.into(), (*value).into());
+                        *value = kept;
+                    }
+
                     self.label = compiler.jump();
                     compiler.jump_info[index as usize].jumps.push(self);
 
@@ -135,14 +150,9 @@ impl JumpRecord {
         match self.kind {
             JumpRecordKind::Break => compiler.patch_jump(self.label),
             JumpRecordKind::Continue => compiler.patch_jump_with_target(self.label, start_address),
-            JumpRecordKind::Return {
-                return_value_on_stack,
-            } => {
-                if return_value_on_stack {
-                    let value = compiler.register_allocator.alloc();
-                    compiler.pop_into_register(&value);
-                    compiler.bytecode.emit_set_accumulator(value.variable());
-                    compiler.register_allocator.dealloc(value);
+            JumpRecordKind::Return { value } => {
+                if let Some(value) = value {
+                    compiler.bytecode.emit_set_accumulator(value.into());
                 }
 
                 match (compiler.is_async(), compiler.is_generator()) {
@@ -229,6 +239,8 @@ pub(crate) struct JumpControlInfo {
     pub(crate) jumps: Vec<JumpRecord>,
     current_open_environments_count: u32,
     pub(crate) finally_throw: Option<(u32, u32)>,
+    /// FERRITE: the value of the `return` that a `finally` block interrupts.
+    return_value: Option<Register>,
 }
 
 bitflags! {
@@ -267,6 +279,7 @@ impl JumpControlInfo {
             jumps: Vec::new(),
             current_open_environments_count,
             finally_throw: None,
+            return_value: None,
         }
     }
 
@@ -632,6 +645,9 @@ impl ByteCompiler<'_> {
 
             let jump_record = info.jumps[i].clone();
             jump_record.perform_actions(Self::DUMMY_ADDRESS, self);
+        }
+        if let Some(value) = info.return_value {
+            self.register_allocator.dealloc(value);
         }
 
         self.patch_jump(fallthrough);

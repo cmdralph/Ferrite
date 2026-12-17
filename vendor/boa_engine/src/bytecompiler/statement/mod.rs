@@ -1,5 +1,8 @@
 use super::jump_control::{JumpRecord, JumpRecordAction, JumpRecordKind};
-use crate::{bytecompiler::ByteCompiler, vm::CallFrame};
+use crate::{
+    bytecompiler::{ByteCompiler, Register},
+    vm::CallFrame,
+};
 use boa_ast::Statement;
 
 mod block;
@@ -103,15 +106,27 @@ impl ByteCompiler<'_> {
     }
 
     pub(crate) fn r#return(&mut self, return_value_on_stack: bool) {
+        // FERRITE: the value moves to a register. (Upstream: it stays on the stack until the
+        // last `finally` block ends. A block that catches an exception clears the stack, see
+        // `Vm::handle_exception_at`, and one that jumps elsewhere left the value behind.)
+        let value = return_value_on_stack.then(|| self.register_allocator.alloc());
+        if let Some(value) = &value {
+            self.pop_into_register(value);
+        }
+
         let actions = self.return_jump_record_actions();
 
         JumpRecord::new(
             JumpRecordKind::Return {
-                return_value_on_stack,
+                value: value.as_ref().map(Register::index),
             },
             actions,
         )
         .perform_actions(Self::DUMMY_ADDRESS, self);
+
+        if let Some(value) = value {
+            self.register_allocator.dealloc(value);
+        }
     }
 
     fn return_jump_record_actions(&self) -> Vec<JumpRecordAction> {

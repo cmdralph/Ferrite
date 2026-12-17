@@ -236,7 +236,12 @@ impl ByteCompiler<'_> {
                 }
                 self.close_active_iterators();
 
-                self.r#return(true);
+                // FERRITE: through the handlers, like the `return()` of a `yield` (see
+                // `generator_next`), which clear the operands that are pending around this
+                // expression. (Upstream: `self.return(true)`.)
+                self.pop_into_register(dst);
+                self.bytecode.emit_set_accumulator(dst.variable());
+                self.bytecode.emit_re_throw();
 
                 self.patch_jump(throw_method_undefined);
 

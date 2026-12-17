@@ -300,7 +300,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -356,7 +356,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -383,7 +383,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -450,7 +450,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -473,7 +473,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -496,7 +496,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -519,7 +519,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -548,7 +548,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -632,7 +632,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -667,7 +667,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -702,7 +702,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -729,7 +729,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -764,7 +764,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -785,7 +785,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -825,7 +825,7 @@ impl PlainYearMonth {
         let object = this.as_object();
         let year_month = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(super::copy_of::<Self>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
             })?;
@@ -873,7 +873,7 @@ fn to_temporal_year_month(
     // 2. If item is an Object, then
     if let Some(obj) = value.as_object() {
         // a. If item has an [[InitializedTemporalYearMonth]] internal slot, then
-        if let Some(ym) = obj.downcast_ref::<PlainYearMonth>() {
+        if let Some(ym) = super::copy_of::<PlainYearMonth>(&obj) {
             // i. Let resolvedOptions be ? GetOptionsObject(options).
             let resolved_options = get_options_object(&options)?;
             // ii. Perform ? GetTemporalOverflowOption(resolvedOptions).
@@ -986,7 +986,7 @@ fn add_or_subtract_duration(
     let object = this.as_object();
     let year_month = object
         .as_ref()
-        .and_then(JsObject::downcast_ref::<PlainYearMonth>)
+        .and_then(super::copy_of::<PlainYearMonth>)
         .ok_or_else(|| {
             JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
         })?;
