@@ -54,6 +54,16 @@ pub(crate) fn guarded(engine: &mut Engine, f: impl FnOnce(&mut Engine)) -> bool 
     }
 }
 
+/// Handle one message. A `Ping(n)` is answered here, in its place in the
+/// queue, whatever the engine is doing with the messages before it.
+fn handle(engine: &mut Engine, id: TabId, events: &dyn EventSink, msg: Msg) {
+    if let Msg::Ping(n) = msg {
+        events.pong(id, n);
+    } else {
+        guarded(engine, |e| e.handle(msg));
+    }
+}
+
 /// The thread body of a tab.
 pub(crate) fn run(
     id: TabId,
@@ -125,16 +135,14 @@ pub(crate) fn run(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        guarded(&mut engine, |e| e.handle(msg));
+        handle(&mut engine, id, &*events, msg);
         // Drain what else is queued so bursts coalesce into one frame.
         for _ in 0..MAX_BATCH {
             if engine.shutdown {
                 break;
             }
             match rx.try_recv() {
-                Ok(msg) => {
-                    guarded(&mut engine, |e| e.handle(msg));
-                }
+                Ok(msg) => handle(&mut engine, id, &*events, msg),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -142,5 +150,78 @@ pub(crate) fn run(
         if engine.shutdown {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::mpsc::channel;
+
+    use ferrite_gfx::test_font::AhemFont;
+    use ferrite_gfx::{CompatLog, Size};
+    use ferrite_net::{NetConfig, NetService};
+
+    use super::*;
+    use crate::WebStorage;
+
+    #[derive(Default)]
+    struct Recorder {
+        pongs: Mutex<Vec<(TabId, u64)>>,
+        events: Mutex<Vec<EngineEvent>>,
+    }
+
+    impl EventSink for Recorder {
+        fn send(&self, _tab: TabId, event: EngineEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn pong(&self, tab: TabId, n: u64) {
+            self.pongs.lock().unwrap().push((tab, n));
+        }
+    }
+
+    #[test]
+    fn the_loop_answers_pings_in_order_with_the_tabs_id() {
+        let net = NetService::new(NetConfig {
+            worker_threads: 1,
+            ..NetConfig::default()
+        })
+        .unwrap();
+        let config = EngineConfig {
+            net,
+            text: Arc::new(AhemFont),
+            search_url: String::new(),
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            compat: CompatLog::new(),
+            script: None,
+            storage: WebStorage::in_memory(),
+        };
+        let recorder = Arc::new(Recorder::default());
+        let (tx, rx) = channel();
+        // Everything is queued before the loop starts, as when a tab is
+        // pinged while it works through its queue.
+        tx.send(Msg::Ping(7)).unwrap();
+        tx.send(Msg::Command(EngineCommand::Stop)).unwrap();
+        tx.send(Msg::Ping(8)).unwrap();
+        tx.send(Msg::Ping(u64::MAX)).unwrap();
+        tx.send(Msg::Command(EngineCommand::Shutdown)).unwrap();
+        tx.send(Msg::Ping(9)).unwrap();
+        let events: Arc<dyn EventSink> = recorder.clone();
+        run(TabId(5), config, None, events, rx, tx);
+        assert_eq!(
+            *recorder.pongs.lock().unwrap(),
+            [(TabId(5), 7), (TabId(5), 8), (TabId(5), u64::MAX)],
+            "answered in order; nothing after the shutdown"
+        );
+        assert!(
+            !recorder
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Crashed { .. }))
+        );
     }
 }

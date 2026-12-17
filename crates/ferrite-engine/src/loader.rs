@@ -85,6 +85,15 @@ pub(crate) enum Msg {
     /// Notices for this tab's document were dropped because too many wait
     /// (see `WebStorage::broadcast`); sent once per document.
     StorageOverflow,
+    /// A liveness check from the browser side of a tab in its own process:
+    /// the tab loop answers with [`EventSink::pong`](crate::EventSink::pong)
+    /// once it has handled everything sent before. The answer therefore
+    /// proves that the event loop turns, not only that the process lives.
+    #[allow(
+        dead_code,
+        reason = "sent by the process host, which follows in this pass"
+    )]
+    Ping(u64),
 }
 
 /// One step of a script-initiated fetch, in order: the head, then any

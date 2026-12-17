@@ -8,8 +8,12 @@ publish.workspace = true
 
 [dependencies]
 rusqlite.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+ferrite-ipc.workspace = true
 
 [lints]
 workspace = true

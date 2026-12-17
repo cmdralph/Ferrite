@@ -23,7 +23,7 @@ use std::task::{Context, Poll};
 use ferrite_engine::{
     EngineCommand, EngineConfig, EngineEvent, EventSink, Frame, TabHandle, TabId,
 };
-use ferrite_gfx::{Rect, Size};
+use ferrite_gfx::Size;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
@@ -109,20 +109,7 @@ pub fn next_tab_id() -> TabId {
     TabId(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Most damage rectangles kept when frames are coalesced; beyond that the
-/// damage becomes "everything".
-pub const MAX_MERGED_DAMAGE: usize = 64;
-
-/// Damage covering both an older frame's and a newer frame's changes
-/// (`None` = everything).
-pub fn merge_damage(older: Option<Vec<Rect>>, newer: Option<Vec<Rect>>) -> Option<Vec<Rect>> {
-    let (mut older, newer) = (older?, newer?);
-    if older.len() + newer.len() > MAX_MERGED_DAMAGE {
-        return None;
-    }
-    older.extend(newer);
-    Some(older)
-}
+pub use ferrite_engine::messages::{MAX_MERGED_DAMAGE, merge_damage};
 
 enum Message {
     Event(TabId, EngineEvent),
@@ -161,7 +148,7 @@ impl EventSink for ChannelSink {
                 let mut slots = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
                 let was_empty = match slots.remove(&tab) {
                     Some(older) => {
-                        frame.damage = merge_damage(older.damage, frame.damage.take());
+                        frame.supersede(older);
                         false
                     }
                     None => true,
@@ -275,7 +262,7 @@ impl Future for YieldNow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrite_gfx::{Color, Point};
+    use ferrite_gfx::{Color, Point, Rect};
     use ferrite_paint::DisplayList;
     use futures::executor::block_on;
 

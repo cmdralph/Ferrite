@@ -79,6 +79,11 @@ use loader::Msg;
 /// (the UI implementation pushes into an async channel and wakes GPUI).
 pub trait EventSink: Send + Sync {
     fn send(&self, tab: TabId, event: EngineEvent);
+
+    /// The tab's event loop answers a `Msg::Ping(n)`: it has handled
+    /// everything sent before it. Only a tab that is watched in its own
+    /// process is pinged; the default does nothing.
+    fn pong(&self, _tab: TabId, _n: u64) {}
 }
 
 /// Shared services every tab uses.
