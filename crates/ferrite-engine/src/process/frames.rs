@@ -1349,7 +1349,7 @@ mod tests {
         let image = pixels(64, 64, 3);
         items.push(image_item(1));
         let f = frame(items, &[(1, &image)], 1);
-        let mut best = (f64::MAX, f64::MAX, 0usize);
+        let mut best = (f64::MAX, f64::MAX, f64::MAX, 0usize);
         for round in 0..12 {
             let mut enc = encoder();
             let mut out = Vec::new();
@@ -1363,18 +1363,23 @@ mod tests {
             }
             let encoded = start.elapsed().as_secs_f64() * 1e3;
             let bytes: usize = wire.iter().map(Vec::len).sum();
+            let start = Instant::now();
+            let messages: Vec<FrameMessage> = wire
+                .iter()
+                .map(|buf| ferrite_ipc::from_bytes(buf).expect("decodes"))
+                .collect();
+            let parsed = start.elapsed().as_secs_f64() * 1e3;
             let mut dec = decoder();
             let start = Instant::now();
             let mut frames = 0;
-            for buf in &wire {
-                let m: FrameMessage = ferrite_ipc::from_bytes(buf).expect("decodes");
+            for m in messages {
                 frames += usize::from(dec.decode(m).expect("honest").is_some());
             }
-            let decoded = start.elapsed().as_secs_f64() * 1e3;
+            let checked = start.elapsed().as_secs_f64() * 1e3;
             assert_eq!(frames, 1);
             // The first rounds warm the allocator and the caches.
-            if round > 1 && encoded + decoded < best.0 + best.1 {
-                best = (encoded, decoded, bytes);
+            if round > 1 && encoded + parsed + checked < best.0 + best.1 + best.2 {
+                best = (encoded, parsed, checked, bytes);
             }
         }
         // Steady state: the same frame again, nothing new to announce.
@@ -1386,11 +1391,13 @@ mod tests {
         enc.encode(&f, &mut out);
         let again = start.elapsed().as_secs_f64() * 1e3;
         println!(
-            "10,000 items: encode {:.2} ms, decode {:.2} ms, {} KiB on the wire; \
+            "10,000 items, {} KiB on the wire: encode and serialize {:.2} ms, \
+             deserialize {:.2} ms, decode and validate {:.2} ms; \
              a repeat frame encodes in {again:.3} ms (before the writer serializes it)",
+            best.3 / 1024,
             best.0,
             best.1,
-            best.2 / 1024
+            best.2
         );
     }
 }
