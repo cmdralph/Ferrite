@@ -66,10 +66,18 @@ fuzz/Cargo.toml --example ipc_seeds`): requests, response heads and fetch
 events built with `ferrite-net`, mirrors of the engine's commands and events,
 display lists painted from small pages and the lists of the compositor
 corpus. The fuzz crate forbids `unsafe`, so allocation cannot be counted with
-an allocator of its own: the guarantee that a decoder reserves at most the
-bytes left in the message is a unit test in `ferrite-ipc`
-(`what_a_decoder_may_reserve_is_bounded_by_the_bytes_left`), the framing
-target checks the buffer's capacity, and `-rss_limit_mb` catches the rest.
+an allocator of its own. What the decoder guarantees is a unit test in
+`ferrite-ipc` (`what_a_decoder_may_reserve_is_bounded_by_the_bytes_left`): the
+size hint of a sequence or map is at most the number of bytes left, so
+`Vec::with_capacity` reserves up to `size_of::<element>() × bytes left`, and
+serde caps one sequence at 1 MiB. That is bounded, not proportional: while a
+decode runs, the reservations of every open nesting level are live at once
+(a 4 KB display list can reserve a few hundred KB in its items, text-clip runs
+and glyphs), so transient memory is at most depth × 1 MiB plus a term
+proportional to the input, and a successfully decoded value holds about its
+own size. The framing target checks the buffer's capacity, and
+`-rss_limit_mb` catches gross violations; the peak RSS of the stable runs
+is in the campaign log.
 
 ## Running
 
@@ -223,11 +231,14 @@ shared machine) through `--example mutate`, a mutation loop over the seeds
 with no coverage feedback, built with `--release` like the other targets;
 the stable replay (`cargo test --release`) passes.
 
-| Target | Runs (5 min) | Result |
-|---|---|---|
-| `ipc_decode` | 452 M (`-max_len 16384`) | clean |
-| `ipc_framing` | 140 M (`-max_len 4096`) | clean |
-| `ipc_display_list` | 7.6 M (`-max_len 4096`) | clean |
+| Target | Runs (5 min) | Peak RSS | Result |
+|---|---|---|---|
+| `ipc_decode` | 335 M (`-max_len 16384`) | 6 MB | clean |
+| `ipc_framing` | 116 M (`-max_len 4096`) | 4 MB | clean |
+| `ipc_display_list` | 4.8 M (`-max_len 4096`) | 34 MB | clean |
+
+(An earlier 5-minute run of each, without the RSS measurement, did 452 M,
+140 M and 7.6 M runs, also clean. The three ran at once on a shared machine.)
 
 Run these again with `cargo +nightly fuzz` (see Running) when a nightly is
 available.

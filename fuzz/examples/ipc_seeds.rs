@@ -67,8 +67,8 @@ struct Corpus {
 impl Corpus {
     fn new(root: &Path, target: &str) -> Self {
         let dir = root.join("corpus").join(target);
-        // Only this script's files are replaced: the others are the
-        // fuzzer's own.
+        // The directory is rebuilt from scratch: it holds seeds only (the
+        // fuzzer's own finds go to `work/`).
         let _ = fs::remove_dir_all(&dir);
         if let Err(e) = fs::create_dir_all(&dir) {
             eprintln!("{}: {e}", dir.display());
