@@ -13,8 +13,14 @@
 //!   a local document (`file:`, `data:` or `ferrite:`) asked for them. The
 //!   user's part is a *credit*: what they typed (once), and one step of the
 //!   history (Back, Forward, Reload) for each command, spent when it is
-//!   used and cleared by the next commit. A web page that has no credit
-//!   cannot commit a local page, however often the tab showed it before.
+//!   used, and one by each commit or step within a document that follows
+//!   (so that credits do not outlive the commands). A web page that has no
+//!   credit cannot commit a local page, however often the tab showed it
+//!   before.
+//! - A step of the history may lead to a web page of the origin of a
+//!   document this tab showed even if the browser never heard of its URL:
+//!   a document that pushes a burst of URLs reports only the last one, and
+//!   the entries before it are known to the renderer's history alone.
 //! - A request carries the committed document's origin and top-level site,
 //!   and the document's right to local schemes; the browser sets them, and a
 //!   wrong origin is refused. A document of an opaque origin (`data:`,
@@ -104,6 +110,8 @@ const MAX_HEADS: usize = 64;
 const MAX_CREDITS: usize = 8;
 /// Resources of the committed document remembered as possible referrers.
 const MAX_LOADED: usize = 4096;
+/// Web origins of the documents a tab showed that are remembered.
+const MAX_VISITED: usize = 4096;
 
 /// A renderer did something no honest renderer does. The host ends it.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -330,6 +338,10 @@ pub(crate) struct Policy {
     /// Resources the committed document loaded: what its requests may name
     /// as their referrer, besides the document itself.
     loaded: Recent,
+    /// The web origins of the documents this tab showed (by a hash of the
+    /// origin): a step of the history may lead to any URL of them (see
+    /// [`Policy::step_to`]).
+    visited: Recent,
 }
 
 impl Policy {
@@ -348,6 +360,7 @@ impl Policy {
             typed: VecDeque::new(),
             steps: 0,
             loaded: Recent::new(MAX_LOADED),
+            visited: Recent::new(MAX_VISITED),
         }
     }
 
@@ -362,6 +375,29 @@ impl Policy {
     /// it, or was shown it.
     fn user_asked(&self, key: u64) -> bool {
         self.asked.contains(key) || self.moved.contains(key)
+    }
+
+    /// Whether a step of the history (which the user asked for and which
+    /// has not led anywhere yet) may lead to this web page: a document that
+    /// pushed a burst of URLs reports only the last of them, and the
+    /// entries before it are known only to the renderer's history, but they
+    /// are of the origin of a document this tab showed.
+    fn step_to(&self, url: &Url) -> bool {
+        self.steps > 0
+            && matches!(url.scheme(), "http" | "https")
+            && self.visited.contains(self.hasher.hash_one(url.origin()))
+    }
+
+    /// Whether the user asked for this URL (see [`Policy::user_asked`]) or
+    /// it is where a step of the history may lead.
+    fn user_asked_url(&self, url: &Url, key: u64) -> bool {
+        self.user_asked(key) || self.step_to(url)
+    }
+
+    /// A commit or a step within a document spends at most one credit: the
+    /// others are for the steps that follow.
+    fn spend_step(&mut self) {
+        self.steps = self.steps.saturating_sub(1);
     }
 
     /// Spend the credit of a user command that leads to the local page with
@@ -560,7 +596,7 @@ impl Policy {
                 if request.destination != Destination::Document {
                     return Err(blocked("only a page is opened by the browser"));
                 }
-                if !self.user_asked(key) {
+                if !self.user_asked_url(&request.url, key) {
                     return Err(blocked("the user did not ask for this page in this tab"));
                 }
                 if request.method != Method::GET || request.body.is_some() {
@@ -653,7 +689,7 @@ impl Policy {
             // Fetched: by a user command or a local document, which the
             // browser let through.
             "file" | "data" => same || self.grants.contains(key),
-            "http" | "https" => self.user_asked(key) || self.grants.contains(key),
+            "http" | "https" => self.user_asked_url(url, key) || self.grants.contains(key),
             "javascript" => false,
             // A scheme nothing implements: the renderer shows its error
             // page, with no request made. Such a document has an opaque
@@ -667,11 +703,14 @@ impl Policy {
             matches!(url.scheme(), "http" | "https") && self.heads.iter().any(|(k, _)| *k == key);
         let security = self.security_of(url, key);
         self.asked.touch(key);
+        if matches!(url.scheme(), "http" | "https") {
+            self.visited.touch(self.hasher.hash_one(url.origin()));
+        }
         self.doc = Doc::new(url.clone(), security.clone(), has_head);
         // What the user's commands and the renderer's fetches allowed
         // before this document is spent: only navigations still in flight
-        // keep theirs.
-        self.steps = 0;
+        // keep theirs, and the step that led here has its credit used.
+        self.spend_step();
         self.loaded.clear();
         self.grants.clear();
         let live: Vec<u64> = self
@@ -723,6 +762,7 @@ impl Policy {
                 }
                 let key = self.key(&parsed);
                 self.moved.touch(key);
+                self.spend_step();
                 self.doc.current = parsed;
                 *security = self.doc.security.clone();
             }
@@ -732,7 +772,7 @@ impl Policy {
             } => {
                 if *browser_initiated {
                     let parsed = parse(url)?;
-                    if !self.user_asked(self.key(&parsed)) {
+                    if !self.user_asked_url(&parsed, self.key(&parsed)) {
                         return Err(PolicyError::NotAskedFor(shorten(url)));
                     }
                 } else {

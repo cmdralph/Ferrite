@@ -1874,3 +1874,61 @@ fn the_sets_of_recent_urls_hold_what_they_should_in_constant_time() {
     recent.clear();
     assert!(!recent.contains(3));
 }
+
+#[test]
+fn back_reaches_the_entries_a_burst_of_push_states_made_without_the_browser_hearing() {
+    // A page pushed /route/0../route/198 in one task and reported only the
+    // last (the engine coalesces); the user went elsewhere and comes back,
+    // then steps back through the entries: documents the browser never saw
+    // the URLs of, of an origin the tab showed.
+    let mut t = Tab::new();
+    web_page(&mut t);
+    let mut moved = EngineEvent::DocumentUrlChanged {
+        url: "https://a.example/route/199".into(),
+        security: SecurityState::Insecure,
+    };
+    t.policy.event(&mut moved).expect("pushState");
+    t.visit(
+        "https://b.example/",
+        "https://b.example/",
+        "https://b.example/",
+    );
+    for target in ["https://a.example/route/199", "https://a.example/route/198"] {
+        t.policy.command(&EngineCommand::GoBack);
+        let mut navigation = EngineEvent::NavigationStarted {
+            url: target.into(),
+            browser_initiated: true,
+        };
+        t.policy
+            .event(&mut navigation)
+            .expect("a step the user asked for");
+        t.fetch_document(Tab::browser_request(target), target)
+            .expect("the browser lets it through");
+        t.commit(target).expect("the page commits");
+    }
+    // Without the user's step, or for an origin the tab never showed, not.
+    let mut unasked = EngineEvent::NavigationStarted {
+        url: "https://a.example/route/7".into(),
+        browser_initiated: true,
+    };
+    assert!(t.policy.event(&mut unasked).is_err());
+    t.policy.command(&EngineCommand::GoBack);
+    let mut stranger = EngineEvent::NavigationStarted {
+        url: "https://bank.example/".into(),
+        browser_initiated: true,
+    };
+    assert!(t.policy.event(&mut stranger).is_err());
+    blocked(
+        t.policy
+            .authorize(90, &mut Tab::browser_request("https://bank.example/")),
+    );
+    // Credits last for the commands that gave them: two quick steps back
+    // are two credits, and a commit uses one.
+    t.policy.command(&EngineCommand::GoBack);
+    t.commit("https://a.example/route/198").expect("first");
+    let mut second = EngineEvent::NavigationStarted {
+        url: "https://a.example/route/197".into(),
+        browser_initiated: true,
+    };
+    t.policy.event(&mut second).expect("the second step");
+}
