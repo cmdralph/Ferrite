@@ -162,7 +162,8 @@
 //! `s.match(p)`, `s.search(p)`, …) are not source text, so they are not
 //! scanned. regress bounds the nesting of their groups, and our patched Boa
 //! their alternations (vendor/README.md, [`runtime_alternations`]). The time
-//! and memory they take are not bounded. Nor is JSON text scanned here,
+//! they take, and the memory to compile them, are not bounded; our patched
+//! regress bounds the memory to match them. Nor is JSON text scanned here,
 //! though Boa parses it as a script: Boa bounds its nesting
 //! ([`json_nesting`]).
 
