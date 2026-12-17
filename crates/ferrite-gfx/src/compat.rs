@@ -20,9 +20,11 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Which subsystem reported the entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -349,6 +351,76 @@ impl CompatLog {
     }
 }
 
+/// Decode a sequence of at most [`MAX_ENTRIES`] elements, allocating as they
+/// arrive: a message of a few bytes per element would otherwise become a
+/// vector many times its size.
+fn bounded_seq<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    struct V<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_ENTRIES} log entries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+            while let Some(item) = seq.next_element()? {
+                if out.len() >= MAX_ENTRIES {
+                    return Err(de::Error::custom("too many log entries"));
+                }
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(V(PhantomData))
+}
+
+/// For `#[serde(with = "ferrite_gfx::compat::wire_changes")]` on a message
+/// field of type `Vec<CompatChange>` that comes from another process: more
+/// than [`MAX_ENTRIES`] changes (a log never reports more) fail to decode.
+pub mod wire_changes {
+    use serde::{Deserializer, Serializer};
+
+    use super::{CompatChange, bounded_seq};
+
+    pub fn serialize<S: Serializer>(
+        changes: &Vec<CompatChange>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(changes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<CompatChange>, D::Error> {
+        bounded_seq(deserializer)
+    }
+}
+
+/// As [`wire_changes`], for a `Vec<CompatEntry>` (a snapshot of a log).
+pub mod wire_entries {
+    use serde::{Deserializer, Serializer};
+
+    use super::{CompatEntry, bounded_seq};
+
+    pub fn serialize<S: Serializer>(
+        entries: &Vec<CompatEntry>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(entries)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<CompatEntry>, D::Error> {
+        bounded_seq(deserializer)
+    }
+}
+
 /// Report an unsupported feature to the current thread's log (no-op outside
 /// a [`CompatLog::scope`]).
 pub fn report(area: CompatArea, feature: &str, detail: &str) {
@@ -564,5 +636,47 @@ mod tests {
             assert_eq!(ferrite_ipc::from_bytes::<CompatArea>(&bytes).unwrap(), area);
         }
         assert!(ferrite_ipc::from_bytes::<CompatArea>(&[9]).is_err());
+    }
+
+    #[test]
+    fn a_decoded_sequence_of_changes_is_bounded() {
+        #[derive(Serialize, Deserialize)]
+        struct Message {
+            #[serde(with = "wire_changes")]
+            changes: Vec<CompatChange>,
+            #[serde(with = "wire_entries")]
+            entries: Vec<CompatEntry>,
+        }
+        let message = |n: usize, entries: usize| Message {
+            changes: (0..n).map(|i| change(&i.to_string(), 1)).collect(),
+            entries: (0..entries)
+                .map(|i| CompatEntry {
+                    area: CompatArea::Other,
+                    feature: Arc::from(i.to_string()),
+                    detail: Arc::from(""),
+                    document: None,
+                    count: 1,
+                })
+                .collect(),
+        };
+        let bytes = ferrite_ipc::to_bytes(&message(MAX_ENTRIES, MAX_ENTRIES)).unwrap();
+        let back: Message = ferrite_ipc::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            (back.changes.len(), back.entries.len()),
+            (MAX_ENTRIES, MAX_ENTRIES)
+        );
+        let bytes = ferrite_ipc::to_bytes(&message(MAX_ENTRIES + 1, 0)).unwrap();
+        assert!(ferrite_ipc::from_bytes::<Message>(&bytes).is_err());
+        let bytes = ferrite_ipc::to_bytes(&message(0, MAX_ENTRIES + 1)).unwrap();
+        assert!(ferrite_ipc::from_bytes::<Message>(&bytes).is_err());
+        // The cheapest possible change, a million times, is refused after
+        // MAX_ENTRIES of them, whatever its length says.
+        let mut bytes = vec![0u8; 0];
+        bytes.extend([0x80, 0x89, 0x7a]); // LEB128 of 2,000,000
+        for _ in 0..2_000_000 {
+            bytes.extend([0, 0, 0, 0, 1]); // area, feature, detail, document, count
+        }
+        bytes.push(0); // no entries
+        assert!(ferrite_ipc::from_bytes::<Message>(&bytes).is_err());
     }
 }
