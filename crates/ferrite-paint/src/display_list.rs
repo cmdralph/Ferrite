@@ -609,7 +609,17 @@ pub enum ValidationError {
 /// How deep a display list received from another process may nest clips,
 /// stacking contexts, scroll frames and sticky frames
 /// ([`DisplayList::validate_untrusted`]).
-pub const MAX_NESTING: usize = 4096;
+///
+/// The compositor driver keeps its open items on explicit stacks: it uses no
+/// stack per level (measured in a debug build, 32,000 levels with every kind
+/// of item ran on a 48 KiB stack, through the software compositor and
+/// through GPUI's capabilities with the software fallback). What a level
+/// costs is time and memory in the compositors, so the limit sits above what
+/// the engine itself can emit and not far above: painting nodes nest 128
+/// deep, clip chains 256, and the deepest list measured (every effect on
+/// every box of a 1,000-level document) is 638 levels deep.
+///
+pub const MAX_NESTING: usize = 2048;
 /// Gradient stops one gradient may hold.
 pub const MAX_STOPS: usize = 1 << 16;
 /// Filters one stacking context may hold (`filter` is capped at 64
