@@ -97,7 +97,7 @@ fn leaf(rng: &mut Rng, list: &mut DisplayList, area: Rect) {
         1 => {
             let glyphs = (0..3)
                 .map(|i| Glyph {
-                    id: GlyphId(u16::from(b'X')),
+                    id: GlyphId(u32::from(b'X')),
                     origin: Point::new(r.x() + i as f32 * 8.0, r.y() + 8.0),
                 })
                 .collect();

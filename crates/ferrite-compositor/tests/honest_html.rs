@@ -39,7 +39,9 @@ fn run_window(width: f32, height: f32) {
         for k in 0..frames {
             let angle = 0.2 + k as f32 * 0.4;
             let animated = with_spinner(&list, angle);
+            let started = std::time::Instant::now();
             let (img, stats) = window.frame(&animated, &p);
+            let took = started.elapsed();
             let check = k == 0 || k == frames - 1;
             let (bad, worst) = if check {
                 compare(&reference(&animated, &p), &img, TOLERANCE)
@@ -48,7 +50,7 @@ fn run_window(width: f32, height: f32) {
             };
             if survey() {
                 eprintln!(
-                    "{width}x{height} {:<22} frame {k} items {:>6} drawn {:>5} layers +{} ={} work {:>4} ms-eq px {:>9} degraded {} off {} (max {})",
+                    "{width}x{height} {:<22} frame {k} items {:>6} drawn {:>5} layers +{} ={} work {:>4} ms-eq px {:>9} degraded {} off {} (max {}) took {:.1?}",
                     page.name,
                     animated.items.len(),
                     stats.items_drawn,
@@ -58,7 +60,8 @@ fn run_window(width: f32, height: f32) {
                     stats.fallback_pixels,
                     stats.degraded,
                     bad,
-                    worst
+                    worst,
+                    took
                 );
             }
             let allowed = MAX_DIFFERING;

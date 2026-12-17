@@ -253,15 +253,14 @@ fn dark_panels(_w: f32, _h: f32) -> String {
          .p2{margin:12px;padding:12px;background:#1f2330;border-radius:12px}\
          .p3{margin:8px;padding:12px;background:#282d3d;border-radius:8px;border:1px solid #3a4157}\
          .p4{padding:8px;background:#323850;border-radius:6px}",
-        &format!(
-            "{}",
-            (0..3)
-                .map(|i| format!(
+        &(0..3)
+            .map(|i| {
+                format!(
                     "<div class=p1>Panel {i}<div class=p2>Inner<div class=p3>Deeper\
                      <div class=p4>Deepest</div></div></div></div>"
-                ))
-                .collect::<String>()
-        ),
+                )
+            })
+            .collect::<String>(),
     )
 }
 
@@ -441,12 +440,9 @@ fn skeleton(_w: f32, _h: f32) -> String {
          background:linear-gradient(90deg,#eee 25%,#f8f8f8 50%,#eee 75%)}\
          .card{width:360px;margin:20px;padding:16px;border-radius:12px;background:#fff;\
          box-shadow:0 1px 6px rgba(0,0,0,.2)}",
-        &format!(
-            "{}",
-            (0..4)
-                .map(|_| "<div class=card><div class=sk></div><div class=sk></div><div class=sk style='width:60%'></div></div>")
-                .collect::<String>()
-        ),
+        &(0..4)
+            .map(|_| "<div class=card><div class=sk></div><div class=sk></div><div class=sk style='width:60%'></div></div>")
+            .collect::<String>(),
     )
 }
 

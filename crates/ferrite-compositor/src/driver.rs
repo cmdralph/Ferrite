@@ -1804,7 +1804,7 @@ impl Driver {
     /// contexts drawn in their simple form around it: its colors carry the
     /// opacity. An image has none to carry it: it is drawn as a layer of its
     /// own with the opacity (within the allowance of the frame for these,
-    /// [`Meter::fade_layers`]), and opaque past that.
+    /// [`Meter::fade_layers`]), and whole or left out past that, whichever is nearer.
     #[allow(clippy::too_many_arguments)]
     fn draw_leaf_faded<C: Compositor + ?Sized, F: FallbackRasterizer + ?Sized>(
         &mut self,
@@ -1854,8 +1854,14 @@ impl Driver {
             },
         );
         if !shown {
+            // Past the allowance the opacity cannot be applied: the image is
+            // drawn whole when it is more than half there and left out when
+            // it is less (the nearer of the two, never a faint image at full
+            // strength).
             meter.degraded(stats, "image drawn without its opacity");
-            Self::draw_leaf(leaf, images, backend);
+            if fade >= 0.5 {
+                Self::draw_leaf(leaf, images, backend);
+            }
         }
     }
 
@@ -3874,5 +3880,77 @@ mod tests {
             );
         }
         assert_eq!(raster.layers, 1, "tried once");
+    }
+
+    /// C2 and C3: past the budget an image under an opacity is still
+    /// drawn with it (as a layer of its own) while the allowance for these
+    /// lasts, and after that whole or left out, whichever is nearer.
+    #[test]
+    fn images_under_opacity_past_the_budget() {
+        let key = ImageKey(1);
+        let build = |opacity: f32| {
+            let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+            dl.images.insert(
+                key,
+                Arc::new(ImageData::new(1, 1, vec![0, 0, 0, 255]).unwrap()),
+            );
+            // What spends the budget: rotated layers that run into their cap.
+            for i in 0..6u32 {
+                dl.push(DisplayItem::PushStackingContext(StackingContext {
+                    bounds: view(),
+                    transform: Transform2D::rotation(0.1 + i as f32 * 0.01),
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    filters: vec![],
+                    id: u64::from(i),
+                    fixed: false,
+                    isolate: false,
+                }));
+                dl.push(fill(view(), 9));
+                dl.push(DisplayItem::PopStackingContext);
+            }
+            // Contexts with an image and a fill: no fold, no group on a
+            // backend without group opacity.
+            for i in 0..100u32 {
+                let r = Rect::new((i % 10) as f32 * 20.0, (i / 10) as f32 * 20.0, 16.0, 16.0);
+                dl.push(context(r, false, opacity, vec![]));
+                dl.push(fill(r, 1));
+                dl.push(DisplayItem::Image {
+                    rect: r,
+                    clip: r,
+                    radii: CornerRadii::ZERO,
+                    image: key,
+                    rendering: ImageRendering::Auto,
+                });
+                dl.push(DisplayItem::PopStackingContext);
+            }
+            dl
+        };
+        let run = |opacity: f32| {
+            let dl = build(opacity);
+            let mut raster = Metered::new(0);
+            raster.spend_all = true;
+            let mut driver = Driver::new();
+            let mut rec = Recorder {
+                caps: Some(gpui_like()),
+                ..Default::default()
+            };
+            let log = ferrite_gfx::CompatLog::new();
+            let stats = log.scope(None, || {
+                driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
+            });
+            let count = |p: &str| rec.log.iter().filter(|l| l.starts_with(p)).count();
+            (stats, count("image"), count("layer"))
+        };
+        let (stats, images, layers) = run(0.8);
+        assert!(stats.degraded > 0, "{stats:?}");
+        assert!(
+            images > 0 && images < 100,
+            "whole past the allowance: {images}"
+        );
+        assert!(layers >= 60, "the first 64 are layers: {layers}");
+        let (_, images, layers) = run(0.3);
+        assert_eq!(images, 0, "left out past the allowance, not drawn whole");
+        assert!(layers >= 60, "{layers}");
     }
 }
