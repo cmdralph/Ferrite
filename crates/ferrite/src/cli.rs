@@ -10,7 +10,9 @@ pub const USAGE: &str = "\
 Usage: ferrite [OPTIONS] [URL...]
 
 Opens a Ferrite browser window with one tab per URL (default: ferrite://about).
-A URL may also be a host name (wikipedia.org) or a search query.
+A URL may also be a host name (wikipedia.org) or a search query. Every tab
+runs in a process of its own: one that crashes, hangs or uses too much memory
+does not take the browser or the other tabs with it.
 
 Modes (at most one; without one, the browser window opens):
   --screenshot <OUT.png>    Load the URL headlessly (no window) with the

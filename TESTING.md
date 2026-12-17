@@ -505,6 +505,41 @@ real page. Paint now keys only the boxes being sorted by their ancestor
 paths, falling back to the document walk past a budget of twice the
 document size; the display lists are identical.
 
+## A process per tab (Milestone 4 pass 5)
+
+Every tab of the browser runs in `ferrite --renderer` (hidden first
+argument; refused when standard input is not a pipe). Containment tests
+against the real executable, without a window, `crates/ferrite/tests/
+renderer_processes.rs` (own `main`, macOS and Linux): `kill -9` of one of
+two tabs (Crashed with "signal: 9 (SIGKILL)", the other answers, collected);
+`while (true) {}` (Unresponsive, then kill and reap, the other unaffected;
+nothing reaches the UI after an ended-on-purpose kill); a page that fills
+memory over a configured 160 MiB limit (ended, "too much memory", the other
+unaffected); endless recursion (RangeError the page catches) and a 20,000
+deep DOM built by script (the tab still answers); an endless regular
+expression (`/(a+)+$/`: Unresponsive, then killed); a browser killed with
+`kill -9` leaves no renderer; `--renderer` on a null device or a file prints
+a plain message (status 2, nothing on standard output) and is not in the
+help; a page with Latin, CJK, Arabic, Hebrew, Devanagari, Thai, emoji,
+missing-font fallback and three kinds of images is **pixel-identical**
+(800x897, software backend) through a renderer and headless; `--screenshot`
+runs scripts and `--no-javascript` turns them off. On macOS a renderer is a
+"BackgroundOnly" process (`lsappinfo`, System Events): no Dock icon, never the
+front application.
+
+`cargo test --release -p ferrite --test renderer_measure -- --measure`
+prints the cost (macOS arm64, 10 cores, release, 2026-12-17, a machine shared
+with other builds, so the medians move by a few ms between runs):
+
+| Measure | Thread in the browser | Renderer process |
+|---|---|---|
+| Spawn to the first frame (blank page) / load finished, small page | 0.6 ms / 9 ms | 61-64 ms / 65-68 ms; the first process of a run 310-415 ms |
+| Idle tab, memory charged (`footprint`) | +4.2 MB in the browser | 11.4 MB in the renderer, +0 in the browser (resident size 28-33 MB, which counts shared pages) |
+| 8 idle tabs, CPU over 20 s | 0.00 % | browser 0.10-0.15 % of a core, renderers 0.00-0.01 % |
+| Window (GUI) with 3 idle tabs, CPU over 20 s | 0.05-0.10 % | 0.15-0.30 % (0.55-0.80 % before the watchdog fix below) |
+| Hover over a 9,590-item frame to the new frame (median over 3 alternating rounds of 100) | 1.3 / 3.3 / 7.9 ms | 2.5 / 3.1 / 10.6 ms |
+| Scrolling a page of 80,000 px (`--capture --frames 240 --scroll-by 40`, frame build) | mean 0.28-0.82 ms, p95 0.40-1.10 | mean 0.13-0.83 ms, p95 0.20-1.12 (no scroll step makes the engine send a frame: the window composites the whole canvas) |
+
 ## Release build
 
 `cargo build --release -p ferrite` (thin LTO, `codegen-units = 1`, strip)

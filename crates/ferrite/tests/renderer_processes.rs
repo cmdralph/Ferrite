@@ -379,15 +379,16 @@ mod unix {
             ..quick()
         };
         let config = env.config(limits, true);
-        // About 3 MB a step and at most 200 steps (some 600 MB in all): a limit
+        // 8 MB a step (a string: arrays are filled element by element and
+        // would take minutes), 50 steps at most, some 400 MB in all: a limit
         // that does not work shows as a test that fails and not as a machine
         // that swaps. A renderer with a page loaded is about 65 MB.
         let filler = env.page(
             "filler.html",
             "<!doctype html><title>filler</title><p>filling\
              <script>var keep = [], n = 0;\
-             function step() { keep.push(new Array(1000000).fill(n)); n++;\
-               if (n < 200) setTimeout(step, 5); }\
+             function step() { keep.push('x'.repeat(8 << 20) + n); n++;\
+               if (n < 50) setTimeout(step, 5); }\
              setTimeout(step, 300);</script>",
         );
         let a = start(&config, Some(&filler));
