@@ -100,8 +100,8 @@ fn over_the_cap_clips_square_off_and_it_is_reported_once() {
         (c.work_spent(), c.work_refused())
     });
     assert!(refused);
-    // Past the soft cap only plain fills go on, up to 1.5 times the cap.
-    assert!(spent <= cap + cap / 2 + pixel_count() * 4, "{spent} {cap}");
+    // Past the soft cap only plain fills go on, up to 1.25 times the cap.
+    assert!(spent <= cap + cap / 4 + pixel_count() * 4, "{spent} {cap}");
     let entries = log.entries();
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(&*entries[0].feature, "paint budget exceeded (simplified)");

@@ -15,7 +15,7 @@
 //!   group layer, a filter, a text clip, a gradient) is not built: a clip
 //!   becomes the rectangle that bounds it, a group draws its content without
 //!   its effect, a gradient its average color. [`Work::effect`] says no;
-//! - past `1.5 * cap` nothing more is drawn at all. [`Work::draw`] says no.
+//! - past `1.25 * cap` nothing more is drawn at all. [`Work::draw`] says no.
 //!
 //! The first refusal of a frame is reported once to the compat log
 //! (`ferrite://compat`), never silently.
@@ -27,7 +27,7 @@ pub const UNITS_PER_MS: u64 = 10_000_000;
 
 /// What one fallback layer (and a frame of the software backend inside a
 /// browser) may spend: 90 ms of the machine the weights come from. One and
-/// a half times that is the hard stop.
+/// a quarter times that is the hard stop.
 pub const LAYER_CAP: u64 = 90 * UNITS_PER_MS;
 
 /// What a frame rendered straight with the software backend (`--screenshot`,
@@ -122,10 +122,10 @@ impl Work {
     }
 
     /// Charge `units` for drawing. Drawing goes on past the cap (the simple
-    /// forms of everything else still draw) until one and a half times the
+    /// forms of everything else still draw) until one and a quarter times the
     /// cap is spent.
     pub fn draw(&mut self, units: u64, what: &str) -> bool {
-        if self.spent.saturating_add(units) <= self.cap.saturating_add(self.cap / 2) {
+        if self.spent.saturating_add(units) <= self.cap.saturating_add(self.cap / 4) {
             self.spent += units;
             return true;
         }
