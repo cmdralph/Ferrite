@@ -217,6 +217,9 @@ impl JsBigInt {
     /// FERRITE: `x << n`, or a `RangeError` for a result above the limit that `pow` has. A script
     /// chooses `n`, and the result is allocated at once.
     fn checked_shl(x: &Self, n: u32) -> JsResult<Self> {
+        if x.inner.is_zero() {
+            return Ok(x.clone());
+        }
         if x.inner.bits().saturating_add(u64::from(n)) > 1_000_000_000 {
             return Err(JsNativeError::range()
                 .with_message("Maximum BigInt size exceeded")
@@ -241,6 +244,7 @@ impl JsBigInt {
             // 0n (x >= 0) or -1n (x < 0). V8 and SpiderMonkey agree.
             None => match (x.inner.sign(), y.inner.sign()) {
                 // x >> (large positive): all bits are shifted out.
+                (Sign::NoSign, _) => Ok(Self::zero()), // FERRITE: also shifted to the left.
                 (Sign::Minus, Sign::Plus) => Ok(Self::new(RawBigInt::from(-1))),
                 (_, Sign::Plus) => Ok(Self::zero()),
                 // x >> (large negative) is equivalent to x << (large positive), which overflows.
@@ -263,6 +267,7 @@ impl JsBigInt {
             // See <https://tc39.es/ecma262/#sec-numeric-types-bigint-leftShift>.
             None => match (x.inner.sign(), y.inner.sign()) {
                 // x << (large negative) is equivalent to x >> (large positive): all bits shifted out.
+                (Sign::NoSign, _) => Ok(Self::zero()), // FERRITE: also shifted to the left.
                 (Sign::Minus, Sign::Minus) => Ok(Self::new(RawBigInt::from(-1))),
                 (_, Sign::Minus) => Ok(Self::zero()),
                 // x << (large positive) overflows.
@@ -302,10 +307,17 @@ impl JsBigInt {
     }
 
     /// Performs the `*` operation.
+    ///
+    /// FERRITE: `x * y`, or a `RangeError` for a result above the limit that `pow` has: each
+    /// squaring doubles the allocation. (A product has at least one bit less than its factors.)
     #[inline]
-    #[must_use]
-    pub fn mul(x: &Self, y: &Self) -> Self {
-        Self::new(x.inner.as_ref().clone().mul(y.inner.as_ref()))
+    pub fn mul(x: &Self, y: &Self) -> JsResult<Self> {
+        if x.inner.bits().saturating_add(y.inner.bits()) > 1_000_000_001 {
+            return Err(JsNativeError::range()
+                .with_message("Maximum BigInt size exceeded")
+                .into());
+        }
+        Ok(Self::new(x.inner.as_ref().clone().mul(y.inner.as_ref())))
     }
 
     /// Performs the `/` operation.

@@ -27,6 +27,8 @@ fn on_tab_thread(body: impl FnOnce() + Send + 'static) {
         .unwrap();
 }
 
+const TOO_LONG: &str = "RangeError: Invalid string length";
+
 /// `atDeepest(action)` recurses until the native stack limit refuses a
 /// call, and calls `action` at the first `catch` that still can: its result
 /// as a string. `frames` is the number of calls that took, which must be
@@ -340,5 +342,60 @@ fn recursion_through_the_dom() {
             js::eval(&mut page, "[3, 1, 2].sort().join() + eval('1 + 1')"),
             "1,2,32"
         );
+    });
+}
+
+/// Strings that the bindings build are no longer than those of the
+/// language. (url_body.rs: the same for texts that no native returns.)
+#[test]
+fn long_strings() {
+    on_tab_thread(|| {
+        let mut page = js::page("<!doctype html><title>t</title><body></body>");
+        js::run_clean(
+            &mut page,
+            "var s = 'x'.repeat(2 ** 28), t = new Text(), p = document.createElement('p'), euros;
+             function attempt(f) { try { return f(); } catch (e) { return String(e); } }",
+        );
+        for (name, action, expected) in [
+            (
+                "at the limit",
+                "t.data = s, t.appendData(s.slice(24)), t.replaceData(1, 2, 'xy'), t.length",
+                "536870888",
+            ),
+            ("appendData", "t.appendData('x')", TOO_LONG),
+            ("insertData", "t.insertData(1, 'x')", TOO_LONG),
+            ("replaceData", "t.replaceData(1, 2, 'xyz')", TOO_LONG),
+            ("the data is unchanged", "t.length", "536870888"),
+            // More bytes than the limit, but fewer code units.
+            (
+                "beyond ASCII",
+                "t.data = euros = '\\u20ac'.repeat(2 ** 26), t.appendData(euros), t.appendData(euros), t.length",
+                "201326592",
+            ),
+            ("clean up", "(t.data = euros = '', t.length)", "0"),
+            ("normalize", "p.append(s, s), p.normalize()", TOO_LONG),
+            (
+                "outerText",
+                "p.lastChild.remove(), p.append(document.createElement('b')), p.lastChild.outerText = s",
+                TOO_LONG,
+            ),
+            (
+                "normalize and outerText, shorter",
+                "p.textContent = 'a', p.append('b', document.createElement('i'), '', 'c'), \
+                 p.children[0].outerText = 'x', p.normalize(), p.childNodes.length + p.innerHTML",
+                "1abxc",
+            ),
+            (
+                "a getter",
+                "p.textContent = '\\xa0'.repeat(9e7), p.innerHTML",
+                TOO_LONG,
+            ),
+        ] {
+            assert_eq!(
+                js::eval(&mut page, &format!("attempt(() => ({action}))")),
+                expected,
+                "{name}"
+            );
+        }
     });
 }

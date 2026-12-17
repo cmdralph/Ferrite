@@ -565,6 +565,15 @@ pub(crate) fn outer_text_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Resu
             "The element has no parent.",
         ));
     };
+    // The new text merges with the text around it.
+    let fits = with_doc(realm, |doc| {
+        let around = [doc.prev_sibling(element), doc.next_sibling(element)];
+        let around = around.into_iter().flatten().filter_map(|n| doc.text(n));
+        webidl::fits_string(around.chain([value.as_str()]))
+    })?;
+    if !fits {
+        return Err(webidl::string_too_long(realm));
+    }
     let (fragment, next, previous) = with_doc(realm, |doc| {
         let next = doc.next_sibling(element);
         let previous = doc.prev_sibling(element);

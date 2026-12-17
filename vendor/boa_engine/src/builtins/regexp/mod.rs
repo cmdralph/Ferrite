@@ -18,7 +18,7 @@ use crate::{
     object::{CONSTRUCTOR, JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
-    string::{CodePoint, CommonJsStringBuilder, JsStrVariant, StaticJsStrings},
+    string::{CodePoint, JsStrVariant, StaticJsStrings},
     symbol::JsSymbol,
     value::JsValue,
 };
@@ -34,6 +34,9 @@ mod regexp_string_iterator;
 pub(crate) use regexp_string_iterator::RegExpStringIterator;
 #[cfg(test)]
 mod tests;
+
+/// FERRITE: the longest pattern that is compiled, in code units.
+const MAX_PATTERN_LENGTH: usize = 1 << 20;
 
 /// The internal representation of a `RegExp` object.
 #[derive(Debug, Clone, Trace, Finalize, JsData)]
@@ -347,6 +350,13 @@ impl RegExp {
             Err(msg) => return Err(JsNativeError::syntax().with_message(msg).into()),
             Ok(result) => result,
         };
+
+        // FERRITE: a compiled pattern takes about 100 bytes per code unit, 2,700 for `\p{L}`.
+        if p.len() > MAX_PATTERN_LENGTH {
+            return Err(JsNativeError::range()
+                .with_message("regular expression too large")
+                .into());
+        }
 
         // FERRITE: the compiler of `regress` recurses once per alternative (it limits the other
         // nesting itself). Escaped `|`s and those in classes count too, which needs no parser.
@@ -877,11 +887,14 @@ impl RegExp {
         };
 
         // 2. Let escaped be the empty String.
-        let mut escaped = CommonJsStringBuilder::new();
+        // FERRITE: up to six times the string. Upstream keeps a list of the pieces, each of which
+        // takes several times as much again.
+        let mut escaped = Vec::new();
 
         // 3. Let cpList be StringToCodePoints(S).
         // 4. For each code point c of cpList, do
         for (index, c) in string.code_points().enumerate() {
+            string::String::check_length(escaped.len())?;
             let code = c.as_u32();
 
             // 4.a. If escaped is the empty String and c is matched by either DecimalDigit or AsciiLetter, then
@@ -891,7 +904,7 @@ impl RegExp {
             {
                 // 4.a.ii-v. Escape using \xXX format
                 let escape_seq = format!("\\x{code:02x}");
-                escaped.push(escape_seq.as_str());
+                escaped.extend(escape_seq.encode_utf16());
                 continue;
             }
 
@@ -916,20 +929,20 @@ impl RegExp {
                             | '|'
                             | '/'
                     ) {
-                        escaped.push('\\');
-                        escaped.push(ch);
+                        escaped.push(u16::from(b'\\'));
+                        escaped.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
                     }
                     // Step 2: ControlEscape characters (Table 64)
                     else if ch == '\x09' {
-                        escaped.push("\\t");
+                        escaped.extend("\\t".encode_utf16());
                     } else if ch == '\x0A' {
-                        escaped.push("\\n");
+                        escaped.extend("\\n".encode_utf16());
                     } else if ch == '\x0B' {
-                        escaped.push("\\v");
+                        escaped.extend("\\v".encode_utf16());
                     } else if ch == '\x0C' {
-                        escaped.push("\\f");
+                        escaped.extend("\\f".encode_utf16());
                     } else if ch == '\x0D' {
-                        escaped.push("\\r");
+                        escaped.extend("\\r".encode_utf16());
                     }
                     // Step 3-5: otherPunctuators or WhiteSpace or LineTerminator
                     else if matches!(
@@ -956,28 +969,28 @@ impl RegExp {
                         if code <= 0xFF {
                             // Use \xXX format
                             let escape_seq = format!("\\x{code:02x}");
-                            escaped.push(escape_seq.as_str());
+                            escaped.extend(escape_seq.encode_utf16());
                         } else {
                             // Use \uXXXX format
                             let escape_seq = format!("\\u{code:04x}");
-                            escaped.push(escape_seq.as_str());
+                            escaped.extend(escape_seq.encode_utf16());
                         }
                     }
                     // Step 6: All other Unicode characters
                     else {
-                        escaped.push(ch);
+                        escaped.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
                     }
                 }
                 CodePoint::UnpairedSurrogate(surr) => {
                     // Escape unpaired surrogates using \uXXXX format
                     let escape_seq = format!("\\u{surr:04x}");
-                    escaped.push(escape_seq.as_str());
+                    escaped.extend(escape_seq.encode_utf16());
                 }
             }
         }
 
         // 5. Return escaped.
-        Ok(JsValue::new(escaped.build()))
+        Ok(JsValue::new(js_string!(&escaped[..])))
     }
 
     /// `RegExp.prototype.test( string )`
@@ -1166,21 +1179,25 @@ impl RegExp {
 
         // 13.b. Let inputIndex be the index into input of the character that was obtained from element lastIndex of S.
         // 13.c. Let r be matcher(input, inputIndex).
-        let r: Option<regress::Match> = match (full_unicode, input.as_str().variant()) {
+        // FERRITE: an error if the match takes too much memory for backtracking.
+        let r: Result<Option<regress::Match>, ()> = match (full_unicode, input.as_str().variant()) {
             (true | false, JsStrVariant::Latin1(_)) => {
                 // TODO: Currently regress does not support latin1 encoding.
                 let input = input.to_vec();
 
                 // NOTE: We can use the faster ucs2 variant since there will never be two byte unicode.
-                matcher.find_from_ucs2(&input, last_index as usize).next()
+                matcher.find_from_ucs2(&input, last_index as usize).try_next()
             }
             (true, JsStrVariant::Utf16(input)) => {
-                matcher.find_from_utf16(input, last_index as usize).next()
+                matcher.find_from_utf16(input, last_index as usize).try_next()
             }
             (false, JsStrVariant::Utf16(input)) => {
-                matcher.find_from_ucs2(input, last_index as usize).next()
+                matcher.find_from_ucs2(input, last_index as usize).try_next()
             }
         };
+        let r = r.map_err(|()| {
+            JsNativeError::range().with_message("Regular expression takes too much memory")
+        })?;
 
         let Some(match_value) = r else {
             // d. If r is failure, then
@@ -1511,7 +1528,14 @@ impl RegExp {
 
         // 5. Let result be the string-concatenation of "/", pattern, "/", and flags.
         // 6. Return result.
-        Ok(js_string!(js_str!("/"), &pattern, js_str!("/"), &flags).into())
+        // FERRITE: checked.
+        Ok(string::String::concat_checked(&[
+            js_str!("/"),
+            pattern.as_str(),
+            js_str!("/"),
+            flags.as_str(),
+        ])?
+        .into())
     }
 
     /// `RegExp.prototype[ @@matchAll ]( string )`
@@ -1825,10 +1849,11 @@ impl RegExp {
         }
 
         // 17. Return the string-concatenation of accumulatedResult and the substring of S from nextSourcePosition.
-        Ok(js_string!(
-            &JsString::from(&accumulated_result[..]),
-            &s.get_expect(next_source_position..)
-        )
+        // FERRITE: checked.
+        Ok(string::String::concat_checked(&[
+            JsString::from(&accumulated_result[..]).as_str(),
+            s.get_expect(next_source_position..).as_str(),
+        ])?
         .into())
     }
 

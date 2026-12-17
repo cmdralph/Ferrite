@@ -1137,11 +1137,12 @@ impl String {
         };
 
         // 13. Return the string-concatenation of preserved, replacement, and the substring of string from position + searchLength.
-        Ok(js_string!(
-            &preserved,
-            &replacement,
-            &string.get_expect(position + search_length..)
-        )
+        // FERRITE: checked.
+        Ok(Self::concat_checked(&[
+            preserved.as_str(),
+            replacement.as_str(),
+            string.get_expect(position + search_length..).as_str(),
+        ])?
         .into())
     }
 
@@ -1782,6 +1783,19 @@ impl String {
         // 2. Let S be ? ToString(O).
         let string = this.to_string(context)?;
 
+        // FERRITE: one character can become three.
+        if string.len() > Self::MAX_STRING_LENGTH / 3 {
+            let mut length = 0_usize;
+            for c in string.code_points() {
+                length += match c {
+                    CodePoint::Unicode(c) if UPPER => c.to_uppercase().map(char::len_utf16).sum(),
+                    CodePoint::Unicode(c) => c.to_lowercase().map(char::len_utf16).sum(),
+                    CodePoint::UnpairedSurrogate(_) => 1,
+                };
+                Self::check_length(length)?;
+            }
+        }
+
         // 3. Let sText be ! StringToCodePoints(S).
         // 4. Let upperText be the result of toUppercase(sText), according to
         // the Unicode Default Case Conversion algorithm.
@@ -2245,6 +2259,27 @@ impl String {
 
         let s = s.iter().collect::<Vec<_>>();
 
+        // FERRITE: one character can become 18.
+        if s.len() > Self::MAX_STRING_LENGTH / 18 {
+            fn check(normalized: impl Iterator<Item = char>) -> JsResult<()> {
+                let mut length = 0;
+                for c in normalized {
+                    length += c.len_utf16();
+                    String::check_length(length)?;
+                }
+                Ok(())
+            }
+            // (A lone surrogate is as long as its replacement, and combines with nothing either.)
+            let chars = char::decode_utf16(s.iter().copied())
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER));
+            match normalization {
+                Normalization::Nfc => check(normalizers.nfc.as_borrowed().normalize_iter(chars)),
+                Normalization::Nfd => check(normalizers.nfd.as_borrowed().normalize_iter(chars)),
+                Normalization::Nfkc => check(normalizers.nfkc.as_borrowed().normalize_iter(chars)),
+                Normalization::Nfkd => check(normalizers.nfkd.as_borrowed().normalize_iter(chars)),
+            }?;
+        }
+
         let result = match normalization {
             Normalization::Nfc => normalizers.nfc.as_borrowed().normalize_utf16(&s),
             Normalization::Nfd => normalizers.nfd.as_borrowed().normalize_utf16(&s),
@@ -2411,6 +2446,7 @@ impl String {
             //    code unit sequence "&quot;".
             let mut escaped_v = Vec::with_capacity(v.len());
             for c in &v {
+                Self::check_length(escaped_v.len())?; // FERRITE: up to six times the string.
                 if c == 0x0022 {
                     escaped_v.extend(utf16!("&quot;"));
                     continue;
@@ -2439,7 +2475,15 @@ impl String {
         // 5. Let p2 be the string-concatenation of p1 and ">".
         // 6. Let p3 be the string-concatenation of p2 and S.
         // 7. Let p4 be the string-concatenation of p3, "</", tag, and ">".
-        let p4 = js_string!(&p1, js_str!(">"), &s, js_str!("</"), tag, js_str!(">"));
+        // FERRITE: checked.
+        let p4 = Self::concat_checked(&[
+            p1.as_str(),
+            js_str!(">"),
+            s.as_str(),
+            js_str!("</"),
+            tag,
+            js_str!(">"),
+        ])?;
 
         // 8. Return p4.
         Ok(p4.into())

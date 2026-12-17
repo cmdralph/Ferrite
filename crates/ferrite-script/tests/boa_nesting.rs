@@ -293,6 +293,64 @@ fn hostile_eval_and_function_throw() {
     });
 }
 
+/// Boa parses the parameters and the body of a dynamic function as two
+/// texts, and stops at a `)` in the first one: what the parameters leave
+/// open must not hide the body from the scan.
+#[test]
+fn parameters_do_not_hide_the_body() {
+    on_tab_thread(|| {
+        let mut realm = realm();
+        let r = realm.as_mut();
+        eval(
+            r,
+            "var constructors = [function () {}, function* () {}, async function () {}, async function* () {}]\n\
+               .map(f => f.constructor);\n\
+             function attempt(F, ...args) {\n\
+               try { F(...args); return 'accepted'; } catch (e) { return e.name + ': ' + e.message; }\n\
+             }",
+        );
+        let too_deep = "SyntaxError: source nests too deeply";
+        let body = "'('.repeat(1e5)";
+        for open in [
+            "'a) /*'",
+            "'a) `'",
+            "'a) //'",
+            "'a) \"'",
+            "'a) /['",
+            "'a', 'b) /*'",
+            "') /*'",
+            "'a /*', '*/) `${'",
+        ] {
+            for i in 0..4 {
+                let call = format!("attempt(constructors[{i}], {open}, {body})");
+                assert_eq!(eval_str(r, &call), too_deep, "{call}");
+            }
+        }
+        // The bound on alternations, and the parameters themselves.
+        for args in [
+            "'a) /*', 'return /' + '|'.repeat(3e5) + '/'",
+            "'a = ' + '('.repeat(1e5), ''",
+            "'a /*', '*/ b = ' + '['.repeat(1e5), ''",
+            "'a /' + '|'.repeat(3e5) + '/', ''",
+            // A body after parameters has the bound of any function's.
+            "'a', 'a' + '+a'.repeat(4000)",
+        ] {
+            let call = format!("attempt(Function, {args})");
+            assert_eq!(eval_str(r, &call), too_deep, "{call}");
+        }
+        // Ordinary ones still work, with comments, defaults and patterns.
+        assert_eq!(
+            eval_str(
+                r,
+                "[new Function('a /* first */', 'b = `x`, {c} = {c: 3} // last', '/* ) */ return a + b + c // end')(1),\n\
+                  new Function('...a', '--> a comment\\nreturn a.length')(1, 2)].join()"
+            ),
+            "1x3,2"
+        );
+        assert_alive(r);
+    });
+}
+
 #[test]
 fn ordinary_code_runs() {
     on_tab_thread(|| {

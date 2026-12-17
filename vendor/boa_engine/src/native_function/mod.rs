@@ -364,6 +364,15 @@ pub(crate) fn native_function_call(
     } else {
         function.call(&this, &args, context)
     }
+    // FERRITE: no built-in, getter or host function hands a script a string that is longer than
+    // strings may be: it could be the next argument, and grow again.
+    .and_then(|value| {
+        if value.is_string() {
+            let length = value.as_string().map_or(0, |string| string.len());
+            crate::builtins::String::check_length(length)?;
+        }
+        Ok(value)
+    })
     .map_err(|err| err.inject_realm(context.realm().clone()));
 
     context.vm.native_active_function = None;

@@ -13,7 +13,9 @@ use common::{
     TAB_NATIVE_STACK, eval, eval_err_message, eval_num, eval_str, on_tab_thread, realm,
     realm_with_limits,
 };
-use ferrite_script::{CallArgs, ErrorKind, Limits, Realm, ScriptOrigin, Throw, Value};
+use ferrite_script::{
+    CallArgs, ErrorKind, Limits, MAX_STRING_LENGTH, Realm, ScriptOrigin, Throw, Value,
+};
 
 /// How a script ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,7 +314,33 @@ const ALLOCATIONS: &[(&str, End, &str)] = &[
     (
         "JSON.stringify of a long array-like",
         Fine,
-        "let n = 0; try { JSON.stringify(new Proxy([], { get(t, k) { if (k === 'length') return 2 ** 53 - 1; if (n++ > 10) throw 1; } })); } catch (e) { if (e !== 1) throw e; }",
+        "let n = 0; try { JSON.stringify(new Proxy([], { get(t, k) { if (k === 'length') return 2 ** 28 - 12; if (n++ > 10) throw 1; } })); } catch (e) { if (e !== 1) throw e; }",
+    ),
+    // Too long whatever its elements are (V8 also refuses these at once).
+    (
+        "JSON.stringify of a longer array-like",
+        TooLarge,
+        "JSON.stringify(new Proxy([], { get(t, k) { return k === 'length' ? 2 ** 53 - 1 : undefined; } }))",
+    ),
+    (
+        "JSON.stringify of a sparse array",
+        TooLarge,
+        "let a = []; a.length = 2 ** 32 - 1; JSON.stringify(a)",
+    ),
+    (
+        "JSON.stringify: separators",
+        TooLarge,
+        "let a = []; a.length = 4.2e7; JSON.stringify(a, null, 10)",
+    ),
+    (
+        "JSON.stringify: indentation in an array",
+        TooLarge,
+        "let a = Array(6e4); for (let i = 0; i < 1000; i++) a = [a]; JSON.stringify(a, null, 10)",
+    ),
+    (
+        "JSON.stringify: indentation in an object",
+        TooLarge,
+        "let a = {}; for (let i = 0; i < 6e4; i++) a['k' + i] = 0; for (let i = 0; i < 1000; i++) a = { a }; JSON.stringify(a, null, 10)",
     ),
     (
         "JSON.stringify of one string in many places",
@@ -362,6 +390,52 @@ const ALLOCATIONS: &[(&str, End, &str)] = &[
         TooLarge,
         "String.raw({ raw: new Proxy({}, { get: (t, k) => k === 'length' ? 2 ** 53 - 1 : 'x'.repeat(2 ** 24) }) })",
     ),
+    (
+        "Error.prototype.toString of long strings",
+        TooLarge,
+        "let s = 'x'.repeat(2 ** 28); Error.prototype.toString.call({ name: s, message: s })",
+    ),
+    (
+        "RegExp.prototype.toString of long strings",
+        TooLarge,
+        "let s = 'x'.repeat(2 ** 28); RegExp.prototype.toString.call({ source: s, flags: s })",
+    ),
+    (
+        "replace",
+        TooLarge,
+        "let s = 'x'.repeat(2 ** 28); ('a' + s).replace('a', s)",
+    ),
+    (
+        "replace: the rest after the last match",
+        TooLarge,
+        "let s = 'x'.repeat(2 ** 28); ('a' + s).replace(/a/, s)",
+    ),
+    ("anchor", TooLarge, "''.anchor('\"'.repeat(2 ** 27))"),
+    (
+        "anchor of a long string",
+        TooLarge,
+        "let s = 'x'.repeat(2 ** 28); s.anchor(s)",
+    ),
+    (
+        "RegExp.escape",
+        TooLarge,
+        "RegExp.escape(' '.repeat(2 ** 28))",
+    ),
+    (
+        "normalize",
+        TooLarge,
+        "'\\ufdfa'.repeat(2 ** 25).normalize('NFKD')",
+    ),
+    (
+        "toUpperCase",
+        TooLarge,
+        "'\\xdf'.repeat(2 ** 28).toUpperCase()",
+    ),
+    (
+        "BigInt multiplication",
+        TooLarge,
+        "let x = 1n << 600000000n; for (;;) x = x * x",
+    ),
     ("BigInt shift", TooLarge, "1n << (2n ** 31n - 1n)"),
     ("BigInt shift right", TooLarge, "1n >> -(2n ** 31n - 1n)"),
     ("ArrayBuffer", TooLarge, "new ArrayBuffer(2 ** 53 - 1)"),
@@ -392,6 +466,42 @@ const ALLOCATIONS: &[(&str, End, &str)] = &[
         "encodeURI('\\u0800'.repeat(2 ** 28))",
     ),
     ("Array", TooLarge, "new Array(-1)"),
+    (
+        "regular expression: a long pattern",
+        TooLarge,
+        "new RegExp('a'.repeat(2 ** 20)).test(''); new RegExp('a'.repeat(2 ** 20 + 1))",
+    ),
+    (
+        "regular expression: a group per character",
+        TooLarge,
+        "/(a)*b/.test('a'.repeat(2 ** 23) + 'b')",
+    ),
+    (
+        "regular expression: many groups per character",
+        TooLarge,
+        "new RegExp('(?:' + '()'.repeat(1000) + 'a)*b').test('a'.repeat(2 ** 14) + 'b')",
+    ),
+    (
+        "regular expression: a loop without characters",
+        TooLarge,
+        "/(?:()){4294967295}x/.test('')",
+    ),
+    (
+        "regular expression: lazy",
+        TooLarge,
+        "/(a)*?b/.test('a'.repeat(2 ** 23) + 'b')",
+    ),
+    // Each lookahead keeps a stack of its own.
+    (
+        "regular expression: nested lookaheads",
+        TooLarge,
+        "new RegExp('(?=(?:()){2000000}'.repeat(8) + ')'.repeat(8)).test('')",
+    ),
+    (
+        "regular expression: a negative lookahead",
+        TooLarge,
+        "/(?!(?:()){4294967295}x)/u.test('\\u0100')",
+    ),
 ];
 
 /// Whether the realm still works: operators, calls, natives that call back,
@@ -552,6 +662,143 @@ fn reserve_on_a_default_thread() {
 #[test]
 fn allocations() {
     on_tab_thread(|| run_all(realm().as_mut(), ALLOCATIONS));
+}
+
+/// `twice(s)`, also as an accessor: a string that the host makes longer.
+fn twice(_: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
+    match args.args.first().unwrap_or(args.this) {
+        Value::String(s) => Ok(Value::String(s.repeat(2))),
+        _ => Ok(Value::String("x".repeat(1 << 29))),
+    }
+}
+
+/// Whatever calls it, a native function returns no string that is longer
+/// than `+` can make one.
+#[test]
+fn strings_from_native_functions() {
+    on_tab_thread(|| {
+        let mut realm = realm();
+        let r = realm.as_mut();
+        let function = r.new_function("twice", 1, twice, None);
+        let global = r.global();
+        r.set(&global, "twice", Value::Object(function)).unwrap();
+        for call in [
+            "let s = 'x'.repeat(2 ** 20); for (;;) s = twice(s)",
+            "Object.defineProperty({}, 'x', { get: twice }).x",
+            "Object.create(Object.defineProperty({}, 'x', { get: twice })).x",
+            "Reflect.get(Object.defineProperty({}, 'x', { get: twice }), 'x')",
+            "twice.call()",
+            "Reflect.apply(twice, undefined, [{}])",
+            "twice.bind(null, {})()",
+            "[{}].map(twice)",
+            "new Proxy({}, { get: twice }).x",
+            "`${{ toString: twice }}`",
+            "'a'.replace('a', twice.bind(null, {}))",
+        ] {
+            let result = eval_str(
+                r,
+                &format!("(() => {{ try {{ {call} }} catch (e) {{ return String(e) }} }})()"),
+            );
+            assert_eq!(result, "RangeError: Invalid string length", "{call}");
+            assert_alive(r, call);
+        }
+        assert_eq!(eval_str(r, "twice('ab')"), "abab");
+        // The constant for hosts is the engine's limit.
+        eval_str(r, "var half = 'x'.repeat(2 ** 28); ''");
+        let max = MAX_STRING_LENGTH;
+        let rest = max - (1 << 28);
+        assert_eq!(
+            eval_str(r, &format!("String((half + half.slice(0, {rest})).length)")),
+            max.to_string()
+        );
+        let longer = format!("try {{ half + half.slice(0, {rest} + 1) }} catch (e) {{ e.name }}");
+        assert_eq!(eval_str(r, &longer), "RangeError");
+    });
+}
+
+/// The limits leave the results alone that are within them.
+#[test]
+fn results_below_the_limits() {
+    on_tab_thread(|| {
+        let mut realm = realm();
+        let r = realm.as_mut();
+        for (source, expected) in [
+            ("0n << 1500000000n", "0"),
+            ("0n >> -1500000000n", "0"),
+            ("0n << (1n << 40n)", "0"),
+            ("0n >> -(1n << 40n)", "0"),
+            ("(1n << 999999999n) * 1n === 1n << 999999999n", "true"),
+            ("(1n << 999999999n) * 0n", "0"),
+            (
+                "(1n << 500000000n) * (1n << 499999999n) === 1n << 999999999n",
+                "true",
+            ),
+            ("(-3n) * 7n", "-21"),
+            (
+                "JSON.stringify([1, [], {}, [undefined, , () => 1], { a: 1, u: undefined, b: ['x'] }])",
+                r#"[1,[],{},[null,null,null],{"a":1,"b":["x"]}]"#,
+            ),
+            (
+                "JSON.stringify([1, [], {}, [undefined, ,], { a: 1, u: undefined, b: ['x'], '\"': {} }], null, '--')",
+                "[\n--1,\n--[],\n--{},\n--[\n----null,\n----null\n--],\n--{\n----\"a\": 1,\n----\"b\": [\n------\"x\"\n----],\n----\"\\\"\": {}\n--}\n]",
+            ),
+            (
+                "JSON.stringify({ u: undefined }, null, 2) + JSON.stringify({ b: 1, a: 2, c: 3 }, ['a', 'b'], 1)",
+                "{}{\n \"a\": 2,\n \"b\": 1\n}",
+            ),
+            (
+                "/(a)*b/.exec('a'.repeat(2 ** 20) + 'b')[0].length + /(?=(a)*b)(?!(a)*c)/.exec('a'.repeat(1e6) + 'b')[1]",
+                "1048577a",
+            ),
+            ("/[^]*a(?:b|c)$/.test('a'.repeat(2 ** 25) + 'b')", "true"),
+            (
+                "RegExp.escape('a-1 /\\n\\u2028\\ud800\\u{1f600}é')",
+                "\\x61\\x2d1\\x20\\/\\n\\u2028\\ud800\u{1f600}é",
+            ),
+            (
+                "'a\"b'.anchor('\"&\"')",
+                "<a name=\"&quot;&&quot;\">a\"b</a>",
+            ),
+            (
+                "'\\u00e9'.repeat(3e7).normalize('NFD').length + '\\ud800'.repeat(3e7).normalize('NFKC').length",
+                "90000000",
+            ),
+            (
+                "('\\xdf\\ud800'.repeat(9e7).toUpperCase().length)",
+                "270000000",
+            ),
+        ] {
+            assert_eq!(
+                eval_str(r, &format!("String({source})")),
+                expected,
+                "{source}"
+            );
+        }
+    });
+}
+
+/// A stack trace repeats the names of functions and scripts, which a script
+/// chooses.
+#[test]
+fn stack_traces_are_short() {
+    on_tab_thread(|| {
+        let mut realm = realm();
+        let r = realm.as_mut();
+        let source = "var f = eval('(function ' + 'x'.repeat(2 ** 20) + '(n) { return n ? f(n - 1) : new Error().stack })');\n\
+             var g = Object.defineProperty(() => [0].map(h)[0], 'name', { value: 'y'.repeat(2 ** 20) });\n\
+             var h = () => new Error().stack;\n\
+             [f(60), g()].join()";
+        let origin = ScriptOrigin::new("z".repeat(1 << 20));
+        match r.eval_script(source, &origin).unwrap() {
+            Value::String(stack) => {
+                assert!(stack.contains(&"x".repeat(1024)));
+                assert!(stack.len() < 50 * 70_000, "{}", stack.len());
+            }
+            other => panic!("{other:?}"),
+        }
+        let trace = eval_str(r, "(function short() { return new Error().stack })()");
+        assert!(trace.contains("at short (test.js:1:"), "{trace}");
+    });
 }
 
 /// The queue of an async generator is drained in a loop, and every request
