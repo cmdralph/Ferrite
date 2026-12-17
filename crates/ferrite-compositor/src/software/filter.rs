@@ -286,12 +286,22 @@ fn color_matrix(f: &Filter) -> Option<ColorMatrix> {
     })
 }
 
-fn apply_color_matrix(pm: &mut Pixmap, cm: &ColorMatrix) {
-    for px in pm.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+/// Pixmaps with at least this many pixels get a table per alpha for a
+/// diagonal matrix (a table costs about as much as 64 pixels to make).
+const TABLE_MIN_PIXELS: usize = 1 << 16;
+
+impl ColorMatrix {
+    /// Each output channel depends on the same input channel alone.
+    fn is_diagonal(&self) -> bool {
+        (0..3).all(|i| (0..3).all(|j| i == j || self.m[i][j] == 0.0))
+    }
+}
+
+/// The filtered pixel for the premultiplied `px` (`a` is nonzero).
+fn matrix_pixel(cm: &ColorMatrix, px: [u8; 4]) -> [u8; 4] {
+    let mut px = px;
+    {
         let a = px[3];
-        if a == 0 {
-            continue;
-        }
         let af = f32::from(a) / 255.0;
         // Unpremultiply.
         let c = [
@@ -311,6 +321,43 @@ fn apply_color_matrix(pm: &mut Pixmap, cm: &ColorMatrix) {
             *out = (v * na * 255.0).round().min(a8) as u8;
         }
         px[3] = a8 as u8;
+    }
+    px
+}
+
+fn apply_color_matrix(pm: &mut Pixmap, cm: &ColorMatrix) {
+    let pixels = pm.data_mut().as_chunks_mut::<4>().0;
+    if cm.is_diagonal() && pixels.len() >= TABLE_MIN_PIXELS {
+        // The output channel is a function of its input channel and the
+        // alpha: tables per alpha (made as pixels with that alpha turn up)
+        // give exactly the pixels the formula does.
+        let mut tables: Vec<Option<Box<[[u8; 4]; 256]>>> = vec![None; 256];
+        for px in pixels.iter_mut() {
+            let a = usize::from(px[3]);
+            if a == 0 {
+                continue;
+            }
+            let table = tables[a].get_or_insert_with(|| {
+                let mut t = Box::new([[0u8; 4]; 256]);
+                for (c, e) in t.iter_mut().enumerate() {
+                    let c = c as u8;
+                    *e = matrix_pixel(cm, [c, c, c, a as u8]);
+                }
+                t
+            });
+            *px = [
+                table[usize::from(px[0])][0],
+                table[usize::from(px[1])][1],
+                table[usize::from(px[2])][2],
+                table[0][3],
+            ];
+        }
+        return;
+    }
+    for px in pixels.iter_mut() {
+        if px[3] != 0 {
+            *px = matrix_pixel(cm, *px);
+        }
     }
 }
 

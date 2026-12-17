@@ -576,7 +576,13 @@ pub(crate) fn blend_rgba(
             if let Some(mr) = mrow {
                 k = mul255(k, u32::from(mr.get(i).copied().unwrap_or(0)));
             }
-            if k == 0 {
+            // Nothing to add (a transparent source), or the source alone
+            // (opaque, fully applied): the arithmetic below, short.
+            if k == 0 || *sp == [0; 4] {
+                continue;
+            }
+            if k == 255 && sp[3] == 255 {
+                *px = *sp;
                 continue;
             }
             let sa = mul255(u32::from(sp[3]), k);

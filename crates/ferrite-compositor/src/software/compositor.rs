@@ -311,6 +311,28 @@ impl Surface {
             at.0.saturating_add(i32::try_from(src.width()).unwrap_or(i32::MAX)),
             at.1.saturating_add(i32::try_from(src.height()).unwrap_or(i32::MAX)),
         );
+        // A large layer over the page (a group, a shadow): blended row by
+        // row (the same arithmetic as the glyph and image blends), not
+        // through the rasterizer's pipeline, which costs several times as
+        // much. Smaller ones keep the rasterizer's own rounding.
+        if paint.blend_mode == tiny_skia::BlendMode::SourceOver
+            && paint.quality == FilterQuality::Nearest
+            && rect.area() >= DIRECT_MIN_PIXELS
+        {
+            let opacity = (paint.opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+            self.draw(rect, |pm, mask| {
+                blend_rgba(
+                    pm,
+                    &rect,
+                    src.data(),
+                    src.width() as usize,
+                    at,
+                    opacity,
+                    mask,
+                )
+            });
+            return;
+        }
         self.draw(rect, |pm, mask| {
             pm.draw_pixmap(
                 rect.x0,
