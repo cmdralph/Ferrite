@@ -604,6 +604,9 @@ fn long_regular_expressions_throw() {
         format!("if (0) x = /{}/;", "\\a".repeat((1 << 19) + 1)),
         format!("(0, eval)('/{longest}a/')"),
         format!("function unused() {{ return /{longest}[a/]/u; }}"),
+        // A division, but the scanner cannot exclude that Boa peeks at a
+        // literal where arrow parameters may stand: valid code is refused.
+        format!("var y = 4; (y /2 + ' {longest}' / 2)"),
     ] {
         assert_too_deep("a long literal", &outcome(r, &source));
     }

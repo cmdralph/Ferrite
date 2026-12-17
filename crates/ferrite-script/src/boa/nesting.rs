@@ -140,7 +140,10 @@
 //! block, a body or an object literal (the scanner follows `function` and
 //! `class` keywords to their bodies), so that a `/` after any other `}`
 //! forks. Legitimate scripts are rejected only by genuinely extreme
-//! nesting (about 250 open brackets).
+//! nesting (about 250 open brackets), or by a line with more than 2^20 code
+//! units between a `/` that may divide or begin a literal and the next one,
+//! since Boa's lexer may read that far as a literal (none of 114 scripts of
+//! more than a megabyte, 14 with a line as long, has more than 2^16 there).
 //!
 //! # Not covered
 //!

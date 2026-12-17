@@ -567,6 +567,8 @@ impl Tokenizer {
             _ => {
                 self.chars.push_str("</");
                 self.chars.push_str(&self.temp);
+                self.temp.clear();
+                self.tag_name.clear();
                 self.state = fallback;
             }
         }

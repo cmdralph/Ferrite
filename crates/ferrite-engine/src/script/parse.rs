@@ -705,6 +705,22 @@ mod tests {
             ("<p title='", &format!("{piece}'>{piece}<p title='"), true),
             ("<!--", &format!("{piece}-->{piece}<!--"), true),
             ("<table>", &format!("{piece}<tr>"), true),
+            // What a finished tag had does not count in front of the next one.
+            (
+                "<",
+                &format!("p a{piece}='{piece}' {piece}='{piece}' {piece}='{piece}'><"),
+                true,
+            ),
+            (
+                "<",
+                &format!("p{piece}{piece}{piece}{piece}{piece}{piece}><"),
+                true,
+            ),
+            (
+                "<title></",
+                &format!("{piece}{piece}{piece}{piece} <"),
+                true,
+            ),
         ] {
             let mut state = ParserState::new(String::new(), encoding_rs::UTF_8, false);
             let mut doc = Document::new();

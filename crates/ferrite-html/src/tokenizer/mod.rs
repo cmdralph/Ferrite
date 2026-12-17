@@ -409,6 +409,11 @@ impl Tokenizer {
             self_closing: self.tag_self_closing,
             attrs: std::mem::take(&mut self.tag_attrs),
         };
+        // Nothing of it counts in `unfinished_bytes` any more.
+        self.tag_name.clear();
+        self.attr_name.clear();
+        self.attr_scratch.clear();
+        self.tag_attrs_bytes = 0;
         self.reset_attr_set();
         match self.tag_kind {
             TagKind::Start => {
