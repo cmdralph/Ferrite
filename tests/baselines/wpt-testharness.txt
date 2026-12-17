@@ -9189,7 +9189,29 @@ html/syntax/charset/with-inheritance.html OK 0/22
   FAIL "Check http://web-platform.test:8000/html/syntax/charset/ncr.html"
   FAIL "Check http://web-platform.test:8000/html/syntax/charset/non-ascii-in-comment-before.html"
   FAIL "Check http://web-platform.test:8000/html/syntax/charset/non-ascii-in-title-before.html"
-html/syntax/charset/without-inheritance.html TIMEOUT 0/0
+html/syntax/charset/without-inheritance.html OK 0/22
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/after-1kb.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/after-bogus-after-1kb.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/after-bogus.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/after-head-after-1kb-crlf.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/after-head-after-1kb.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/after-head-in-1kb-crlf.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/after-head-in-1kb.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/baseline.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/document-write.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-comment.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-noscript-after-template-after-1kb.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-object.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-script.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-style.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-svg.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-svg-in-cdata.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-template-after-1kb.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-template.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/in-title.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/ncr.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/non-ascii-in-comment-before.html"
+  FAIL "Check http://web-platform.test:8000/html/syntax/charset/non-ascii-in-title-before.html"
 html/syntax/charset/xhr.html OK 0/22
   FAIL "Check after-1kb.html"
   FAIL "Check after-bogus-after-1kb.html"
@@ -9220,8 +9242,8 @@ html/syntax/parsing-html-fragments/fragment-parse-form-owner-001.html OK 2/4
   FAIL "parser-assigned form owner in a DOMParser document"
 html/syntax/parsing-html-fragments/innerHTML-setter-default-namespace.xhtml OK 2/2
 html/syntax/parsing-html-fragments/the-input-byte-stream-001.html OK 1/1
-html/syntax/parsing-html-fragments/the-input-byte-stream-003.html TIMEOUT 0/0
-html/syntax/parsing-html-fragments/the-input-byte-stream-004.html TIMEOUT 0/0
+html/syntax/parsing-html-fragments/the-input-byte-stream-003.html OK 1/1
+html/syntax/parsing-html-fragments/the-input-byte-stream-004.html OK 1/1
 html/syntax/parsing-html-fragments/the-input-byte-stream-007.html OK 1/1
 html/syntax/parsing-html-fragments/the-input-byte-stream-009.html OK 1/1
 html/syntax/parsing-html-fragments/the-input-byte-stream-016.html OK 1/1

@@ -117,9 +117,8 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
   damage, epoch }`, title, URL, load progress, security state,
   history-state, cursor, a crash report, and devtools data.
 - **Plain data.** Messages hold no handles into the engine. Fonts appear only
-  as `FontId`s, and images travel in the display list's image table. Commands
-  and display lists already derive serde; `EngineEvent`, `Frame` and the image
-  table do not yet (§3b).
+  as `FontId`s, and images travel in the display list's image table. All
+  of them cross a process boundary (§3b).
 - **The UI thread never blocks on an engine.** Engine→UI messages go over an
   async channel polled by a GPUI foreground task. UI→engine messages go over
   a channel that the engine's event loop waits on with a timeout until its
@@ -127,8 +126,8 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
 - **Crashes.** Each engine thread runs under `catch_unwind`. A panic becomes
   `EngineEvent::Crashed` and the UI shows a "tab crashed" page. That covers
   panics only: a native stack overflow or a failed allocation aborts the
-  process, so scripts are kept away from both (§6a, "Native stack"). Ending a
-  hung tab and surviving memory exhaustion need a process per tab (§3b).
+  process, so scripts are kept away from both (§6a, "Native stack"). A
+  process per tab contains the rest, and can be ended (§3b).
 - **Text across threads.** The `ferrite` binary creates the GPUI platform
   itself (`gpui_platform::current_platform`). It takes
   `Platform::text_system()`, which is the same `Arc<dyn PlatformTextSystem>`
@@ -152,40 +151,47 @@ Documented in `crates/ferrite-engine/src/messages.rs`:
   `ScrollTo`; the engine scrolls nested scroll containers and reports
   fragment navigations with `ScrolledTo`.
 
-## 3b. Tabs in their own processes (design, not built)
+## 3b. Tabs in their own processes
 
-Decided 2026-12-16: guards inside Boa first (built, §6a), then a process per
-tab. The guards stop the crashes we know of; the process boundary contains
-the ones we do not, and is the only way to end a hung script or survive a
-page that fills the memory. The shipped browser keeps scripting off until
-this is in.
+Built in Milestone 4 pass 5. The guards inside Boa (§6a) stop the crashes we
+know of; the process boundary contains the ones we do not, and is the only way
+to end a hung script or survive a page that fills the memory. Code:
+`crates/ferrite-engine/src/process/`, `crates/ferrite-ipc`.
 
 - **Unit.** One renderer process per tab, started from the same executable
-  with a hidden subcommand. `HeadlessPage` (tests, WPT, `--screenshot`) stays
-  in process. One process per site can follow when frames get documents
-  (Milestone 10); nothing below assumes that a process has only one page.
+  with a hidden first argument (`--renderer`). `HeadlessPage` (tests, WPT,
+  `--screenshot`) stays in process. `ProcessTab` offers what a tab thread
+  offers, so `ferrite-ui` works with either.
 - **What stays in the browser process:** window and compositor, network with
   cookies, HTTP cache and CORS, storage, the compat log. The renderer holds
   DOM, style, layout, paint and script, and asks for everything else. The
-  browser process treats what it receives as hostile: it validates display
-  lists (`DisplayList::validate`) and sizes before allocating, and takes the
-  document's origin from the navigation it committed, never from a request.
-- **Transport.** Length-prefixed messages over the child's stdin and stdout,
-  with one reader thread per side, so the standard library is enough. Each
-  direction has a byte budget; a renderer that floods its pipe is stopped.
-  `TabHandle` and `EventSink` keep their interfaces, so `ferrite-ui` does not
-  change.
-- **Images** are sent once per `ImageKey` and dropped on a release message.
-  Shared memory would save a copy, but needs `unsafe` or another crate: only
-  if measurements ask for it.
-- **Fonts.** A `FontId` is only meaningful in the process that made it. The
-  renderer announces each font (family, style, face) before the first frame
-  that uses it, and the browser process maps the ids. To try first: whether
-  GPUI's text system can be created in a process without a window.
-- **Watchdog.** The browser process pings; the engine thread answers from its
-  event loop. After a few seconds without an answer the UI offers to wait or
-  to close the page, and closing kills the process. A process that ends
-  becomes `EngineEvent::Crashed`, as a panic does today.
+  browser treats what it receives as hostile: `validate_untrusted` checks every
+  display list, sizes are checked before allocating, and the policy
+  (`process/policy.rs`) makes or corrects whatever the browser can know.
+- **Transport.** Length-prefixed messages over the child's stdin and stdout in
+  our own compact binary serde format (`ferrite-ipc`), with one reader and one
+  writer thread per tab. What waits for a renderer is bounded in bytes, body
+  data waits without holding a network thread, and a renderer that floods its
+  pipe is slowed down. A frame replaces an older one that still waits.
+- **Images** are sent once per `ImageKey` and dropped on a release message;
+  the browser keeps the same `Arc` for as long as the key lives, so the
+  compositor's caches hold. **Fonts:** the renderer has its own text system
+  and announces each font before the first frame that uses it; the browser
+  maps the ids.
+- **Watchdog.** The browser pings the visible tab and tabs that were sent
+  something; the engine thread answers from its event loop. Without an answer
+  the UI offers to wait or to close the page, and closing kills the process. A
+  process that ends becomes `EngineEvent::Crashed`. A memory limit per
+  renderer is sampled from outside (`process/memory.rs`). A closed tab has a
+  short grace period for `pagehide`, storage and keepalive fetches.
+- **Drawing is bounded.** The window composites on the UI thread, so a frame's
+  fallback layers have a budget (`ferrite-compositor/src/driver/budget.rs`),
+  about one second of work against hostile lists; past it, ranges are drawn in
+  a simpler form and the compat log says so. Rasterizing away from the UI
+  thread would remove the need.
+- **No operating system sandbox.** It needs `unsafe` platform calls, which the
+  owner has not granted: a renderer taken over by native code has the user's
+  rights.
 - **What the browser decides, and what it cannot (pass 5).** The browser
   makes what it can know itself: it tells the UI of a commit when it accepts
   the renderer's `Commit` (URL, and the lock from the response head it saw;
@@ -194,9 +200,11 @@ this is in.
   `document.cookie` (the document's, moved by `pushState`). A document has an
   origin, and with it `localStorage`, cookies and `Origin`, only if the
   browser delivered a response head for its URL in a navigation of this tab;
-  an error page has an opaque origin. Local pages (`file:`, `data:`,
-  `ferrite:`) open only after a user command that leads there, once per
-  command. A cross-origin `no-cors` request has the methods and headers that
+  an error page has an opaque origin. A commit that nothing granted is
+  shown as a *refused* document: no origin, no storage, no local access and
+  the neutral lock, so that a race in an honest page costs it rights and never
+  the tab. Local pages (`file:`, `data:`, `ferrite:`) open after a user
+  command that leads there, or from a local page itself. A cross-origin `no-cors` request has the methods and headers that
   Fetch allows without a preflight, and a document's own navigation is a
   plain `GET` with no author headers. **The limit:** a tab keeps its process
   when it goes to another site, so a renderer that has been taken over can
@@ -206,13 +214,6 @@ this is in.
   the pipe. The remedy is a new process for a cross-site navigation. Likewise
   the body of a `no-cors` response is opaque to the page but does reach the
   renderer process. See `crates/ferrite-engine/src/process/policy.rs`.
-- **Open with the owner:** a compact binary format for messages (the crates
-  named so far offer only JSON), and an operating system sandbox for the
-  renderer, which needs `unsafe` platform calls.
-
-Order of work: make every message serializable, with round-trip tests; put
-`NetService` and `WebStorage` behind interfaces that a pipe can serve; try
-the text system in a child; transport and child mode; watchdog; scripting on.
 
 ## 4. Data flow
 
@@ -454,7 +455,7 @@ lives in memory.
 
 **Runaway scripts.** Boa's loop-iteration and value-stack limits throw
 uncatchable errors. A hung script can stall only its own tab thread; the UI
-never waits on it, but nothing can end it yet (§3b).
+never waits on it, and the watchdog can end it (§3b).
 
 **Native stack.** A stack overflow aborts the whole process, so scripts must
 never reach the end of the stack. Tab threads have 32 MiB
@@ -635,7 +636,8 @@ is the overview.
 
 ## 9. Planned seams
 
-- **Out-of-process tabs.** See §3b.
+- **A process per site.** Frames get documents in Milestone 10; nothing in
+  §3b assumes that a process has only one page.
 - **GPU backend.** Implement `Compositor` with every capability set.
 - **Custom JS engine.** Implement `ScriptEngine`. Bindings target our trait,
   never Boa directly.

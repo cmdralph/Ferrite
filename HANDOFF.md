@@ -1,7 +1,7 @@
 # Handoff
 
-Written 2026-12-17, at the end of Milestone 4 pass 4. Facts here were checked
-against the code or a run in that pass unless marked **(unverified)**. Design
+Written 2026-12-17, at the end of Milestone 4 pass 5. Facts here were checked
+against the code or a run in pass 4 or 5 unless marked **(unverified)**. Design
 lives in `ARCHITECTURE.md`, history and known issues in `PROGRESS.md`, pass
 rates in `TESTING.md`; this file does not repeat them.
 
@@ -12,17 +12,12 @@ CSS, layout, paint and DOM/Web API code, GPUI (Zed) for the window, Boa for
 JavaScript. Eleven milestones; 1–3 are done, 4 (JavaScript and DOM APIs) is in
 progress.
 
-Pass 4 did two things:
-- **The WPT runner runs scripts:** reftests that need script, `reftest-wait`,
-  and the `testharness.js` tests, each with a baseline.
-- **Scripts can no longer overflow the native stack,** and the length of every
-  string, buffer, BigInt and backtrack stack is bounded. Boa 0.22.0 (`boa_engine`, `boa_string`) and
-  its regex engine `regress` 0.12.0 are vendored and patched in `vendor/`.
-
-**The shipped browser still runs with scripting off** (`script: None` in
-`engine_config`, `crates/ferrite/src/main.rs`): a page can still hang its tab
-for ever or fill the memory, which ends every tab. That needs a process per
-tab, which the owner has chosen and which comes next.
+Pass 4 made scripts unable to overflow the native stack (a patched Boa and
+`regress` in `vendor/`) and taught the WPT runner to run scripts. **Pass 5 put
+every tab in its own process** with a hang watchdog, a memory limit and a
+policy that treats the renderer as hostile, and **turned scripting on** in the
+shipped browser. A page can hang, crash or fill the memory without touching
+the other tabs or the window.
 
 ## 2. Goals & priorities
 
@@ -30,42 +25,33 @@ Overall goal: the owner's master prompt, saved at
 `.claude/handoff/master-prompt.md` (not in git; section 9). Work through the
 milestones in order, every one usable and measured before the next.
 
-1. **Start here: tabs in their own processes.** The design, with its order of
-   work, is ARCHITECTURE.md §3b. Two questions go to the owner before the
-   transport is built (section 10).
-   - First step, needs no answer: make every message serializable, with
-     round-trip tests. `EngineCommand` and display lists derive serde already;
-     `EngineEvent`, `Frame` and the image table do not
-     (`crates/ferrite-engine/src/messages.rs`).
-   - Second, also without an answer: put `NetService` and `WebStorage` behind
-     interfaces that a pipe can serve, and try GPUI's text system in a process
-     without a window. If that fails, the design of fonts changes, so try it
-     early.
-2. **Hang watchdog,** part of the same work: ping, offer to wait or close,
-   kill the process.
-3. **Scripting on in the shipped binary,** then what the master prompt asks
-   for at the end of Milestone 4: live-site report, GPUI-vs-software
-   comparison, docs. `--screenshot` and `--compare-backends` build their pages
-   in `crates/ferrite/src/headless.rs` and `compare.rs`, not through
-   `engine_config`, so they need the engine too.
+1. **Start here: the open findings of pass 5.** PROGRESS.md, Known issues,
+   "Processes and drawing". Worth doing first, because honest pages show them:
+   one shared layer for adjacent gradient backgrounds, and masks only as large
+   as their clip (`ferrite-compositor/src/driver/budget.rs`, `software/
+   target.rs`). Reports with measurements: `.claude/handoff/pass5-reports/`
+   (not in git), the last look at the fixes in `fixes.json` there.
+2. **Try the browser by hand with scripting on,** then the live-site report
+   and the GPUI-vs-software comparison that the master prompt asks for at the
+   end of Milestone 4. Quitting was only tested without a window.
+3. **Consider next for the process design:** a new process for a cross-site
+   navigation (closes the largest hole in §3b), and rasterizing away from the
+   UI thread (would make the drawing budget unnecessary).
 4. **Raise the `testharness.js` pass rate.** By failing subtests: Web
    Animations (about 1,000), `DOMParser` (about 500), iframes (64 tests time
    out), `Range`, `TreeWalker`/`NodeFilter`, `createCDATASection`,
    `document.contentType`. TESTING.md lists the most frequent messages.
-5. **A loopback HTTP server in the WPT runner.** 173 html5lib variants fail
-   because the engine rightly blocks `fetch()` from `file:` pages.
-6. **Input methods on `HeadlessPage`** (click, keys, pointer), for testdriver
+5. **Input methods on `HeadlessPage`** (click, keys, pointer), for testdriver
    and our own tests. Wrap
    `Engine::handle(Msg::Command(EngineCommand::Input(..)))` in `guarded`, then
    `wait_until_loaded`; `move_to` in the unit tests of `headless.rs` shows the
    call. Render first: hit testing needs layout.
 
-Items 4 to 6 are independent of 1 to 3 and of each other, so they can run in
-parallel with them.
+Items 4 and 5 are independent of the others, so they can run in parallel.
 
 ## 3. Progress
 
-Done in pass 4; PROGRESS.md has the list, TESTING.md the numbers:
+Done in passes 4 and 5; PROGRESS.md has the list, TESTING.md the numbers:
 
 | Area | Where |
 |---|---|
@@ -74,25 +60,23 @@ Done in pass 4; PROGRESS.md has the list, TESTING.md the numbers:
 | STALE check (incremental result against a fresh layout) | same; TESTING.md |
 | Engine fixes the tests led to | `ferrite-layout`, `ferrite-css`, `ferrite-engine` |
 | Stack guards and limits | `vendor/` (read `vendor/README.md`), `crates/ferrite-script/src/boa/nesting.rs` |
+| Renderer processes: host, policy, watchdog, memory limit, transport | `crates/ferrite-engine/src/process/`, `crates/ferrite-ipc` |
+| Drawing budget against hostile display lists | `crates/ferrite-compositor/src/driver/budget.rs` |
+| Loopback server for `testharness.js` tests | `tests/src/` |
 
-Nothing is half done and nothing is unmerged. Per-tab processes have a design
-but no code.
+Nothing is half done and nothing is unmerged.
 
 ## 4. Bugs & open issues
 
 `PROGRESS.md`, "Known issues and constraints", has the full list; these matter
 for what comes next:
 
-1. **A page can fill the memory (open, blocks scripting).** Boa has no heap
-   limit. Single strings, buffers and BigInts are bounded, the sum of many
-   objects is not. One call can still take a few GB near the string limit
-   (2^29 - 24 units; `encodeURIComponent` 2.7 GB, measured). Contained only by a process per tab.
-2. **A hung script cannot be ended (open, blocks scripting).** The limit
-   counts the loop iterations of one function call (2^28) and covers bytecode
-   only: a loop that calls a function with a loop, loops inside Boa's natives
-   (`[].concat` of an array-like of length 2^53 - 1), regular expressions and
-   `try { f() } finally { f() }` recursion run on. Lexing one hostile regex
-   literal can take a minute. It stalls only its own tab.
+1. **A page can fill its own process's memory.** Boa has no heap limit; the
+   browser samples each renderer and ends it over the limit. One call can still
+   take a few GB near the string limit (`encodeURIComponent` 2.7 GB) between
+   two samples.
+2. **A hung script is ended only by the user** ("Page not responding"), never
+   on its own. The loop limit covers the iterations of one function call.
 3. **An uncatchable limit after an `await` in an async generator** leaves its
    promises unsettled (`vm/opcode/await/mod.rs` ignores the result). The
    script was terminated anyway.
@@ -115,7 +99,23 @@ for what comes next:
 
 ## 5. Fixes made (do not undo)
 
-From this pass:
+From pass 5:
+- **A commit that nothing granted is shown without rights; it does not end the
+  tab.** Honest pages reach that state through races (`replaceState` beside an
+  encoding restart, Back while a load is under way). `tests/process_races.rs`
+  has the cases. Ending the renderer there looks stricter and only breaks pages.
+- **Every process start goes through `spawn_command`,** under a lock shared
+  with socket creation: macOS has no atomic close-on-exec, and an inherited
+  pipe end hides a crash and keeps a dead tab open.
+- **Content decoders are pulled a piece at a time.** A cap on what one slice of
+  input may decode to refuses honest brotli files.
+- **The drawing budget is for hostile pages.** The first version, tuned to a
+  frame's time, removed content from ordinary ones. Opacity must survive every
+  simplification, or a faint overlay becomes a black page.
+- **A press or release flushes layout before it hits:** right after a load
+  there was no layout yet, and the click was lost.
+
+From pass 4:
 - **Caught exceptions left operands on Boa's value stack,** until it was full,
   which scripts cannot catch. `handle_exception_at` truncates it. This is only
   right because **no operand may be in use across a handler**; `return`
@@ -166,7 +166,7 @@ From earlier passes:
   on beside it and raises the same RangeError.
 - **`regress` is vendored too,** because only its matcher can bound what
   backtracking keeps; a limit on the subject does not (`/(?:()){3000000}x/`).
-- **Vendored, not a git fork:** nothing here is pushed, and the diff against
+- **Vendored, not a git fork:** the diff against
   the commit of unmodified copies is the patch.
 - **Two reftests left the baseline on purpose** (`grid-lanes/subgrid/…
   standalone-columns-007` and `-008`): unsupported `grid-lanes`, matched by
@@ -281,9 +281,6 @@ From the owner:
 - Ask before deleting.
 
 Waiting for an answer:
-- **Message format between processes:** a compact binary format needs a crate
-  the master prompt does not name. JSON works without one but is slow for
-  display lists.
 - **An operating system sandbox** for the renderer process needs `unsafe`
   platform calls.
 - **WPT helpers** (downloads): `check-layout-th.js` (827 tests),
@@ -349,28 +346,26 @@ Worked well:
 
 ## 12. Current state check
 
-Checked 2026-12-17, macOS arm64, Rust 1.99.1.
+Checked 2026-12-17 on the last code commit of pass 5, macOS arm64, Rust 1.99.1.
 
-- **Branch:** `main` contains `m4-pass4`. There is no remote; nothing has been
-  pushed.
-- **Last commits:** `9cf0154c` (last code change), the docs of the pass, the
-  merge into `main`, then this file.
+- **Branch:** `main` contains `m4-pass5`. The remote `github`
+  (private, `cmdralph/Ferrite`) is a secondary copy; `origin` is kept free for
+  the main host, which is not chosen yet.
 - **Uncommitted changes:** none.
-- **Worktrees and branches:** only the main checkout and `main`; the merged
-  ones were removed on 2026-12-17 with the owner's OK.
-- **Results at `c298ec9b`:**
+- **Worktrees and branches:** the workers' worktrees of pass 5 under
+  `.claude/worktrees/` and their branches are merged and still there. They
+  take disk space; removing them needs the owner's OK.
+
+- **Results at `01f18a34`** (the last code commit):
 
 | Check | Result |
 |---|---|
-| fmt; clippy for the workspace and for `gpui-capture` | clean |
-| `cargo test --workspace` | 2,782 passed, 0 failed, 37 ignored |
-| WPT reftests (9,135) | 7,708 pass, 1,380 fail, 47 not run; no crash, timeout or regression |
-| WPT `testharness.js` (2,428) | 566 pass, 653 fail, 89 time out, 1,120 not run; 13,568 of 21,891 subtests |
-| Fuzz regressions and seeds | pass; no new fuzzing campaign in this pass |
-| Release build of `ferrite` | builds; not started by hand in this check |
+| fmt; clippy for the workspace | clean |
+| `cargo test --workspace` | 3,144 passed, 0 failed, 38 ignored |
+| WPT reftests (9,135) | 7,720 pass, 1,368 fail, 47 not run; no crash, timeout or regression |
+| WPT `testharness.js` (2,428) | 584 pass, 638 fail, 87 time out, 1,119 not run; 13,787 of 27,164 subtests |
+| Release build of `ferrite` | builds; not started by hand with a window in this check |
 | Windows x64 and ARM64 | type-check only; never run on Windows |
 
-The last code change, `9cf0154c` (`Array.prototype.join`), came after this run. On
-it, the whole WPT run gave the same numbers, and clippy and the tests of
-`ferrite-script` (debug; partly release) and the script tests of
-`ferrite-engine` passed; it adds one test. It has had no second review.
+The last fixes (that commit and the one before it) had no review of their own.
+The fuzz targets were not run again after them.

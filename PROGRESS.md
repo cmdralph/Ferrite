@@ -5,18 +5,15 @@
 
 ## Resume here
 
-**Status (2026-12-17):** Milestone 4 pass 4 is done: scripted reftests and
-`testharness.js` tests run, and scripts can no longer overflow the native
-stack. Scripting is still off in the shipped binary.
+**Status (2026-12-17):** Milestone 4 pass 5 is done: every tab runs in its own
+process, a hung or crashed page ends alone, and scripting is on in the shipped
+browser (`--no-javascript` turns it off).
 
 Next (details and traps: HANDOFF.md):
-1. Tabs in their own processes, with the hang watchdog (design:
-   ARCHITECTURE.md §3b). The owner chose both protections on 2026-12-16:
-   guards in Boa first (done), then processes. Scripting goes on in the
-   shipped binary after that.
-2. The largest causes of failing `testharness.js` subtests (TESTING.md).
-3. Input methods on `HeadlessPage` for testdriver.
-4. Live sites with scripting, GPUI-vs-software comparison, docs.
+1. The open findings of the pass under Known issues, "Processes and drawing".
+2. A live-site report with scripting on, and the GPUI-vs-software comparison.
+3. The largest causes of failing `testharness.js` subtests (TESTING.md).
+4. Input methods on `HeadlessPage` for testdriver.
 
 Waiting on the owner:
 - Missing WPT helpers are downloads. The most useful: `check-layout-th.js`
@@ -32,7 +29,7 @@ Waiting on the owner:
 | 1 | Foundations | **done** (Windows: type-checked only) |
 | 2 | Static CSS rendering | **done** (Windows: type-checked only) |
 | 3 | Full CSS 2.1 and modern layout | **done** (Windows: type-checked only) |
-| 4 | JavaScript and DOM APIs | in progress (pass 4 done; process per tab and live sites remain) |
+| 4 | JavaScript and DOM APIs | in progress (pass 5 done; live sites remain) |
 | 5 | Forms and interaction | not started |
 | 6 | Browser features | not started |
 | 7 | Customization | not started |
@@ -320,14 +317,39 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   and 13,568 of 21,891 subtests; no crash, no regression, no STALE document;
   fuzz regressions pass; Windows type-checks.
 
+- **Pass 5 (a process per tab):** `ferrite-ipc` (binary serde format and
+  framing), the renderer process and its host, policy, watchdog and memory
+  limit (`ferrite-engine/src/process`), the "page not responding" UI, a
+  drawing budget in the compositor, a loopback HTTP server in the WPT runner,
+  and scripting on in the browser, `--screenshot` and `--compare-backends`.
+  Design: ARCHITECTURE.md §3b; costs: TESTING.md.
+  *Done.* The pass review confirmed 21 findings (5 blockers), all fixed; the
+  second look at the fixes found 23 more, of which the ones not fixed are
+  listed below. Results: at `01f18a34`,
+  3,144 tests pass, 0 fail, 38 ignored; WPT reftests 7,720 pass;
+  `testharness.js` 584 of 1,309 tests and 13,787 of 27,164 subtests (more
+  subtests are reached than before, because the html5lib data now loads); no
+  crash, no regression; Windows type-checks.
+
 ## Known issues and constraints
 
-- **JavaScript runs inside the browser process.** Scripts can no longer
-  overflow the native stack, but Boa has no heap limit, so a page that fills
-  the memory with objects still ends every tab, and a hung script cannot be
-  ended (the loop limit counts per function call and covers bytecode only). Scripting stays
-  off in the shipped binary until tabs have their own processes
-  (ARCHITECTURE.md §3b).
+- **Processes and drawing (open after pass 5).** The first two are limits of
+  the design, the others findings of the last review:
+  - **A tab keeps its process across sites,** so a taken-over renderer can ask
+    for another site's page and show its own content under that URL
+    (ARCHITECTURE.md §3b). The remedy is a new process per cross-site
+    navigation.
+  - **No operating system sandbox:** it needs `unsafe`, an owner decision.
+  - **Honest pages that still get simplified** at large windows: seven or more
+    full-window radial gradients at 2560x1440 (the pixel limit; the cure is one
+    shared layer for adjacent backgrounds), and hundreds of small rounded clips
+    inside a blurred or rounded full-window box (masks are charged, and made,
+    as large as the whole layer instead of the clip).
+  - **Faded images past the budget** fill in over several frames.
+  - **A renderer that exits behind a long backlog** can lose its last messages
+    if the browser needs more than 250 ms to read them.
+  - **A page whose drawing is longer than 600 MiB** (a text of about 60 MB on
+    one page) keeps its last picture; the compat log says so.
 - **The vendored Boa must be carried to new versions** by hand
   (`vendor/README.md` has the steps). Its `experimental` feature must stay
   off, and a module loader must cap modules per realm first.
@@ -464,9 +486,9 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
 - **Network:** `http://github.com` (port 80) is unreachable from the
   development network. HSTS, certificate revocation and CT, Private Network
   Access, and DNS-cache partitioning are not implemented yet.
-- **WPT runner:** the 173 html5lib variants in `html/syntax/parsing` fail at
-  their first step, because they `fetch()` their data and the engine rightly
-  refuses that for `file:` pages. They need a loopback server in the runner.
+- **WPT runner:** `testharness.js` tests come from a loopback server since
+  pass 5, so the 173 html5lib variants load their data; they now fail for want
+  of `iframe.contentDocument` and `URL.createObjectURL`.
   `dom/nodes/name-validation.html` is close to the 10 s limit and can time out
   on a busy machine. Six `NodeList-static-length-getter-tampered` tests run
   into their 60 s limit: indexing a `NodeList` is too slow.
