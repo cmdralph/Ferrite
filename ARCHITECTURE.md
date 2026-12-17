@@ -454,8 +454,10 @@ collection, layout. Three mechanisms keep it that way:
 
 Vectors whose length a script only writes down start small; strings end at
 2^29 - 24 code units, BigInts at 10^9 bits, and a regular expression match
-has a budget for backtracking. So no single expression asks for an absurd
-allocation; the script gets a RangeError. The string limit is checked
+has a budget for backtracking. Beyond these the script gets a RangeError, so
+a length that it only writes down cannot abort the process. The bounds are
+high: one call that multiplies a string near the limit can still take several
+GB before it throws. The string limit is checked
 centrally, on every result of a native function, and before that in whatever
 multiplies lengths. Boa has no heap limit: memory filled by many objects still ends
 the process. A module loader must cap modules per realm before it loads the

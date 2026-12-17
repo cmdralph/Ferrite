@@ -42,7 +42,7 @@ fragment scrolls the page as Acid2 instructs).
 
 ## Reftests (WPT and Ferrite)
 
-Last full run: 2026-12-16 (UTC) at `17188b5c`, release build, 5 workers, 9135 tests in 25 s. Every font is Ahem; 800×600 viewport; software compositor.
+Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 9135 tests in 11 s. Every font is Ahem; 800×600 viewport; software compositor.
 
 Engine canary: paints. 25 PASS rest on blank-vs-blank equality (legitimate for "no red" references; sanity-check with `wpt show`).
 
@@ -159,7 +159,7 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenera
 
 ## testharness.js tests (WPT)
 
-Last full run: 2026-12-16 (UTC) at `17188b5c`, release build, 5 workers, 2428 tests in 134 s. Every font is Ahem; the page runs on a virtual clock; results come from `tests/resources/testharnessreport.js`. A test PASSes when its harness status is OK and every subtest passed.
+Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 2428 tests in 66 s. Every font is Ahem; the page runs on a virtual clock; results come from `tests/resources/testharnessreport.js`. A test PASSes when its harness status is OK and every subtest passed.
 
 | Directory | Tests run | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | PASS / run | Subtests passed / total | subtest % |
 |---|---|---|---|---|---|---|---|---|---|
@@ -256,7 +256,7 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md --type testh
 | Compositor robustness (hostile f32 values, unbalanced push/pop, missing images) | all pass (`crates/ferrite-compositor/tests/robustness.rs`) |
 | Layout hostile input, whole pipeline (Milestone 3): `repeat(1000000, 1px)` tracks, `span 100000` and line numbers in the millions, 100,000 grid items (also spanning and `dense`), 100,000 flex items (wrapping with `order`, and a column), 200-level nested flex / grid / subgrid / mixed containers, huge gaps and percentages, NaN-producing `calc()`, huge `border-image` slices, 1,000,000-point `clip-path` polygons, 2,000 huge-blur shadows, 200-level isolation/blend/clip-path/sticky nesting, 100,000 positioned boxes out of tree order, 100,000-deep XML and nested entity expansion | 19 / 19 within the 10 s budget (release; most under 100 ms, the 100,000-item documents 1–3 s on a loaded machine), no panics, finite geometry, balanced display lists (`tests/tests/hostile_layout.rs`). Clamps: grid lines at ±10,000 (CSS Grid 2 §5.4 "Limiting Large Grids": "UAs may clamp the possible size of the implicit grid to be within a UA-defined limit"; areas placed beyond it are clamped into it), `polygon()` at 65,536 points (larger ones are invalid and reported to the compat log), box-shadow σ at 400 device px |
 | Scripts against the native stack (Milestone 4 pass 4): endless recursion through calls, getters, proxies, iterators, generators, `toJSON`, sort comparators and event dispatch; structures nested 10^5 to 10^6 deep in `JSON`, `structuredClone`, garbage collection and the DOM; nested source text; host work started at the deepest point | no overflow, the script gets a RangeError it can catch, the page lives on; debug and release (`hostile_stack.rs` in `ferrite-script` and `ferrite-engine`, `boa_nesting.rs`) |
-| Scripts asking for absurd allocations: array lengths, `repeat`, `JSON.stringify`, BigInt shifts and products, regular expression backtracking, strings fed back into themselves, `document.write` | RangeError, or the text is split (same tests) |
+| Scripts asking for absurd allocations: array lengths, `repeat`, `JSON.stringify`, BigInt shifts and products, regular expression backtracking, strings fed back into themselves, `document.write` | RangeError (for `repeat` also the loop limit), or the text is split (same tests). One call that stays below the limits can still take several GB |
 | Every function of the standard library, called with arguments that change the receiver | no panic (`no_builtin_panics` in `crates/ferrite-script/tests/boa_patches.rs`; it found 84 functions in Boa 0.22.0 that panicked or raised an engine error, all fixed) |
 | Iterators, `finally` blocks and generators in the patched Boa | 1,674 combinations with the order ECMA-262 gives (`boa_patches.rs`). Once, not in the repository: 26,000 random programs compared with node 24 and JavaScriptCore; Boa never differed from both, and where those two differ (165) it agreed with one |
 

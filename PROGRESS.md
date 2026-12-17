@@ -304,8 +304,10 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
     of absolutely positioned boxes.
   - **Guards in Boa.** Boa 0.22.0 and its regex engine `regress` 0.12.0 are
     vendored and patched (`vendor/`), so a script that recurses too deeply
-    gets a RangeError instead of ending the process, and no expression can
-    ask for an absurd allocation (ARCHITECTURE.md §6a, "Native stack"). The
+    gets a RangeError instead of ending the process, and the length of every
+    string, buffer, BigInt and backtrack stack is bounded (ARCHITECTURE.md
+    §6a, "Native stack"). One call near those bounds can still take several
+    GB. The
     review also led to fixes of Boa's own bugs: panics in 84 built-ins, and
     the order of iterator closes and `finally` blocks.
   - **Two reftests left the baseline** on purpose: `grid-lanes/subgrid/
@@ -323,7 +325,7 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
 - **JavaScript runs inside the browser process.** Scripts can no longer
   overflow the native stack, but Boa has no heap limit, so a page that fills
   the memory with objects still ends every tab, and a hung script cannot be
-  ended (loop limits are per loop and cover bytecode only). Scripting stays
+  ended (the loop limit counts per function call and covers bytecode only). Scripting stays
   off in the shipped binary until tabs have their own processes
   (ARCHITECTURE.md §3b).
 - **The vendored Boa must be carried to new versions** by hand
@@ -340,7 +342,7 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
     data is not traced. Examples: CustomEvent `detail`, ErrorEvent
     `error`.
   - **Slow appends to connected parents.** Deep `appendChild` chains
-    (about 13 s at depth 20,000) and many children under one parent are
+    (5 s at depth 20,000 in a debug build) and many children under one parent are
     superlinear. The cost is in `ferrite-css`
     `Stylist::invalidate_children_change` →
     `invalidation::apply_unchanged`.
@@ -371,8 +373,9 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
     parser-made `on*` attributes are not compiled. Other journal
     consumers have the same limit.
 - **Nesting pre-scan limits.** Lexing and compiling a regex literal takes
-  time and memory in proportion to its length (seconds for one of
-  megabytes) and cannot be interrupted; several literals just under the
+  time and memory in proportion to its length (0.1 s for 8 million plain
+  characters, over a minute for as many of `[\S]` with the `iu` flags) and
+  cannot be interrupted; several literals just under the
   bounds add up. Very long `v`-flag literals, 250 or more `\p{…}` in one
   literal, and very long one-line divisions next to `'['` strings can be
   rejected although they are valid.
