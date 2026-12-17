@@ -23,9 +23,11 @@ brotli.workspace = true
 futures.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+ferrite-ipc.workspace = true
 
 [lints]
 workspace = true

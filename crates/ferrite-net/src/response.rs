@@ -7,12 +7,13 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::mime::MimeType;
 
 /// A process-unique identifier for one fetch (all its redirects included).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestId(pub u64);
 
 impl fmt::Display for RequestId {
@@ -22,7 +23,7 @@ impl fmt::Display for RequestId {
 }
 
 /// The protocol a response arrived over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HttpVersion {
     /// HTTP/0.9.
     Http09,
@@ -69,11 +70,13 @@ impl fmt::Display for HttpVersion {
 }
 
 /// A time interval as offsets from [`Timing::start_time`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     /// When the phase started.
+    #[serde(with = "crate::wire::duration")]
     pub start: Duration,
     /// When the phase ended.
+    #[serde(with = "crate::wire::duration")]
     pub end: Duration,
 }
 
@@ -87,14 +90,16 @@ impl Span {
 /// Timing of one fetch, modelled on Resource Timing. All offsets are from
 /// the start of the fetch. Connection phases describe the final hop and are
 /// `None` when that hop reused a pooled connection or no network was used.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timing {
     /// Wall-clock time at which the fetch started.
+    #[serde(with = "crate::wire::system_time")]
     pub start_time: SystemTime,
     /// From the start of the first redirected hop to the end of the last
     /// redirect, if any redirects happened.
     pub redirect: Option<Span>,
     /// Start of the final hop (after redirects).
+    #[serde(with = "crate::wire::duration")]
     pub fetch_start: Duration,
     /// DNS resolution.
     pub dns: Option<Span>,
@@ -103,10 +108,13 @@ pub struct Timing {
     /// TLS handshake.
     pub tls: Option<Span>,
     /// When the request was handed to the connection.
+    #[serde(with = "crate::wire::option_duration")]
     pub request_sent: Option<Duration>,
     /// When the response head arrived (time to first byte).
+    #[serde(with = "crate::wire::option_duration")]
     pub first_byte: Option<Duration>,
     /// When the body finished (only in [`FetchSummary`]).
+    #[serde(with = "crate::wire::option_duration")]
     pub end: Option<Duration>,
     /// Whether the final hop reused a pooled connection.
     pub reused_connection: bool,
@@ -145,7 +153,7 @@ impl Timing {
 }
 
 /// The leaf certificate presented by the server, decoded for display.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CertificateInfo {
     /// Subject distinguished name, e.g. `CN=example.com, O=Example`.
     pub subject: String,
@@ -162,7 +170,7 @@ pub struct CertificateInfo {
 }
 
 /// TLS details of a connection.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SecurityInfo {
     /// Negotiated protocol version, e.g. `TLSv1.3`.
     pub protocol: String,
@@ -181,20 +189,24 @@ pub struct SecurityInfo {
 }
 
 /// Status and headers of a response, available before the body.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResponseHead {
     /// The fetch this response belongs to.
     pub request_id: RequestId,
     /// The final URL (after redirects).
+    #[serde(with = "crate::wire::url_string")]
     pub url: Url,
     /// Every URL fetched, in order (Fetch "URL list").
+    #[serde(with = "crate::wire::url_list")]
     pub url_list: Vec<Url>,
     /// The status code.
+    #[serde(with = "crate::wire::status")]
     pub status: StatusCode,
     /// The reason phrase (HTTP/1 only; empty for HTTP/2).
     pub status_text: String,
     /// The response headers as received. The body is always delivered
     /// decoded, even though `Content-Encoding` remains here.
+    #[serde(with = "crate::wire::headers")]
     pub headers: HeaderMap,
     /// The protocol.
     pub version: HttpVersion,
@@ -215,6 +227,7 @@ pub struct ResponseHead {
     /// Fetch §2.2.6 "CORS-exposed header-name list": the header names
     /// `Access-Control-Expose-Headers` lists (every response header for an
     /// effective `*`). Used for [`ResponseType::Cors`].
+    #[serde(with = "crate::wire::header_names")]
     pub cors_exposed_headers: Vec<HeaderName>,
 }
 
@@ -222,7 +235,7 @@ pub struct ResponseHead {
 /// response the requesting document gets. The network layer enforces the
 /// checks; the engine applies the filter before script sees the response
 /// ([`ResponseHead::visible_headers`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ResponseType {
     /// Same-origin (and everything the browser itself requested).
     #[default]
@@ -377,7 +390,7 @@ impl Response {
 
 /// Final statistics of a completed fetch, sent in
 /// [`crate::FetchEvent::Done`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchSummary {
     /// The fetch.
     pub request_id: RequestId,

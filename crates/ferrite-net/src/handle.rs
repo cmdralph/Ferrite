@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::error::NetError;
@@ -13,12 +14,15 @@ use crate::response::{FetchSummary, RequestId, Response, ResponseHead};
 
 /// One step of a streamed fetch. Every fetch delivers at most one `Head`,
 /// any number of `Data` chunks, then exactly one `Done`.
-#[derive(Debug)]
+///
+/// Serialized as it is (`Data` chunks as byte strings), for the pipe to a
+/// renderer process; decoding re-validates the head.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum FetchEvent {
     /// The final response's status and headers.
     Head(Box<ResponseHead>),
     /// A chunk of the decoded body.
-    Data(Bytes),
+    Data(#[serde(with = "crate::wire::bytes_string")] Bytes),
     /// The fetch finished. On error, no further events follow (a `Head`
     /// may have preceded the error).
     Done(Result<Box<FetchSummary>, NetError>),
@@ -39,16 +43,33 @@ impl FetchEventSink for Sender<FetchEvent> {
     }
 }
 
+impl FetchEventSink for Box<dyn FetchEventSink> {
+    fn deliver(&mut self, event: FetchEvent) -> bool {
+        (**self).deliver(event)
+    }
+}
+
 impl FetchEventSink for Box<dyn FnMut(FetchEvent) -> bool + Send> {
     fn deliver(&mut self, event: FetchEvent) -> bool {
         self(event)
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CancelState {
     cancelled: AtomicBool,
     notify: Notify,
+    /// Run once, by the first `cancel`.
+    hook: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for CancelState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelState")
+            .field("cancelled", &self.cancelled)
+            .field("hook", &self.hook.is_some())
+            .finish()
+    }
 }
 
 /// Cancels a running fetch. Cloneable and usable from any thread.
@@ -58,10 +79,25 @@ pub struct Canceller {
 }
 
 impl Canceller {
+    /// A canceller that also runs `hook`, once, when cancelled (a fetch
+    /// that is carried over a pipe tells the other end).
+    pub fn with_hook(hook: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            state: Arc::new(CancelState {
+                hook: Some(Box::new(hook)),
+                ..CancelState::default()
+            }),
+        }
+    }
+
     /// Requests cancellation; the fetch ends with [`NetError::Cancelled`].
+    /// Only the first call runs the hook of [`Canceller::with_hook`].
     pub fn cancel(&self) {
-        self.state.cancelled.store(true, Ordering::SeqCst);
+        let first = !self.state.cancelled.swap(true, Ordering::SeqCst);
         self.state.notify.notify_waiters();
+        if first && let Some(hook) = &self.state.hook {
+            hook();
+        }
     }
 
     /// Whether cancellation was requested.

@@ -81,11 +81,11 @@ pub(crate) struct NavigatorInfo {
 }
 
 impl NavigatorInfo {
-    /// The information for a network configuration.
-    pub(crate) fn from_config(config: &ferrite_net::NetConfig) -> Self {
+    /// The information for what the network layer reports about the client.
+    pub(crate) fn from_client(client: &ferrite_net::ClientInfo) -> Self {
         Self {
-            user_agent: config.user_agent.clone(),
-            languages: languages_from_accept_language(&config.accept_language),
+            user_agent: client.user_agent.clone(),
+            languages: languages_from_accept_language(&client.accept_language),
         }
     }
 
@@ -101,7 +101,9 @@ impl NavigatorInfo {
 
 impl Default for NavigatorInfo {
     fn default() -> Self {
-        Self::from_config(&ferrite_net::NetConfig::default())
+        Self::from_client(&ferrite_net::ClientInfo::from(
+            &ferrite_net::NetConfig::default(),
+        ))
     }
 }
 

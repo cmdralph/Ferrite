@@ -14,7 +14,7 @@ use std::sync::mpsc::Sender;
 
 use ferrite_gfx::ImageData;
 use ferrite_net::{
-    Bytes, Canceller, FetchEvent, FetchEventSink, NetError, NetService, Request, Response,
+    Bytes, Canceller, FetchEvent, FetchEventSink, Fetcher, NetError, Request, Response,
     ResponseHead, StatusCode, process_data_url,
 };
 
@@ -287,7 +287,7 @@ impl FetchEventSink for CollectSink {
 /// completion for a page that is gone never matches a live token.
 #[derive(Clone)]
 pub(crate) struct Loader {
-    net: Option<Arc<NetService>>,
+    net: Option<Arc<dyn Fetcher>>,
     tx: Sender<Msg>,
     tokens: Arc<AtomicU64>,
     /// Keepalive fetches that outlive their document ([`Keepalive`]).
@@ -295,7 +295,7 @@ pub(crate) struct Loader {
 }
 
 impl Loader {
-    pub(crate) fn new(net: Option<Arc<NetService>>, tx: Sender<Msg>) -> Self {
+    pub(crate) fn new(net: Option<Arc<dyn Fetcher>>, tx: Sender<Msg>) -> Self {
         Self {
             net,
             tx,
@@ -366,7 +366,7 @@ impl Loader {
             finished: false,
             keepalive: shared.clone(),
         };
-        let (_, canceller) = net.fetch_with_sink(request, sink);
+        let canceller = net.fetch(request, Box::new(sink));
         let keepalive = shared.map(|shared| Keepalive {
             canceller: canceller.clone(),
             shared,
