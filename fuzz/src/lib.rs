@@ -15,6 +15,7 @@ pub mod css_cascade;
 pub mod css_properties;
 pub mod dom_check;
 pub mod html;
+pub mod ipc;
 pub mod known;
 pub mod layout;
 pub mod net;
@@ -38,6 +39,9 @@ pub const TARGETS: &[(&str, Harness)] = &[
     ("css_cascade", css_cascade::cascade),
     ("xml_parser", xml::parser),
     ("layout_flex_grid", layout::flex_grid),
+    ("ipc_decode", ipc::decode),
+    ("ipc_framing", ipc::framing),
+    ("ipc_display_list", ipc::display_list),
 ];
 
 /// The harness for a cargo-fuzz target name.

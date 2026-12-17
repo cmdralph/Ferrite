@@ -301,8 +301,9 @@ impl<'de> SeqAccess<'de> for Elements<'_, 'de> {
         seed.deserialize(&mut *self.decoder).map(Some)
     }
 
-    /// At most the bytes left, see [`Decoder::length`] (serde caps what it
-    /// reserves from a hint further, at 1 MiB).
+    /// At most the bytes left, see [`Decoder::length`]. A `Vec` reserves up
+    /// to `size_of::<T>()` times that, which serde caps further, at 1 MiB per
+    /// sequence.
     fn size_hint(&self) -> Option<usize> {
         Some(self.left)
     }

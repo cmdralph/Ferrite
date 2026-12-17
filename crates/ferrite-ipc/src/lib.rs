@@ -3,8 +3,9 @@
 //! ([`codec`]) and length-prefixed [`framing`] over any byte stream.
 //!
 //! The browser reads what a renderer wrote as hostile input. Decoding never
-//! panics, never allocates from an announced length, and rejects anything
-//! that is not exactly one value. What a decoded value *means* (finite
+//! panics, never trusts an announced length (a sequence reserves room for at
+//! most as many elements as bytes remain, and serde caps that at 1 MiB per
+//! sequence), and rejects anything that is not exactly one value. What a decoded value *means* (finite
 //! floats, balanced display lists, permitted origins) is for the receiver to
 //! check.
 

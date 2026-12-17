@@ -32,8 +32,11 @@ ferrite-compositor = { path = "../crates/ferrite-compositor", default-features =
 ferrite-css = { path = "../crates/ferrite-css" }
 ferrite-layout = { path = "../crates/ferrite-layout" }
 ferrite-xml = { path = "../crates/ferrite-xml" }
+ferrite-ipc = { path = "../crates/ferrite-ipc" }
 # Same pin as the workspace; used to name encodings in assertions.
 encoding_rs = "=0.8.44"
+# Same pin as the workspace; the message types the IPC harnesses mirror.
+serde = { version = "=1.0.229", features = ["derive"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -129,6 +132,27 @@ bench = false
 [[bin]]
 name = "layout_flex_grid"
 path = "fuzz_targets/layout_flex_grid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_decode"
+path = "fuzz_targets/ipc_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_framing"
+path = "fuzz_targets/ipc_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_display_list"
+path = "fuzz_targets/ipc_display_list.rs"
 test = false
 doc = false
 bench = false

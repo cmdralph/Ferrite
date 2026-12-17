@@ -218,11 +218,13 @@ dependencies = [
  "ferrite-dom",
  "ferrite-gfx",
  "ferrite-html",
+ "ferrite-ipc",
  "ferrite-layout",
  "ferrite-net",
  "ferrite-paint",
  "ferrite-xml",
  "libfuzzer-sys",
+ "serde",
 ]
 
 [[package]]
@@ -241,6 +243,14 @@ dependencies = [
  "ferrite-dom",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "ferrite-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -271,6 +281,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "serde",
  "thiserror",
  "tokio",
  "tokio-rustls",
