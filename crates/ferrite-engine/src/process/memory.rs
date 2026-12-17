@@ -610,6 +610,6 @@ Summary Footprint: 2146784 B
         assert_eq!(line.trim(), "ready");
         let pid = child.0.id();
         let found = SystemSampler::default().resident(&[pid]).unwrap();
-        assert!(found[&pid] >= MIB * 95 / 100 << 20, "{found:?}");
+        assert!(found[&pid] >= (MIB * 95 / 100) << 20, "{found:?}");
     }
 }

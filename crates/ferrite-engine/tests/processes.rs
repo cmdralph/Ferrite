@@ -82,11 +82,11 @@ mod unix {
         const PAGE: usize = 16 << 10;
         let mut block = [0_u8; PAGE];
         let mut x = 0x9e37_79b9_7f4a_7c15_u64;
-        for word in block.chunks_exact_mut(8) {
+        for at in (0..PAGE).step_by(8) {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            word.copy_from_slice(&x.to_le_bytes());
+            block[at..at + 8].copy_from_slice(&x.to_le_bytes());
         }
         for (number, page) in buffer.chunks_mut(PAGE).enumerate() {
             page.copy_from_slice(&block[..page.len()]);
