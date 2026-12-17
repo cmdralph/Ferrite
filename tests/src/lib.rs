@@ -17,6 +17,8 @@
 //! - [`render`]: documents → images ([`render::EngineRenderer`]) and the
 //!   blank-engine canary.
 //! - [`compare`], [`fuzzy`]: pixel differences and the fuzzy rule.
+//! - [`server`]: the loopback HTTP server testharness.js tests are loaded
+//!   from.
 //! - [`runner`]: one test → PASS / FAIL / CRASH (+ failure images).
 //! - [`testharness`]: testharness.js tests (report script, `.any.js`
 //!   wrappers, driving the page on its virtual clock, subtests).
@@ -39,5 +41,6 @@ pub mod pool;
 pub mod render;
 pub mod report;
 pub mod runner;
+pub mod server;
 pub mod source;
 pub mod testharness;

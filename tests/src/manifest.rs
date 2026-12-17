@@ -29,16 +29,21 @@
 //!   worker global`) under the ids WPT gives them (`dom/x.worker.html`,
 //!   `dom/x.any.worker.html`). The worker variants of a `.any.js` file that
 //!   also has a window variant are not listed. The same NOTRUN rules apply
-//!   as for reftests (`.sub.` etc., SVG documents, a root-relative script or
+//!   as for reftests (`.https.` etc., SVG documents, a root-relative script or
 //!   `META: script=` include that is not vendored: `/resources/testdriver.js`,
-//!   `/common/*.js`, ...).
+//!   `/common/*.js`, ...), except that a `.sub.` file is run when the
+//!   harness's server can substitute every `{{…}}` in it. Every testharness.js
+//!   test is loaded from that server ([`Load::Http`], [`crate::server`]).
 //! - **NOTRUN** (discovered and counted, but not rendered): print reftests
 //!   (`-print` files or a `print` directory: they need paged rendering),
 //!   `<meta name=flags>` containing `paged`, `interact`, `userstyle` or
-//!   `animated`; `.sub.`/`.https.`/`.h2.`/`.www.` files (they need
+//!   `animated`; `.sub.` reftests and `.https.`/`.h2.`/`.www.` files (they need
 //!   wptserve); SVG documents (no SVG support); missing or non-local
 //!   references; a root-relative `<script src>` (WPT's shared helpers, such
 //!   as `/common/reftest-wait.js`) that is not in the vendored subset.
+//! - Reftest documents that need HTTP (`<meta name=flags content=http>`, or
+//!   a `.headers` file next to the document) are loaded from the loopback
+//!   server ([`Load::Http`]); every other reftest document from a `file:` URL.
 //! - **Fuzzy** annotations: [`crate::fuzzy`]; a per-reference annotation
 //!   applies to the reference whose resolved URL equals the resolved
 //!   prefix, an unprefixed one to every other reference of the file.
@@ -78,6 +83,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fuzzy::{Fuzzy, FuzzyAnnotation, parse_fuzzy};
 use crate::paths::{FERRITE_PREFIX, Locations, file_part};
+use crate::server;
 use crate::source::{self, SourceKind};
 use crate::testharness;
 
@@ -123,12 +129,15 @@ pub enum Load {
     /// `HeadlessPage::load_bytes` with its XML content type (the engine's
     /// XML parser).
     PreprocessXhtml,
-    /// The wrapper document WPT's server builds for a `.any.js` /
-    /// `.window.js` file ([`crate::testharness::any_wrapper`]): the
-    /// document id names the wrapper (`dom/x.any.html`), the script is the
-    /// file with the same name ending in `.js`. Root-relative URLs mapped,
-    /// then `HeadlessPage::load_html` with the wrapper's `file:` URL.
-    Wrapper,
+    /// A testharness.js test or a reftest document that needs HTTP:
+    /// `HeadlessPage::load_url` with its URL on the harness's loopback HTTP
+    /// server ([`crate::server`]), which resolves
+    /// root-relative URLs as WPT's server does, and builds the wrapper
+    /// document of a `.any.js` / `.window.js` file
+    /// ([`crate::testharness::any_wrapper`]; the document id names the
+    /// wrapper, `dom/x.any.html`, the script is the file with the same
+    /// name ending in `.js`).
+    Http,
 }
 
 /// What a test is: a reftest (compared with its references) or a
@@ -219,6 +228,9 @@ struct FileInfo {
     fuzzy: Vec<(Option<Result<String, String>>, Fuzzy)>,
     invalid_fuzzy: Vec<String>,
     flags: Vec<String>,
+    /// A `.headers` file sits next to the document (its response headers
+    /// only exist on a server).
+    headers_file: bool,
     testharness: bool,
     /// `<meta name=timeout content=long>`.
     timeout_long: bool,
@@ -227,24 +239,25 @@ struct FileInfo {
     /// Root-relative script URLs that name no file of the served trees.
     missing_scripts: Vec<String>,
     needs_root_mapping: bool,
+    /// The first `{{…}}` expression of a `.sub.` file that the server
+    /// cannot substitute ([`crate::server::unsupported_substitution`]).
+    unsupported_substitution: Option<String>,
 }
 
 impl FileInfo {
+    /// How a reftest document is loaded. A document that declares
+    /// `<meta name=flags content=http>` (WPT: "requires HTTP", as opposed to
+    /// `file:`), or has a `.headers` file, is served by the loopback server:
+    /// its transport charset, language or `Link` header cannot be seen on a
+    /// `file:` URL, and the test would be about something else.
     fn load(&self) -> Load {
+        if self.flags.iter().any(|f| f == "http") || self.headers_file {
+            return Load::Http;
+        }
         match self.kind {
             Some(SourceKind::Xhtml) if self.needs_root_mapping => Load::PreprocessXhtml,
             Some(SourceKind::Html) if self.needs_root_mapping => Load::PreprocessHtml,
             _ => Load::Url,
-        }
-    }
-
-    /// How a testharness.js document is loaded: always through the
-    /// harness's own mapping, so that `/resources/testharnessreport.js`
-    /// is the report script whatever way the document names it.
-    fn harness_load(&self) -> Load {
-        match self.kind {
-            Some(SourceKind::Xhtml) => Load::PreprocessXhtml,
-            _ => Load::PreprocessHtml,
         }
     }
 
@@ -290,6 +303,9 @@ fn inspect(locations: &Locations, id: &str) -> FileInfo {
         return info;
     }
     info.exists = true;
+    let mut sidecar = path.clone().into_os_string();
+    sidecar.push(".headers");
+    info.headers_file = Path::new(&sidecar).is_file();
     if meta.len() > MAX_DOCUMENT_BYTES {
         info.too_large = true;
         return info;
@@ -298,6 +314,13 @@ fn inspect(locations: &Locations, id: &str) -> FileInfo {
         info.exists = false;
         return info;
     };
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains(".sub."))
+    {
+        info.unsupported_substitution = server::unsupported_substitution(&bytes);
+    }
     let opts = ParseOptions { scripting: true };
     let doc = match kind {
         // XML documents are discovered with the XML parser the engine
@@ -411,8 +434,12 @@ fn collect(doc: &Document, base: &url::Url, locations: &Locations, info: &mut Fi
 enum NameClass {
     NotATest,
     Print,
-    /// Needs wptserve features (`.sub.`, `.https.`, ...).
+    /// Needs wptserve features the harness's server does not have
+    /// (`.https.`, `.h2.`, `.www.`).
     NeedsServer(String),
+    /// A `.sub.` file: wptserve substitutes `{{…}}` in it. The harness's
+    /// server can, for the expressions of [`crate::server::substitute`].
+    Substituted,
     Candidate,
 }
 
@@ -446,9 +473,12 @@ fn classify_name(rel: &str) -> NameClass {
     }
     if let Some(f) = meta_flags
         .iter()
-        .find(|f| matches!(**f, "sub" | "https" | "h2" | "www"))
+        .find(|f| matches!(**f, "https" | "h2" | "www"))
     {
         return NameClass::NeedsServer((*f).to_string());
+    }
+    if meta_flags.contains(&"sub") {
+        return NameClass::Substituted;
     }
     NameClass::Candidate
 }
@@ -519,6 +549,8 @@ impl<'a> Discoverer<'a> {
             Some("document too large".into())
         } else if info.svg {
             Some("SVG document".into())
+        } else if let Some(expr) = &info.unsupported_substitution {
+            Some(format!("needs wptserve substitution {expr}"))
         } else {
             info.missing_scripts
                 .first()
@@ -531,7 +563,7 @@ impl<'a> Discoverer<'a> {
                 kind: TestKind::Testharness,
                 doc: Doc {
                     id: test_id,
-                    load: info.harness_load(),
+                    load: Load::Http,
                 },
                 refs: Vec::new(),
                 notrun: notrun.clone(),
@@ -571,10 +603,15 @@ impl<'a> Discoverer<'a> {
                 .and_then(|u| u.to_file_path().ok())
                 .is_some_and(|p| p.is_file())
         });
+        let unsupported = matches!(class, NameClass::Substituted)
+            .then(|| server::unsupported_substitution(&bytes))
+            .flatten();
         let notrun = if let NameClass::NeedsServer(f) = class {
             Some(format!("needs wptserve (.{f}.)"))
         } else if too_large {
             Some("document too large".into())
+        } else if let Some(expr) = unsupported {
+            Some(format!("needs wptserve substitution {expr}"))
         } else {
             missing.map(|s| format!("missing script {s}"))
         };
@@ -600,7 +637,7 @@ impl<'a> Discoverer<'a> {
                     kind: TestKind::Testharness,
                     doc: Doc {
                         id: test_id,
-                        load: Load::Wrapper,
+                        load: Load::Http,
                     },
                     refs: Vec::new(),
                     notrun: reason.clone(),
@@ -883,6 +920,10 @@ pub fn discover_kinds(
                         NameClass::NeedsServer(f) => {
                             e.notrun = Some(format!("needs wptserve (.{f}.)"));
                         }
+                        // Reftests are loaded from `file:` URLs.
+                        NameClass::Substituted => {
+                            e.notrun = Some("needs wptserve (.sub.)".into());
+                        }
                         _ => {}
                     }
                     vec![e]
@@ -1147,9 +1188,14 @@ mod tests {
         assert_eq!(classify_name("css/x/a-crash.html"), NameClass::NotATest);
         assert_eq!(classify_name("css/x/a-print.html"), NameClass::Print);
         assert_eq!(classify_name("css/print/a.html"), NameClass::Print);
+        assert_eq!(classify_name("css/x/a.sub.html"), NameClass::Substituted);
         assert_eq!(
-            classify_name("css/x/a.sub.html"),
-            NameClass::NeedsServer("sub".into())
+            classify_name("css/x/a.https.html"),
+            NameClass::NeedsServer("https".into())
+        );
+        assert_eq!(
+            classify_name("css/x/a.sub.https.html"),
+            NameClass::NeedsServer("https".into())
         );
         assert_eq!(
             classify_name("css/x/a.tentative.html"),

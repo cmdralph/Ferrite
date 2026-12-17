@@ -13,7 +13,11 @@
 //!   navigation then scrolls to the indicated part, HTML §7.4.6.4, as a
 //!   browser window shows it; fixed content stays put against it);
 //! - documents load from `file:` URLs ([`crate::paths`]) through a
-//!   [`NetService`] with no network access needed; XML documents (XHTML,
+//!   [`NetService`] with no network access needed, except testharness.js
+//!   tests and the reftest documents that need HTTP (`<meta name=flags
+//!   content=http>`, a `.headers` file): those load from the loopback HTTP
+//!   server of [`crate::server`] (`Load::Http`); testharness.js tests get an
+//!   empty cookie jar and HTTP cache each; XML documents (XHTML,
 //!   `.xml`, `.svg`) go through the engine's XML parser like any `file:`
 //!   load, or, when their root-relative URLs need mapping, as bytes with
 //!   their XML content type ([`HeadlessPage::load_bytes`]);
@@ -48,6 +52,7 @@ use ferrite_script::{BoaEngine, ScriptEngine};
 use crate::compare::{difference, is_blank};
 use crate::manifest::{self, Doc, Load};
 use crate::paths::{ABOUT_BLANK, Locations};
+use crate::server::Server;
 use crate::source::{self, SourceKind};
 use crate::testharness::{self, Driven, HarnessReport, HarnessRun, HarnessStatus};
 
@@ -230,6 +235,8 @@ pub struct EngineRenderer {
     net: Arc<NetService>,
     font: Arc<AhemFont>,
     script: Arc<dyn ScriptEngine>,
+    /// The loopback server testharness.js tests are loaded from.
+    server: Server,
     paints: bool,
     /// The testharness.js canary's verdict, once a testharness test ran.
     harness_canary: Option<Result<(), String>>,
@@ -245,11 +252,16 @@ impl EngineRenderer {
             ..NetConfig::default()
         };
         let net = NetService::new(config).map_err(|e| format!("network service: {e}"))?;
+        let server = Server::for_locations(&locations)?;
+        // Names and messages that show the server's address are stored and
+        // compared: the port is different in every run.
+        locations.note_server_port(server.port());
         let mut r = Self {
             locations,
             net,
             font: Arc::new(AhemFont),
             script: Arc::new(BoaEngine),
+            server,
             paints: false,
             harness_canary: None,
         };
@@ -297,26 +309,20 @@ impl EngineRenderer {
         doc: &Doc,
     ) -> Result<Option<String>, RenderError> {
         let bad_id = || RenderError::Load(format!("bad document id {}", doc.id));
-        let url = self.locations.url_for_id(&doc.id).ok_or_else(bad_id)?;
+        let url = match doc.load {
+            Load::Http => self.server.url_for_id(&self.locations, &doc.id),
+            _ => self.locations.url_for_id(&doc.id),
+        }
+        .ok_or_else(bad_id)?;
         let mut note = None;
         match doc.load {
             Load::Url if doc.id == ABOUT_BLANK => page.load_html("", ABOUT_BLANK),
-            Load::Url => {
+            Load::Url | Load::Http => {
                 if let Err(e) = page.load_url(url.as_str()) {
                     return Err(page
                         .crash_reason()
                         .map_or(RenderError::Load(e), RenderError::Crash));
                 }
-            }
-            Load::Wrapper => {
-                let html = self.wrapper_html(doc)?;
-                let p = source::preprocess(&html, SourceKind::Html, Some(&self.locations));
-                note = Some(format!(
-                    "wrapper document for {}: {} root-relative URLs mapped",
-                    testharness::script_id(&doc.id).unwrap_or_default(),
-                    p.mapped_urls
-                ));
-                page.load_html(&p.html, url.as_str());
             }
             Load::PreprocessHtml | Load::PreprocessXhtml => {
                 let path = self.locations.path_for_id(&doc.id).ok_or_else(bad_id)?;
@@ -341,29 +347,6 @@ impl EngineRenderer {
             }
         }
         Ok(note)
-    }
-
-    /// The wrapper document of a `.any.js` / `.window.js` test.
-    fn wrapper_html(&self, doc: &Doc) -> Result<String, RenderError> {
-        let script = testharness::script_id(&doc.id).ok_or_else(|| {
-            RenderError::Load(format!(
-                "{} is not a window wrapper (worker tests cannot run)",
-                doc.id
-            ))
-        })?;
-        let path = self
-            .locations
-            .path_for_id(&script)
-            .ok_or_else(|| RenderError::Load(format!("bad document id {script}")))?;
-        let bytes = std::fs::read(&path)
-            .map_err(|e| RenderError::Load(format!("{}: {e}", path.display())))?;
-        let meta = testharness::parse_any_js(&String::from_utf8_lossy(&bytes));
-        let name = script.rsplit('/').next().unwrap_or(&script);
-        Ok(testharness::any_wrapper(
-            name,
-            &meta,
-            script.ends_with(".any.js"),
-        ))
     }
 
     /// Whether script may have run in the loaded document, and so changed
@@ -476,14 +459,12 @@ impl EngineRenderer {
     /// Run the canary page ([`HARNESS_CANARY_HTML`]).
     pub fn harness_canary(&mut self) -> Result<HarnessRun, RenderError> {
         let started = Instant::now();
+        self.fresh_network_state();
         let mut page = self.page();
-        let html = source::preprocess(HARNESS_CANARY_HTML, SourceKind::Html, Some(&self.locations));
-        let base = self
-            .locations
-            .wpt_root_url()
-            .join("ferrite-harness-canary.html");
-        let base = base.map_err(|e| RenderError::Load(e.to_string()))?;
-        page.load_html(&html.html, base.as_str());
+        // As a test is loaded: from the server, so that the scripts it
+        // names by their root-relative URLs are served too.
+        let base = format!("{}/ferrite-harness-canary.html", self.server.origin());
+        page.load_html(HARNESS_CANARY_HTML, &base);
         self.finish_harness(page, started, Vec::new())
     }
 
@@ -504,9 +485,19 @@ impl EngineRenderer {
         }
     }
 
+    /// What an earlier test left on the network side: the one origin of the
+    /// server means that cookies and cached responses would reach the next
+    /// test otherwise. Also forgets what earlier requests found missing.
+    fn fresh_network_state(&self) {
+        self.net.cookies().clear();
+        self.net.cache().clear();
+        self.server.take_misses();
+    }
+
     /// Load `doc` and run it to the end of its harness.
     fn harness_run(&mut self, doc: &Doc) -> Result<HarnessRun, RenderError> {
         let started = Instant::now();
+        self.fresh_network_state();
         let mut page = self.page();
         let note = self.load_document(&mut page, doc)?;
         self.finish_harness(page, started, note.into_iter().collect())
@@ -569,6 +560,14 @@ impl EngineRenderer {
                 testharness::MAX_SUBTESTS
             ));
         }
+        // What the page asked the server for in vain (a Python handler, a
+        // file that is not vendored).
+        notes.extend(
+            self.server
+                .take_misses()
+                .into_iter()
+                .map(|miss| format!("server: {miss}")),
+        );
         Ok(HarnessRun {
             report,
             completed,

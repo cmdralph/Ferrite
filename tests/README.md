@@ -197,11 +197,11 @@ Two extensions:
 
 A document is a testharness.js test when it has a `<script src>` ending in
 `testharness.js` (HTML and XHTML; SVG documents are NOTRUN: no SVG support).
-`.any.js` and `.window.js` files are tests too: the runner builds the
+`.any.js` and `.window.js` files are tests too: the server builds the
 wrapper document WPT's server builds (testharness.js, the report script,
-the `// META: script=` includes, `<div id=log>`, the file) and runs its
-window variant, under the id WPT's manifest gives it: `dom/x.any.html`,
-`dom/x.window.html`. **Variants** (`<meta name=variant content="?a=b">`,
+the `// META: script=` includes, `<div id=log>`, the file) and the runner
+runs its window variant, under the id WPT's manifest gives it:
+`dom/x.any.html`, `dom/x.window.html`. **Variants** (`<meta name=variant content="?a=b">`,
 `// META: variant=?a=b`) are expanded as WPT's manifest does: one test per
 variant, whose id is the file's followed by the variant
 (`html/syntax/parsing/html5lib_url.html?file=svg`,
@@ -213,15 +213,60 @@ run: a `.worker.js` file and a `.any.js` file whose `// META: global=` leaves
 out `window` are NOTRUN (`needs a worker global`) under the ids WPT gives
 them (`dom/x.worker.html`, `dom/x.any.worker.html`, `...sharedworker.html`,
 `...serviceworker.html`); the worker variants of a `.any.js` file that also
-has a window variant are not listed. The NOTRUN rules are the reftests':
-`.sub.`/`.https.`/`.h2.`/`.www.` files and a root-relative script or
+has a window variant are not listed. The NOTRUN rules are the reftests'
+(`.https.`/`.h2.`/`.www.` files; a `.sub.` file runs when the server can
+substitute every `{{…}}` in it, else the reason names the first it cannot),
+and a root-relative script or
 `META: script=` include that is not vendored (`/resources/testdriver.js`,
 `/resources/check-layout-th.js`, `/common/*.js`, ...; the reason names it).
 WPT's rules for what is not a test (`support/`, `resources/`, `-manual`,
 ...) apply.
 
-**Results.** `/resources/testharnessreport.js` is mapped to
-`tests/resources/testharnessreport.js` (`Locations::map_root_relative`);
+**Served over HTTP.** Every testharness.js test is loaded from a loopback
+HTTP server (`src/server.rs`), as WPT's server serves it, not from a `file:`
+URL: the engine rightly blocks `fetch()` and `XMLHttpRequest` from `file:`
+pages (the html5lib variants of `html/syntax/parsing` need them), and tests
+look at their URL, origin, MIME types and headers. Each worker process
+starts its own server (`EngineRenderer::new`) on a free port of `127.0.0.1`
+(and only there) and stops it when it ends; root-relative URLs resolve
+natively, so the document is not preprocessed. Reftests stay on `file:`
+URLs, except the documents that need HTTP: `<meta name=flags content=http>`
+(WPT: "requires HTTP"; 22 CSS2 documents: stylesheet and transport charsets,
+`Content-Language`, `Link`) or a `.headers` file next to the document; they
+are loaded from the server like a test (their references and the other
+documents are not). Before each test the cookie jar and the HTTP cache are emptied (one
+origin per worker).
+
+The server answers `GET` and `HEAD` (one request per connection, one thread
+per connection, at most 64 at once). It serves regular files below
+`tests/data/wpt` and nothing else, apart from
+`/resources/testharnessreport.js`, which is `tests/resources/testharnessreport.js`:
+paths are percent-decoded, then `.`, `..`, empty components, `\` and NUL are
+404, the file is canonicalized and a symlink that leads out of the root is
+404. `Content-Type` is by extension, as WPT's server has it (`.html`
+`text/html`, `.xht` and `.xhtml` `application/xhtml+xml`, `.xml`
+`application/xml`, `.js` `text/javascript`, `.css`, `.json`, images, fonts;
+unknown: `application/octet-stream`); no charset is added. A `.headers` file
+next to a file (`x.html.headers`: `Name: value` lines) sets or replaces
+response headers (`Content-Type: …; charset=…` included). Files with `.sub.`
+in the name are substituted: `{{host}}` (`127.0.0.1`), `{{ports[http][0]}}`,
+`{{location[server|scheme|host|hostname|port|path|query]}}` and
+`{{GET[name]}}` (HTML-escaped in markup). Not supported: other substitutions
+(`{{domains[...]}}`, `{{hosts[...]}}`, `{{headers[...]}}`, `uuid()`, ports
+other than the first HTTP port: a `.sub.` test that uses one is NOTRUN, and
+the file is a 500 that names it), `.sub.headers`, `__dir__.headers`
+(none vendored), `.asis`, ranges, conditional requests, keep-alive, TLS
+(`.https.` and `.h2.` tests), other host names (`.www.` and cross-origin
+tests) and WebSockets. **Python handlers are not run:** `.py` is 404 (WPT's
+`stash`, `slow.py` and the like), and a test's notes say what it asked for in
+vain (`server: no Python handler for /x.py`, `server: not found: /y`).
+
+The port differs from run to run: `127.0.0.1:<port>` is written
+`web-platform.test:8000` in everything stored or compared
+(`Locations::neutralize`).
+
+**Results.** `/resources/testharnessreport.js` is `tests/resources/testharnessreport.js`
+(for the server, and for reftest documents, `Locations::map_root_relative`);
 nothing under `tests/data/wpt` is modified. The report script calls
 `setup({output: false})` (no result table is built in the page) and keeps
 the results from `add_result_callback` / `add_completion_callback` in one
@@ -238,7 +283,7 @@ plus 2 s of page time has passed, when nothing is left to run, or when the
 wall-clock budget (8 s in release, 24 s in debug builds, below the pool's
 timeout) is spent. The page's clock never runs more than 20 page ms per
 wall ms ahead after the first 200 ms: replies from other threads (`fetch()`
-of a `file:` URL) come in wall time, and without this pacing a test that
+of a URL on the server) come in wall time, and without this pacing a test that
 waits for one would time out in virtual time before the reply arrived.
 A busy-wait on `performance.now()` or `Date.now()` never ends on a frozen
 clock (`dom/events/Event-timestamp-safe-resolution.html`).
@@ -255,8 +300,9 @@ script itself cuts names at 1000 characters); messages are cut to 300. A
 test with more than 20,000 subtests is a harness ERROR (the rest are not
 looked at), never a PASS. Names, messages and notes never show where the
 checkout is: the WPT root (as a `file:` URL or a path) is written
-`file:///wpt/`, `tests/reftests` `file:///ferrite/` and `tests/resources`
-`file:///ferrite-resources/`, before a name is cut and hashed
+`file:///wpt/`, `tests/reftests` `file:///ferrite/`, `tests/resources`
+`file:///ferrite-resources/` and the server's `127.0.0.1:<port>`
+`web-platform.test:8000`, before a name is cut and hashed
 (`Locations::neutralize`), so baselines are the same in every checkout.
 
 **Canary.** Before the first testharness.js test, each worker runs a tiny
