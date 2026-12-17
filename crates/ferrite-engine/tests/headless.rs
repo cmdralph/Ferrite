@@ -360,8 +360,75 @@ fn deep_markup_renders_on_a_tab_sized_stack() {
                 page.load_html(&deep_markup(open, 1000), "https://example.test/");
                 let list = page.render();
                 assert!(list.validate().is_ok(), "{open}");
+                // What a tab in its own process accepts (nothing honest is refused).
+                assert!(list.validate_untrusted().is_ok(), "{open}");
                 assert!(page.content_size().height > 0.0, "{open}");
                 assert!(!page.dump_layout().is_empty());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// How deep the open clips, stacking contexts, scroll frames and sticky
+/// frames of a display list get.
+fn nesting(list: &ferrite_paint::DisplayList) -> usize {
+    use ferrite_paint::DisplayItem::*;
+    let (mut open, mut deepest) = (0usize, 0usize);
+    for item in &list.items {
+        match item {
+            PushClip { .. }
+            | PushClipPath(_)
+            | PushTextClip { .. }
+            | PushStackingContext(_)
+            | PushScrollFrame { .. }
+            | PushStickyFrame(_) => {
+                open += 1;
+                deepest = deepest.max(open);
+            }
+            PopClip | PopStackingContext | PopScrollFrame | PopStickyFrame => {
+                open = open.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// The deepest documents the engine can paint nest far less than the limit
+/// a list from a renderer process may have
+/// (`ferrite_paint::display_list::MAX_NESTING`): box trees stop at 1,000
+/// levels, the parser at 512, painting nodes at 128 and clip chains at 256.
+/// Worst case measured: 638 levels, with every effect on every box.
+#[test]
+fn deep_documents_stay_within_the_nesting_limit() {
+    let every_effect = "opacity:.9;overflow:hidden;border-radius:5px;position:sticky;top:0;\
+        clip-path:circle(50%);transform:translateX(1px);filter:blur(1px);\
+        mix-blend-mode:multiply;isolation:isolate;background:red;\
+        -webkit-background-clip:text;background-clip:text;color:transparent";
+    let openers = [
+        format!("<div style='{every_effect}'>"),
+        format!("<span style='{every_effect}'><div style='{every_effect}'>"),
+        format!("<table style='{every_effect}'><tr><td style='{every_effect}'>"),
+        format!("<div style='{every_effect};position:absolute;z-index:1'>"),
+        format!("<div style='{every_effect};overflow:auto;max-height:400px'>"),
+        "<div style='overflow:auto;max-height:400px'>".to_owned(),
+        "<div style='position:absolute;opacity:.9;overflow:hidden'>".to_owned(),
+    ];
+    std::thread::Builder::new()
+        .stack_size(ferrite_engine::TAB_STACK_SIZE)
+        .spawn(move || {
+            for open in &openers {
+                let mut page = offline();
+                page.load_html(&deep_markup(open, 1000), "https://example.test/");
+                let list = page.render();
+                let depth = nesting(&list);
+                assert!(
+                    depth * 4 <= ferrite_paint::display_list::MAX_NESTING,
+                    "{depth} levels for {open}"
+                );
+                assert!(list.validate_untrusted().is_ok(), "{open}");
             }
         })
         .unwrap()
