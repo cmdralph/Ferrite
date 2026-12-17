@@ -1634,6 +1634,7 @@ dependencies = [
  "ferrite-compositor",
  "ferrite-engine",
  "ferrite-gfx",
+ "ferrite-ipc",
  "ferrite-net",
  "ferrite-paint",
  "ferrite-ui",
