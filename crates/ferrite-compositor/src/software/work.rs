@@ -59,6 +59,26 @@ pub const GRADIENT: u64 = 280;
 pub const CONIC: u64 = 600;
 /// More per pixel for each doubling of the number of stops past two (a search).
 pub const PER_STOP_LEVEL: u64 = 35;
+/// One pixel of a gradient made from a table (see `gradient::Lut`): the
+/// position along the line, circle or turn, and a lookup.
+pub const TABLE_LINEAR: u64 = 30;
+pub const TABLE_RADIAL: u64 = 40;
+pub const TABLE_CONIC: u64 = 60;
+/// One pixel of a gradient copied to the layer (opaque), or blended over it.
+pub const COPY: u64 = 4;
+pub const BLEND_ROW: u64 = 30;
+/// One pixel under a gradient filled as a pattern (the pattern pixmap, the
+/// path fill, the allocation).
+pub const PATTERN: u64 = 100;
+/// One pixel written from a gradient rasterized at half and at a quarter of
+/// the resolution and scaled up bilinearly.
+pub const UPSCALE_HALF: u64 = 40;
+pub const UPSCALE_QUARTER: u64 = 25;
+/// Making a gradient's table (`gradient::Lut`): one entry, and more for each
+/// doubling of the stops; and one stop of the ramp itself.
+pub const TABLE_ENTRY: u64 = 250;
+pub const TABLE_ENTRY_LEVEL: u64 = 35;
+pub const STOP: u64 = 250;
 /// One pixel of a box shadow's mask and blur.
 pub const SHADOW: u64 = 120;
 /// One pixel of a complex border (dashes, dots, double, groove...).
@@ -78,6 +98,13 @@ pub const COLOR_FILTER: u64 = 30;
 /// One pixel of a scaled image (sampling), and of the source it is
 /// resampled from the first time.
 pub const IMAGE: u64 = 85;
+
+/// The least one pixel of a gradient costs when it is made from a table with
+/// `table` work a pixel: at a quarter of the resolution, scaled up and
+/// written to the layer.
+pub const fn gradient_floor(table: u64) -> u64 {
+    table / 16 + UPSCALE_QUARTER + COPY
+}
 
 /// The work of one frame or layer.
 #[derive(Debug, Clone)]
@@ -119,6 +146,19 @@ impl Work {
         }
         self.refuse(what);
         false
+    }
+
+    /// Whether `units` of effect fit under the cap. Nothing is charged or
+    /// reported.
+    pub fn fits(&self, units: u64) -> bool {
+        self.spent.saturating_add(units) <= self.cap
+    }
+
+    /// Something was drawn in a simpler form than asked for (but within the
+    /// cap): the layer is not what a larger cap would give. Reported once
+    /// per frame like a refusal.
+    pub fn note(&mut self, what: &str) {
+        self.refuse(what);
     }
 
     /// Charge `units` for drawing. Drawing goes on past the cap (the simple

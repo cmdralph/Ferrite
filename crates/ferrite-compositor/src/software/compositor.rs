@@ -34,7 +34,7 @@ use super::geom::{
 };
 use super::gradient::{self, Geometry, Ramp, premul, to_u8};
 use super::image_cache::ImageCache;
-use super::target::{ClipShape, Layer, blend_coverage, blend_rgba};
+use super::target::{ClipShape, Layer, blend_coverage, blend_rgba, mul255};
 use super::text::{CachedGlyph, GlyphCache, quantize_glyph_x, quantize_y};
 use super::work::{self, Work};
 use super::{MAX_SURFACE_EDGE, MAX_SURFACE_PIXELS};
@@ -422,6 +422,185 @@ fn intersect_mask(mask: &mut Mask, path: Path, rule: FillRule) {
     }
 }
 
+/// What a gradient costs in [`work`] units at each resolution it may be
+/// rasterized at: see [`GradientCost::at`].
+struct GradientCost {
+    /// Pixels of the area the gradient covers (clip ∩ shape).
+    pixels: u64,
+    /// Of those, pixels written straight to the layer rather than through
+    /// the rasterizer (no mask, away from the edges and corners).
+    direct: u64,
+    /// Work per pixel of generating the gradient pixel by pixel, and from a
+    /// table.
+    exact: u64,
+    table: u64,
+    /// Work to make the ramp and, for a table, the table.
+    ramp: u64,
+    lut: u64,
+    /// Work per direct pixel written (opaque copy or blend).
+    write: u64,
+    /// Whether the gradient is constant along rows or columns.
+    axis: bool,
+    area: IRect,
+}
+
+impl GradientCost {
+    fn new(geom: &Geometry, ramp: &Ramp, axis: bool, area: &IRect, interior: &IRect) -> Self {
+        let stops = u64::from(ramp.stop_count().max(2).ilog2() - 1);
+        let (exact, table) = match geom {
+            Geometry::Linear { .. } => (work::LINEAR, work::TABLE_LINEAR),
+            Geometry::Radial { .. } => (work::GRADIENT, work::TABLE_RADIAL),
+            Geometry::Conic { .. } => (work::CONIC, work::TABLE_CONIC),
+        };
+        Self {
+            pixels: area.area(),
+            direct: interior.area(),
+            exact: exact + work::PER_STOP_LEVEL * stops,
+            table,
+            ramp: (ramp.stop_count() as u64).saturating_mul(work::STOP),
+            lut: gradient::TABLE_ENTRIES
+                .saturating_mul(work::TABLE_ENTRY + work::TABLE_ENTRY_LEVEL * stops),
+            write: if ramp.is_opaque() {
+                work::COPY
+            } else {
+                work::BLEND_ROW
+            },
+            axis,
+            area: *area,
+        }
+    }
+
+    /// Work units to rasterize the gradient at `1/level` of the resolution
+    /// (1: full). Constant along rows or columns: one color per row or
+    /// column. A table form and the exact form apply by area (see
+    /// [`gradient::table_form`]), and the full-resolution gradient written
+    /// directly to the layer skips the pattern pixmap and its fill.
+    fn at(&self, level: u32) -> u64 {
+        if self.axis {
+            return self.pixels.saturating_mul(work::FILL * 2);
+        }
+        let coarse = IRect::new(
+            0,
+            0,
+            self.area.width().div_ceil(level) as i32,
+            self.area.height().div_ceil(level) as i32,
+        );
+        let tabled = gradient::table_form(&coarse);
+        let per_pixel = if tabled { self.table } else { self.exact };
+        let made = coarse
+            .area()
+            .saturating_mul(per_pixel)
+            .saturating_add(self.ramp)
+            .saturating_add(if tabled { self.lut } else { 0 });
+        // Scaling a coarse gradient up costs for every pixel written.
+        let up = match level {
+            1 => 0,
+            2 => work::UPSCALE_HALF,
+            _ => work::UPSCALE_QUARTER,
+        };
+        // Direct pixels are written, the rest go through the pattern fill.
+        let rim = self.pixels - self.direct.min(self.pixels);
+        made.saturating_add(self.pixels.saturating_mul(up))
+            .saturating_add(self.direct.saturating_mul(self.write))
+            .saturating_add(rim.saturating_mul(work::PATTERN))
+    }
+}
+
+/// Write the gradient over `interior` straight into `pm` (source-over), and
+/// the rest of `area` (the edges and corners of the shape `dev`) through a
+/// fill with the gradient as a pattern, region by region.
+fn draw_gradient_rows(
+    pm: &mut Pixmap,
+    painter: &gradient::Painter<'_>,
+    interior: &IRect,
+    area: &IRect,
+    dev: &Path,
+) {
+    let width = pm.width() as usize;
+    let interior = interior.intersect(&IRect::from_size(pm.width(), pm.height()));
+    if !interior.is_empty() {
+        let n = interior.width() as usize;
+        let mut scratch = vec![[0u8; 4]; if painter.is_opaque() { 0 } else { n }];
+        let data = pm.data_mut();
+        for y in interior.y0..interior.y1 {
+            let start = (y as usize * width + interior.x0 as usize) * 4;
+            let Some(row) = data.get_mut(start..start + n * 4) else {
+                continue;
+            };
+            let row = row.as_chunks_mut::<4>().0;
+            if painter.is_opaque() {
+                painter.fill_row(y, interior.x0, row);
+                continue;
+            }
+            painter.fill_row(y, interior.x0, &mut scratch);
+            for (d, s) in row.iter_mut().zip(&scratch) {
+                let inv = 255 - u32::from(s[3]);
+                for ch in 0..4 {
+                    d[ch] = (u32::from(s[ch]) + mul255(u32::from(d[ch]), inv)).min(255) as u8;
+                }
+            }
+        }
+    }
+    let regions = [
+        IRect::new(area.x0, area.y0, area.x1, interior.y0.max(area.y0)),
+        IRect::new(area.x0, interior.y1.min(area.y1), area.x1, area.y1),
+        IRect::new(area.x0, interior.y0, interior.x0, interior.y1),
+        IRect::new(interior.x1, interior.y0, area.x1, interior.y1),
+    ];
+    for region in regions {
+        fill_region(pm, painter, &region.intersect(area), dev);
+    }
+}
+
+/// Fill `dev` over `region` of `pm` with the gradient as a pattern: a copy
+/// of the region is filled and written back, so only the region is touched
+/// and the pattern covers just the region.
+fn fill_region(pm: &mut Pixmap, painter: &gradient::Painter<'_>, region: &IRect, dev: &Path) {
+    if region.is_empty() {
+        return;
+    }
+    let (w, h) = (region.width(), region.height());
+    let Some(rect) = tiny_skia::IntRect::from_xywh(region.x0, region.y0, w, h) else {
+        return;
+    };
+    let (Some(mut scratch), Some(mut pattern)) = (pm.clone_rect(rect), Pixmap::new(w, h)) else {
+        return;
+    };
+    for (i, row) in pattern
+        .data_mut()
+        .chunks_exact_mut(w as usize * 4)
+        .enumerate()
+    {
+        painter.fill_row(region.y0 + i as i32, region.x0, row.as_chunks_mut::<4>().0);
+    }
+    let paint = Paint {
+        shader: Pattern::new(
+            pattern.as_ref(),
+            SpreadMode::Pad,
+            FilterQuality::Nearest,
+            1.0,
+            Transform::from_translate(region.x0 as f32, region.y0 as f32),
+        ),
+        anti_alias: true,
+        ..Paint::default()
+    };
+    scratch.fill_path(
+        dev,
+        &paint,
+        FillRule::Winding,
+        Transform::from_translate(-(region.x0 as f32), -(region.y0 as f32)),
+        None,
+    );
+    let width = pm.width() as usize;
+    let data = pm.data_mut();
+    for (i, src) in scratch.data().chunks_exact(w as usize * 4).enumerate() {
+        let start = ((region.y0 as usize + i) * width + region.x0 as usize) * 4;
+        if let Some(dst) = data.get_mut(start..start + src.len()) {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
 /// Whether a linear gradient from `start` to `end` under `ts` is constant
 /// along the rows or the columns of the layer (what [`gradient::rasterize`]
 /// computes once per row or column).
@@ -634,21 +813,28 @@ impl SoftwareCompositor {
         if area.is_empty() {
             return;
         }
-        // The work budget: per pixel of the visible shape, more for
-        // gradients with many stops (a search per pixel). Past it the
-        // gradient is drawn in one color, its average.
-        let per_pixel = match geom {
-            // Along a pixel axis one color per row or column is computed.
-            Geometry::Linear { start, end } if linear_along_axis(&ts, start, end) => work::FILL * 2,
-            Geometry::Linear { .. } => work::LINEAR,
-            Geometry::Radial { .. } => work::GRADIENT,
-            Geometry::Conic { .. } => work::CONIC,
-        } + work::PER_STOP_LEVEL * u64::from(ramp.stop_count().max(2).ilog2() - 1);
-        if !self
+        let Some(inv) = ts.invert() else { return };
+        let axis =
+            matches!(geom, Geometry::Linear { start, end } if linear_along_axis(&ts, start, end));
+        let interior = if self
             .surface
-            .work
-            .effect(area.area().saturating_mul(per_pixel), "gradient")
+            .top()
+            .is_some_and(|l| l.needs_mask(&shape) == Some(false))
         {
+            rounded_interior(&rect, radii, &ts).intersect(&area)
+        } else {
+            IRect::EMPTY
+        };
+        // The work budget (see [`work`]): the gradient is rasterized at full
+        // resolution when that fits, else at half and then a quarter of it
+        // (each pixel of the coarse one stands for 2x2 or 4x4 pixels,
+        // scaled up smoothly), and past that it is its average color.
+        let cost = GradientCost::new(&geom, &ramp, axis, &area, &interior);
+        let level = [1u32, 2, 4]
+            .into_iter()
+            .find(|&f| self.surface.work.fits(cost.at(f)));
+        let Some(level) = level else {
+            self.surface.work.effect(cost.at(4), "gradient");
             let avg = ramp.weighted_average();
             let alpha = avg[3];
             if alpha > 0.0
@@ -664,10 +850,23 @@ impl SoftwareCompositor {
                 });
             }
             return;
+        };
+        self.surface.work.effect(cost.at(level), "gradient");
+        if level > 1 {
+            self.surface.work.note("gradient at reduced resolution");
         }
-        let Some(inv) = ts.invert() else { return };
-        let Some(pattern) = gradient::rasterize(&area, &inv, uniform_scale(&ts), &ramp, &geom)
-        else {
+        let painter =
+            gradient::Painter::coarse(&area, &inv, uniform_scale(&ts), &ramp, &geom, level);
+        // Unclipped by a mask and with an interior no edge reaches: the
+        // interior's pixels are written straight to the layer, and only the
+        // edges (and corners) go through the rasterizer.
+        if !interior.is_empty() {
+            self.surface.draw(shape, |pm, _| {
+                draw_gradient_rows(pm, &painter, &interior, &area, &dev);
+            });
+            return;
+        }
+        let Some(pattern) = painter.to_pixmap() else {
             return;
         };
         let paint = Paint {

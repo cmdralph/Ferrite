@@ -1092,11 +1092,12 @@ fn predict(per_pixel: u64, extent: &Rect, space: &Space, scale: f32) -> (u64, u6
 /// Work units per pixel of rasterizing the leaf `item` in a fallback layer
 /// (the backend cannot draw it itself).
 fn leaf_weight(item: &DisplayItem) -> u64 {
-    let stops = |n: usize| work::PER_STOP_LEVEL * u64::from(n.max(2).ilog2() - 1);
     match item {
-        DisplayItem::LinearGradient(g) => work::LINEAR + stops(g.stops.len()),
-        DisplayItem::RadialGradient(g) => work::GRADIENT + stops(g.stops.len()),
-        DisplayItem::ConicGradient(g) => work::CONIC + stops(g.stops.len()),
+        // The least a gradient costs: at a quarter of the resolution, which
+        // the backend falls back to before it draws one color.
+        DisplayItem::LinearGradient(_) => work::gradient_floor(work::TABLE_LINEAR),
+        DisplayItem::RadialGradient(_) => work::gradient_floor(work::TABLE_RADIAL),
+        DisplayItem::ConicGradient(_) => work::gradient_floor(work::TABLE_CONIC),
         DisplayItem::Border(_) => work::BORDER,
         DisplayItem::BoxShadow(_) => work::SHADOW,
         DisplayItem::Image { .. } => work::IMAGE,
