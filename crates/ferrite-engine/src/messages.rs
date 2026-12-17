@@ -318,7 +318,7 @@ pub enum EngineEvent {
 
 /// A favicon's pixels as a byte string (not a sequence of numbers), and
 /// checked against its size when decoded.
-mod favicon {
+pub(crate) mod favicon {
     use std::fmt;
     use std::sync::Arc;
 

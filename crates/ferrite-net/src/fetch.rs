@@ -1439,6 +1439,18 @@ fn response_head(
     }
 }
 
+/// Run `f`, which may wait, so that the waiting does not take a worker of
+/// the runtime from other fetches: on a multi-threaded runtime the worker's
+/// other tasks move to another thread first.
+fn in_blocking_section<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Delivers decoded body chunks, enforcing the size limit and teeing into
 /// the cache buffer.
 struct BodyWriter<'a> {
@@ -1466,7 +1478,16 @@ impl BodyWriter<'_> {
                 tee.extend_from_slice(&chunk);
             }
         }
-        if self.sink.deliver(FetchEvent::Data(chunk)) {
+        let event = FetchEvent::Data(chunk);
+        let sink = &mut *self.sink;
+        // A sink that must wait (a reader that is slow to take the data)
+        // waits on a thread of its own, not on one of the service's workers.
+        let taken = if sink.congested() {
+            in_blocking_section(|| sink.deliver(event))
+        } else {
+            sink.deliver(event)
+        };
+        if taken {
             Ok(())
         } else {
             Err(NetError::Cancelled)

@@ -1637,10 +1637,12 @@ dependencies = [
  "ferrite-ipc",
  "ferrite-net",
  "ferrite-paint",
+ "ferrite-script",
  "ferrite-ui",
  "gpui",
  "gpui_platform",
  "image",
+ "rayon",
  "tracing",
  "tracing-subscriber",
 ]

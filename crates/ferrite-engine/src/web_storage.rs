@@ -57,7 +57,7 @@ pub(crate) struct StorageNotice {
 
 impl StorageNotice {
     /// Bytes a pending notice holds on to.
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
         NOTICE_OVERHEAD
             + self.origin.len()
@@ -182,6 +182,11 @@ impl Delivery {
     pub(crate) fn notice(&self) -> &StorageNotice {
         &self.notice
     }
+
+    /// The notice itself, shared with the other receivers of it.
+    pub(crate) fn shared(&self) -> &Arc<StorageNotice> {
+        &self.notice
+    }
 }
 
 /// The bound on what waits for one tab ([`MAX_PENDING_BYTES`],
@@ -206,10 +211,6 @@ impl NoticeGate {
     /// [`NoticeEvent::Overflow`] instead; after that `None`. A page that
     /// stalls its event loop loses `storage` events instead of making the
     /// process hold every change.
-    #[allow(
-        dead_code,
-        reason = "used by the process host's storage backend, which follows in this pass"
-    )]
     pub(crate) fn admit(&self, notice: impl Into<Arc<StorageNotice>>) -> Option<NoticeEvent> {
         let notice = notice.into();
         let size = notice.size();

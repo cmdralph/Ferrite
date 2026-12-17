@@ -35,6 +35,26 @@ pub trait FetchEventSink: Send + 'static {
     /// Delivers an event. Returning `false` means the receiver is gone, and
     /// the fetch is cancelled.
     fn deliver(&mut self, event: FetchEvent) -> bool;
+
+    /// Whether the fetch is one that keeps running after the document that
+    /// started it is gone (Fetch §5.6 `keepalive`). A fetch that is carried
+    /// to another process needs to know; the default is no.
+    fn keepalive(&self) -> bool {
+        false
+    }
+
+    /// The most body bytes this sink takes; a fetch carried to another
+    /// process stops there. The default is no limit of its own.
+    fn body_limit(&self) -> Option<u64> {
+        None
+    }
+
+    /// Whether `deliver` would wait for room now. The network service then
+    /// runs it where waiting does not hold up other fetches. The default is
+    /// no: a sink that never waits.
+    fn congested(&self) -> bool {
+        false
+    }
 }
 
 impl FetchEventSink for Sender<FetchEvent> {
@@ -46,6 +66,18 @@ impl FetchEventSink for Sender<FetchEvent> {
 impl FetchEventSink for Box<dyn FetchEventSink> {
     fn deliver(&mut self, event: FetchEvent) -> bool {
         (**self).deliver(event)
+    }
+
+    fn keepalive(&self) -> bool {
+        (**self).keepalive()
+    }
+
+    fn body_limit(&self) -> Option<u64> {
+        (**self).body_limit()
+    }
+
+    fn congested(&self) -> bool {
+        (**self).congested()
     }
 }
 

@@ -6,6 +6,8 @@
 //!   (a URL through `ferrite_engine::HeadlessPage`, or the demo page).
 //! - [`backend_diff`]: pixel comparison and difference attribution for
 //!   `--compare-backends` (pure; unit-tested without GPUI).
+//! - [`renderer`]: `--renderer`, the program of a tab's process (the
+//!   browser starts this executable again, once per tab).
 //! - `compare` (feature `gpui-capture`): `--compare-backends` itself, which
 //!   captures a GPUI window offscreen and compares it with the software
 //!   backend.
@@ -17,6 +19,7 @@ pub mod cli;
 #[cfg(feature = "gpui-capture")]
 pub mod compare;
 pub mod headless;
+pub mod renderer;
 
 /// Page a window opens when no URL is given.
 pub const DEFAULT_URL: &str = "ferrite://about";

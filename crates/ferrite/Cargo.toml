@@ -34,10 +34,12 @@ ferrite-engine.workspace = true
 ferrite-gfx.workspace = true
 ferrite-net.workspace = true
 ferrite-paint.workspace = true
+ferrite-script.workspace = true
 ferrite-ui.workspace = true
 gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
 image = { workspace = true, optional = true }
+rayon.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -69,6 +71,21 @@ harness = false
 # 20 tabs open. Skips (and passes) when no display is available.
 [[test]]
 name = "chrome_capture"
+harness = false
+
+# One real renderer process per tab (the executable with `--renderer`), no
+# window: a tab that is killed, hangs, fills memory or recurses, a browser
+# that dies, and the pixels of a page through a renderer against the same
+# page headless. Own `main`: the browser side needs the platform's text
+# system, which macOS creates on the main thread only.
+[[test]]
+name = "renderer_processes"
+harness = false
+
+# What a process per tab costs (start-up, memory, CPU, frame latency);
+# prints a report, and skips unless run with `-- --measure`.
+[[test]]
+name = "renderer_measure"
 harness = false
 
 [lints]

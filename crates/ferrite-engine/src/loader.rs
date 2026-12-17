@@ -89,10 +89,6 @@ pub(crate) enum Msg {
     /// the tab loop answers with [`EventSink::pong`](crate::EventSink::pong)
     /// once it has handled everything sent before. The answer therefore
     /// proves that the event loop turns, not only that the process lives.
-    #[allow(
-        dead_code,
-        reason = "sent by the process host, which follows in this pass"
-    )]
     Ping(u64),
 }
 
@@ -230,6 +226,14 @@ impl CollectSink {
 }
 
 impl FetchEventSink for CollectSink {
+    fn keepalive(&self) -> bool {
+        self.keepalive.is_some()
+    }
+
+    fn body_limit(&self) -> Option<u64> {
+        Some(self.max_bytes as u64)
+    }
+
     fn deliver(&mut self, event: FetchEvent) -> bool {
         if self.finished {
             return false;
