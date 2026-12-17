@@ -1089,7 +1089,7 @@ fn predict(per_pixel: u64, extent: &Rect, space: &Space, scale: f32) -> (u64, u6
 /// Work units per pixel of rasterizing the leaf `item` in a fallback layer
 /// (the backend cannot draw it itself).
 fn leaf_weight(item: &DisplayItem) -> u64 {
-    let stops = |n: usize| work::PER_STOP_LEVEL * u64::from(n.max(1).ilog2());
+    let stops = |n: usize| work::PER_STOP_LEVEL * u64::from(n.max(2).ilog2() - 1);
     match item {
         DisplayItem::LinearGradient(g) => work::LINEAR + stops(g.stops.len()),
         DisplayItem::RadialGradient(g) => work::GRADIENT + stops(g.stops.len()),

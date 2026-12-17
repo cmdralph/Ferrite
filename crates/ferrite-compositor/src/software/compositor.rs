@@ -643,7 +643,7 @@ impl SoftwareCompositor {
             Geometry::Linear { .. } => work::LINEAR,
             Geometry::Radial { .. } => work::GRADIENT,
             Geometry::Conic { .. } => work::CONIC,
-        } + work::PER_STOP_LEVEL * u64::from(ramp.stop_count().ilog2());
+        } + work::PER_STOP_LEVEL * u64::from(ramp.stop_count().max(2).ilog2() - 1);
         if !self
             .surface
             .work

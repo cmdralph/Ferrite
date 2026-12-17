@@ -57,7 +57,7 @@ pub const LINEAR: u64 = 150;
 pub const GRADIENT: u64 = 280;
 /// One pixel of a conic gradient.
 pub const CONIC: u64 = 600;
-/// More per pixel for each doubling of the number of stops (a search).
+/// More per pixel for each doubling of the number of stops past two (a search).
 pub const PER_STOP_LEVEL: u64 = 35;
 /// One pixel of a box shadow's mask and blur.
 pub const SHADOW: u64 = 120;
