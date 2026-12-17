@@ -23,7 +23,7 @@ fn page() -> ferrite_engine::HeadlessPage {
 // The value stack
 // ----------------------------------------------------------------------
 
-/// A listener ending in the uncatchable recursion limit, dispatched in the
+/// A listener that the recursion limit ends (a RangeError), dispatched in the
 /// middle of another call's arguments: the outer call still sees its own
 /// arguments.
 #[test]

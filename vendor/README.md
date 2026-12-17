@@ -1,14 +1,20 @@
 # Vendored crates
 
-`boa_engine` and `boa_string` 0.22.0, from crates.io, patched in through
-`[patch.crates-io]` (root `Cargo.toml` and `fuzz/Cargo.toml`). Boa is
-licensed "Unlicense OR MIT" (the `license` field of each `Cargo.toml`); the
-published packages contain no separate licence files. Its authors and
-repository are named in the same files.
+`boa_engine` and `boa_string` 0.22.0, and `regress` 0.12.0, Boa's regular
+expression engine, from crates.io, used through `[patch.crates-io]` in the
+root `Cargo.toml`. `fuzz/` is a workspace of its own, which that table does
+not reach; no fuzz target depends on Boa. One that does needs the same table
+in `fuzz/Cargo.toml`.
+
+Boa is licensed "Unlicense OR MIT" (the `license` field of each
+`Cargo.toml`); the published packages contain no separate licence files. Its
+authors and repository are named in the same files. `regress` is licensed
+"MIT OR Apache-2.0"; its licence files are in the copy.
 
 Left out of the copies: `benches/`, `tests/` (integration tests), the
 `[[test]]`, `[[bench]]` and `[dev-dependencies]` tables that went with them,
-`Cargo.lock`, `Cargo.toml.orig`, `.cargo_vcs_info.json` and `.cargo-ok`.
+`Cargo.lock`, `Cargo.toml.orig`, `.cargo_vcs_info.json`, `.cargo-ok`, and
+`perf.md` of `regress`.
 
 `vendor/` is not part of the workspace: `cargo fmt` leaves it alone
 (`rustfmt.toml`), and so do `cargo clippy --workspace` and
@@ -91,13 +97,33 @@ vendor`).
   (`create_list_from_array_like`, which also refuses more than 2^24
   elements), `value/conversions/`, `error/mod.rs`.
 - `builtins/string/mod.rs`: the longest string is 2^29 - 24 code units, as
-  in V8 (upstream: 2^32 - 1), checked with `check_length` and
-  `concat_checked` wherever a script can multiply lengths: `+`, templates,
-  `concat`, `join`, `toLocaleString`, `repeat`, `padStart`, `padEnd`,
-  `replace`, `replaceAll`, `String.raw`, `JSON.stringify`, `encodeURI`,
-  `escape`.
-  `boa_string/src/lib.rs`: the backstop, a panic (which unwinds) at 2^32.
-- `bigint.rs`: shifts have the limit that `pow` has.
+  in V8 (upstream: 2^32 - 1). `check_length` and `concat_checked` throw the
+  RangeError. `boa_string/src/lib.rs`: the backstop, a panic (which unwinds)
+  at 2^32.
+- `native_function/mod.rs` (`native_function_call`): no native returns a
+  longer string. Built-ins, getters, the traps of native proxies and the
+  functions of the host all pass here, so no result can be fed back and grow
+  without end, whatever built it.
+- Before that, whatever can make a string longer by more than a constant
+  factor counts while it builds: `+`, templates, `concat`, `join`,
+  `toLocaleString`, `repeat`, `padStart`, `padEnd`, `replace`, `replaceAll`,
+  `String.raw`, `JSON.stringify`. So do those whose factor is large or whose
+  intermediate results are: `encodeURI`, `escape`, `RegExp.escape`,
+  `normalize` (up to 18 times), `toUpperCase` (3), `anchor` and its like,
+  `toString` of errors and regular expressions.
+- `builtins/json/mod.rs`: `JSON.stringify` builds one buffer instead of a
+  string for every level, and counts separators and indentation, too. An
+  array whose brackets and commas alone are too long is refused at once.
+- `bigint.rs`: shifts and multiplication have the limit that `pow` has; a
+  shifted zero is zero, whatever the distance.
+- `vm/shadow_stack.rs`: `Error.stack` cuts the names of functions (1,024
+  code units) and paths (65,536), which it repeats for every frame.
+- `regress/src/classicalbacktrack.rs`: a match keeps at most 15 million
+  entries for backtracking (600 MB), then `Matches::try_next`
+  (`regress/src/exec.rs`) is an error, and `builtins/regexp/mod.rs` throws a
+  RangeError. A loop adds entries in every iteration, also where it reads no
+  character (`/(?:()){4294967295}x/`), so the length of the subject does not
+  bound them. The check is in `run_loop`, the only way back in a program.
 
 ## What the patch does not cover
 
@@ -115,22 +141,26 @@ vendor`).
   (`Promise.allKeyed`).
 - Constant factors: strings and buffers of the greatest length are still
   large, and some built-ins take several times as much (the keys of a
-  string object, 16 bytes for each character).
+  string object, 16 bytes for each character; a pattern of `RegExp`, about
+  100 for each).
+- Time. A regular expression can take exponential time.
 - The parser and compiler, which recurse over source text. The embedder
   bounds its nesting before Boa sees it
   (`crates/ferrite-script/src/boa/nesting.rs`).
 
 ## Moving to a new Boa version
 
-1. Commit unmodified copies of the new `boa_engine` and `boa_string`, with
-   the same files left out, and change nothing else.
+1. Commit unmodified copies of the new `boa_engine`, `boa_string` and the
+   `regress` they ask for, with the same files left out, and change nothing
+   else.
 2. `git diff <commit of the old unmodified copies> -- vendor` is the patch.
    Apply it (`git apply --3way`), and drop what upstream has fixed.
 3. Look for new recursion and new allocations: calls of
    `self.__*__`-style internal methods that bypass the four dispatchers,
    functions that take no `Context` and call themselves, `assert!` and
    `expect` on results that can now be errors (`grep -n "\.expect("`),
-   `with_capacity` and `reserve`.
+   `with_capacity` and `reserve`, and new built-ins whose result is longer
+   than their input.
 4. `regress` may have changed: measure the stack an alternative takes
    (`ALTERNATIVE_STACK` in `nesting.rs`), and a level of JSON
    (`JSON_LEVEL_STACK`).
