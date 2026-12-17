@@ -234,11 +234,13 @@ impl Surface {
     ) -> Option<R> {
         let use_mask = self.prepare(&bounds)?;
         let area = bounds.intersect(&self.clip_bounds()).area();
-        let units = area.saturating_mul(if use_mask {
-            work::MASKED_FILL
-        } else {
-            work::FILL
-        });
+        let units = area
+            .saturating_mul(if use_mask {
+                work::MASKED_FILL
+            } else {
+                work::FILL
+            })
+            .saturating_add(work::CALL);
         if !self.work.draw(units, "drawing") {
             return None;
         }
@@ -269,7 +271,8 @@ impl Surface {
             } else {
                 work::FILL
             })
-            .saturating_add(direct.saturating_mul(work::FILL));
+            .saturating_add(direct.saturating_mul(work::FILL))
+            .saturating_add(work::CALL);
         if !self.work.draw(units, "drawing") {
             return None;
         }
@@ -877,7 +880,7 @@ impl SoftwareCompositor {
     /// The usable local → layer transform, or `None` when drawing is
     /// suppressed (discarded group, singular or non-finite transform).
     fn draw_ts(&self) -> Option<Transform> {
-        if self.surface.discard_depth > 0 {
+        if self.surface.discard_depth > 0 || self.surface.work.stopped() {
             return None;
         }
         let ts = self.layer_ts();
@@ -1164,9 +1167,14 @@ impl SoftwareCompositor {
         if !(em.is_finite() && em > 0.0) {
             return;
         }
+        let per_pixel = if axis {
+            work::GLYPH_PX
+        } else {
+            work::GLYPH_PX_TRANSFORMED
+        };
         let units = (run.glyphs.len() as u64).saturating_mul(
             work::GLYPH
-                + work::GLYPH_PX * (f64::from(em) * f64::from(em)).min(clip.area() as f64) as u64,
+                + per_pixel * (f64::from(em) * f64::from(em)).min(clip.area() as f64) as u64,
         );
         if !self.surface.work.draw(units, "text") {
             return;
@@ -1784,7 +1792,22 @@ impl SoftwareCompositor {
                 tiny_skia::Rect::from_xywh(region.x(), region.y(), region.width(), region.height())
                 && let Some(dev) = PathBuilder::from_rect(r).transform(ts)
             {
-                self.surface.fill_device(dev, &paint, FillRule::Winding);
+                // What the pattern costs per destination pixel (the bilinear
+                // reads, and more of them for a rotated image).
+                let covered = IRect::from_ts_rect(&dev.bounds())
+                    .map_or(0, |b| b.intersect(&self.surface.clip_bounds()).area());
+                let per_pixel = if is_axis_aligned(&ts) {
+                    work::IMAGE_PIXEL
+                } else {
+                    work::IMAGE_PIXEL_ROTATED
+                };
+                if self
+                    .surface
+                    .work
+                    .effect(covered.saturating_mul(per_pixel), "image")
+                {
+                    self.surface.fill_device(dev, &paint, FillRule::Winding);
+                }
             }
         }
         if rounded {
@@ -1893,6 +1916,9 @@ impl Compositor for SoftwareCompositor {
     }
 
     fn draw_linear_gradient(&mut self, g: &LinearGradient) {
+        if self.surface.work.stopped() {
+            return;
+        }
         let ramp = Ramp::new(&g.stops, g.extend);
         self.fill_gradient(
             g.rect,
@@ -1906,6 +1932,9 @@ impl Compositor for SoftwareCompositor {
     }
 
     fn draw_radial_gradient(&mut self, g: &RadialGradient) {
+        if self.surface.work.stopped() {
+            return;
+        }
         let ramp = Ramp::new(&g.stops, g.extend);
         self.fill_gradient(
             g.rect,
@@ -1920,6 +1949,9 @@ impl Compositor for SoftwareCompositor {
     }
 
     fn draw_conic_gradient(&mut self, g: &ConicGradient) {
+        if self.surface.work.stopped() {
+            return;
+        }
         let ramp = Ramp::new(&g.stops, g.extend);
         self.fill_gradient(
             g.rect,

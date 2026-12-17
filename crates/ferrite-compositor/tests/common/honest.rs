@@ -281,12 +281,12 @@ pub fn filtered_image() -> DisplayList {
     dl
 }
 
-/// A page with several of the above at once, as real pages have: a
-/// gradient behind rounded cards with shadows, and a blurred box with a
-/// blended one over it. All layers are cold on the first frame.
+/// A page with several of the above at once, as real pages have: cards with
+/// shadows, a faded group with a gradient and text, and a filtered image.
+/// All layers are cold on the first frame.
 pub fn kitchen_sink() -> DisplayList {
-    let mut dl = single(radial());
-    for page in [cards(), blurred_backdrop()] {
+    let mut dl = cards();
+    for page in [opacity_group(), filtered_image()] {
         dl.items.extend(page.items);
         dl.images.extend(page.images);
     }

@@ -191,6 +191,7 @@ pub(crate) fn to_u8(c: Premul) -> [u8; 4] {
 }
 
 /// Gradient parameterization of a point in the item's local space.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum Geometry {
     Linear {
         start: Point,
@@ -770,7 +771,7 @@ impl<'a> Painter<'a> {
             return Some(Source::Constant(to_u8(ramp.eval(last as f32))));
         }
         let (lo, hi) = (first.max(tmin), last.min(tmax));
-        if !(hi - lo > 1e-9) {
+        if (hi - lo).is_nan() || hi - lo <= 1e-9 {
             return None;
         }
         let scale = LUT_N as f64 / (hi - lo);
@@ -1090,5 +1091,156 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_polynomial_atan2_is_accurate() {
+        let mut worst = 0.0f64;
+        for i in 0..=3600 {
+            let a = f64::from(i) / 3600.0 * std::f64::consts::TAU - std::f64::consts::PI;
+            for r in [1e-3f64, 1.0, 977.0] {
+                let (y, x) = (a.sin() * r, a.cos() * r);
+                let got = f64::from(atan2(y as f32, x as f32));
+                let want = (y as f32 as f64).atan2(x as f32 as f64);
+                // Angles near ±π may be off by a whole turn in sign only.
+                let d = (got - want).abs();
+                let err = d.min((std::f64::consts::TAU - d).abs());
+                worst = worst.max(err);
+            }
+        }
+        assert!(worst < 2e-5, "worst error {worst}");
+        assert_eq!(atan2(0.0, 0.0), 0.0);
+    }
+
+    fn smooth_ramp(extend: ExtendMode) -> Ramp {
+        let colors = [
+            (1.0, 0.0, 0.0, 1.0),
+            (1.0, 0.8, 0.0, 1.0),
+            (0.2, 0.9, 0.1, 0.7),
+            (0.0, 0.7, 0.9, 1.0),
+            (0.1, 0.1, 0.8, 0.5),
+            (0.7, 0.0, 0.8, 1.0),
+            (1.0, 1.0, 1.0, 1.0),
+            (0.0, 0.0, 0.0, 1.0),
+        ];
+        let stops: Vec<GradientStop> = colors
+            .iter()
+            .enumerate()
+            .map(|(i, c)| stop(0.1 + 0.7 * i as f32 / 7.0, Color::new(c.0, c.1, c.2, c.3)))
+            .collect();
+        Ramp::new(&stops, extend).unwrap()
+    }
+
+    /// The pixels of `painter` against an exact per-pixel evaluation:
+    /// the largest channel difference, and how many pixels differ by more
+    /// than one step.
+    fn compare_with_exact(painter: &Painter<'_>) -> (u8, usize) {
+        let area = painter.area;
+        let ev = painter.ev.as_ref().unwrap();
+        let mut row = vec![[0u8; 4]; area.width() as usize];
+        let (mut worst, mut over) = (0u8, 0usize);
+        for y in area.y0..area.y1 {
+            painter.fill_row(y, area.x0, &mut row);
+            for (i, got) in row.iter().enumerate() {
+                let t = painter.t_at(ev, f64::from(area.x0) + i as f64 + 0.5, f64::from(y) + 0.5);
+                let want = to_u8(painter.ramp.eval(t as f32));
+                let d = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                worst = worst.max(d);
+                over += usize::from(d > 1);
+            }
+        }
+        (worst, over)
+    }
+
+    #[test]
+    fn large_gradients_from_a_table_are_within_a_step_of_the_exact_ones() {
+        let area = IRect::new(7, 5, 7 + 521, 5 + 301);
+        assert!(table_form(&area));
+        // Layer pixels to local space: a scale of one half and an offset.
+        let inv = Transform::from_row(0.5, 0.0, 0.0, 0.5, -3.0, 2.0);
+        let geoms = [
+            Geometry::Linear {
+                start: Point::new(20.0, 10.0),
+                end: Point::new(230.0, 120.0),
+            },
+            Geometry::Radial {
+                center: Point::new(110.0, 80.0),
+                rx: 140.0,
+                ry: 90.0,
+            },
+            Geometry::Conic {
+                center: Point::new(130.0, 70.0),
+                angle: 0.7,
+            },
+        ];
+        for extend in [ExtendMode::Clamp, ExtendMode::Repeat] {
+            let ramp = smooth_ramp(extend);
+            for geom in &geoms {
+                let painter = Painter::new(&area, &inv, 2.0, &ramp, geom);
+                assert!(
+                    matches!(painter.source, Source::Lookup(..)),
+                    "{geom:?} {extend:?}"
+                );
+                let (worst, over) = compare_with_exact(&painter);
+                let pixels = area.area() as usize;
+                match extend {
+                    // Continuous: no pixel is more than a step off.
+                    ExtendMode::Clamp => {
+                        assert!(worst <= 2, "{geom:?}: {worst}");
+                        assert_eq!(over, 0, "{geom:?}: {over} pixels more than one step off");
+                    }
+                    // The seam between periods jumps from the last color to
+                    // the first, and which side of it a pixel falls on may
+                    // differ: a thin line, never an area.
+                    ExtendMode::Repeat => {
+                        assert!(over * 100 <= pixels, "{geom:?}: {over} of {pixels}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hard_stops_move_by_a_fraction_of_a_pixel_in_a_table() {
+        let ramp = Ramp::new(
+            &[
+                stop(0.0, Color::new(1.0, 0.0, 0.0, 1.0)),
+                stop(0.5, Color::new(1.0, 0.0, 0.0, 1.0)),
+                stop(0.5, Color::new(0.0, 0.0, 1.0, 1.0)),
+                stop(1.0, Color::new(0.0, 0.0, 1.0, 1.0)),
+            ],
+            ExtendMode::Clamp,
+        )
+        .unwrap();
+        let area = IRect::new(0, 0, 640, 200);
+        let geom = Geometry::Linear {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(640.0, 0.0),
+        };
+        let painter = Painter::new(&area, &Transform::identity(), 1.0, &ramp, &geom);
+        let (_, over) = compare_with_exact(&painter);
+        // Only the column the hard stop falls in may differ (a row, or the
+        // pixels around the stop at a slant).
+        assert!(over <= 2 * 200, "{over}");
+    }
+
+    #[test]
+    fn small_gradients_are_evaluated_exactly() {
+        let area = IRect::new(0, 0, 200, 200);
+        assert!(!table_form(&area));
+        let ramp = smooth_ramp(ExtendMode::Clamp);
+        let geom = Geometry::Radial {
+            center: Point::new(100.0, 100.0),
+            rx: 100.0,
+            ry: 80.0,
+        };
+        let painter = Painter::new(&area, &Transform::identity(), 1.0, &ramp, &geom);
+        assert!(matches!(painter.source, Source::Exact));
+        assert_eq!(compare_with_exact(&painter), (0, 0));
     }
 }

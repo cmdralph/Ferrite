@@ -604,6 +604,8 @@ pub enum ValidationError {
     TooDeep(usize),
     #[error("{0} at item {1} is longer than the limit")]
     TooLong(&'static str, usize),
+    #[error("{0} items is more than the limit of {MAX_ITEMS}")]
+    TooManyItems(usize),
 }
 
 /// How deep a display list received from another process may nest clips,
@@ -620,6 +622,16 @@ pub enum ValidationError {
 /// every box of a 1,000-level document) is 638 levels deep.
 ///
 pub const MAX_NESTING: usize = 2048;
+/// Items one display list received from another process may hold. Every
+/// frame the compositor hashes and walks the whole list (a few tens of
+/// nanoseconds an item, measured with `examples/worst_case.rs`), and the
+/// message limit (600 MiB) allows ten million items and more: a limit keeps
+/// that to tens of milliseconds. The engine emits about one item per box
+/// background, border, text line and image. Of the 9,135 reftests of the
+/// suite (`tests/README.md`) the median list has 5 items, the 99th
+/// percentile 239 and the largest 288,288 (a stress test that makes a
+/// hundred thousand boxes); the limit is about twice that.
+pub const MAX_ITEMS: usize = 1 << 19;
 /// Gradient stops one gradient may hold.
 pub const MAX_STOPS: usize = 1 << 16;
 /// Filters one stacking context may hold (`filter` is capped at 64
@@ -741,10 +753,14 @@ impl DisplayList {
     /// open clips, contexts and frames on the heap, but each level costs
     /// memory and time), the length of every list an item holds
     /// ([`MAX_STOPS`], [`MAX_FILTERS`], [`MAX_PATH_VERBS`],
-    /// [`MAX_TEXT_CLIP_GLYPHS`]), and requires every number to be finite.
+    /// [`MAX_TEXT_CLIP_GLYPHS`]), the number of items ([`MAX_ITEMS`]), and
+    /// requires every number to be finite.
     /// Fonts and images are not checked here: the receiver maps fonts
     /// ([`DisplayList::retain_map_fonts`]) and fills the image table first.
     pub fn validate_untrusted(&self) -> Result<(), ValidationError> {
+        if self.items.len() > MAX_ITEMS {
+            return Err(ValidationError::TooManyItems(self.items.len()));
+        }
         self.validate()?;
         let finite_list = self.canvas_size.width.is_finite()
             && self.canvas_size.height.is_finite()
@@ -1196,6 +1212,23 @@ mod tests {
             one_item(gradient(MAX_STOPS + 1), None),
             Err(ValidationError::TooLong("gradient stops", 0))
         ));
+        let many = |n: usize| {
+            let mut dl = DisplayList::new(ferrite_gfx::Size::new(10.0, 10.0), Color::WHITE);
+            dl.items.resize(
+                n,
+                DisplayItem::Rect {
+                    rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    radii: CornerRadii::ZERO,
+                    color: Color::BLACK,
+                },
+            );
+            dl.validate_untrusted()
+        };
+        assert_eq!(many(MAX_ITEMS), Ok(()));
+        assert_eq!(
+            many(MAX_ITEMS + 1),
+            Err(ValidationError::TooManyItems(MAX_ITEMS + 1))
+        );
         let path = |n: usize| {
             DisplayItem::PushClipPath(ClipPath {
                 verbs: vec![PathVerb::LineTo(Point::ZERO); n],

@@ -35,7 +35,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -51,10 +50,12 @@ use crate::software::work::{self, LAYER_CAP, UNITS_PER_MS};
 
 mod backdrop;
 mod clip_path;
+mod content_hash;
 mod sticky;
 
 use backdrop::Group;
 pub use clip_path::clip_path_as_rounded_rect;
+use content_hash::hash_items;
 pub use sticky::sticky_offset;
 use sticky::{OpenScroll, Shift, StickyEnv};
 
@@ -420,26 +421,6 @@ impl Structure {
     fn info(&self, i: usize) -> RangeInfo {
         self.info.get(&i).copied().unwrap_or_default()
     }
-}
-
-struct HashWriter<'a, H: Hasher>(&'a mut H);
-
-impl<H: Hasher> std::fmt::Write for HashWriter<'_, H> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0.write(s.as_bytes());
-        Ok(())
-    }
-}
-
-/// Content hash of a run of items (Debug-formatted into the hasher: f32
-/// fields are not `Hash`, and fallback ranges are small and rare).
-fn hash_items(items: &[DisplayItem], extra: &[u64]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for item in items {
-        let _ = write!(HashWriter(&mut h), "{item:?}");
-    }
-    extra.hash(&mut h);
-    h.finish()
 }
 
 fn needs_rounded(radii: &CornerRadii) -> bool {

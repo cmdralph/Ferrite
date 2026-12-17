@@ -40,6 +40,15 @@ pub const LAYER_CAP: u64 = 120 * UNITS_PER_MS;
 /// generous: honest pages stay far below, a hostile one ends in seconds.
 pub const FRAME_CAP: u64 = 1_000 * UNITS_PER_MS;
 
+/// One drawing call, whatever it covers: the rasterizer builds a path and a
+/// pipeline, finds the edges and the mask. Small fills cost 1.1 to
+/// 1.7 microseconds each in layers (rotated ones the most), with the pixels.
+pub const CALL: u64 = 20_000;
+/// One destination pixel of an image drawn through the rasterizer's bilinear
+/// pattern when it is scaled and translated only (rounded corners).
+pub const IMAGE_PIXEL: u64 = 40;
+/// The same when the image is rotated or skewed.
+pub const IMAGE_PIXEL_ROTATED: u64 = 120;
 /// One pixel of a plain (solid, unmasked) fill.
 pub const FILL: u64 = 2;
 /// One pixel of a fill that goes through a clip mask.
@@ -86,21 +95,24 @@ pub const TABLE_ENTRY_LEVEL: u64 = 35;
 pub const STOP: u64 = 250;
 /// One pixel of a box shadow's mask and blur at full resolution, and of one
 /// blurred at a reduced one (a large blur).
-pub const SHADOW_LOW_RES: u64 = 16;
+pub const SHADOW_LOW_RES: u64 = 28;
 /// One pixel of a box shadow's mask and blur.
 pub const SHADOW: u64 = 45;
 /// One pixel of a complex border (dashes, dots, double, groove...).
 pub const BORDER: u64 = 13;
 /// One pixel under a text clip's coverage bitmap (rasterizing, copying).
-pub const TEXT_CLIP: u64 = 10;
+pub const TEXT_CLIP: u64 = 14;
 /// One glyph drawn.
 pub const GLYPH: u64 = 3_000;
 /// One pixel of a glyph's em square, per glyph.
 pub const GLYPH_PX: u64 = 4;
+/// The same for a run drawn under a rotation or skew (each glyph blended
+/// into a buffer, which is then drawn through a bilinear pattern).
+pub const GLYPH_PX_TRANSFORMED: u64 = 14;
 /// One path segment of a clip path.
 pub const VERB: u64 = 3_500;
 /// One pixel of a blur pass (`blur_large` and the box blurs), per filter.
-pub const BLUR: u64 = 50;
+pub const BLUR: u64 = 100;
 /// One pixel of a color filter that scales each channel alone (brightness,
 /// contrast, invert, opacity), made from a table per alpha.
 pub const COLOR_FILTER_MATRIX: u64 = 65;
@@ -108,7 +120,7 @@ pub const COLOR_FILTER_MATRIX: u64 = 65;
 pub const COLOR_FILTER: u64 = 10;
 /// One pixel of a scaled image (sampling), and of the source it is
 /// resampled from the first time.
-pub const IMAGE: u64 = 16;
+pub const IMAGE: u64 = 30;
 
 /// The work of one pixel of the color filter `f` (a blur is [`BLUR`]).
 pub fn filter_per_pixel(f: &ferrite_paint::Filter) -> u64 {
@@ -194,6 +206,13 @@ impl Work {
         }
         self.refuse(what);
         false
+    }
+
+    /// Nothing more can be drawn: even the least drawing call is past the
+    /// hard stop. The rest of a list is then skipped at once (a million
+    /// items cost a third of a second just to be refused one by one).
+    pub fn stopped(&self) -> bool {
+        self.spent.saturating_add(CALL) > self.cap.saturating_add(self.cap / 4)
     }
 
     fn refuse(&mut self, what: &str) {

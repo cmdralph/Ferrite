@@ -26,7 +26,7 @@ use ferrite_compositor::{
 };
 use ferrite_gfx::test_font::{AHEM_FONT_ID, AhemFont};
 use ferrite_gfx::{Color, CornerRadii, GlyphId, Point, Rect, Size, Transform2D};
-use ferrite_paint::display_list::{ClipPath, FillRule, PathVerb};
+use ferrite_paint::display_list::{ClipPath, FillRule, MAX_ITEMS, PathVerb};
 use ferrite_paint::{
     BlendMode, Border, BorderSide, BorderStyle, BoxShadow, ConicGradient, DisplayItem, DisplayList,
     ExtendMode, Filter, Glyph, GlyphRun, GradientStop, ImageData, ImageKey, ImageRendering,
@@ -455,6 +455,65 @@ fn fills_in_layer(n: usize) -> DisplayList {
     dl
 }
 
+/// As many small fills as a list may hold ([`MAX_ITEMS`]) in one fallback layer:
+/// what hashing, resolving and walking the list costs every frame.
+fn max_items_in_layer(n: usize) -> DisplayList {
+    let mut dl = list();
+    dl.push(context(
+        VIEW,
+        rotation_about_center(0.01),
+        1.0,
+        BlendMode::Normal,
+        vec![],
+    ));
+    for i in 0..n {
+        let x = (i % 1200) as f32;
+        let y = (i / 1200 % 780) as f32;
+        dl.push(fill(
+            Rect::new(x, y, 4.0, 4.0),
+            color((i % 200) as u8, 90, 160),
+        ));
+    }
+    dl.push(DisplayItem::PopStackingContext);
+    dl
+}
+
+/// The same under a group that does not rotate (axis-aligned fills).
+fn max_items_aligned(n: usize) -> DisplayList {
+    let mut dl = list();
+    dl.push(context(
+        VIEW,
+        Transform2D::IDENTITY,
+        0.5,
+        BlendMode::Normal,
+        vec![],
+    ));
+    for i in 0..n {
+        let x = (i % 1200) as f32 + 0.5;
+        let y = (i / 1200 % 780) as f32 + 0.5;
+        dl.push(fill(
+            Rect::new(x, y, 4.0, 4.0),
+            color((i % 200) as u8, 90, 160),
+        ));
+    }
+    dl.push(DisplayItem::PopStackingContext);
+    dl
+}
+
+/// As many small fills as a list may hold, drawn natively (no layer at all).
+fn max_items_native(n: usize) -> DisplayList {
+    let mut dl = list();
+    for i in 0..n {
+        let x = (i % 1200) as f32;
+        let y = (i / 1200 % 780) as f32;
+        dl.push(fill(
+            Rect::new(x, y, 4.0, 4.0),
+            color((i % 200) as u8, 90, 160),
+        ));
+    }
+    dl
+}
+
 /// Rotated siblings that each hold thousands of plain fills: every layer is
 /// cheap by its structure and costly by its content, so each one has to be
 /// given only what the frame has left.
@@ -767,6 +826,9 @@ fn scenarios() -> Vec<Scenario> {
         s("rotated_nest", 2000, rotated_nest),
         s("fills_in_layer", 20000, fills_in_layer),
         s("shadows_in_layer", 2000, shadows_in_layer),
+        s("max_items_in_layer", MAX_ITEMS - 2, max_items_in_layer),
+        s("max_items_aligned", MAX_ITEMS - 2, max_items_aligned),
+        s("max_items_native", MAX_ITEMS - 2, max_items_native),
         s("radial_siblings", 4000, radial_siblings),
         s("conic_siblings", 4000, conic_siblings),
         s("linear_65k_stops", 64, linear_stops),
