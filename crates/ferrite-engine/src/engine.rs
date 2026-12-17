@@ -16,7 +16,7 @@ use ferrite_dom::ElementState;
 use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_gfx::{CompatLog, Point, Rect, Size, TextMeasurer};
 use ferrite_net::{
-    CacheMode, Canceller, Destination, HeaderMap, HeaderName, HeaderValue, NetError, NetService,
+    CacheMode, Canceller, Destination, Fetcher, HeaderMap, HeaderName, HeaderValue, NetError,
     Origin, Referrer, ReferrerPolicy, Request, Response, ResponseHead, SecurityInfo, StatusCode,
 };
 use ferrite_paint::DisplayList;
@@ -104,7 +104,7 @@ pub(crate) struct DocExtras {
 /// What the engine needs besides the event sink.
 #[derive(Clone)]
 pub(crate) struct EngineSetup {
-    pub net: Option<Arc<NetService>>,
+    pub net: Option<Arc<dyn Fetcher>>,
     pub text: Arc<dyn TextMeasurer>,
     pub search_url: String,
     pub viewport: Size,
@@ -746,7 +746,7 @@ impl Engine {
     /// viewport.
     fn attach_script_runtime(&mut self) {
         let navigator = match &self.setup.net {
-            Some(net) => NavigatorInfo::from_config(net.config()),
+            Some(net) => NavigatorInfo::from_client(&net.client()),
             None => NavigatorInfo::default(),
         };
         let clock = self.clock.clone();

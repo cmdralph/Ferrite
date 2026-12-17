@@ -11,7 +11,7 @@ use ferrite_css::StyleMap;
 use ferrite_dom::{Document, NodeId};
 use ferrite_gfx::{CompatLog, ImageData, ImageKey, Size, TextMeasurer};
 use ferrite_layout::{ImageResources, LayoutTree};
-use ferrite_net::NetService;
+use ferrite_net::Fetcher;
 use ferrite_paint::DisplayList;
 use url::Url;
 
@@ -92,7 +92,7 @@ pub struct HeadlessPage {
 impl HeadlessPage {
     /// `net` is used for subresources (file: URLs for reftests); `None` =
     /// offline (only `data:` URLs load).
-    pub fn new(text: Arc<dyn TextMeasurer>, net: Option<Arc<NetService>>, viewport: Size) -> Self {
+    pub fn new(text: Arc<dyn TextMeasurer>, net: Option<Arc<dyn Fetcher>>, viewport: Size) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let compat = CompatLog::new();
         let sink = Arc::new(CollectingSink::default());

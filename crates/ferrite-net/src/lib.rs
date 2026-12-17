@@ -79,6 +79,7 @@ mod date;
 mod decode;
 mod error;
 mod fetch;
+mod fetcher;
 mod file;
 mod handle;
 mod hooks;
@@ -92,6 +93,7 @@ mod service;
 mod site;
 mod tls;
 mod util;
+mod wire;
 mod x509;
 
 pub use cache::{CacheStats, HttpCache};
@@ -100,6 +102,7 @@ pub use cookies::{Cookie, CookieJar, SameSite};
 pub use data_url::{DataUrl, forgiving_base64_decode, process_data_url};
 pub use date::{format_http_date, parse_cookie_date, parse_http_date};
 pub use error::{NetError, TimeoutPhase};
+pub use fetcher::{ClientInfo, Fetcher};
 pub use handle::{Canceller, FetchEvent, FetchEventSink, FetchHandle};
 pub use hooks::{
     InterceptDecision, NetObserver, RequestFinishedEvent, RequestInfo, RequestInterceptor,

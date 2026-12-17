@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use serde::{Deserialize, Serialize};
 use url::{Origin, Url};
 
 use crate::error::NetError;
@@ -12,7 +13,7 @@ use crate::site::Site;
 /// What the response will be used for (Fetch §2.2.5 "destination"). It
 /// selects the default `Accept` header, the `Sec-Fetch-Dest`/`-Mode`
 /// headers and cookie/same-site behavior.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Destination {
     /// A top-level navigation.
     Document,
@@ -67,7 +68,7 @@ impl Destination {
 }
 
 /// How cross-origin responses may be used (Fetch §2.2.5 "mode").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RequestMode {
     /// Only same-origin URLs, redirects included.
     SameOrigin,
@@ -93,7 +94,7 @@ impl RequestMode {
 }
 
 /// How redirects are handled (Fetch §2.2.5 "redirect mode").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RedirectMode {
     /// Follow redirects (up to [`crate::NetConfig::max_redirects`]).
     #[default]
@@ -106,7 +107,7 @@ pub enum RedirectMode {
 }
 
 /// Whether cookies are sent and stored (Fetch §2.2.5 "credentials mode").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CredentialsMode {
     /// Never send or store cookies.
     Omit,
@@ -119,7 +120,7 @@ pub enum CredentialsMode {
 
 /// How the HTTP cache is consulted (Fetch §2.2.5 "cache mode", processed
 /// in §4.6 "HTTP-network-or-cache fetch").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CacheMode {
     /// Use fresh responses, revalidate stale ones, store new ones.
     #[default]
@@ -137,7 +138,7 @@ pub enum CacheMode {
 }
 
 /// A referrer policy (W3C Referrer Policy §3).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReferrerPolicy {
     /// `no-referrer`.
     NoReferrer,
@@ -201,29 +202,33 @@ impl ReferrerPolicy {
 
 /// The request's referrer (Fetch §2.2.5 "referrer"). The engine resolves
 /// the spec's `"client"` value to the document URL before fetching.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Referrer {
     /// No referrer (`"no-referrer"`).
     #[default]
     NoReferrer,
     /// The URL of the referring document or resource.
-    Url(Url),
+    Url(#[serde(with = "crate::wire::url_string")] Url),
 }
 
 /// A fetch request. Construct with [`Request::get`], [`Request::new`] or
 /// [`Request::parse`] and adjust with the `with_*` builders or the public
 /// fields.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     /// The URL to fetch. Fragments are never sent.
+    #[serde(with = "crate::wire::url_string")]
     pub url: Url,
     /// The HTTP method.
+    #[serde(with = "crate::wire::method")]
     pub method: Method,
     /// Author headers. Hop-by-hop headers (`Connection`, `Host`,
     /// `Transfer-Encoding`, ...) are removed before sending; defaults
     /// (`Accept`, `User-Agent`, ...) are only added when absent.
+    #[serde(with = "crate::wire::headers")]
     pub headers: HeaderMap,
     /// The request body, if any.
+    #[serde(with = "crate::wire::option_bytes")]
     pub body: Option<Bytes>,
     /// What the response is for.
     pub destination: Destination,
@@ -249,6 +254,7 @@ pub struct Request {
     pub referrer_policy: ReferrerPolicy,
     /// The origin of the requesting document. `None` means the browser
     /// itself initiated the request (address bar, bookmarks).
+    #[serde(with = "crate::wire::origin::option")]
     pub origin: Option<Origin>,
     /// The site of the top-level document the request is made for. Used
     /// for third-party cookie decisions, SameSite, the interceptor's
@@ -261,6 +267,7 @@ pub struct Request {
     /// (`Sec-Fetch-User: ?1`).
     pub user_activated: bool,
     /// An overall deadline for the whole fetch, redirects included.
+    #[serde(with = "crate::wire::option_duration")]
     pub timeout: Option<Duration>,
     /// Whether a document-initiated request (`origin` is `Some`) may load
     /// `file:` URLs and app-registered schemes such as `ferrite:`. Web

@@ -3,13 +3,15 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use url::{Host, Origin, Url};
 
 use crate::psl::PublicSuffixList;
 
 /// A site: an opaque origin, or a scheme plus a registrable domain (or the
 /// host itself when it has none, e.g. an IP address or `localhost`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Site {
     /// The site of an opaque origin. Opaque sites are never same-site with
     /// anything (identity is not tracked across the API boundary).

@@ -470,7 +470,7 @@ fn scripted(net: bool) -> (HeadlessPage, Log) {
     let log: Log = Arc::default();
     let mut page = HeadlessPage::new(
         Arc::new(AhemFont),
-        net.then(common::net),
+        net.then(|| common::net() as Arc<dyn ferrite_net::Fetcher>),
         Size::new(800.0, 600.0),
     );
     page.set_script_engine(Some(Arc::new(FakeEngine { log: log.clone() })));

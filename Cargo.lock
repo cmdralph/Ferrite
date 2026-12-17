@@ -1759,6 +1759,7 @@ version = "0.1.0"
 dependencies = [
  "brotli",
  "bytes",
+ "ferrite-ipc",
  "flate2",
  "futures",
  "h2",
@@ -1767,6 +1768,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

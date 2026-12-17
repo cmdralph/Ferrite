@@ -46,7 +46,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use ferrite_gfx::{CompatLog, Size, TextMeasurer};
-use ferrite_net::NetService;
+use ferrite_net::Fetcher;
 
 pub use headless::{DEFAULT_LOAD_TIMEOUT, HeadlessPage};
 pub use messages::{EngineCommand, EngineEvent, Frame, InputEvent, SecurityState, TabId};
@@ -84,7 +84,7 @@ pub trait EventSink: Send + Sync {
 /// Shared services every tab uses.
 #[derive(Clone)]
 pub struct EngineConfig {
-    pub net: Arc<NetService>,
+    pub net: Arc<dyn Fetcher>,
     pub text: Arc<dyn TextMeasurer>,
     /// Template for non-URL address bar input; `%s` is the percent-encoded query.
     pub search_url: String,
