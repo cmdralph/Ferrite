@@ -30,6 +30,8 @@ use crate::process::pipe::{PipeReader, PipeWriter};
 use crate::process::protocol::{CallOp, CallReply, FetchRequest, FromRenderer, WireEvent};
 use crate::web_storage::{StorageNotice, StorageOp, StorageReply};
 
+mod boundary;
+
 /// Wait until no connection thread of any test is left.
 fn no_threads() {
     let start = Instant::now();

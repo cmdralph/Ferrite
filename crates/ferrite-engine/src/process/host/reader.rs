@@ -22,15 +22,6 @@ use crate::process::protocol::{
 };
 use crate::web_storage::{StorageNotice, StorageOp, StorageReply};
 
-/// How many bytes of messages a renderer may send per second (frames
-/// apart), sustained: the flood limit counts messages, and this counts what
-/// they weigh, so that a renderer cannot keep the reader busy with
-/// megabyte titles.
-const BYTES_PER_SECOND: usize = 128 << 20;
-/// How many bytes it may send at once after it was quiet: more than the
-/// largest request body (256 MiB) and a few `localStorage` values.
-const BYTE_BURST: usize = 512 << 20;
-
 /// Something no honest renderer does.
 #[derive(Debug)]
 struct Violation(String);
@@ -90,8 +81,9 @@ pub(super) fn read_loop(host: &Arc<Host>, mut input: impl Read) -> Option<String
             Instant::now(),
         ),
         bytes: Bucket::new(
-            u32::try_from(BYTES_PER_SECOND / protocol::BYTES_PER_TOKEN).unwrap_or(u32::MAX),
-            u32::try_from(BYTE_BURST / protocol::BYTES_PER_TOKEN).unwrap_or(u32::MAX),
+            u32::try_from(host.limits.bytes_per_second / protocol::BYTES_PER_TOKEN)
+                .unwrap_or(u32::MAX),
+            u32::try_from(host.limits.byte_burst / protocol::BYTES_PER_TOKEN).unwrap_or(u32::MAX),
             Instant::now(),
         ),
         document: None,

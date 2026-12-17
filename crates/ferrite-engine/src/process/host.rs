@@ -139,6 +139,15 @@ pub struct ProcessLimits {
     /// How many events it may send at once after it was quiet. Default
     /// 4,000.
     pub event_burst: u32,
+    /// What the messages of a renderer (frames apart) may weigh together,
+    /// per second: the limit on events counts messages, and a megabyte of
+    /// title costs as much as an empty one. More is waited for like events.
+    /// Default 128 MiB.
+    pub bytes_per_second: usize,
+    /// How many bytes it may send at once after it was quiet: more than the
+    /// largest request body (256 MiB) and a few `localStorage` values.
+    /// Default 512 MiB.
+    pub byte_burst: usize,
     /// `keepalive` fetches (Fetch §5.6) of a renderer that ends go on for at
     /// most this long. Default 30 s.
     pub keepalive_grace: Duration,
@@ -156,6 +165,8 @@ impl Default for ProcessLimits {
             write_stall: Duration::from_secs(60),
             events_per_second: 2000,
             event_burst: 4000,
+            bytes_per_second: 128 << 20,
+            byte_burst: 512 << 20,
             keepalive_grace: Duration::from_secs(30),
         }
     }

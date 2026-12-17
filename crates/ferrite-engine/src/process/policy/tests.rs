@@ -1816,7 +1816,7 @@ fn back_reaches_every_entry_however_many_documents_came_after() {
         t.visit(&page, &page, &page);
     }
     // More than 1,024 documents later: Back to the first.
-    assert!(MAX_ASKED / 100 > 1024);
+    const { assert!(MAX_ASKED / 100 > 1024) };
     t.policy.command(&EngineCommand::GoBack);
     t.fetch_document(Tab::browser_request(first), first)
         .expect("the browser lets the user go back");
