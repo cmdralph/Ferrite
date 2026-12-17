@@ -2,6 +2,7 @@
 //! process's [`NetService`] or a pipe to the browser's.
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::handle::{Canceller, FetchEventSink};
 use crate::request::Request;
@@ -35,6 +36,17 @@ pub trait Fetcher: Send + Sync {
 
     /// What `navigator` reports.
     fn client(&self) -> ClientInfo;
+
+    /// What `document.cookie` reads in the document `url` of a tab whose
+    /// top-level document is `url` too: every cookie a request from it would
+    /// carry, except `HttpOnly` ones.
+    fn document_cookies(&self, _url: &Url) -> String {
+        String::new()
+    }
+
+    /// An assignment to `document.cookie` in the document `url`. Scripts can
+    /// neither create nor replace `HttpOnly` cookies.
+    fn set_document_cookie(&self, _url: &Url, _cookie: &str) {}
 }
 
 impl Fetcher for NetService {
