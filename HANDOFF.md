@@ -352,9 +352,8 @@ Checked 2026-12-17 on the last code commit of pass 5, macOS arm64, Rust 1.99.1.
   (private, `cmdralph/Ferrite`) is a secondary copy; `origin` is kept free for
   the main host, which is not chosen yet.
 - **Uncommitted changes:** none.
-- **Worktrees and branches:** the workers' worktrees of pass 5 under
-  `.claude/worktrees/` and their branches are merged and still there. They
-  take disk space; removing them needs the owner's OK.
+- **Worktrees and branches:** only the main checkout, `main` and the merged
+  `m4-pass5`; the workers' ones were removed on 2026-12-17 with the owner's OK.
 
 - **Results at `01f18a34`** (the last code commit):
 
