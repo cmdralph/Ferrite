@@ -585,6 +585,40 @@ fn regular_expression_group_counts_throw() {
 
 /// Regular expression literals at the scanner's bounds compile and run, in
 /// scripts, `eval` and `Function`.
+/// Literals are as long as the patterns of `RegExp` can be, and no longer,
+/// evaluated or not.
+#[test]
+fn long_regular_expressions_throw() {
+    let mut realm = realm();
+    let r = realm.as_mut();
+    let longest = "a".repeat(1 << 20);
+    for source in [
+        format!("/{longest}/.source.length + ''"),
+        format!("new RegExp('{longest}').source.length + ''"),
+    ] {
+        assert_eq!(outcome(r, &source), "1048576");
+    }
+    for source in [
+        format!("/{longest}a/"),
+        format!("if (0) x = /{longest}a/gi;"),
+        format!("if (0) x = /{}/;", "\\a".repeat((1 << 19) + 1)),
+        format!("(0, eval)('/{longest}a/')"),
+        format!("function unused() {{ return /{longest}[a/]/u; }}"),
+    ] {
+        assert_too_deep("a long literal", &outcome(r, &source));
+    }
+    // No literals, though a `/` begins and ends them.
+    for source in [
+        format!("x = 1; /* {longest}a */ ''"),
+        format!("// {longest}a/\n''"),
+        format!("'/{longest}a/'.length + ''"),
+        format!("var y = 4; x = 1 + y / 2 + ' {longest}' / 2; x + ''"),
+    ] {
+        let outcome = outcome(r, &source);
+        assert!(!outcome.contains("Error"), "{outcome}");
+    }
+}
+
 #[test]
 fn regular_expressions_at_the_bounds_run() {
     on_tab_thread(|| {
