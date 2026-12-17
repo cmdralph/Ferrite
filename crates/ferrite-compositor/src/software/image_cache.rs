@@ -175,6 +175,69 @@ impl ImageCache {
         }
     }
 
+    /// The mip level [`get`](Self::get) builds for `ratio`.
+    fn level_for(ratio: f32, mipmap: bool) -> usize {
+        if mipmap && ratio.is_finite() && ratio > 0.0 && ratio < 0.5 {
+            ((1.0 / ratio).log2().floor() as usize).min(MAX_MIP_LEVELS)
+        } else {
+            0
+        }
+    }
+
+    /// How many pixels [`get`](Self::get) would still have to read to build
+    /// the pixmap for `ratio`: the source's, when it is not uploaded yet,
+    /// and each mip level's parent. Zero when everything is there. The
+    /// work of drawing an image is this, charged when it is built, not
+    /// every time the image is drawn.
+    pub fn build_pixels(
+        &self,
+        key: ImageKey,
+        image: &Arc<ImageData>,
+        ratio: f32,
+        mipmap: bool,
+    ) -> u64 {
+        let cached = self
+            .entries
+            .get(&key)
+            .filter(|e| Arc::ptr_eq(&e.source, image));
+        let (mut w, mut h) = (u64::from(image.width), u64::from(image.height));
+        let mut pixels = if cached.is_none() { w * h } else { 0 };
+        let have = cached.map_or(0, |e| e.levels.len());
+        for level in 1..=Self::level_for(ratio, mipmap) {
+            if w <= 1 && h <= 1 {
+                break;
+            }
+            // Level `level` is made from level `level - 1`.
+            if level >= have {
+                pixels += w * h;
+            }
+            w = w.div_ceil(2);
+            h = h.div_ceil(2);
+        }
+        pixels
+    }
+
+    /// How many pixels [`get_pixelated`](Self::get_pixelated) would still
+    /// have to write for the factors `(kx, ky)`.
+    pub fn build_pixels_pixelated(
+        &self,
+        key: ImageKey,
+        image: &Arc<ImageData>,
+        kx: u32,
+        ky: u32,
+    ) -> u64 {
+        let cached = self
+            .entries
+            .get(&key)
+            .filter(|e| Arc::ptr_eq(&e.source, image));
+        let (w, h) = (u64::from(image.width), u64::from(image.height));
+        let upload = if cached.is_none() { w * h } else { 0 };
+        if cached.is_some_and(|e| e.pixelated.iter().any(|(k, _)| *k == (kx, ky))) {
+            return upload;
+        }
+        upload + w * h * u64::from(kx) * u64::from(ky)
+    }
+
     /// The pixmap to sample for drawing `image` with a device/source scale
     /// ratio of `ratio` (≤ 1 minifies). `mipmap` selects a box-filtered level
     /// whose remaining ratio is in `(0.5, 1]`.
@@ -187,11 +250,7 @@ impl ImageCache {
     ) -> Option<&Pixmap> {
         let frame = self.frame;
         self.ensure(key, image)?;
-        let want = if mipmap && ratio.is_finite() && ratio > 0.0 && ratio < 0.5 {
-            ((1.0 / ratio).log2().floor() as usize).min(MAX_MIP_LEVELS)
-        } else {
-            0
-        };
+        let want = Self::level_for(ratio, mipmap);
         // Build missing levels.
         let have = self.entries.get(&key).map_or(0, |e| e.levels.len());
         if want >= have {
@@ -219,6 +278,35 @@ impl ImageCache {
         let idx = want.min(e.levels.len().saturating_sub(1));
         e.levels.get(idx)
     }
+}
+
+/// `image` as a premultiplied pixmap of `width` x `height` pixels, each
+/// taken from the source pixel at its center by nearest neighbour. What it
+/// costs follows the pixels written, never the image's size: the way to
+/// draw a large image when the work for building its mip levels is not
+/// there. `None` when the sizes make no pixmap.
+pub(crate) fn sampled(image: &ImageData, width: u32, height: u32) -> Option<Pixmap> {
+    let (w, h) = (image.width as usize, image.height as usize);
+    if w == 0 || h == 0 || image.rgba.len() != w * h * 4 {
+        return None;
+    }
+    let mut pm = Pixmap::new(width, height)?;
+    let (ow, oh) = (width as usize, height as usize);
+    let columns: Vec<usize> = (0..ow).map(|x| (x * 2 + 1) * w / (2 * ow)).collect();
+    for (y, row) in pm.data_mut().chunks_exact_mut(ow * 4).enumerate() {
+        let sy = ((y * 2 + 1) * h / (2 * oh)).min(h - 1);
+        let line = image.rgba.get(sy * w * 4..(sy + 1) * w * 4).unwrap_or(&[]);
+        for (d, &sx) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            if let Some(s) = line.get(sx.min(w - 1) * 4..sx.min(w - 1) * 4 + 4) {
+                let a = u32::from(s[3]);
+                d[0] = mul255(u32::from(s[0]), a) as u8;
+                d[1] = mul255(u32::from(s[1]), a) as u8;
+                d[2] = mul255(u32::from(s[2]), a) as u8;
+                d[3] = s[3];
+            }
+        }
+    }
+    Some(pm)
 }
 
 /// Straight RGBA8 → premultiplied pixmap, box-downsampled by an integer
@@ -341,6 +429,37 @@ mod tests {
         // Too large to upscale: the base level.
         let p = c.get_pixelated(ImageKey(1), &img, 1 << 20, 1).unwrap();
         assert_eq!(p.width(), 2);
+    }
+
+    #[test]
+    fn building_is_counted_once() {
+        let mut c = ImageCache::default();
+        let img = Arc::new(ImageData::new(64, 64, vec![255; 64 * 64 * 4]).unwrap());
+        // Upload (64 x 64) and two levels (64 x 64, then 32 x 32 read).
+        let want = 64 * 64 + 64 * 64 + 32 * 32;
+        assert_eq!(c.build_pixels(ImageKey(1), &img, 0.2, true), want);
+        assert_eq!(c.build_pixels(ImageKey(1), &img, 1.0, true), 64 * 64);
+        c.get(ImageKey(1), &img, 0.2, true).unwrap();
+        assert_eq!(c.build_pixels(ImageKey(1), &img, 0.2, true), 0);
+        assert_eq!(c.build_pixels(ImageKey(1), &img, 1.0, true), 0);
+        // A deeper level only costs what is missing.
+        assert_eq!(c.build_pixels(ImageKey(1), &img, 0.1, true), 16 * 16);
+    }
+
+    #[test]
+    fn sampling_costs_what_it_writes() {
+        let mut data = vec![0u8; 8 * 4 * 4];
+        for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = if i % 8 < 4 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+        }
+        let img = ImageData::new(8, 4, data).unwrap();
+        let pm = sampled(&img, 2, 1).unwrap();
+        assert_eq!(pm.data(), &[255, 0, 0, 255, 0, 0, 255, 255]);
+        assert!(sampled(&img, 0, 1).is_none());
     }
 
     #[test]

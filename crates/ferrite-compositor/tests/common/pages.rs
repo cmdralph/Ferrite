@@ -113,7 +113,9 @@ fn click_catcher(_w: f32, _h: f32) -> String {
          .card{width:300px;height:120px;border-radius:12px;background:#fff;margin:10px;padding:12px}",
         &format!(
             "<main>{}</main><div class=catch></div>",
-            (0..6).map(|_| "<div class=card>menu</div>").collect::<String>()
+            (0..6)
+                .map(|_| "<div class=card>menu</div>")
+                .collect::<String>()
         ),
     )
 }
@@ -156,16 +158,17 @@ fn sticky_header(_w: f32, _h: f32) -> String {
 fn avatars(_w: f32, _h: f32) -> String {
     let img = png_url(256, 256);
     let one = |i: usize| {
-        format!(
-            "<div class=u><img src='{img}'><div><b>User {i}</b><br>online</div></div>"
-        )
+        format!("<div class=u><img src='{img}'><div><b>User {i}</b><br>online</div></div>")
     };
     doc(
         ".u{display:flex;gap:12px;align-items:center;padding:10px;border-bottom:1px solid #eee}\
          img{width:48px;height:48px;border-radius:50%;object-fit:cover}\
          .list{width:360px;margin:20px;border-radius:12px;overflow:hidden;background:#fff;\
          box-shadow:0 2px 8px rgba(0,0,0,.2)}",
-        &format!("<div class=list>{}</div>", (0..14).map(one).collect::<String>()),
+        &format!(
+            "<div class=list>{}</div>",
+            (0..14).map(one).collect::<String>()
+        ),
     )
 }
 
@@ -194,7 +197,9 @@ fn grayscale_logos(_w: f32, _h: f32) -> String {
          img{width:150px;height:60px;filter:grayscale(1);opacity:.7}",
         &format!(
             "<div class=logos>{}</div>",
-            (0..6).map(|_| format!("<img src='{img}'>")).collect::<String>()
+            (0..6)
+                .map(|_| format!("<img src='{img}'>"))
+                .collect::<String>()
         ),
     )
 }
@@ -202,7 +207,10 @@ fn grayscale_logos(_w: f32, _h: f32) -> String {
 fn rounded_table(_w: f32, _h: f32) -> String {
     let body: String = (0..30)
         .map(|i| {
-            format!("<tr><td>Name {i}</td><td>value {}</td><td>status</td></tr>", i * 7)
+            format!(
+                "<tr><td>Name {i}</td><td>value {}</td><td>status</td></tr>",
+                i * 7
+            )
         })
         .collect();
     doc(
@@ -228,11 +236,7 @@ fn code_blocks(_w: f32, _h: f32) -> String {
 fn carousel(_w: f32, _h: f32) -> String {
     let img = png_url(800, 500);
     let slides: String = (0..10)
-        .map(|i| {
-            format!(
-                "<div class=s><img src='{img}'><b>Slide {i}</b></div>"
-            )
-        })
+        .map(|i| format!("<div class=s><img src='{img}'><b>Slide {i}</b></div>"))
         .collect();
     doc(
         ".car{margin:20px;border-radius:16px;overflow:hidden;background:#111}\
@@ -280,7 +284,10 @@ fn gradient_buttons(_w: f32, _h: f32) -> String {
         &format!(
             "<div class=bar>{}</div>",
             (0..12)
-                .map(|i| format!("<span class='btn{}'>Button {i}</span>", if i % 2 == 0 { "" } else { " b2" }))
+                .map(|i| format!(
+                    "<span class='btn{}'>Button {i}</span>",
+                    if i % 2 == 0 { "" } else { " b2" }
+                ))
                 .collect::<String>()
         ),
     )
@@ -306,7 +313,9 @@ fn sidebar_layout(_w: f32, _h: f32) -> String {
          .m{flex:1}.c{background:#fff;border-radius:12px;margin-bottom:12px;padding:16px;height:100px}",
         &format!(
             "<div class=l><aside>Menu</aside><div class=m>{}</div></div>",
-            (0..12).map(|i| format!("<div class=c>Item {i}</div>")).collect::<String>()
+            (0..12)
+                .map(|i| format!("<div class=c>Item {i}</div>"))
+                .collect::<String>()
         ),
     )
 }
@@ -332,7 +341,9 @@ fn dropdown_menu(_w: f32, _h: f32) -> String {
          .mi{padding:10px;border-radius:6px}.r{height:48px;padding:12px}",
         &format!(
             "<div class=nav>Nav<div class=menu>{}</div></div>{}",
-            (0..6).map(|i| format!("<div class=mi>Option {i}</div>")).collect::<String>(),
+            (0..6)
+                .map(|i| format!("<div class=mi>Option {i}</div>"))
+                .collect::<String>(),
             rows(20, "r")
         ),
     )
@@ -356,7 +367,9 @@ fn pills(_w: f32, _h: f32) -> String {
          .tag{padding:4px 10px;border-radius:999px;background:#e0e7ff;color:#1e3a8a;font-size:13px}",
         &format!(
             "<div class=tags>{}</div>",
-            (0..300).map(|i| format!("<span class=tag>tag{i}</span>")).collect::<String>()
+            (0..300)
+                .map(|i| format!("<span class=tag>tag{i}</span>"))
+                .collect::<String>()
         ),
     )
 }
@@ -365,7 +378,9 @@ fn kanban(_w: f32, _h: f32) -> String {
     let col = |n: usize| {
         format!(
             "<div class=col><h3>Column {n}</h3>{}</div>",
-            (0..8).map(|i| format!("<div class=k>Task {i}</div>")).collect::<String>()
+            (0..8)
+                .map(|i| format!("<div class=k>Task {i}</div>"))
+                .collect::<String>()
         )
     };
     doc(
@@ -373,7 +388,10 @@ fn kanban(_w: f32, _h: f32) -> String {
          .col{width:260px;background:#f1f3f9;border-radius:10px;padding:10px;max-height:80vh;overflow:auto}\
          .k{background:#fff;border-radius:8px;padding:10px;margin-bottom:8px;height:60px;\
          box-shadow:0 1px 3px rgba(0,0,0,.2)}h3{margin:0 0 8px}",
-        &format!("<div class=board>{}</div>", (0..5).map(col).collect::<String>()),
+        &format!(
+            "<div class=board>{}</div>",
+            (0..5).map(col).collect::<String>()
+        ),
     )
 }
 
@@ -384,7 +402,9 @@ fn gallery(_w: f32, _h: f32) -> String {
          img{width:100%;display:block;margin-bottom:12px;border-radius:12px}",
         &format!(
             "<div class=g>{}</div>",
-            (0..24).map(|_| format!("<img src='{img}'>")).collect::<String>()
+            (0..24)
+                .map(|_| format!("<img src='{img}'>"))
+                .collect::<String>()
         ),
     )
 }
@@ -397,7 +417,9 @@ fn modal_blurred_page(_w: f32, _h: f32) -> String {
          border-radius:14px;padding:16px;box-shadow:0 12px 40px rgba(0,0,0,.35)}",
         &format!(
             "<div class=page>{}</div><div class=dlg>Settings</div>",
-            (0..8).map(|i| format!("<div class=card>Card {i}</div>")).collect::<String>()
+            (0..8)
+                .map(|i| format!("<div class=card>Card {i}</div>"))
+                .collect::<String>()
         ),
     )
 }
@@ -435,7 +457,9 @@ fn mix_of_shadows(_w: f32, _h: f32) -> String {
          box-shadow:0 6px 20px rgba(0,0,0,.18),0 1px 3px rgba(0,0,0,.2)}",
         &format!(
             "<div class=g>{}</div>",
-            (0..9).map(|i| format!("<div class=c>Card {i}</div>")).collect::<String>()
+            (0..9)
+                .map(|i| format!("<div class=c>Card {i}</div>"))
+                .collect::<String>()
         ),
     )
 }
@@ -449,7 +473,9 @@ fn video_overlay(_w: f32, _h: f32) -> String {
          background:linear-gradient(transparent,rgba(0,0,0,.8))}\
          .play{position:absolute;left:45%;top:40%;width:72px;height:72px;border-radius:50%;\
          background:rgba(255,255,255,.85)}",
-        &format!("<div class=v><img src='{img}'><div class=play></div><div class=bar>0:42</div></div>"),
+        &format!(
+            "<div class=v><img src='{img}'><div class=play></div><div class=bar>0:42</div></div>"
+        ),
     )
 }
 
@@ -472,45 +498,150 @@ fn chat(_w: f32, _h: f32) -> String {
         &format!(
             "<div class=chat>{}</div>",
             (0..16)
-                .map(|i| format!("<div class='m{}'>message number {i}</div>", if i % 3 == 0 { " me" } else { "" }))
+                .map(|i| format!(
+                    "<div class='m{}'>message number {i}</div>",
+                    if i % 3 == 0 { " me" } else { "" }
+                ))
                 .collect::<String>()
         ),
     )
 }
 
 pub const PAGES: &[Page] = &[
-    Page { name: "app_shell", html: app_shell },
-    Page { name: "app_shell_no_wrapper", html: app_shell_no_wrapper },
-    Page { name: "cards_1200", html: cards_1200 },
-    Page { name: "cards_4000", html: cards_4000 },
-    Page { name: "one_big_photo", html: one_big_photo },
-    Page { name: "modal_over_cards", html: modal_over_cards },
-    Page { name: "click_catcher", html: click_catcher },
-    Page { name: "spinner_beside_shell", html: spinner_beside_shell },
-    Page { name: "hero_radial", html: hero_radial },
-    Page { name: "sticky_header", html: sticky_header },
-    Page { name: "avatars", html: avatars },
-    Page { name: "opacity_fades", html: opacity_fades },
-    Page { name: "grayscale_logos", html: grayscale_logos },
-    Page { name: "rounded_table", html: rounded_table },
-    Page { name: "code_blocks", html: code_blocks },
-    Page { name: "carousel", html: carousel },
-    Page { name: "dark_panels", html: dark_panels },
-    Page { name: "nested_rounded", html: nested_rounded },
-    Page { name: "gradient_buttons", html: gradient_buttons },
-    Page { name: "long_article", html: long_article },
-    Page { name: "sidebar_layout", html: sidebar_layout },
-    Page { name: "toasts", html: toasts },
-    Page { name: "dropdown_menu", html: dropdown_menu },
-    Page { name: "form_inputs", html: form_inputs },
-    Page { name: "pills", html: pills },
-    Page { name: "kanban", html: kanban },
-    Page { name: "gallery", html: gallery },
-    Page { name: "modal_blurred_page", html: modal_blurred_page },
-    Page { name: "pie_charts", html: pie_charts },
-    Page { name: "skeleton", html: skeleton },
-    Page { name: "mix_of_shadows", html: mix_of_shadows },
-    Page { name: "video_overlay", html: video_overlay },
-    Page { name: "tooltip_stack", html: tooltip_stack },
-    Page { name: "chat", html: chat },
+    Page {
+        name: "app_shell",
+        html: app_shell,
+    },
+    Page {
+        name: "app_shell_no_wrapper",
+        html: app_shell_no_wrapper,
+    },
+    Page {
+        name: "cards_1200",
+        html: cards_1200,
+    },
+    Page {
+        name: "cards_4000",
+        html: cards_4000,
+    },
+    Page {
+        name: "one_big_photo",
+        html: one_big_photo,
+    },
+    Page {
+        name: "modal_over_cards",
+        html: modal_over_cards,
+    },
+    Page {
+        name: "click_catcher",
+        html: click_catcher,
+    },
+    Page {
+        name: "spinner_beside_shell",
+        html: spinner_beside_shell,
+    },
+    Page {
+        name: "hero_radial",
+        html: hero_radial,
+    },
+    Page {
+        name: "sticky_header",
+        html: sticky_header,
+    },
+    Page {
+        name: "avatars",
+        html: avatars,
+    },
+    Page {
+        name: "opacity_fades",
+        html: opacity_fades,
+    },
+    Page {
+        name: "grayscale_logos",
+        html: grayscale_logos,
+    },
+    Page {
+        name: "rounded_table",
+        html: rounded_table,
+    },
+    Page {
+        name: "code_blocks",
+        html: code_blocks,
+    },
+    Page {
+        name: "carousel",
+        html: carousel,
+    },
+    Page {
+        name: "dark_panels",
+        html: dark_panels,
+    },
+    Page {
+        name: "nested_rounded",
+        html: nested_rounded,
+    },
+    Page {
+        name: "gradient_buttons",
+        html: gradient_buttons,
+    },
+    Page {
+        name: "long_article",
+        html: long_article,
+    },
+    Page {
+        name: "sidebar_layout",
+        html: sidebar_layout,
+    },
+    Page {
+        name: "toasts",
+        html: toasts,
+    },
+    Page {
+        name: "dropdown_menu",
+        html: dropdown_menu,
+    },
+    Page {
+        name: "form_inputs",
+        html: form_inputs,
+    },
+    Page {
+        name: "pills",
+        html: pills,
+    },
+    Page {
+        name: "kanban",
+        html: kanban,
+    },
+    Page {
+        name: "gallery",
+        html: gallery,
+    },
+    Page {
+        name: "modal_blurred_page",
+        html: modal_blurred_page,
+    },
+    Page {
+        name: "pie_charts",
+        html: pie_charts,
+    },
+    Page {
+        name: "skeleton",
+        html: skeleton,
+    },
+    Page {
+        name: "mix_of_shadows",
+        html: mix_of_shadows,
+    },
+    Page {
+        name: "video_overlay",
+        html: video_overlay,
+    },
+    Page {
+        name: "tooltip_stack",
+        html: tooltip_stack,
+    },
+    Page {
+        name: "chat",
+        html: chat,
+    },
 ];

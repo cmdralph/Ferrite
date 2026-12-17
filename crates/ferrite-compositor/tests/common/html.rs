@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use ferrite_compositor::software::{
-    Rgba8Image, SoftwareCompositor, SoftwareRasterizer, diff_images, render,
+    Rgba8Image, SoftwareCompositor, SoftwareRasterizer, diff_images,
 };
 use ferrite_compositor::{
     Capabilities, CompositeStats, Compositor, Driver, FrameParams, RasterLayer,
@@ -115,9 +115,29 @@ pub fn params(width: f32, height: f32) -> FrameParams {
     }
 }
 
-/// The reference: everything drawn by the software backend itself.
+/// The reference: everything drawn by the software backend itself, under no
+/// work cap at all, and nothing simplified.
 pub fn reference(list: &DisplayList, p: &FrameParams) -> Rgba8Image {
-    render(list, p, Arc::new(AhemFont))
+    struct NoFallback;
+    impl ferrite_compositor::FallbackRasterizer for NoFallback {
+        fn rasterize(
+            &mut self,
+            _: &[DisplayItem],
+            _: &std::collections::BTreeMap<ImageKey, Arc<ImageData>>,
+            _: &Transform2D,
+            _: Rect,
+            _: f32,
+        ) -> Option<RasterLayer> {
+            None
+        }
+    }
+    let mut c = SoftwareCompositor::new(Arc::new(AhemFont));
+    c.set_work_cap(u64::MAX / 4);
+    Driver::new().composite(list, p, &HashMap::new(), &mut c, &mut NoFallback);
+    assert!(!c.work_refused(), "the reference simplified something");
+    c.take_pixmap()
+        .map(|pm| Rgba8Image::from_pixmap(&pm))
+        .unwrap_or_else(|| Rgba8Image::new(1, 1))
 }
 
 /// A software backend that declares the capabilities of the GPUI backend:

@@ -19,8 +19,9 @@ use pages::PAGES;
 /// drawn through a layer round differently from fills drawn directly, and
 /// the corners of rounded clips are anti-aliased in two steps.
 const TOLERANCE: u8 = 6;
-/// Pixels beyond the tolerance a page may have (corners of clips).
-const MAX_DIFFERING_PERMILLE: u64 = 2;
+/// Pixels beyond the tolerance a page may have: the anti-aliased corners of
+/// rounded clips (the most any page has is 37, avatars at 1280x800).
+const MAX_DIFFERING: u64 = 100;
 
 fn survey() -> bool {
     std::env::var_os("FERRITE_SURVEY").is_some()
@@ -31,7 +32,8 @@ fn run_window(width: f32, height: f32) {
     let mut failures = Vec::new();
     for page in PAGES {
         let list = paint(&(page.html)(width, height), width, height);
-        list.validate_untrusted().unwrap_or_else(|e| panic!("{}: {e}", page.name));
+        list.validate_untrusted()
+            .unwrap_or_else(|e| panic!("{}: {e}", page.name));
         let mut window = Window::new();
         let frames = 3;
         for k in 0..frames {
@@ -59,9 +61,12 @@ fn run_window(width: f32, height: f32) {
                     worst
                 );
             }
-            let allowed = u64::from(img.width) * u64::from(img.height) * MAX_DIFFERING_PERMILLE / 1000;
+            let allowed = MAX_DIFFERING;
             if stats.degraded != 0 {
-                failures.push(format!("{} frame {k}: degraded {}", page.name, stats.degraded));
+                failures.push(format!(
+                    "{} frame {k}: degraded {}",
+                    page.name, stats.degraded
+                ));
             }
             if bad > allowed {
                 failures.push(format!(
@@ -78,7 +83,11 @@ fn run_window(width: f32, height: f32) {
             }
         }
     }
-    assert!(failures.is_empty(), "{width}x{height}:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{width}x{height}:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
