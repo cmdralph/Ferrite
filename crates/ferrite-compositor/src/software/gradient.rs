@@ -1187,7 +1187,6 @@ mod tests {
                     "{geom:?} {extend:?}"
                 );
                 let (worst, over) = compare_with_exact(&painter);
-                let pixels = area.area() as usize;
                 match extend {
                     // Continuous: no pixel is more than a step off.
                     ExtendMode::Clamp => {
@@ -1196,9 +1195,13 @@ mod tests {
                     }
                     // The seam between periods jumps from the last color to
                     // the first, and which side of it a pixel falls on may
-                    // differ: a thin line, never an area.
+                    // differ: a handful of pixels (4 measured, in 156,821),
+                    // not a line of them.
                     ExtendMode::Repeat => {
-                        assert!(over * 100 <= pixels, "{geom:?}: {over} of {pixels}");
+                        assert!(
+                            over <= 16,
+                            "{geom:?}: {over} pixels off by more than a step"
+                        );
                     }
                 }
             }
@@ -1218,15 +1221,18 @@ mod tests {
         )
         .unwrap();
         let area = IRect::new(0, 0, 640, 200);
+        // Slanted, so the table is used (an axis-aligned line is a row or
+        // a column of colors).
         let geom = Geometry::Linear {
             start: Point::new(0.0, 0.0),
-            end: Point::new(640.0, 0.0),
+            end: Point::new(640.0, 90.0),
         };
         let painter = Painter::new(&area, &Transform::identity(), 1.0, &ramp, &geom);
+        assert!(matches!(painter.source, Source::Lookup(..)));
         let (_, over) = compare_with_exact(&painter);
-        // Only the column the hard stop falls in may differ (a row, or the
-        // pixels around the stop at a slant).
-        assert!(over <= 2 * 200, "{over}");
+        // Only pixels the hard stop falls through may differ (3 measured,
+        // in 128,000), not a whole line of the 200 rows.
+        assert!(over <= 8, "{over}");
     }
 
     #[test]

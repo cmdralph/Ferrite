@@ -623,14 +623,16 @@ pub enum ValidationError {
 ///
 pub const MAX_NESTING: usize = 2048;
 /// Items one display list received from another process may hold. Every
-/// frame the compositor hashes and walks the whole list (a few tens of
-/// nanoseconds an item, measured with `examples/worst_case.rs`), and the
-/// message limit (600 MiB) allows ten million items and more: a limit keeps
-/// that to tens of milliseconds. The engine emits about one item per box
-/// background, border, text line and image. Of the 9,135 reftests of the
-/// suite (`tests/README.md`) the median list has 5 items, the 99th
-/// percentile 239 and the largest 288,288 (a stress test that makes a
-/// hundred thousand boxes); the limit is about twice that.
+/// frame the compositor hashes and walks the whole list, cached layers
+/// included: about 25 to 35 nanoseconds an item (measured with
+/// `examples/worst_case.rs`: 7 ms to walk and 5 ms to index 524,286 native
+/// fills, plus the hash), where the message limit (600 MiB) allows ten
+/// million items and more. The limit is set by that cost, about 20 ms a
+/// frame at most, and not by a page: the engine emits about one item per box
+/// background, border, text line and image, and the 9,135 reftests of the
+/// suite (`tests/README.md`) have a median of 5 items, a 99th percentile of
+/// 239 and a largest of 288,288 (a stress test with a hundred thousand
+/// boxes). Pages with hundreds of thousands of items are not measured here.
 pub const MAX_ITEMS: usize = 1 << 19;
 /// Gradient stops one gradient may hold.
 pub const MAX_STOPS: usize = 1 << 16;

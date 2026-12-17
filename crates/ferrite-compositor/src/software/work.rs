@@ -135,10 +135,13 @@ pub fn filter_per_pixel(f: &ferrite_paint::Filter) -> u64 {
 }
 
 /// The least one pixel of a gradient costs when it is made from a table with
-/// `table` work a pixel: at a quarter of the resolution, scaled up and
-/// written to the layer.
+/// `table` work a pixel: the lesser of full resolution written to the layer
+/// and a quarter of the resolution scaled up and written (which costs more
+/// than full resolution for all but conic gradients).
 pub const fn gradient_floor(table: u64) -> u64 {
-    table / 16 + UPSCALE_QUARTER + COPY
+    let quarter = table / 16 + UPSCALE_QUARTER + COPY;
+    let full = table + COPY;
+    if quarter < full { quarter } else { full }
 }
 
 /// The work of one frame or layer.
