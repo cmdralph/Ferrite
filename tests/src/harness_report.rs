@@ -277,7 +277,8 @@ const HEADER: &str = "\
 # A test whose harness status is not OK also lists its passing subtests (PASS lines): a test
 # that gets further reveals subtests, and these tell which ones used to pass.
 # Names over 200 characters are cut and end in `…#<hash of the whole name>`.
-# The checkout's location in a name is `file:///wpt/` (the WPT root), whatever the checkout.
+# The checkout's location in a name is `file:///wpt/` (the WPT root), whatever the checkout; the
+# address of the test server (`127.0.0.1:<port>`) is `web-platform.test:8000`, whatever the port.
 # An id with a `?query` is a variant of a test file (`<meta name=variant>`, `// META: variant=`).
 # `wpt run` fails when a test regresses: it is NOTRUN, crashes or times out, its harness stops
 # being OK, fewer subtests pass, a subtest fails that is not listed here, or a listed passing
@@ -615,6 +616,26 @@ pub fn testing_md_section(record: &RunRecord, baseline_len: usize) -> String {
         record.jobs,
         total.tests.total(),
         record.wall_seconds
+    );
+    s.push('\n');
+    let python = results
+        .iter()
+        .filter(|r| {
+            r.notes
+                .iter()
+                .any(|n| n.starts_with("server: no Python handler"))
+        })
+        .count();
+    let _ = writeln!(
+        s,
+        "The tests are loaded from a loopback HTTP server (`tests/src/server.rs`: \
+         `http://127.0.0.1:<port>`, shown in names and messages as `http://web-platform.test:8000`), \
+         as WPT's server serves them; reftests are loaded from `file:` URLs. The server serves the \
+         files below the vendored WPT root with WPT's MIME types and `.headers` files, builds the \
+         wrapper documents of `.any.js` and `.window.js` files, and substitutes `{{{{host}}}}`, \
+         `{{{{ports[http][0]}}}}`, `{{{{location[...]}}}}` and `{{{{GET[...]}}}}` in `.sub.` files. \
+         It has no Python handlers (a request for one is a 404: {python} tests that ran asked for \
+         one), no other host names and no TLS, so tests that need those are NOTRUN or fail."
     );
     s.push('\n');
     s.push_str(MD_HEADER);

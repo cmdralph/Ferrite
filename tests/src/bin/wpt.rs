@@ -831,7 +831,7 @@ fn cmd_show(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
             Load::Url => "loaded by URL",
             Load::PreprocessHtml => "preprocessed HTML",
             Load::PreprocessXhtml => "XML with root-relative URLs mapped",
-            Load::Wrapper => "wrapper document",
+            Load::Http => "served by the loopback server",
         };
         let items = renderer
             .display_list(doc)
@@ -960,7 +960,7 @@ fn cmd_list(locations: &Locations, o: &Options) -> Result<ExitCode, String> {
 fn wrapper_documents(entries: &[TestEntry]) -> usize {
     entries
         .iter()
-        .filter(|e| e.doc.load == Load::Wrapper && testharness::script_id(&e.id).is_some())
+        .filter(|e| e.doc.load == Load::Http && testharness::script_id(&e.id).is_some())
         .count()
 }
 

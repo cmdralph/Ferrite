@@ -59,6 +59,7 @@
 //! files use them.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use url::Url;
 
@@ -103,6 +104,9 @@ pub struct Locations {
     wpt_root_url: Url,
     /// What [`Self::neutralize`] replaces, in order.
     neutral: Vec<(String, &'static str)>,
+    /// The ports of the loopback servers started for these locations
+    /// ([`Self::note_server_port`]), shared by every clone.
+    served_ports: Arc<Mutex<Vec<u16>>>,
 }
 
 impl Locations {
@@ -144,6 +148,7 @@ impl Locations {
         }
         Ok(Self {
             neutral,
+            served_ports: Arc::default(),
             reftests_dir: tests_dir.join("reftests"),
             output_dir: tests_dir.join("output"),
             baseline_file: tests_dir.join("baselines").join("wpt-reftests.txt"),
@@ -164,6 +169,10 @@ impl Locations {
     /// page produces can show where the page was loaded from; they are stored
     /// and compared, so they must not depend on the checkout (nor show a
     /// home directory).
+    ///
+    /// The address of a loopback server of these locations
+    /// (`127.0.0.1:<port>`, [`crate::server`]) becomes
+    /// `web-platform.test:8000`: the port differs from run to run.
     pub fn neutralize(&self, text: &str) -> String {
         let mut out = text.to_string();
         for (from, to) in &self.neutral {
@@ -171,7 +180,26 @@ impl Locations {
                 out = out.replace(from.as_str(), to);
             }
         }
+        let ports = self
+            .served_ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for port in ports.iter() {
+            out = crate::server::neutralize_origin(&out, *port);
+        }
         out
+    }
+
+    /// Record the port of a loopback server started for these locations
+    /// (and their clones), so that [`Self::neutralize`] hides it.
+    pub fn note_server_port(&self, port: u16) {
+        let mut ports = self
+            .served_ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
     }
 
     /// The `file:` URL of the WPT root (ends in `/`).
