@@ -257,6 +257,11 @@ impl TreeBuilder {
         text.len()
     }
 
+    /// The length of the pending table character tokens (§13.2.6.4.10).
+    pub(crate) fn pending_table_text_bytes(&self) -> usize {
+        self.pending_table_text.len()
+    }
+
     /// Leave "in table text": insert the pending table character tokens,
     /// foster-parenting them if any is not ASCII whitespace
     /// (§13.2.6.4.10 "Anything else").

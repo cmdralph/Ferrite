@@ -41,7 +41,8 @@ use super::ScriptHost;
 use super::loading::{ParserKind, execute_script_element, prepare};
 use crate::page::Page;
 
-/// Bound on input added by `document.write` and not yet parsed.
+/// Bound on input added by `document.write` and not yet parsed, with what
+/// the parser holds of a comment, a tag… that has not ended.
 const MAX_WRITTEN_BYTES: usize = 64 << 20;
 
 /// Consumed `document.write` input is dropped from the buffer once it is
@@ -235,11 +236,16 @@ impl ParserState {
     /// the insertion point. False when the bound on pending written input
     /// is reached.
     pub(crate) fn insert(&mut self, text: &str) -> bool {
+        self.insert_up_to(text, MAX_WRITTEN_BYTES)
+    }
+
+    fn insert_up_to(&mut self, text: &str, max_bytes: usize) -> bool {
         let Some(offset) = self.insertion_offset() else {
             return false;
         };
         let pending = self.written.len() - self.written_pos;
-        if pending.saturating_add(text.len()) > MAX_WRITTEN_BYTES {
+        let held = pending.saturating_add(self.parser.unfinished_bytes());
+        if held.saturating_add(text.len()) > max_bytes {
             return false;
         }
         // Everything before an insertion point is written input.
@@ -662,5 +668,73 @@ mod tests {
         assert_eq!(state.insertion_offset(), Some(2));
         state.pop_insertion_point();
         assert_eq!(state.remaining(), 6);
+    }
+
+    /// What never ends is bounded like input that waits; text and finished
+    /// tokens are not.
+    #[test]
+    fn unfinished_tokens_count_as_pending_input() {
+        let write = |state: &mut ParserState, doc: &mut Document, text: &str| {
+            state.push_insertion_point();
+            let inserted = state.insert_up_to(text, 1000);
+            assert_eq!(state.step(doc, true), Status::Consumed);
+            state.pop_insertion_point();
+            inserted
+        };
+        let piece = "x".repeat(100);
+        for (start, piece, unbounded) in [
+            ("<!--", piece.as_str(), false),
+            ("<p title='", &piece, false),
+            ("<p title=a title='", &piece, false),
+            ("<p ", &format!("{piece}=''  "), true), // duplicates
+            ("<", &piece, false),
+            ("<p ", &piece, false),
+            ("</p ", &piece, false),
+            ("<!DOCTYPE ", &piece, false),
+            ("<!DOCTYPE html PUBLIC '", &piece, false),
+            ("<!DOCTYPE html SYSTEM '", &piece, false),
+            ("<?a ", &piece, false),
+            ("<?", &piece, false),
+            ("<title></", &piece, false),
+            ("<table>", &piece, false),
+            ("<p>", &piece, true),
+            ("<title>", &piece, true),
+            ("<plaintext>", &piece, true),
+            ("<style>", &piece, true),
+            ("<svg><![CDATA[", &piece, true),
+            ("<p title='", &format!("{piece}'>{piece}<p title='"), true),
+            ("<!--", &format!("{piece}-->{piece}<!--"), true),
+            ("<table>", &format!("{piece}<tr>"), true),
+        ] {
+            let mut state = ParserState::new(String::new(), encoding_rs::UTF_8, false);
+            let mut doc = Document::new();
+            assert!(write(&mut state, &mut doc, start));
+            let written = (0..100)
+                .take_while(|_| write(&mut state, &mut doc, piece))
+                .count();
+            if unbounded {
+                assert_eq!(written, 100, "{start}{piece}");
+            } else {
+                // 5: the name of an end tag in RCDATA is held twice.
+                assert!((5..=10).contains(&written), "{start}{piece}: {written}");
+            }
+        }
+        // Different attributes of one tag count together.
+        let mut state = ParserState::new(String::new(), encoding_rs::UTF_8, false);
+        let mut doc = Document::new();
+        assert!(write(&mut state, &mut doc, "<p"));
+        let written = (0..100)
+            .take_while(|i| write(&mut state, &mut doc, &format!(" a{i:03}='{piece}'")))
+            .count();
+        assert_eq!(written, 9);
+    }
+
+    /// No Text node grows beyond what a script can read as one string.
+    #[test]
+    fn text_nodes_fit_in_a_string() {
+        assert_eq!(
+            ferrite_dom::MAX_TEXT_BYTES,
+            ferrite_script::MAX_STRING_LENGTH
+        );
     }
 }

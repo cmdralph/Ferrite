@@ -16,7 +16,7 @@
 
 use std::collections::HashSet;
 
-use crate::document::Document;
+use crate::document::{Document, MAX_TEXT_BYTES};
 use crate::error::DomError;
 use crate::mutation::Mutation;
 use crate::node::{Attribute, Namespace, NodeData, NodeId};
@@ -789,8 +789,13 @@ impl Document {
     /// `normalize()` (DOM §4.4): remove empty descendant Text nodes and
     /// merge each run of adjacent Text nodes into its first. Like browsers,
     /// a Text node with no Text sibling to absorb is left alone without a
-    /// (no-op) CharacterData record.
+    /// (no-op) CharacterData record. A run longer than [`MAX_TEXT_BYTES`]
+    /// becomes several nodes.
     pub fn normalize(&mut self, node: NodeId) {
+        self.normalize_up_to(node, MAX_TEXT_BYTES);
+    }
+
+    fn normalize_up_to(&mut self, node: NodeId, max_bytes: usize) {
         let texts: Vec<NodeId> = self
             .descendants(node)
             .skip(1)
@@ -807,11 +812,13 @@ impl Document {
                 gone.insert(t);
                 continue;
             }
+            let own_bytes = self.text(t).map_or(0, str::len);
             let mut data = String::new();
             let mut following = Vec::new();
             let mut cur = self.next_sibling(t);
             while let Some(c) = cur
                 && let Some(s) = self.text(c)
+                && own_bytes.saturating_add(data.len()).saturating_add(s.len()) <= max_bytes
             {
                 data.push_str(s);
                 following.push(c);
@@ -1058,6 +1065,22 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DOM §4.4 `normalize()`, with the limit of `insert_text_before`.
+    #[test]
+    fn normalize_keeps_the_limit_of_a_text_node() {
+        let mut d = Document::new();
+        let p = d.create_html_element("p", &[]);
+        for text in ["ab", "c", "", "de", "f", "ghijkl", "m", ""] {
+            let t = d.create_text(text);
+            d.append_child(p, t).unwrap();
+        }
+        d.normalize_up_to(p, 5);
+        let texts: Vec<_> = d.children(p).map(|t| d.text(t).unwrap_or("")).collect();
+        assert_eq!(texts, ["abcde", "f", "ghijkl", "m"]);
+        d.normalize(p);
+        assert_eq!(d.text(d.first_child(p).unwrap()), Some("abcdefghijklm"));
+    }
 
     #[test]
     fn utf16_helpers() {
