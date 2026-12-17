@@ -24,7 +24,7 @@ image = { workspace = true, features = ["ico"] }
 url.workspace = true
 encoding_rs.workspace = true
 rayon.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 tracing.workspace = true
 thiserror.workspace = true
 

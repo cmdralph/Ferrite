@@ -405,6 +405,8 @@ impl Engine {
                 }
             }
             Msg::StorageOverflow => crate::script::bindings::storage::report_overflow(),
+            // Answered by the tab loop before it reaches the engine.
+            Msg::Ping(_) => {}
         }
     }
 
