@@ -125,6 +125,9 @@ pub(super) fn backdrop_range(
             .is_some_and(|x| !x.is_empty())
     };
     let mut levels: Vec<Level> = Vec::new();
+    // Stacking contexts and scroll frames among `levels` (kept as a count:
+    // counting them at every item made a deeply nested list cubic).
+    let mut contexts = 0usize;
     // Scroll frames entered (sticky frames inside measure against them).
     let mut inner: Vec<OpenScroll> = Vec::new();
     let mut j = group.first;
@@ -148,6 +151,9 @@ pub(super) fn backdrop_range(
                         if level.scroll {
                             inner.pop();
                         }
+                        if level.context {
+                            contexts = contexts.saturating_sub(1);
+                        }
                         if out.len() > level.start + 1 {
                             out.push(item.clone());
                         } else {
@@ -164,7 +170,6 @@ pub(super) fn backdrop_range(
             j += 1;
             continue;
         };
-        let contexts = levels.iter().filter(|l| l.context).count();
         let top_fixed = group.root
             && contexts == 0
             && matches!(item, DisplayItem::PushStackingContext(sc) if sc.fixed);
@@ -237,16 +242,18 @@ pub(super) fn backdrop_range(
             }
             _ => (Transform2D::IDENTITY, false),
         };
+        let is_context = !matches!(
+            item,
+            DisplayItem::PushClip { .. }
+                | DisplayItem::PushClipPath(_)
+                | DisplayItem::PushTextClip { .. }
+        );
+        contexts += usize::from(is_context);
         levels.push(Level {
             to_group: local.then(&here),
             around,
             scroll,
-            context: !matches!(
-                item,
-                DisplayItem::PushClip { .. }
-                    | DisplayItem::PushClipPath(_)
-                    | DisplayItem::PushTextClip { .. }
-            ),
+            context: is_context,
             close,
             start: out.len(),
         });

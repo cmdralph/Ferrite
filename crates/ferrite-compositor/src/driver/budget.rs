@@ -20,9 +20,13 @@ use super::{
 };
 use crate::software::work::{self, LAYER_CAP};
 
-/// Items the prediction may look at in one frame, however many layers are
-/// asked for (a list that nests clips a thousand deep around a million
-/// items would otherwise be scanned once per level).
+/// Items one frame may look at on behalf of its fallback layers, however
+/// many layers are asked for: resolving a range, hashing it for the cache
+/// and predicting it each look at every item of it. A list that nests clips
+/// two thousand deep around five million items would otherwise look at
+/// ten billion (measured: 328 s). The longest honest page paints 1.2 million
+/// items (`examples/long_pages.rs`); this is six times that, about half a
+/// second of the machine the weights come from.
 const SCAN_PER_FRAME: u64 = 8 << 20;
 
 /// Layers that fade one image (an image under an opacity the backend cannot
@@ -54,6 +58,20 @@ impl Meter {
             scan_left: SCAN_PER_FRAME,
             fade_layers: FADE_LAYERS,
             fade_pixels: FADE_PIXELS,
+        }
+    }
+
+    /// Take `items` from what the frame may still look at; `false` (and
+    /// nothing left) when that is more than is left: the range is then not
+    /// looked at, and is drawn in its simple form.
+    pub fn scan(&mut self, items: usize) -> bool {
+        let items = items as u64;
+        if items <= self.scan_left {
+            self.scan_left -= items;
+            true
+        } else {
+            self.scan_left = 0;
+            false
         }
     }
 
@@ -276,7 +294,10 @@ pub(super) fn predict_range(
                         _ => {}
                     }
                     i += 1;
-                    *scan = scan.saturating_sub(1);
+                    if *scan == 0 {
+                        return u64::MAX;
+                    }
+                    *scan -= 1;
                     if depth == 0 {
                         break;
                     }
@@ -370,4 +391,57 @@ pub(super) fn fade_item(item: &DisplayItem, a: f32) -> Option<DisplayItem> {
         }),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ferrite_gfx::CornerRadii;
+
+    use super::*;
+
+    fn fill(i: usize) -> DisplayItem {
+        DisplayItem::Rect {
+            rect: Rect::new((i % 100) as f32, 0.0, 4.0, 4.0),
+            radii: CornerRadii::ZERO,
+            color: Color::BLACK,
+        }
+    }
+
+    #[test]
+    fn what_a_frame_may_look_at_is_taken_once_and_refused_when_gone() {
+        let mut meter = Meter::new();
+        meter.scan_left = 10;
+        assert!(meter.scan(6));
+        assert!(!meter.scan(5), "more than is left");
+        assert_eq!(meter.scan_left, 0, "a refusal takes what was left");
+        assert!(!meter.scan(1));
+        assert!(meter.scan(0));
+    }
+
+    #[test]
+    fn prediction_stops_looking_when_the_scan_is_spent() {
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut range: Vec<DisplayItem> = (0..1000).map(fill).collect();
+        let mut scan = 100;
+        let units = predict_range(&range, &bounds, 1.0, 10_000, u64::MAX, &mut scan);
+        assert_eq!(units, u64::MAX);
+        assert_eq!(scan, 0);
+        // The same for the items of a subtree that is skipped as not visible.
+        range.clear();
+        range.push(DisplayItem::PushClip {
+            rect: Rect::new(500.0, 500.0, 10.0, 10.0),
+            radii: CornerRadii::ZERO,
+        });
+        range.extend((0..1000).map(fill));
+        range.push(DisplayItem::PopClip);
+        let mut scan = 100;
+        assert_eq!(
+            predict_range(&range, &bounds, 1.0, 10_000, u64::MAX, &mut scan),
+            u64::MAX
+        );
+        // With enough, it adds up and is cheap for what is outside.
+        let mut scan = 10_000;
+        let units = predict_range(&range, &bounds, 1.0, 10_000, u64::MAX, &mut scan);
+        assert!(units < u64::MAX && scan < 10_000 - 1000, "{units} {scan}");
+    }
 }

@@ -1894,6 +1894,11 @@ impl Driver {
         let Some(range) = items.get(start..=end_incl) else {
             return true;
         };
+        // Resolving, hashing and predicting the range look at every item of
+        // it: what a frame may look at is bounded (see `budget`).
+        if !meter.scan(range.len()) {
+            return false;
+        }
         // Sticky frames and scroll offsets as they are this frame (the
         // fallback rasterizer knows nothing of the page's scroll position).
         let range = resolve_range(range, env, info.sticky);
@@ -1940,6 +1945,13 @@ impl Driver {
         let Some(to_group) = backdrop::to_group(outer, &group.space) else {
             return Backdrop::Unavailable;
         };
+        // The layer holds the group's content up to the context: that is
+        // copied, resolved and hashed (and predicted), several looks at each
+        // item.
+        let held = end.saturating_add(1).saturating_sub(group.first);
+        if !meter.scan(held.saturating_mul(BACKDROP_LOOKS)) {
+            return Backdrop::Declined;
+        }
         let extent = to_group.outer_rect(&extent);
         // Sticky frames and scroll frames as they are this frame, measured
         // from outside the group (the range reopens the frames in between).
@@ -2158,6 +2170,10 @@ impl Driver {
         true
     }
 }
+
+/// How many times more than a plain range the content of a backdrop costs to
+/// look at (see [`Meter::scan`]).
+const BACKDROP_LOOKS: usize = 3;
 
 /// How a range is shown as a layer.
 #[derive(Clone, Copy)]
@@ -3952,5 +3968,48 @@ mod tests {
         let (_, images, layers) = run(0.3);
         assert_eq!(images, 0, "left out past the allowance, not drawn whole");
         assert!(layers >= 60, "{layers}");
+    }
+
+    /// Looking at a range (to resolve, hash and predict it) is bounded per
+    /// frame, not per level: a list that nests clips a thousand deep around
+    /// many fills is not looked at a thousand times over (measured in
+    /// release with 2,000 levels around 5 million fills: 328 s before, 0.3 s
+    /// after; `examples/worst_case.rs` `deep_clips_max_items`).
+    #[test]
+    fn deep_nesting_around_many_items_is_not_looked_at_per_level() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        let levels = 1_500usize;
+        for i in 0..levels {
+            dl.push(DisplayItem::PushClip {
+                rect: Rect::new(0.0, 0.0, 1280.0 - i as f32 * 0.1, 800.0),
+                radii: CornerRadii::uniform(8.0),
+            });
+        }
+        for i in 0..200_000usize {
+            dl.push(fill(
+                Rect::new((i % 1200) as f32, ((i / 1200) % 780) as f32, 4.0, 4.0),
+                (i % 200) as u8,
+            ));
+        }
+        for _ in 0..levels {
+            dl.push(DisplayItem::PopClip);
+        }
+        let mut driver = Driver::new();
+        let mut raster = Metered::new(0);
+        let mut rec = Recorder {
+            caps: Some(gpui_like()),
+            ..Default::default()
+        };
+        let log = ferrite_gfx::CompatLog::new();
+        let stats = log.scope(None, || {
+            driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
+        });
+        // 1,500 x 200,000 = 300 million looks without the bound.
+        assert!(stats.degraded > 0 && raster.layers <= 2, "{stats:?}");
+        assert_eq!(
+            rec.log.iter().filter(|l| l.starts_with("rect")).count(),
+            200_000,
+            "every fill is still drawn"
+        );
     }
 }

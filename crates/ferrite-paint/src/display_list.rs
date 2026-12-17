@@ -638,7 +638,7 @@ pub const MAX_NESTING: usize = 2048;
 /// 0.15 ms for the pages above, and the index is built once per list, about
 /// 8 ns an item (10 ms for 1.2 million items, about 40 ms at the limit),
 /// where `Driver::composite` without the index walks every item, 8 ns each
-/// too. The message limit (600 MiB) allows ten million items and more. The
+/// too. The
 /// 9,135 reftests of the suite (`tests/README.md`) have a median of 5 items,
 /// a 99th percentile of 239 and a largest of 288,288 (a stress test with a
 /// hundred thousand boxes).
