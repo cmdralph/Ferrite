@@ -95,6 +95,11 @@ pub struct Vm {
     /// [`JsObject::construct`](crate::object::JsObject::construct).
     pub(crate) host_call_depth: usize,
 
+    /// FERRITE: the length of what the active calls of `JSON.stringify` and
+    /// `Array.prototype.toLocaleString` have written so far: a script that such a call runs can
+    /// call them again.
+    pub(crate) unfinished_strings: usize,
+
     pub(crate) shadow_stack: ShadowStack,
 
     #[cfg(feature = "trace")]
@@ -431,6 +436,7 @@ impl Vm {
             runtime_limits: RuntimeLimits::default(),
             native_active_function: None,
             host_call_depth: 0,
+            unfinished_strings: 0,
             shadow_stack: ShadowStack::default(),
             #[cfg(feature = "trace")]
             trace: false,
