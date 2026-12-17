@@ -42,21 +42,21 @@ fragment scrolls the page as Acid2 instructs).
 
 ## Reftests (WPT and Ferrite)
 
-Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 9135 tests in 11 s. Every font is Ahem; 800×600 viewport; software compositor.
+Last full run: 2026-12-17 (UTC) at `7cd88e3a`, release build, 3 workers, 9135 tests in 17 s. Every font is Ahem; 800×600 viewport; software compositor.
 
 Engine canary: paints. 25 PASS rest on blank-vs-blank equality (legitimate for "no red" references; sanity-check with `wpt show`).
 
 | Directory | Tests | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | all blank | PASS / run |
 |---|---|---|---|---|---|---|---|---|
 | acid | 1 | **0** | 0 | 0 | 0 | 1 | 0 | - |
-| css/CSS2 | 6257 | **6032** | 210 | 0 | 0 | 15 | 1 | 96.6% |
+| css/CSS2 | 6257 | **6044** | 198 | 0 | 0 | 15 | 1 | 96.8% |
 | css/css-flexbox | 1029 | **831** | 192 | 0 | 0 | 6 | 15 | 81.2% |
 | css/css-grid | 1799 | **812** | 964 | 0 | 0 | 23 | 9 | 45.7% |
 | css/reference | 3 | **2** | 1 | 0 | 0 | 0 | 0 | 66.7% |
 | dom | 5 | **0** | 3 | 0 | 0 | 2 | 0 | 0.0% |
 | ferrite | 19 | **19** | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | html/syntax | 22 | **12** | 10 | 0 | 0 | 0 | 0 | 54.5% |
-| **Total** | 9135 | **7708** | 1380 | 0 | 0 | 47 | 25 | 84.8% |
+| **Total** | 9135 | **7720** | 1368 | 0 | 0 | 47 | 25 | 84.9% |
 
 <details><summary>Per subdirectory</summary>
 
@@ -90,7 +90,7 @@ Engine canary: paints. 25 PASS rest on blank-vs-blank equality (legitimate for "
 | css/CSS2/sec5 | 23 | **22** | 1 | 0 | 0 | 0 | 0 | 95.7% |
 | css/CSS2/selectors | 479 | **475** | 4 | 0 | 0 | 0 | 1 | 99.2% |
 | css/CSS2/stacking-context | 7 | **3** | 0 | 0 | 0 | 4 | 0 | 100.0% |
-| css/CSS2/syntax | 275 | **258** | 17 | 0 | 0 | 0 | 0 | 93.8% |
+| css/CSS2/syntax | 275 | **270** | 5 | 0 | 0 | 0 | 0 | 98.2% |
 | css/CSS2/tables | 373 | **360** | 10 | 0 | 0 | 3 | 0 | 97.3% |
 | css/CSS2/text | 410 | **406** | 4 | 0 | 0 | 0 | 0 | 99.0% |
 | css/CSS2/ui | 52 | **52** | 0 | 0 | 0 | 0 | 0 | 100.0% |
@@ -141,7 +141,7 @@ NOTRUN reasons: missing script /common/reftest-wait.js (20), missing reference (
 
 Most frequent `ferrite://compat` reports in non-passing tests: `css: value of display` (815), `css: property fit-tolerance` (311), `css: vertical writing modes` (272), `css: property grid-lanes-direction` (134), `layout: grid in a vertical writing mode` (116), `css: property grid-lanes-pack` (92), `css: text-orientation` (65), `layout: flex container in a vertical writing mode (laid out as a block container)` (64), `css: safe alignment` (55), `layout: inline <svg> (placeholder box)` (51).
 
-Baseline: `tests/baselines/wpt-reftests.txt` (7708 PASS). `wpt run` exits non-zero when one of them does not pass.
+Baseline: `tests/baselines/wpt-reftests.txt` (7720 PASS). `wpt run` exits non-zero when one of them does not pass.
 
 How to run (release build recommended; see `tests/README.md`):
 
@@ -159,18 +159,18 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenera
 
 ## testharness.js tests (WPT)
 
-Last full run: 2026-12-17 (UTC) at `9457c6dc`, release build, 3 workers, 2428 tests in 164 s. Every font is Ahem; the page runs on a virtual clock; results come from `tests/resources/testharnessreport.js`. A test PASSes when its harness status is OK and every subtest passed.
+Last full run: 2026-12-17 (UTC) at `50d6799a`, release build, 3 workers, 2428 tests in 142 s. Every font is Ahem; the page runs on a virtual clock; results come from `tests/resources/testharnessreport.js`. A test PASSes when its harness status is OK and every subtest passed.
 
-The tests are loaded from a loopback HTTP server (`tests/src/server.rs`: `http://127.0.0.1:<port>`, shown in names and messages as `http://web-platform.test:8000`), as WPT's server serves them; reftests are loaded from `file:` URLs. The server serves the files below the vendored WPT root with WPT's MIME types and `.headers` files, builds the wrapper documents of `.any.js` and `.window.js` files, and substitutes `{{host}}`, `{{ports[http][0]}}`, `{{location[...]}}` and `{{GET[...]}}` in `.sub.` files. It has no Python handlers (a request for one is a 404: 1 tests that ran asked for one), no other host names and no TLS, so tests that need those are NOTRUN or fail.
+The tests are loaded from a loopback HTTP server (`tests/src/server.rs`: `http://127.0.0.1:<port>`, shown in names and messages as `http://web-platform.test:8000`), as WPT's server serves them (reftests are loaded from `file:` URLs, except those that need HTTP). The server serves the files below the vendored WPT root with WPT's MIME types and `.headers` files, builds the wrapper documents of `.any.js` and `.window.js` files, and substitutes `{{host}}`, `{{ports[http][0]}}`, `{{location[...]}}` and `{{GET[...]}}` in `.sub.` files. It has no Python handlers (a request for one is a 404: 1 tests that ran asked for one), no other host names and no TLS, so tests that need those are NOTRUN or fail.
 
 | Directory | Tests run | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | PASS / run | Subtests passed / total | subtest % |
 |---|---|---|---|---|---|---|---|---|---|
 | css/CSS2 | 58 | **38** | 20 | 0 | 0 | 18 | 65.5% | **1859** / 2469 | 75.3% |
 | css/css-flexbox | 156 | **116** | 40 | 0 | 0 | 235 | 74.4% | **631** / 1387 | 45.5% |
 | css/css-grid | 203 | **66** | 136 | 1 | 0 | 574 | 32.5% | **3078** / 6442 | 47.8% |
-| dom | 634 | **310** | 255 | 69 | 0 | 143 | 48.9% | **5358** / 8653 | 61.9% |
+| dom | 634 | **313** | 255 | 66 | 0 | 143 | 49.4% | **5361** / 8656 | 61.9% |
 | html/syntax | 258 | **52** | 186 | 20 | 0 | 149 | 20.2% | **2859** / 8189 | 34.9% |
-| **Total** | 1309 | **582** | 637 | 90 | 0 | 1119 | 44.5% | **13785** / 27140 | 50.8% |
+| **Total** | 1309 | **585** | 637 | 87 | 0 | 1119 | 44.7% | **13788** / 27143 | 50.8% |
 
 <details><summary>Per subdirectory</summary>
 
@@ -213,7 +213,7 @@ The tests are loaded from a loopback HTTP server (`tests/src/server.rs`: `http:/
 | dom/collections | 11 | **11** | 0 | 0 | 0 | 1 | 100.0% | **55** / 55 | 100.0% |
 | dom/events | 100 | **63** | 24 | 13 | 0 | 107 | 63.0% | **467** / 680 | 68.7% |
 | dom/lists | 5 | **4** | 1 | 0 | 0 | 0 | 80.0% | **187** / 189 | 98.9% |
-| dom/nodes | 395 | **224** | 120 | 51 | 0 | 23 | 56.7% | **4497** / 6964 | 64.6% |
+| dom/nodes | 395 | **227** | 120 | 48 | 0 | 23 | 57.5% | **4500** / 6967 | 64.6% |
 | dom/observable | 26 | **0** | 22 | 4 | 0 | 3 | 0.0% | **0** / 241 | 0.0% |
 | dom/ranges | 65 | **0** | 65 | 0 | 0 | 4 | 0.0% | **1** / 290 | 0.3% |
 | dom/traversal | 18 | **0** | 17 | 1 | 0 | 0 | 0.0% | **1** / 56 | 1.8% |
