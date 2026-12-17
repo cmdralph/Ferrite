@@ -990,11 +990,7 @@ pub(crate) fn function_call(
     )]
     context: &mut InternalMethodCallContext<'_>,
 ) -> JsResult<CallValue> {
-    // FERRITE: a script can catch the error, so the operands must not stay on the stack.
-    if let Err(err) = context.check_runtime_limits() {
-        context.vm.stack.pop_operands(argument_count + 2);
-        return Err(err);
-    }
+    context.check_runtime_limits()?;
 
     let function = function_object
         .downcast_ref::<OrdinaryFunction>()
@@ -1111,11 +1107,7 @@ fn function_construct(
     argument_count: usize,
     context: &mut InternalMethodCallContext<'_>,
 ) -> JsResult<CallValue> {
-    // FERRITE: see `function_call`. The new target is an operand too.
-    if let Err(err) = context.check_runtime_limits() {
-        context.vm.stack.pop_operands(argument_count + 3);
-        return Err(err);
-    }
+    context.check_runtime_limits()?;
 
     let function = this_function_object
         .downcast_ref::<OrdinaryFunction>()

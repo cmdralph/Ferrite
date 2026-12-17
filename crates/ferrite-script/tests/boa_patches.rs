@@ -145,6 +145,61 @@ fn handled_exceptions_leave_no_operands() {
     });
 }
 
+/// The same for calls that are refused because they nest too deeply, whose
+/// operands no frame takes over.
+#[test]
+fn refused_calls_leave_no_operands() {
+    let mut failed = Vec::new();
+    for refused in [
+        "f(1, 2)",
+        "f(...[1, 2])",
+        "new Plain(1, 2)",
+        "new Plain(...[1, 2])",
+        "new Derived(1, 2)",
+        "Math.max(1, 2)",
+        "new Map([])",
+        "bound(1, 2)",
+        "proxy(1, 2)",
+        "new proxy(1, 2)",
+        "[1].map(f)",
+        "Reflect.apply(f, 1, [2, 3])",
+        "Reflect.construct(Plain, [2, 3])",
+        "o.getter",
+        "`${o}`",
+        "f`${1}${2}`",
+        "(0, eval)('1')",
+    ] {
+        let mut realm = realm_with_limits(Limits {
+            recursion: 32,
+            stack_size: 1 << 12,
+            ..Limits::default()
+        });
+        let r = realm.as_mut();
+        eval(
+            r,
+            "function f() {} class Plain {} class Derived extends Plain { constructor() { super(1, 2); } }\n\
+             var bound = f.bind(1, 2, 3), proxy = new Proxy(function () {}, {}), refusals = 0;\n\
+             var o = { get getter() { return 1; }, toString() { return 's'; } };\n\
+             function list(a, b, c) { return `${a},${b},${c}`; }\n\
+             function down(g) { try { return down(g); } catch { return g(); } }",
+        );
+        // `down` finds the deepest frame that can resume the generator, which can call nothing
+        // there. What it leaves behind counts when it can.
+        let got = eval_str(
+            r,
+            &format!(
+                "const it = (function* () {{ for (let i = 0; i < 3000; i++) try {{ {refused}; }} catch {{ refusals++; }} yield; f(); return 2; }})();\n\
+                 down(() => it.next()); list(1, it.next().value, 3)"
+            ),
+        );
+        let refusals = eval_num(r, "refusals");
+        if got != "1,2,3" || refusals != 3000.0 {
+            failed.push(format!("{refused}: {got}, {refusals} refused"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// The same for `return()` while a generator waits in an argument.
 #[test]
 fn returned_generators_leave_no_operands() {

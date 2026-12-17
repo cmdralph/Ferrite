@@ -241,11 +241,6 @@ impl Stack {
         self.stack.truncate(len);
     }
 
-    /// FERRITE: drop the last `count` values, the operands of a call that is refused.
-    pub(crate) fn pop_operands(&mut self, count: usize) {
-        self.truncate(self.len().saturating_sub(count));
-    }
-
     /// Push the function arguments according to the calling convention.
     /// This will push the given values onto the stack.
     pub(crate) fn calling_convention_push_arguments(&mut self, values: &[JsValue]) {
