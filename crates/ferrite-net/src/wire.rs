@@ -1170,6 +1170,15 @@ mod tests {
     }
 
     #[test]
+    fn an_opaque_marker_decodes_to_an_opaque_origin() {
+        let mut bytes = vec![1];
+        bytes.extend(to_bytes(&RawOrigin::Opaque).unwrap());
+        let O(origin) = from_bytes(&bytes).unwrap();
+        assert!(matches!(origin, Some(Origin::Opaque(_))));
+        assert_eq!(from_bytes::<O>(&[0]).unwrap(), O(None));
+    }
+
+    #[test]
     fn origins_in_real_urls_survive() {
         for u in [
             "https://example.com/",
