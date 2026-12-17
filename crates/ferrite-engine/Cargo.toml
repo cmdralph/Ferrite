@@ -28,5 +28,11 @@ serde = { workspace = true, features = ["rc"] }
 tracing.workspace = true
 thiserror.workspace = true
 
+# Real renderer processes: the test binary starts itself again as the
+# renderer (or as a misbehaving one), so it brings its own `main`.
+[[test]]
+name = "processes"
+harness = false
+
 [lints]
 workspace = true

@@ -1512,6 +1512,7 @@ impl Engine {
             parser: None,
         };
         self.script = None;
+        self.sink.committing(self.tab, &init.url);
         self.page = PageRef::new(Page::new(init, self.env.clone()));
         self.publish_storage_origin();
         self.reset_document_state();
@@ -1533,6 +1534,7 @@ impl Engine {
     pub(crate) fn fresh(&self) -> Self {
         let tx = self.env.loader.sender().clone();
         let mut engine = Self::new(self.tab, self.setup.clone(), self.sink.clone(), tx);
+        engine.sink.committing(engine.tab, &about_blank());
         engine.clock = self.clock.clone();
         engine.session = self.session.clone();
         engine.publish_storage_origin();

@@ -595,6 +595,9 @@ impl Engine {
         // The old document is unloaded and its realm goes first (its host
         // holds the page).
         self.unload_document();
+        // Before the new document can ask for anything (the beacons of the
+        // old one's unload handlers have been sent, with its origin).
+        self.sink.committing(self.tab, &url);
         let page = PageRef::new(Page::new(init, self.env.clone()));
         let old = std::mem::replace(&mut self.page, page);
         old.borrow_mut().cancel_all();
