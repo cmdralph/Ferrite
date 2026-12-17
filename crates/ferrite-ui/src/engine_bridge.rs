@@ -32,6 +32,13 @@ pub trait TabEngine {
     /// Send a command; never blocks. Returns false if the engine is gone
     /// (its thread ended), which the chrome treats as a crash.
     fn send(&self, command: EngineCommand) -> bool;
+
+    /// End the engine at once, whether it is hung or not (an engine in its
+    /// own process: kill the process). Called at most once per engine, by the
+    /// window, which drops the engine right after and never sends it another
+    /// command. Must not block. The default does nothing: an engine thread
+    /// cannot be killed, and dropping its handle already asks it to stop.
+    fn kill(&self) {}
 }
 
 impl TabEngine for TabHandle {

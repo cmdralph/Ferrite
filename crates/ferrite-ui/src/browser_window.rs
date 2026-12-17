@@ -8,7 +8,17 @@
 //! [`ChannelSink`] and are applied by a foreground task in batches
 //! ([`crate::engine_bridge`]), so neither side ever blocks the other.
 //! Closing a tab drops its engine handle, which tells the engine thread to
-//! shut down without joining it.
+//! shut down without joining it. A tab whose engine crashed drops it at
+//! once (so that an engine in its own process can end), and closing the
+//! window drops all of them.
+//!
+//! A page that stops answering ([`EngineEvent::Unresponsive`]) gets a bar
+//! above the page (in the layout, so it never covers the page's top) with
+//! Wait ([`WaitForPage`]) and Close page ([`ClosePage`]). Close page kills
+//! the engine ([`TabEngine::kill`]) and shows the crash overlay; navigating
+//! or reloading an unresponsive tab kills it and starts a new engine, as for
+//! a crashed one. The bar's text is fixed: nothing the page says is shown in
+//! it.
 //!
 //! Coordinates sent to the engine follow `ferrite_engine::messages`: input
 //! events are in page coordinates (CSS px from the canvas origin), i.e.
@@ -49,11 +59,11 @@ use gpui::{
 };
 
 use crate::actions::{
-    Back, CONTENT_CONTEXT, CloseTab, CloseWindow, FocusAddressBar, Forward, HardReload,
+    Back, CONTENT_CONTEXT, ClosePage, CloseTab, CloseWindow, FocusAddressBar, Forward, HardReload,
     KEY_CONTEXT, NewTab, NextTab, PreviousTab, Reload, ScrollLineDown, ScrollLineLeft,
     ScrollLineRight, ScrollLineUp, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop,
     SelectLastTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
-    SelectTab7, SelectTab8, Stop, ZoomIn, ZoomOut, ZoomReset,
+    SelectTab7, SelectTab8, Stop, WaitForPage, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::address_bar::{AddressBar, AddressBarEvent};
 use crate::assets::icon;
@@ -108,6 +118,17 @@ struct Tab {
     favicon: Option<Favicon>,
     /// Mouse button pressed in the content area (for a release outside it).
     pressed: Option<PageButton>,
+}
+
+/// End a tab's engine: `kill` it first (an engine that does not answer),
+/// then drop it. Both are quick; neither waits for the engine.
+fn end_engine(engine: Option<Box<dyn TabEngine>>, kill: bool) {
+    if let Some(engine) = engine {
+        if kill {
+            engine.kill();
+        }
+        drop(engine);
+    }
 }
 
 /// The browser window's root view.
@@ -293,6 +314,8 @@ impl BrowserWindow {
                 }
             },
         );
+        // However the window goes (the close button too), every engine ends.
+        let released = cx.on_release(|this: &mut Self, _| this.release_engines());
         let mut this = Self {
             theme,
             focus: cx.focus_handle(),
@@ -318,7 +341,7 @@ impl BrowserWindow {
             retired_images: Vec::new(),
             animation_frame_scheduled: false,
             _events: events,
-            _subscriptions: vec![address_events],
+            _subscriptions: vec![address_events, released],
         };
         if options.urls.is_empty() {
             this.open_tab(None, true, window, cx);
@@ -504,7 +527,8 @@ impl BrowserWindow {
         index
     }
 
-    /// Restart a crashed (or never started) tab's engine on its URL.
+    /// Restart a crashed, unresponsive (or never started) tab's engine on
+    /// its URL.
     fn restart_tab(
         &mut self,
         index: usize,
@@ -512,11 +536,15 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get(index) else {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
         let input = input.or_else(|| (!tab.page.url.is_empty()).then(|| tab.page.url.clone()));
         let old_id = tab.id;
+        // An engine still here does not answer: it ends before its
+        // replacement starts, and nothing it sends reaches the new one (the
+        // new tab has a new id).
+        end_engine(tab.engine.take(), true);
         let id = next_tab_id();
         // The engine starts at 100%; `SetZoom` below restores the tab's zoom
         // (the engine applies it to the viewport and device pixel ratio).
@@ -618,8 +646,9 @@ impl BrowserWindow {
             self.retired_images.push((self.renders, favicon.image));
         }
         // Dropping the engine handle shuts the tab down without joining its
-        // thread (a hung tab must not freeze the browser).
-        drop(tab.engine);
+        // thread (a hung tab must not freeze the browser); one that does not
+        // answer is killed.
+        end_engine(tab.engine, tab.page.unresponsive);
         if self.tabs.is_empty() {
             window.remove_window();
             return;
@@ -774,6 +803,7 @@ impl BrowserWindow {
             }
         }
         if changes.crashed {
+            // Drop the engine now: an engine in its own process ends with it.
             tab.engine = None;
             tab.pressed = None;
         }
@@ -885,7 +915,10 @@ impl BrowserWindow {
         let Some(index) = self.tabs.active_index() else {
             return;
         };
-        let has_engine = self.tabs.get(index).is_some_and(|t| t.engine.is_some());
+        let has_engine = self
+            .tabs
+            .get(index)
+            .is_some_and(|t| t.engine.is_some() && !t.page.unresponsive);
         if has_engine {
             self.send(index, EngineCommand::Navigate { input });
         } else {
@@ -919,7 +952,7 @@ impl BrowserWindow {
         let needs_restart = self
             .tabs
             .get(index)
-            .is_some_and(|t| t.engine.is_none() || t.page.crashed.is_some());
+            .is_some_and(|t| t.engine.is_none() || t.page.crashed.is_some() || t.page.unresponsive);
         if needs_restart {
             self.restart_tab(index, None, window, cx);
         } else {
@@ -965,7 +998,44 @@ impl BrowserWindow {
     }
 
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _cx: &mut Context<Self>) {
+        self.release_engines();
         window.remove_window();
+    }
+
+    /// End every tab's engine (the window is going away).
+    fn release_engines(&mut self) {
+        for tab in self.tabs.iter_mut() {
+            end_engine(tab.engine.take(), tab.page.unresponsive);
+        }
+    }
+
+    /// Wait: hide the bar of the active tab until its next `Unresponsive`.
+    fn wait_for_page(&mut self, _: &WaitForPage, _w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .tabs
+            .active_mut()
+            .is_some_and(|t| t.page.wait_for_page())
+        {
+            cx.notify();
+        }
+    }
+
+    /// Close page: kill the active tab's unresponsive engine and show the
+    /// crash overlay. The tab gets a new id, so that whatever the dead
+    /// engine still had in flight (a `Crashed` with another reason, frames)
+    /// finds no tab.
+    fn close_page(&mut self, _: &ClosePage, _w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.active_mut() else {
+            return;
+        };
+        if !tab.page.close_unresponsive() {
+            return;
+        }
+        end_engine(tab.engine.take(), true);
+        tab.pressed = None;
+        let old = std::mem::replace(&mut tab.id, next_tab_id());
+        self.sink.forget(old);
+        cx.notify();
     }
 
     fn switch_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1469,7 +1539,12 @@ impl BrowserWindow {
         // and paints its own error document (with the URL and the reason),
         // which stays scrollable, selectable and reloadable like any page.
         let reason = tab.page.crashed.as_ref()?;
-        let (heading, detail, button) = ("This tab crashed", reason.clone(), "Reload");
+        let heading = if tab.page.closed_by_user {
+            "This page was closed"
+        } else {
+            "This tab crashed"
+        };
+        let (detail, button) = (reason.clone(), "Reload");
         let detail: SharedString = crate::tab_model::truncate_bytes(&detail, 1024)
             .to_owned()
             .into();
@@ -1529,6 +1604,78 @@ impl BrowserWindow {
         )
     }
 
+    /// The bar above the page of the active tab while it does not respond:
+    /// a row of the window's column, so the page below it starts lower
+    /// instead of being covered (and starts at the top again when the bar
+    /// goes). Its text is fixed.
+    fn render_unresponsive_bar(&self) -> Option<AnyElement> {
+        let theme = self.theme;
+        let tab = self.tabs.active()?;
+        if !tab.page.shows_unresponsive_bar() {
+            return None;
+        }
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(|| id.to_owned())
+                .flex_none()
+                .px(px(12.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(theme.notice_button_bg)
+                .hover(|s| s.bg(theme.notice_button_hover_bg))
+                .text_size(px(13.))
+                .text_color(theme.notice_text)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(label)
+        };
+        Some(
+            div()
+                .id("unresponsive-bar")
+                .debug_selector(|| "unresponsive-bar".to_owned())
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_none()
+                .gap(px(8.))
+                .w_full()
+                .h(metrics::notice_bar_height())
+                .px(px(12.))
+                .bg(theme.notice_bg)
+                .border_b_1()
+                .border_color(theme.notice_border)
+                .text_color(theme.notice_text)
+                .child(
+                    svg()
+                        .path(icon::WARNING)
+                        .flex_none()
+                        .size(px(16.))
+                        .text_color(theme.insecure),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(13.))
+                        .child("This page isn't responding."),
+                )
+                .child(
+                    button("unresponsive-wait", "Wait").on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(WaitForPage), cx)
+                    }),
+                )
+                .child(
+                    button("unresponsive-close", "Close page")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ClosePage), cx)),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let Some(tab) = self.tabs.active() else {
@@ -1566,6 +1713,7 @@ impl BrowserWindow {
                 bounds_cell.set(bounds.first().copied());
             })
             .id("content")
+            .debug_selector(|| "content".to_owned())
             .key_context(CONTENT_CONTEXT)
             .track_focus(&self.content_focus)
             .on_action(cx.listener(|this, _: &ScrollLineUp, _, cx| {
@@ -1667,6 +1815,8 @@ impl Render for BrowserWindow {
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::wait_for_page))
+            .on_action(cx.listener(Self::close_page))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(|this, _: &SelectTab1, w, cx| this.select_number(1, w, cx)))
@@ -1700,6 +1850,7 @@ impl Render for BrowserWindow {
             .text_color(theme.text)
             .child(self.render_tab_strip(window, cx))
             .child(self.render_toolbar(cx))
+            .children(self.render_unresponsive_bar())
             .child(self.render_content(cx))
             // Last in paint order: records the frame's build time.
             .child(
