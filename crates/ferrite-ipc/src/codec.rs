@@ -103,6 +103,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::*;
+    use crate::de::Decoder;
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     enum Shape {
@@ -224,6 +225,91 @@ mod tests {
             from_bytes::<Vec<()>>(&huge),
             Err(CodecError::LengthOverflow)
         );
+    }
+
+    /// What a visitor learns about a sequence or map before it reads any
+    /// element: the size hint serde sizes `Vec::with_capacity` from.
+    struct Hint(Option<usize>);
+
+    impl<'de> serde::de::Visitor<'de> for Hint {
+        type Value = Hint;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sequence or a map")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Hint, A::Error> {
+            Ok(Hint(seq.size_hint()))
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Hint, A::Error> {
+            Ok(Hint(map.size_hint()))
+        }
+    }
+
+    #[test]
+    fn what_a_decoder_may_reserve_is_bounded_by_the_bytes_left() {
+        use serde::Deserializer;
+
+        // Whatever length the message announces, the hint (serde caps what
+        // it reserves further, at 1 MiB) never exceeds the bytes that
+        // follow, so a decoded value is at most `size_of::<element>()`
+        // times the message, and an announced length with no elements
+        // behind it reserves nothing.
+        for announced in [
+            0u64,
+            1,
+            5,
+            127,
+            128,
+            4_000,
+            4_001,
+            1 << 20,
+            1 << 62,
+            u64::MAX,
+        ] {
+            for filler in [0usize, 1, 5, 127, 4_000] {
+                let mut input = to_bytes(&announced).unwrap();
+                input.resize(input.len() + filler, 0);
+                for map in [false, true] {
+                    let mut decoder = Decoder::new(&input);
+                    let result = if map {
+                        (&mut decoder).deserialize_map(Hint(None))
+                    } else {
+                        (&mut decoder).deserialize_seq(Hint(None))
+                    };
+                    match result {
+                        Ok(Hint(Some(hint))) => {
+                            assert!(
+                                hint as u64 <= filler as u64 && hint as u64 == announced,
+                                "{announced} announced, {filler} bytes follow, hint {hint}"
+                            );
+                            assert_eq!(decoder.remaining(), filler);
+                        }
+                        Ok(Hint(None)) => panic!("a decoder offers no hint"),
+                        Err(e) => {
+                            assert_eq!(e, CodecError::LengthOverflow);
+                            assert!(announced > filler as u64, "{announced} / {filler}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_announced_lengths_with_no_elements_fail_cleanly() {
+        // Four levels of `Vec`, each announcing as many elements as bytes
+        // remain, with elements of 1 to 10 bytes each: no level finds what
+        // it announced, so decoding ends in an error.
+        let mut input = Vec::new();
+        to_writer_buf(&4_000u64, &mut input).unwrap();
+        input.resize(4_001, 0x7f);
+        assert!(from_bytes::<Vec<Vec<Vec<Vec<u64>>>>>(&input).is_err());
+        let mut input = Vec::new();
+        to_writer_buf(&4_000u64, &mut input).unwrap();
+        input.resize(4_002, 0x7f);
+        assert!(from_bytes::<Vec<Vec<Vec<Vec<String>>>>>(&input).is_err());
     }
 
     #[test]

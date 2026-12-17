@@ -12,11 +12,14 @@ fuzz/
                   known.rs (reported bugs the harnesses step around)
   fuzz_targets/   one-line cargo-fuzz wrappers around src/
   tests/          replays corpus/ and regressions/ on stable (cargo test)
-  corpus/<t>/     checked-in seed inputs (regenerate: scripts/make_seeds.py)
+  corpus/<t>/     checked-in seed inputs (regenerate: scripts/make_seeds.py;
+                  the ipc_* targets: examples/ipc_seeds.rs)
   regressions/    reproducers of findings, with the findings table (README.md)
   dicts/          libFuzzer dictionaries (html.dict, net.dict)
   examples/       debugging tools: scene (dump/time a compositor input),
-                  parse_time (parse-time growth), tiny_scale (probe)
+                  parse_time (parse-time growth), tiny_scale (probe),
+                  ipc_seeds (the ipc_* seed corpora), ipc_decode_time (codec
+                  timing), mutate (a stand-in driver without nightly)
   scripts/        seed generator
 ```
 
@@ -52,6 +55,22 @@ on the pinned stable toolchain.
 Each harness documents its input layout in its doc comment (`src/*.rs`):
 most read a few control bytes first and treat the rest as the payload.
 
+The `ipc_*` targets cover what the browser reads from a renderer process.
+`ipc_decode` and `ipc_display_list` stand in for the frame decoder
+(`FrameDecoder`) and the policy checks, which are `pub(crate)` in
+`ferrite-engine` and are covered by unit tests there
+(`process/frames.rs`: `hostile_input_never_panics` and
+`mutated_message_sequences_never_panic_and_only_good_frames_come_out`). Their
+seeds come from real values (`cargo run --release --manifest-path
+fuzz/Cargo.toml --example ipc_seeds`): requests, response heads and fetch
+events built with `ferrite-net`, mirrors of the engine's commands and events,
+display lists painted from small pages and the lists of the compositor
+corpus. The fuzz crate forbids `unsafe`, so allocation cannot be counted with
+an allocator of its own: the guarantee that a decoder reserves at most the
+bytes left in the message is a unit test in `ferrite-ipc`
+(`what_a_decoder_may_reserve_is_bounded_by_the_bytes_left`), the framing
+target checks the buffer's capacity, and `-rss_limit_mb` catches the rest.
+
 ## Running
 
 From the repository root:
@@ -73,6 +92,11 @@ cargo +nightly fuzz run -s none -a $T fuzz/work/$T fuzz/corpus/$T -- \
 cargo +nightly fuzz run -s none -a $T fuzz/work/$T fuzz/corpus/$T -- \
     -fork=4 -max_total_time=1800 -timeout=10 -rss_limit_mb=2048
 
+# Without a nightly toolchain: a mutation loop over the seeds on stable (no
+# coverage feedback, so much weaker; it finds shallow crashes and hangs).
+cargo run --release --manifest-path fuzz/Cargo.toml --example mutate -- \
+    ipc_decode 300 [RNG_SEED] [MAX_LEN]
+
 # All targets, 5 minutes each:
 for T in $(cargo +nightly fuzz list); do
   mkdir -p fuzz/work/$T
@@ -84,7 +108,8 @@ done
 Recommended flags: `-timeout=10` turns hangs and quadratic blow-ups into
 findings, `-rss_limit_mb=2048` turns runaway allocation into an OOM finding
 (the compositor caps surfaces at 128 MiB, so anything near 2 GiB is a bug).
-Use `-max_len=4096` for the `net_*`, compositor and `layout_flex_grid`
+Use `-max_len=4096` for the `net_*`, `ipc_framing`, `ipc_display_list`,
+compositor and `layout_flex_grid`
 targets (the layout generator turns 4 KB into documents of up to 160
 elements plus copies; about 10 inputs/s instrumented, so a
 `-timeout=10` hit is worth a look with `--example layout_doc`). Add
@@ -187,3 +212,22 @@ jobs (load average 25–30, so exec/s are low).
 | `xml_parser` | 756 K (8 min) | 41 MB | clean |
 | `compositor_display_list` | 12 K (stopped at a timeout) + 14 K (8 min) | 76 MB | a timeout and a slow unit: full-resolution masks for huge box-shadow blurs (fixed); second run clean |
 | `layout_flex_grid` | 0.4 K (stopped at a timeout) + 2.3 K (8 min) | 353 MB | a timeout: the same huge-blur shadow cost through `box-shadow: … 200em` (fixed); second run clean. The hostile-input tests (`tests/tests/hostile_layout.rs`) found two grid placement blow-ups the fuzzer is too slow to reach (huge spans with auto placement, dense packing of 100k items), fixed in `ferrite-layout` |
+| `ipc_decode` | `ferrite_ipc::from_bytes` into `ferrite_net::{Request, ResponseHead, FetchEvent}`, `ferrite_gfx::{FontAnnouncement, ImageData}`, `ferrite_paint::DisplayList`, mirrors of the engine's `EngineCommand` and `EngineEvent` (`src/ipc.rs`; the engine itself is not a dependency of this crate) and a nesting stress type with every scalar; the first byte picks the type | whatever decodes encodes, decodes again and encodes to the same bytes (canonical form: inputs with longer integers or un-normalized URLs differ from it), the re-encoding is at most `8 × input + 256` bytes (no value out of proportion to its message: allocation itself cannot be counted, see below), exactly one value (a byte less or more is an error) |
+| `ipc_framing` | `read_message` over a stream that hands out fuzzer-chosen chunk sizes, with `Interrupted` errors between reads and an optional failing end; `expect_handshake`; messages written with `write_message` read back | the messages and the ending equal those of a hand-written parser (clean end, `UnexpectedEof`, `ConnectionReset`, `InvalidData` over `MAX_MESSAGE_BYTES`), whatever the chunking; the buffer's capacity stays within `4 × bytes delivered + 64 KiB` (an announced length allocates nothing) |
+| `ipc_display_list` | a `DisplayList` decoded from the input, or (flag) from the encoding of the compositor generator's list, optionally reduced to a valid one; then the receiver's steps: the image table filled, `validate_untrusted`, `retain_map_fonts` with four mappings, and for a valid list of at most 256 items the software `render` and the `Driver` through fuzzer-chosen `Capabilities` (`compositor::composite_checks`, as `compositor_display_list`) | a valid list stays valid after the font mapping, only mapped font ids remain, a mapping that drops every font leaves no text run, and every check of `compositor_display_list` |
+
+2026-12-17 (Milestone 4 pass 5), macOS arm64. The nightly toolchain and
+cargo-fuzz are not installed on this machine, so the three `ipc_*` targets
+were not run under libFuzzer. They ran for 5 minutes each (in parallel, on a
+shared machine) through `--example mutate`, a mutation loop over the seeds
+with no coverage feedback, built with `--release` like the other targets;
+the stable replay (`cargo test --release`) passes.
+
+| Target | Runs (5 min) | Result |
+|---|---|---|
+| `ipc_decode` | 452 M (`-max_len 16384`) | clean |
+| `ipc_framing` | 140 M (`-max_len 4096`) | clean |
+| `ipc_display_list` | 7.6 M (`-max_len 4096`) | clean |
+
+Run these again with `cargo +nightly fuzz` (see Running) when a nightly is
+available.

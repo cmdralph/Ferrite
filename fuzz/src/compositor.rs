@@ -543,7 +543,7 @@ fn images(r: &mut ByteReader<'_>) -> BTreeMap<ImageKey, Arc<ImageData>> {
     table
 }
 
-fn capabilities(bits: u16) -> Capabilities {
+pub fn capabilities(bits: u16) -> Capabilities {
     let bit = |i: u16| bits & (1 << i) != 0;
     Capabilities {
         rounded_clips: bit(0),
@@ -826,6 +826,19 @@ pub fn display_list(data: &[u8]) {
     let _ = list.diff_bounds(&other);
     let _ = other.diff_bounds(&list);
 
+    composite_checks(header, list, &params, caps, &scroll);
+}
+
+/// The software and driver checks of [`display_list`] on one list (`header`
+/// bit 1: determinism check): surface limits, fallback layers and the layer
+/// cache through `caps`, and the indexed walk against the plain one.
+pub fn composite_checks(
+    header: u8,
+    list: DisplayList,
+    params: &FrameParams,
+    caps: Capabilities,
+    scroll: &HashMap<ScrollId, Point>,
+) {
     let glyphs: Arc<dyn GlyphRasterizer> = Arc::new(AhemFont);
 
     // A non-finite viewport renders an empty surface (FrameSetup::for_params
@@ -834,7 +847,7 @@ pub fn display_list(data: &[u8]) {
     let degenerate = !params.viewport.is_finite();
 
     // The software backend renders everything natively.
-    let image = render(&list, &params, glyphs.clone());
+    let image = render(&list, params, glyphs.clone());
     assert!(
         image.width <= MAX_SURFACE_EDGE
             && image.height <= MAX_SURFACE_EDGE
@@ -849,7 +862,7 @@ pub fn display_list(data: &[u8]) {
     );
     if header & 2 != 0 {
         // Determinism: the same input renders bit-identically.
-        let again = render(&list, &params, glyphs.clone());
+        let again = render(&list, params, glyphs.clone());
         assert!(image == again, "software rendering is not deterministic");
     }
 
@@ -858,9 +871,9 @@ pub fn display_list(data: &[u8]) {
     let mut backend = Limited::new(glyphs.clone(), caps);
     let mut fallback = SoftwareRasterizer::new(glyphs.clone());
     let mut driver = Driver::new();
-    let first = driver.composite(&list, &params, &scroll, &mut backend, &mut fallback);
+    let first = driver.composite(&list, params, scroll, &mut backend, &mut fallback);
     let _ = backend.inner.take_pixmap();
-    let second = driver.composite(&list, &params, &scroll, &mut backend, &mut fallback);
+    let second = driver.composite(&list, params, scroll, &mut backend, &mut fallback);
     assert!(
         driver.cache.bytes() <= 256 * 1024 * 1024 + 64 * 1024 * 1024,
         "layer cache holds {} bytes",
@@ -894,9 +907,9 @@ pub fn display_list(data: &[u8]) {
         let mut fallback = SoftwareRasterizer::new(glyphs.clone());
         let mut driver = Driver::new();
         let stats = if indexed {
-            driver.composite_shared(&shared, &params, &scroll, &mut backend, &mut fallback)
+            driver.composite_shared(&shared, params, scroll, &mut backend, &mut fallback)
         } else {
-            driver.composite(&shared, &params, &scroll, &mut backend, &mut fallback)
+            driver.composite(&shared, params, scroll, &mut backend, &mut fallback)
         };
         (stats, backend.inner.take_pixmap())
     };

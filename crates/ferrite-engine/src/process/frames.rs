@@ -1324,6 +1324,95 @@ mod tests {
         }
     }
 
+    /// A renderer that sends honest messages with a few random bytes
+    /// changed, dropped or repeated (a fixed seed, so the test is
+    /// deterministic): nothing panics, and every frame that comes out is one
+    /// the compositors may be given: it passes `validate_untrusted`, and its
+    /// fonts are the browser's own.
+    #[test]
+    fn mutated_message_sequences_never_panic_and_only_good_frames_come_out() {
+        let a = pixels(3, 2, 4);
+        let items = vec![
+            DisplayItem::Text(run(3, "ab")),
+            DisplayItem::Text(run(4, "\u{6f22}\u{5b57}x")),
+            DisplayItem::PushTextClip {
+                runs: vec![run(3, "c"), run(4, "\u{6f22}")],
+                bounds: Rect::new(0.0, 0.0, 40.0, 20.0),
+            },
+            image_item(1),
+            DisplayItem::PopClip,
+            DisplayItem::Rect {
+                rect: Rect::new(1.0, 2.0, 30.0, 40.0),
+                radii: CornerRadii::ZERO,
+                color: Color::WHITE,
+            },
+        ];
+        let mut enc = encoder();
+        let mut out = Vec::new();
+        enc.encode(&frame(items, &[(1, &a)], 7), &mut out);
+        let honest: Vec<Vec<u8>> = out
+            .iter()
+            .map(|m| ferrite_ipc::to_bytes(m).expect("encodes"))
+            .collect();
+        assert!(honest.len() >= 4, "two fonts, an image and the frame");
+
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+        };
+        let mut frames = 0;
+        for _ in 0..4_000 {
+            let mut messages = honest.clone();
+            for _ in 0..=next(3) {
+                let which = next(messages.len());
+                match next(5) {
+                    0 if !messages[which].is_empty() => {
+                        let i = next(messages[which].len());
+                        messages[which][i] = [0, 1, 0x7f, 0x80, 0xFF][next(5)];
+                    }
+                    1 if !messages[which].is_empty() => {
+                        let i = next(messages[which].len());
+                        messages[which][i] ^= 1 << next(8);
+                    }
+                    2 if !messages[which].is_empty() => {
+                        let i = next(messages[which].len());
+                        messages[which].remove(i);
+                    }
+                    3 => {
+                        let copy = messages[which].clone();
+                        messages.insert(next(messages.len() + 1), copy);
+                    }
+                    _ => {
+                        messages.remove(which);
+                        if messages.is_empty() {
+                            messages.push(Vec::new());
+                        }
+                    }
+                }
+            }
+            let mut dec = decoder();
+            for bytes in &messages {
+                let Ok(message) = ferrite_ipc::from_bytes::<FrameMessage>(bytes) else {
+                    continue;
+                };
+                if let Ok(Some(frame)) = dec.decode(message) {
+                    frames += 1;
+                    assert!(frame.display_list.validate_untrusted().is_ok());
+                    for font in fonts_of(&frame) {
+                        assert!(
+                            font == BROWSER.base || font == BROWSER.other,
+                            "font {font} is not the browser's"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(frames > 100, "only {frames} mutated sequences gave a frame");
+    }
+
     /// 10,000 items, most of them glyph runs: encode and decode of one
     /// realistic large frame. Run in release for the number that matters:
     /// `cargo test --release -p ferrite-engine --lib large_frame -- --ignored --nocapture`.
