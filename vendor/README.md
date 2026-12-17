@@ -118,6 +118,7 @@ vendor`).
   shifted zero is zero, whatever the distance.
 - `vm/shadow_stack.rs`: `Error.stack` cuts the names of functions (1,024
   code units) and paths (65,536), which it repeats for every frame.
+- `builtins/regexp/mod.rs`: a pattern has at most 2^20 code units.
 - `regress/src/classicalbacktrack.rs`: a match keeps at most 15 million
   entries for backtracking (600 MB), then `Matches::try_next`
   (`regress/src/exec.rs`) is an error, and `builtins/regexp/mod.rs` throws a
@@ -142,7 +143,7 @@ vendor`).
 - Constant factors: strings and buffers of the greatest length are still
   large, and some built-ins take several times as much (the keys of a
   string object, 16 bytes for each character; a pattern of `RegExp`, about
-  100 for each).
+  100 for each, 2,700 for `\p{L}`).
 - Time. A regular expression can take exponential time.
 - The parser and compiler, which recurse over source text. The embedder
   bounds its nesting before Boa sees it

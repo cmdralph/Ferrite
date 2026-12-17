@@ -35,6 +35,9 @@ pub(crate) use regexp_string_iterator::RegExpStringIterator;
 #[cfg(test)]
 mod tests;
 
+/// FERRITE: the longest pattern that is compiled, in code units.
+const MAX_PATTERN_LENGTH: usize = 1 << 20;
+
 /// The internal representation of a `RegExp` object.
 #[derive(Debug, Clone, Trace, Finalize, JsData)]
 // Safety: `RegExp` does not contain any objects which needs to be traced, so this is safe.
@@ -347,6 +350,13 @@ impl RegExp {
             Err(msg) => return Err(JsNativeError::syntax().with_message(msg).into()),
             Ok(result) => result,
         };
+
+        // FERRITE: a compiled pattern takes about 100 bytes per code unit, 2,700 for `\p{L}`.
+        if p.len() > MAX_PATTERN_LENGTH {
+            return Err(JsNativeError::range()
+                .with_message("regular expression too large")
+                .into());
+        }
 
         // FERRITE: the compiler of `regress` recurses once per alternative (it limits the other
         // nesting itself). Escaped `|`s and those in classes count too, which needs no parser.

@@ -467,6 +467,11 @@ const ALLOCATIONS: &[(&str, End, &str)] = &[
     ),
     ("Array", TooLarge, "new Array(-1)"),
     (
+        "regular expression: a long pattern",
+        TooLarge,
+        "new RegExp('a'.repeat(2 ** 20)).test(''); new RegExp('a'.repeat(2 ** 20 + 1))",
+    ),
+    (
         "regular expression: a group per character",
         TooLarge,
         "/(a)*b/.test('a'.repeat(2 ** 23) + 'b')",
