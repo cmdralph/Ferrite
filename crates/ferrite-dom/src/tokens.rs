@@ -81,7 +81,7 @@ impl TokenList {
         Self { element, local }
     }
 
-    fn attr<'d>(&self, doc: &'d Document) -> Option<&'d str> {
+    pub fn attr<'d>(&self, doc: &'d Document) -> Option<&'d str> {
         doc.get(self.element)?
             .as_element()?
             .get_attr_ns(&Namespace::None, &self.local)

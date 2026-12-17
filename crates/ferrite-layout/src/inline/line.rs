@@ -624,6 +624,34 @@ pub(super) struct Leaf {
     pub aroot: u32,
 }
 
+/// Does the line hold an absolutely positioned box inside a relatively
+/// positioned inline box (the box's containing block, CSS 2.1 §10.1)?
+fn line_holds_abspos_containing_block(p: &PreparedIfc, line: &Line) -> bool {
+    line.leaves.iter().any(|lf| {
+        let LeafKind::Abspos { .. } = lf.kind else {
+            return false;
+        };
+        let mut lb = lf.lbox as usize;
+        let mut guard = 0;
+        while lb != 0 && guard < 4096 {
+            let Some(b) = line.boxes.get(lb) else {
+                return false;
+            };
+            if p.boxes.get(b.ibox as usize).is_some_and(|ib| {
+                matches!(
+                    ib.style.box_.position,
+                    Position::Relative | Position::Sticky
+                )
+            }) {
+                return true;
+            }
+            lb = b.parent as usize;
+            guard += 1;
+        }
+        false
+    })
+}
+
 /// An inline box present on a line.
 pub(super) struct LBox {
     pub ibox: u32,
@@ -1130,6 +1158,11 @@ pub(crate) fn layout(
     // Blink and Gecko (CSS Lists 3 §3.1 places the marker against the
     // first line box).
     let marker_line = !p0.has_content && l.b(id).marker.is_some();
+    // Without content the block's margins collapse through it, also when a
+    // positioned inline box keeps a zero-height line for the boxes in it
+    // (that line box is treated as not existing for anything but
+    // positioning those boxes, CSS 2.1 §9.4.2; the lines are placed at the
+    // content top, see `layout_in_flow_block`'s `finish_ordered`).
     let top = if p0.has_content || marker_line {
         Some(seq.resolve())
     } else {
@@ -1290,7 +1323,12 @@ pub(crate) fn layout(
                 next_open,
                 stack,
             );
-            let (vt, vb) = if line.has_content {
+            // A line without content is a zero-height line box (CSS 2.1
+            // §9.4.2), but positioned inline boxes holding absolutely
+            // positioned boxes keep their fragments (§10.1: their padding
+            // boxes are those boxes' containing block).
+            let holder = !line.has_content && line_holds_abspos_containing_block(p, line);
+            let (vt, vb) = if line.has_content || holder {
                 fragments::vertical(l, p, line)
             } else {
                 (0.0, 0.0)
@@ -1314,16 +1352,16 @@ pub(crate) fn layout(
                     continue;
                 }
             }
-            break Some((next_item, e, left, avail, vt, vb, found));
+            break Some((next_item, e, left, avail, vt, vb, found, holder));
         };
-        let Some((next_item, e, left, avail, vt, vb, found)) = result else {
+        let Some((next_item, e, left, avail, vt, vb, found, holder)) = result else {
             debug_assert!(moved);
             continue;
         };
         let line_x = left - content_x;
         let e0 = map_pos(p, &p0, e);
         let is_last = e >= p.text.len();
-        if line.has_content {
+        if line.has_content || holder {
             // The last line of the block and lines ending in a forced break
             // use `text-align-last`.
             let last_line = is_last || found.forced;
@@ -1344,12 +1382,16 @@ pub(crate) fn layout(
                 vb,
                 block_start_x,
             };
-            let lf = fragments::emit(l, m, line, &geo, &mut out.hoisted, scratch);
-            if out.first_baseline.is_none() {
-                out.first_baseline = Some(y + lf.baseline);
+            let mut lf = fragments::emit(l, m, line, &geo, &mut out.hoisted, scratch);
+            if holder {
+                lf.rect = Rect::new(lf.rect.x(), lf.rect.y(), lf.rect.width(), 0.0);
+            } else {
+                if out.first_baseline.is_none() {
+                    out.first_baseline = Some(y + lf.baseline);
+                }
+                out.last_baseline = Some(y + lf.baseline);
+                y += lf.rect.height();
             }
-            out.last_baseline = Some(y + lf.baseline);
-            y += lf.rect.height();
             out.lines.push(lf);
             first_line = false;
         } else {
@@ -1376,8 +1418,10 @@ pub(crate) fn layout(
             break;
         }
     }
+    // (The zero-height lines of relative inlines holding abspos boxes are
+    // not the line box of the marker: they have no baseline.)
     if marker_line
-        && out.lines.is_empty()
+        && out.first_baseline.is_none()
         && let Some(strut) = p0.boxes.first()
     {
         let m = &strut.metrics;

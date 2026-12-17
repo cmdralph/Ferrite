@@ -33,10 +33,16 @@ const MAX_EVENTS: usize = 4096;
 #[derive(Default)]
 struct CollectingSink {
     events: Mutex<Vec<EngineEvent>>,
+    /// The first [`EngineEvent::Crashed`] since the load began.
+    crash: Mutex<Option<String>>,
 }
 
 impl EventSink for CollectingSink {
     fn send(&self, _tab: TabId, event: EngineEvent) {
+        if let EngineEvent::Crashed { reason } = &event {
+            let mut crash = self.crash.lock().unwrap_or_else(PoisonError::into_inner);
+            crash.get_or_insert_with(|| reason.clone());
+        }
         let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
         if events.len() >= MAX_EVENTS {
             events.remove(0);
@@ -49,6 +55,19 @@ impl CollectingSink {
     fn take(&self) -> Vec<EngineEvent> {
         std::mem::take(&mut *self.events.lock().unwrap_or_else(PoisonError::into_inner))
     }
+
+    fn crash(&self) -> Option<String> {
+        self.crash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Forget what earlier documents reported.
+    fn clear(&self) {
+        self.take();
+        *self.crash.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 /// Synchronous, single-threaded page for headless rendering, reftests and
@@ -56,14 +75,15 @@ impl CollectingSink {
 /// paint. Deterministic: the same input renders the same display list.
 ///
 /// It runs on the calling thread, which should have a stack of at least
-/// [`crate::TAB_STACK_SIZE`] (as tab threads do): layout recursion follows
-/// the box tree, up to 1000 levels.
+/// [`crate::TAB_STACK_SIZE`] (as tab threads do): scripts may use half of
+/// it, and layout recursion follows the box tree, up to 1000 levels.
 pub struct HeadlessPage {
     engine: Engine,
     rx: Mutex<Receiver<Msg>>,
     sink: Arc<CollectingSink>,
     compat: CompatLog,
     timeout: Duration,
+    timed_out: bool,
     dpr: f32,
     viewport: Size,
     last_list: Option<Arc<DisplayList>>,
@@ -94,6 +114,7 @@ impl HeadlessPage {
             sink,
             compat,
             timeout: DEFAULT_LOAD_TIMEOUT,
+            timed_out: false,
             dpr: 1.0,
             viewport,
             last_list: None,
@@ -117,7 +138,7 @@ impl HeadlessPage {
     /// the scripts that delay the load have run.
     pub fn load_html(&mut self, html: &str, base_url: &str) {
         let url = Url::parse(base_url).unwrap_or_else(|_| about_blank());
-        self.sink.take();
+        self.begin_load();
         let html = html.to_string();
         guarded(&mut self.engine, |e| e.load_html_document(&html, url));
         self.wait_until_loaded();
@@ -129,7 +150,7 @@ impl HeadlessPage {
     /// parser by type). Blocks like [`HeadlessPage::load_html`].
     pub fn load_bytes(&mut self, bytes: &[u8], content_type: &str, base_url: &str) {
         let url = Url::parse(base_url).unwrap_or_else(|_| about_blank());
-        self.sink.take();
+        self.begin_load();
         let body = bytes.to_vec();
         let content_type = content_type.to_string();
         guarded(&mut self.engine, |e| {
@@ -152,7 +173,7 @@ impl HeadlessPage {
                 _ => return Err(format!("not a URL: {url}")),
             },
         };
-        self.sink.take();
+        self.begin_load();
         guarded(&mut self.engine, |e| e.navigate_url(parsed));
         self.wait_until_loaded();
         self.log_load();
@@ -164,6 +185,24 @@ impl HeadlessPage {
             }
         }
         Ok(())
+    }
+
+    fn begin_load(&mut self) {
+        self.sink.clear();
+        self.timed_out = false;
+    }
+
+    /// The first engine panic since the last `load_*` call began (the page
+    /// then shows the crash page), whichever method ran into it.
+    pub fn crash_reason(&self) -> Option<String> {
+        self.sink.crash()
+    }
+
+    /// Whether the load, or a later wait for what scripts started, hit the
+    /// load timeout since the last `load_*` call began. What was unfinished
+    /// then has been cancelled.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
     }
 
     /// Log the load's timings and failed subresources (`ferrite
@@ -252,6 +291,17 @@ impl HeadlessPage {
             "engine stages"
         );
         list
+    }
+
+    /// The display list of the document as it is now, with every style and
+    /// box computed anew instead of updated. It must equal what
+    /// [`Self::render`] last returned: a difference is a change that the
+    /// incremental style or layout update missed. Runs no scripts.
+    pub fn render_from_scratch(&mut self) -> Arc<DisplayList> {
+        self.engine.page.borrow_mut().discard_rendering();
+        let mut list = None;
+        guarded(&mut self.engine, |e| list = Some(e.render_now()));
+        list.unwrap_or_else(|| Arc::new(DisplayList::new(self.viewport, ferrite_gfx::Color::WHITE)))
     }
 
     pub fn title(&self) -> Option<String> {
@@ -475,8 +525,18 @@ impl HeadlessPage {
             // Tasks the page queued and timers already due on the page
             // clock run as the event loop would while loading.
             guarded(&mut self.engine, Engine::drain_event_loop);
-            if self.engine.has_script_work() {
+            // Queued `<img>` event tasks hold back the window's `load`
+            // event (HTML §4.8.4.3): the next drain runs them, and the
+            // load event is not due before they have. After it they are
+            // ordinary tasks: a page whose `onload` keeps switching the
+            // source would never be done.
+            let load_held_back = {
+                let page = self.engine.page.borrow();
+                page.img_event_pending() && page.ready_state() != DocumentReadyState::Complete
+            };
+            if self.engine.has_script_work() || load_held_back {
                 if Instant::now() >= deadline {
+                    self.timed_out = true;
                     let cmd = EngineCommand::Stop;
                     guarded(&mut self.engine, |e| e.handle(Msg::Command(cmd)));
                     return;
@@ -494,6 +554,7 @@ impl HeadlessPage {
             }
             let now = Instant::now();
             if now >= deadline {
+                self.timed_out = true;
                 let url = self.engine.page.borrow().url_arc();
                 self.compat.record(
                     ferrite_gfx::CompatArea::Net,
@@ -1182,7 +1243,8 @@ mod tests {
     /// Layout recurses once per box-tree level (capped at 1000 levels by
     /// the layout crate); everything else is iterative or bounded. Every
     /// pattern at 1000 elements and at 3000 (beyond the cap) must run on a
-    /// thread with [`crate::TAB_STACK_SIZE`] in a debug build.
+    /// thread with half of [`crate::TAB_STACK_SIZE`] in a debug build: a
+    /// script that used the other half may ask for a layout.
     /// `FERRITE_DEEP_STACK=<bytes>` overrides the stack size, to measure
     /// the real need.
     #[test]
@@ -1190,7 +1252,7 @@ mod tests {
         let stack = std::env::var("FERRITE_DEEP_STACK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(crate::TAB_STACK_SIZE);
+            .unwrap_or(crate::TAB_STACK_SIZE / 2);
         std::thread::Builder::new()
             .stack_size(stack)
             .spawn(|| {

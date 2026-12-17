@@ -27,8 +27,8 @@ use ferrite_net::{
     RequestMode, ResponseHead,
 };
 use ferrite_script::{
-    AttributeDef, CallArgs, ConstantDef, HostData, InterfaceDef, MethodDef, Object, Realm, Throw,
-    Value,
+    AttributeDef, CallArgs, ConstantDef, HostData, InterfaceDef, MAX_STRING_LENGTH, MethodDef,
+    Object, Realm, Throw, Value,
 };
 use url::Url;
 
@@ -37,7 +37,7 @@ use super::super::dom_exception::dom_exception;
 use super::super::events::target::{ObjectTarget, new_object_target, object_target_state};
 use super::super::events::{EventInit, Flags, fire, handlers};
 use super::super::webidl::{
-    boolean, data_of, dom_string, nullable_dom_string, require_args, unsigned_long,
+    boolean, data_of, dom_string, nullable_dom_string, require_args, string_too_long, unsigned_long,
 };
 use super::super::wrap::node_of;
 use super::super::{Callback, host, with_doc, with_page};
@@ -654,6 +654,13 @@ fn set_request_header(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Valu
     if headers.len() >= super::headers::MAX_HEADERS && !headers.contains(&name) {
         drop(headers);
         return Err(type_error(realm, "Too many headers."));
+    }
+    // Both are counted in bytes, so that values can be at most half as long
+    // as strings if they are not ASCII.
+    let length = headers.value_len(&name).saturating_add(value.len());
+    if length > MAX_STRING_LENGTH {
+        drop(headers);
+        return Err(string_too_long(realm));
     }
     headers.combine(&name, &value);
     Ok(Value::Undefined)

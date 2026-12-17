@@ -625,3 +625,335 @@ fn auto_margins_of_grid_items_do_not_stop_the_grid_from_shrinking() {
     assert_eq!(l.rect("c"), r(300.0, 280.0, 200.0, 100.0));
     assert_eq!(page(450, "margin-bottom:auto").rect("m").height(), 150.0);
 }
+
+/// Lay out `page(h0)`, change the height of `#t` to `h1` and relayout
+/// incrementally. The result must match a fresh layout of `page(h1)`: the
+/// intrinsic sizes of boxes below `#t` that follow its height (percentage
+/// and stretched heights, CSS Sizing 3 §5.1) must not be reused from
+/// before (WPT css-flexbox/aspect-ratio-intrinsic-size-*, col-wrap-009).
+fn height_change(page: impl Fn(u32) -> String, h0: u32, h1: u32, ids: &[&str]) -> Laid {
+    let mut l = css(&doc(&page(h0), ""));
+    let n = l.id("t");
+    let mut s = (**l.styles.get(n).unwrap()).clone();
+    height(&mut s, h1 as f32);
+    l.styles.set(n, Arc::new(s));
+    l.doc.mark_dirty(n, ferrite_dom::NodeFlags::LAYOUT_DIRTY);
+    l.relayout();
+    let fresh = css(&doc(&page(h1), ""));
+    for id in ids {
+        assert_eq!(l.rect(id), fresh.rect(id), "#{id}");
+    }
+    l
+}
+
+#[test]
+fn percentage_height_flex_container_transfers_its_stretched_ratio_item() {
+    // WPT aspect-ratio-intrinsic-size-005/-011/-012/-013/-014 (CSS Sizing 4
+    // §5.1, Flexbox §9.8): `height: 100%` resolves against the definite
+    // height of the containing block in the container's intrinsic sizes,
+    // so a stretched item with an aspect ratio gives it its width, and the
+    // widths follow the height when it changes.
+    let page = |ratio: &'static str, wrapper: &'static str, extra: &'static str| {
+        move |h: u32| {
+            format!(
+                "<div id=t style='height:{h}px;{wrapper};background:green'>\
+                 <div id=f style='display:flex;height:100%'>{extra}\
+                 <div id=i style='aspect-ratio:{ratio}'></div></div></div>"
+            )
+        }
+    };
+    // min-content, 1:1 (005).
+    let l = height_change(
+        page("1/1", "width:min-content", ""),
+        50,
+        100,
+        &["t", "f", "i"],
+    );
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(l.rect("i"), r(0.0, 0.0, 100.0, 100.0));
+    // fit-content (011).
+    let l = height_change(page("1/1", "width:fit-content", ""), 50, 100, &["t", "i"]);
+    assert_eq!(l.rect("t").width(), 100.0);
+    // A 2:1 ratio (012).
+    let l = height_change(page("2/1", "width:min-content", ""), 50, 100, &["t", "i"]);
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 200.0, 100.0));
+    // Another item with a width of its own (013).
+    let l = height_change(
+        page("1/1", "width:min-content", "<div style='width:30px'></div>"),
+        50,
+        100,
+        &["t", "i"],
+    );
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 130.0, 100.0));
+    // A float shrinks to fit it (014).
+    let l = height_change(page("1/1", "float:left", ""), 50, 100, &["t", "i"]);
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn percentage_height_replaced_descendants_follow_the_stretched_height() {
+    // WPT aspect-ratio-intrinsic-size-002: the canvas's `height: 100%`
+    // resolves against its stretched flex item, whose height follows the
+    // container's.
+    let l = height_change(
+        |h| {
+            format!(
+                "<div id=t style='display:inline-flex;height:{h}px'><div id=i>\
+                 <canvas id=k width=10 height=10 style='height:100%;display:block'></canvas>\
+                 </div></div>"
+            )
+        },
+        50,
+        100,
+        &["t", "i", "k"],
+    );
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn percentage_height_chain_sizes_the_flex_basis_of_an_item() {
+    // WPT percentage-heights-014: the item's `height: 50%` resolves against
+    // the container's definite height, so its canvas (`height: 100%`) is
+    // 100px tall and its 1:1 ratio makes the item's automatic minimum size
+    // 100px wide (the other item gets none).
+    let l = height_change(
+        |h| {
+            format!(
+                "<div id=t class=f style='width:100px;height:{h}px'>\
+                 <div id=a style='height:50%;flex:1;background:green'>\
+                 <canvas id=k width=10 height=10 style='height:100%;display:block'></canvas></div>\
+                 <div id=b style='flex:1'></div></div>"
+            )
+        },
+        100,
+        200,
+        &["a", "b", "k"],
+    );
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(l.rect("b").width(), 0.0);
+}
+
+#[test]
+fn column_wrap_container_breaks_at_its_stretched_or_percentage_height() {
+    // WPT intrinsic-size/col-wrap-009: a max-content wide column wrapping
+    // container is as wide as its columns, which break at the height it
+    // is stretched to; and col-wrap-dynamic: at its `max-height` as a
+    // percentage of a definite height.
+    let l = height_change(
+        |h| {
+            format!(
+                "<div id=t class=f style='height:{h}px'>\
+                 <div id=w style='display:flex;flex-flow:column wrap;width:max-content'>\
+                 <span id=a style='width:50px;height:100px'></span>\
+                 <span id=b style='width:50px;height:100px'></span></div></div>"
+            )
+        },
+        200,
+        100,
+        &["w", "a", "b"],
+    );
+    assert_eq!(l.rect("w"), r(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(l.rect("b").x(), 50.0);
+    let l = height_change(
+        |h| {
+            format!(
+                "<div id=t style='width:max-content;height:{h}px'>\
+                 <div id=w style='display:flex;flex-flow:column wrap;max-height:100%'>\
+                 <div style='min-width:50px;min-height:100px'></div>\
+                 <div style='min-width:50px;min-height:100px'></div></div></div>"
+            )
+        },
+        200,
+        100,
+        &["t", "w"],
+    );
+    assert_eq!(l.rect("t"), r(0.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn an_abspos_column_wrap_container_resolves_its_percentage_height_against_its_containing_block() {
+    // CSS 2.1 §10.1: the containing block of an absolutely positioned box
+    // is its nearest positioned ancestor (500px), not its parent (50px), so
+    // all ten items fit one column and the shrink-to-fit width is one
+    // item's, not ten columns'.
+    let items: String = (0..10)
+        .map(|_| "<div style='width:40px;height:50px'></div>")
+        .collect();
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:500px'><div style='height:50px'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{items}</div>\
+             </div></div>"
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 40.0, 500.0));
+}
+
+/// Ten 40x50px items for a column wrap container.
+fn ten_items() -> String {
+    (0..10)
+        .map(|_| "<div style='width:40px;height:50px'></div>")
+        .collect()
+}
+
+#[test]
+fn an_abspos_column_wrap_container_resolves_against_its_parent_when_that_is_the_containing_block() {
+    // CSS 2.1 §10.1: here the box-tree parent is the positioned ancestor, so
+    // its 100px height is the limit: two items per column, five columns.
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:100px'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{}</div>\
+             </div>",
+            ten_items()
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 200.0, 100.0));
+}
+
+#[test]
+fn an_abspos_box_resolves_against_the_padding_box_of_its_containing_block() {
+    // The padding box is 150px high (100px + 50px padding): three items per
+    // column, four columns.
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:100px;padding-top:50px'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{}</div>\
+             </div>",
+            ten_items()
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 50.0, 160.0, 150.0));
+}
+
+#[test]
+fn an_abspos_box_with_no_positioned_ancestor_resolves_against_the_initial_containing_block() {
+    // The initial containing block is the 600px viewport, not the 50px
+    // parent: ten 100px items make two columns of six and four.
+    let items: String = (0..10)
+        .map(|_| "<div style='width:40px;height:100px'></div>")
+        .collect();
+    let l = css(&doc(
+        &format!(
+            "<div style='height:50px'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{items}</div>\
+             </div>"
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 80.0, 600.0));
+}
+
+#[test]
+fn a_fixed_box_resolves_against_the_viewport_not_a_positioned_ancestor() {
+    let items: String = (0..10)
+        .map(|_| "<div style='width:40px;height:100px'></div>")
+        .collect();
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:100px'>\
+             <div id=a style='position:fixed;display:flex;flex-flow:column wrap;height:100%'>{items}</div>\
+             </div>"
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a").size, ferrite_gfx::Size::new(80.0, 600.0));
+}
+
+#[test]
+fn an_abspos_box_resolves_against_a_containing_block_whose_height_its_insets_make_definite() {
+    // The positioned ancestor has `top: 0; bottom: 0` and `height: auto`
+    // (CSS 2.1 §10.6.4), so it is 100px high, and its abspos child resolves 100%
+    // against that.
+    let l = css(&doc(
+        &format!(
+            "<div style='position:relative;height:100px'>\
+             <div style='position:absolute;inset:0'>\
+             <div id=a style='position:absolute;display:flex;flex-flow:column wrap;height:100%'>{}</div>\
+             </div></div>",
+            ten_items()
+        ),
+        "",
+    ));
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 200.0, 100.0));
+}
+
+#[test]
+fn a_percentage_height_chain_through_an_abspos_box_follows_its_containing_block() {
+    // The image's 100% height resolves against the abspos box's own
+    // percentage of its containing block (300px), so its intrinsic width,
+    // and the shrink-to-fit width of the abspos box, are 300px.
+    let html = doc(
+        "<div style='position:relative;width:600px;height:300px'>\
+         <div id=a style='position:absolute;height:100%'><img id=i style='height:100%'></div></div>",
+        "",
+    );
+    let mut images = ImageResources::default();
+    let n = parse(&html)
+        .get_element_by_id(parse(&html).root(), "i")
+        .unwrap();
+    images.by_node.insert(
+        n,
+        ferrite_layout::LoadedImage {
+            key: ferrite_gfx::ImageKey(1),
+            width: 100,
+            height: 100,
+        },
+    );
+    let l = css_images(&html, images);
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 300.0, 300.0));
+}
+
+/// `page` with a `natural` px square image at `#i`.
+fn with_square_image(page: &str, natural: u32) -> Laid {
+    let html = doc(page, "");
+    let parsed = parse(&html);
+    let mut images = ImageResources::default();
+    images.by_node.insert(
+        parsed.get_element_by_id(parsed.root(), "i").unwrap(),
+        ferrite_layout::LoadedImage {
+            key: ferrite_gfx::ImageKey(1),
+            width: natural,
+            height: natural,
+        },
+    );
+    css_images(&html, images)
+}
+
+#[test]
+fn an_inset_sized_abspos_height_respects_its_limits_in_intrinsic_sizes() {
+    // CSS 2.1 §10.7: 600px between the insets, limited to 200px, so the
+    // image is 200px wide and the shrink-to-fit box with it; a minimum
+    // works the same way.
+    for (cb, limit, side) in [
+        (600, "max-height:200px", 200.0),
+        (100, "min-height:300px", 300.0),
+    ] {
+        let l = with_square_image(
+            &format!(
+                "<div style='position:relative;width:800px;height:{cb}px'>\
+                 <div id=a style='position:absolute;top:0;bottom:0;{limit}'>\
+                 <img id=i style='height:100%'></div></div>"
+            ),
+            200,
+        );
+        assert_eq!(l.rect("a"), r(0.0, 0.0, side, side), "{limit}");
+    }
+}
+
+#[test]
+fn an_abspos_box_in_a_grid_area_does_not_resolve_against_the_whole_grid() {
+    // CSS Grid 2 §10.1: the containing block is the 50px first row, not the
+    // 300px padding box of the grid.
+    let l = with_square_image(
+        "<div style='position:relative;display:grid;width:600px;height:300px;\
+         grid-template-rows:50px 250px'>\
+         <div id=a style='position:absolute;grid-row:1/2;height:100%'>\
+         <img id=i style='height:100%'></div></div>",
+        50,
+    );
+    assert_eq!(l.rect("a"), r(0.0, 0.0, 50.0, 50.0));
+}

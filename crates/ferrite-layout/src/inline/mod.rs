@@ -219,6 +219,11 @@ pub(crate) struct PreparedIfc {
     /// whose strut is part of the first line too, and in which the
     /// `::first-line` box is aligned (`vertical-align`, CSS 2.1 §5.12.1).
     pub outer_root: Option<IBox>,
+    /// An ancestor-or-self block's `::first-line` or `::first-letter` style
+    /// applied when this was prepared: the content then depends on the
+    /// block tree above it (`crate::incremental` clears it when that
+    /// changes).
+    pub pseudo_origin: bool,
 }
 
 impl PreparedIfc {
@@ -241,6 +246,7 @@ impl PreparedIfc {
             src_maps: Vec::new(),
             first_line: None,
             outer_root: None,
+            pseudo_origin: false,
         }
     }
 

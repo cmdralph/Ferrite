@@ -59,6 +59,9 @@ pub(crate) struct FlexCache {
     /// ignoring its own `width`/`min-width`/`max-width` (flex base sizes and
     /// content size suggestions need them unclamped).
     content: Option<IntrinsicSizes>,
+    /// The pass `content` is limited to when it depends on an ancestor's
+    /// height (`BoxCache::intrinsic_pass`), else 0.
+    content_pass: u64,
     /// Recent layouts of the box as a flex item, most recent last.
     layouts: Vec<(LayoutKey, BoxOutput)>,
     /// Content heights of the box as a flex container
@@ -78,7 +81,7 @@ struct LayoutKey {
 
 /// Layouts kept per item: a measuring and a final layout per container
 /// pass, for a couple of container inputs.
-const LAYOUT_CACHE_SIZE: usize = 6;
+pub(crate) const LAYOUT_CACHE_SIZE: usize = 6;
 
 fn mode_key(mode: WidthMode) -> (u8, u32) {
     match mode {

@@ -21,8 +21,8 @@ use boa_engine::{
 
 use crate::api::{
     Builtin, Deferred, ErrorKind, ErrorMessage, ErrorReport, HostData, InterfaceDef, LegacyHooks,
-    Microtask, NativeFn, Object, Opaque, OwnProperty, PropertyDef, Realm, SNAPSHOT_ITEM_BYTES,
-    ScriptOrigin, Throw, Value, ViewKind,
+    MAX_STRING_LENGTH, Microtask, NativeFn, Object, Opaque, OwnProperty, PropertyDef, Realm,
+    SNAPSHOT_ITEM_BYTES, ScriptOrigin, Throw, Value, ViewKind,
 };
 
 use super::convert::{
@@ -165,8 +165,11 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
     /// out document-relative and columns are unaffected.
     fn eval_script(&mut self, source: &str, origin: &ScriptOrigin) -> Result<Value, Throw> {
         let context = self.cx();
+        // The newlines that precede the source below change no reading of
+        // it: the scan takes its start for the start of a line, and after a
+        // newline a `#!` is a SyntaxError and not a comment.
         let utf16: Vec<u16> = source.encode_utf16().collect();
-        if let Err(too_deep) = nesting::check(&utf16) {
+        if let Err(too_deep) = nesting::check(&utf16, shared(context).source_bounds()) {
             let thrown = new_error(ErrorKind::SyntaxError, nesting::too_deep_message(), context);
             let (line, column) = too_deep.line_column(&utf16);
             let position = super::state::Position {
@@ -904,6 +907,14 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
                 context,
             ));
         };
+        // UTF-16 never has more units than UTF-8 has bytes.
+        if text.len() > MAX_STRING_LENGTH && text.encode_utf16().count() > MAX_STRING_LENGTH {
+            return Err(new_error(
+                ErrorKind::RangeError,
+                "Invalid string length",
+                context,
+            ));
+        }
         let text = JsValue::from(js_string(text));
         attempt(context, |cx| parse.call(&JsValue::undefined(), &[text], cx)).map(|v| to_value(&v))
     }

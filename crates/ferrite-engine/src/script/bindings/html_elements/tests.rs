@@ -963,6 +963,39 @@ fn images_report_their_state() {
     });
 }
 
+/// An `<img>` delays the load event until its event task has run (HTML
+/// §4.8.4.3), and a task the full queue refuses does not delay it forever.
+#[test]
+fn image_event_tasks_delay_the_load_event_until_they_run() {
+    use crate::script::event_loop::{MAX_QUEUED_TASKS, TaskSource};
+    on_tab_thread(|| {
+        let mut h = Harness::new("<!doctype html><body></body>");
+        h.engine.page.borrow_mut().scripts = crate::script::loading::ScriptState::new(true);
+        let pending = |h: &Harness| h.engine.page.borrow().img_event_pending();
+        let add =
+            "document.body.append(Object.assign(document.createElement('img'), { src: '' }));";
+        // An `error` is due at once; its task is queued, run, and counted.
+        h.eval(add);
+        assert!(pending(&h));
+        super::settle_image_decodes(h.realm()).unwrap();
+        assert!(pending(&h), "the queued task has not run");
+        assert!(h.runtime.host.bindings.event_loop.borrow().has_tasks());
+        h.runtime.run_turn();
+        assert!(!pending(&h));
+        // The queue is full: the task is refused and nothing waits for it.
+        {
+            let mut queue = h.runtime.host.bindings.event_loop.borrow_mut();
+            while queue.task_count() < MAX_QUEUED_TASKS {
+                queue.queue_task(TaskSource::Other, Box::new(|_, _| {}));
+            }
+        }
+        h.eval(add);
+        assert!(pending(&h));
+        super::settle_image_decodes(h.realm()).unwrap();
+        assert!(!pending(&h));
+    });
+}
+
 #[test]
 fn element_specific_members() {
     on_tab_thread(|| {

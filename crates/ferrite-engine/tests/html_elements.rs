@@ -206,6 +206,371 @@ fn image_decode_rejects_without_an_image() {
     });
 }
 
+const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGQAAABkCAYAAABw4pVUAAAAPklEQVR42u3BMQEAAADCoPVPbQsvoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgKcBnKQAAdh7HF4AAAAASUVORK5CYII=";
+
+/// Render until `done` (a script expression) is true, or give up.
+fn settle(page: &mut ferrite_engine::HeadlessPage, done: &str) {
+    for _ in 0..400 {
+        page.render();
+        if js::eval(page, done) == "true" {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Render a few more times, so that anything that is going to happen has.
+fn settle_more(page: &mut ferrite_engine::HeadlessPage) {
+    for _ in 0..30 {
+        page.render();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// HTML §4.8.4.3: an `<img>` whose request finished fires `load`, one
+/// whose request failed fires `error`, and a request replaced before it
+/// finished fires nothing. The window's `load` event comes after the last
+/// of them: an image delays it until its own event task has run. Each
+/// request starts from the previous one's handler, so the order is fixed.
+#[test]
+fn image_elements_fire_load_and_error() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=ok><img id=bad><img id=sw><script>\
+             globalThis.log = [];\
+             const bad = 'data:image/png;base64,AAAA';\
+             const [ok, b, sw] = ['ok', 'bad', 'sw'].map(id => document.getElementById(id));\
+             ok.onload = () => {{ log.push('ok:load'); b.src = bad; sw.src = '{PNG}'; sw.src = bad; }};\
+             b.onerror = () => log.push('bad:error');\
+             sw.onload = () => log.push('sw:load');\
+             sw.onerror = () => log.push('sw:error');\
+             addEventListener('load', () => log.push('window:load'));\
+             ok.src = '{PNG}';\
+             </script>"
+        ));
+        settle(&mut page, "log.length == 4");
+        settle_more(&mut page);
+        assert_eq!(
+            js::eval(&mut page, "log.join()"),
+            "ok:load,bad:error,sw:error,window:load"
+        );
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// A headless load returns only after the window's `load` event: the event
+/// tasks of images, including the one a handler's new `src` (already
+/// decoded) queues at once, delay it. Nothing here pumps the page again
+/// after the load returns.
+#[test]
+fn headless_load_waits_for_the_window_load_event() {
+    js::on_tab_thread(|| {
+        let page = js::page(&format!(
+            "<!doctype html><img id=a><img id=b><script>\
+             const [a, b] = ['a', 'b'].map(id => document.getElementById(id));\
+             a.onload = () => {{ b.src = '{PNG}'; }};\
+             addEventListener('load', () => {{\
+               document.body.append(document.createElement('hr'));\
+             }});\
+             a.src = '{PNG}';\
+             </script>"
+        ));
+        assert_eq!(
+            page.ready_state(),
+            ferrite_engine::DocumentReadyState::Complete
+        );
+        assert!(page.dump_dom().contains("<hr>"), "{}", page.dump_dom());
+    });
+}
+
+/// After the window's `load` event an `<img>` event is an ordinary task: a
+/// page that keeps switching an image must not keep the load from ending.
+#[test]
+fn headless_load_ends_while_a_page_keeps_switching_an_image() {
+    js::on_tab_thread(|| {
+        // The same picture under another URL.
+        let other = PNG.replace("image/png", "image/png;v=2");
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=a src='{PNG}'><img src='{other}'><script>\
+             const a = document.getElementById('a');\
+             globalThis.n = 0;\
+             addEventListener('load', () => {{\
+               a.onload = () => {{ a.src = ++n % 2 ? '{PNG}' : '{other}'; }};\
+               a.src = '{other}';\
+             }});\
+             </script>"
+        ));
+        assert!(!page.timed_out());
+        assert_eq!(js::eval(&mut page, "document.readyState"), "complete");
+        settle(&mut page, "n > 3");
+        check(&mut page, &[("n > 3", "true")]);
+        assert!(!page.timed_out());
+    });
+}
+
+/// HTML §4.8.4.3: leaving the document is not a relevant mutation, so the
+/// request of a removed `<img>` goes on and fires its event, and inserting
+/// the element again with the same source makes no new request.
+#[test]
+fn image_requests_survive_removal() {
+    js::on_tab_thread(|| {
+        // Removed before the response arrives.
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=i src='{PNG}'><script>\
+             globalThis.log = [];\
+             const i = document.getElementById('i');\
+             i.onload = () => log.push('load');\
+             i.remove();\
+             </script>"
+        ));
+        settle(&mut page, "log.length == 1");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join()"), "load");
+        // Inserted again: no second event, and the image is shown.
+        js::run_clean(&mut page, "document.body.append(i);");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join()"), "load");
+        assert_eq!(
+            js::eval(&mut page, "i.getBoundingClientRect().width"),
+            "100"
+        );
+        // Another source is another request.
+        js::run_clean(
+            &mut page,
+            "i.remove(); i.src = 'data:image/png;base64,AAAA'; document.body.append(i); i.onerror = () => log.push('error');",
+        );
+        settle(&mut page, "log.length == 2");
+        assert_eq!(js::eval(&mut page, "log.join()"), "load,error");
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// A new `src` replaces the request of an `<img>` that is outside the
+/// document: the old request fires nothing, the new one fires its event
+/// once, and inserting the element makes no further request or event.
+#[test]
+fn detached_image_with_a_new_src_fires_only_for_it() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=i src='{PNG}'><script>\
+             globalThis.log = [];\
+             const i = document.getElementById('i');\
+             i.onload = () => log.push('load:' + i.src.slice(0, 15));\
+             i.onerror = () => log.push('error');\
+             i.remove();\
+             i.src = 'data:image/png;base64,AAAA';\
+             </script>"
+        ));
+        settle(&mut page, "log.length >= 1");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join()"), "error");
+        js::run_clean(&mut page, "document.body.append(i);");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join()"), "error");
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// The same for the `<source>` of a detached `<picture>`'s image.
+#[test]
+fn detached_picture_source_change_replaces_the_request() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><picture id=p><source id=s srcset='{PNG}'><img id=i></picture>\
+             <script>\
+             globalThis.log = [];\
+             const [p, s, i] = ['p', 's', 'i'].map(id => document.getElementById(id));\
+             i.onload = () => log.push('load');\
+             i.onerror = () => log.push('error');\
+             p.remove();\
+             s.srcset = 'data:image/png;base64,AAAA';\
+             </script>"
+        ));
+        settle(&mut page, "log.length >= 1");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join()"), "error");
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// An `<img>` outside the document whose request finished reports its
+/// image: in its own `load` event it is `complete` and has its natural
+/// size, and `decode()` settles.
+#[test]
+fn detached_image_reports_its_loaded_image() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=i src='{PNG}'><script>\
+             globalThis.log = [];\
+             const i = document.getElementById('i');\
+             i.onload = async () => {{\
+               log.push([i.complete, i.naturalWidth, i.naturalHeight].join());\
+               await i.decode();\
+               log.push('decoded');\
+             }};\
+             i.remove();\
+             </script>"
+        ));
+        settle(&mut page, "log.length == 2");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join(';')"), "true,100,100;decoded");
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// A load handler that takes the element out and puts it back later (the
+/// usual way of recycling images) gets one event, not one per insertion.
+#[test]
+fn image_events_do_not_repeat_when_the_element_moves() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=i src='{PNG}'><script>\
+             globalThis.log = []; globalThis.back = false;\
+             const i = document.getElementById('i');\
+             i.onload = () => {{\
+               log.push('load'); i.remove();\
+               setTimeout(() => {{ document.body.append(i); back = true; }}, 0);\
+             }};\
+             </script>"
+        ));
+        settle(&mut page, "back");
+        settle_more(&mut page);
+        assert_eq!(js::eval(&mut page, "log.join()"), "load");
+        assert_eq!(js::eval(&mut page, "document.body.contains(i)"), "true");
+    });
+}
+
+/// HTML §4.8.4.3 "update the image data": an `error` event for a `src`
+/// that is empty or does not parse, so that its handler can fall back to
+/// another image; none for an `<img>` without any source.
+#[test]
+fn image_without_a_usable_source_fires_error() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><img id=a src=''><img id=b src='http://[bad'><img id=c>\
+             <script>\
+             globalThis.log = [];\
+             const [a, b, c] = ['a', 'b', 'c'].map(id => document.getElementById(id));\
+             for (const i of [a, b, c]) {{\
+               i.onerror = () => log.push(i.id + ':error');\
+               i.onload = () => log.push(i.id + ':load');\
+             }}\
+             a.addEventListener('error', () => {{ a.src = '{PNG}'; }});\
+             addEventListener('load', () => log.push('window:load'));\
+             </script>"
+        ));
+        settle(&mut page, "log.length == 4");
+        settle_more(&mut page);
+        assert_eq!(
+            js::eval(&mut page, "log.join()"),
+            "a:error,b:error,a:load,window:load"
+        );
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
+/// More images than the per-document limit: the ones refused get `error`.
+/// And more `load` events than one batch used to hold: every image sharing
+/// a URL hears of it.
+#[test]
+fn image_events_are_not_dropped() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(&format!(
+            "<!doctype html><body><script>\
+             globalThis.n = 0; globalThis.errors = 0;\
+             for (let k = 0; k < 5000; k++) {{\
+               const i = document.createElement('img');\
+               i.onload = () => n++;\
+               i.src = '{PNG}';\
+               document.body.append(i);\
+             }}\
+             for (let k = 0; k < 4100; k++) {{\
+               const i = document.createElement('img');\
+               i.onerror = () => errors++;\
+               i.src = 'data:,' + k;\
+               document.body.append(i);\
+             }}\
+             </script>"
+        ));
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+        settle(&mut page, "n == 5000 && errors == 4100");
+        assert_eq!(js::eval(&mut page, "n + ',' + errors"), "5000,4100");
+    });
+}
+
+/// HTML §4.2.6 `HTMLStyleElement.disabled` is the disabled flag of the
+/// element's sheet (CSSOM §6.1.1): set for a titled sheet outside the
+/// preferred set (so a theme switcher can clear it), kept when `media`
+/// changes, and set on the sheet the script's own earlier changes made.
+#[test]
+fn style_disabled_is_the_flag_of_the_current_sheet() {
+    js::on_tab_thread(|| {
+        let mut page = js::page(
+            "<!doctype html><style id=s>p { color: rgb(255, 0, 0) }</style>\
+             <style id=a title=A>#p { padding-left: 10px }</style>\
+             <style id=b title=B>#p { padding-top: 20px }</style><p id=p>x</p>",
+        );
+        let top = "getComputedStyle(document.getElementById('p')).paddingTop";
+        let color = "getComputedStyle(document.getElementById('p')).color";
+        // Titled sheets outside the preferred set start disabled.
+        check(
+            &mut page,
+            &[
+                ("[s, a, b].map(e => e.disabled).join()", "false,false,true"),
+                (top, "0px"),
+            ],
+        );
+        js::run_clean(&mut page, "b.disabled = false;");
+        check(&mut page, &[("b.disabled", "false"), (top, "20px")]);
+        js::run_clean(&mut page, "b.disabled = true;");
+        check(&mut page, &[("b.disabled", "true"), (top, "0px")]);
+        // A new `title` or `media` is the same sheet: it stays as it was.
+        js::run_clean(&mut page, "a.title = 'Z';");
+        check(
+            &mut page,
+            &[
+                ("a.disabled", "false"),
+                (
+                    "getComputedStyle(document.getElementById('p')).paddingLeft",
+                    "10px",
+                ),
+            ],
+        );
+        check(&mut page, &[(color, "rgb(255, 0, 0)")]);
+        js::run_clean(
+            &mut page,
+            "s.disabled = true; s.media = 'screen'; b.title = 'C';",
+        );
+        check(
+            &mut page,
+            &[
+                ("s.disabled", "true"),
+                ("b.disabled", "true"),
+                (color, "rgb(0, 0, 0)"),
+            ],
+        );
+        // Script's own earlier changes to the element come first.
+        js::run_clean(
+            &mut page,
+            "const t = document.createElement('style');\
+             t.textContent = 'p { color: rgb(0, 0, 255) }';\
+             document.head.append(t);\
+             t.firstChild.data = 'p { color: rgb(0, 128, 0) }';\
+             globalThis.t = t; t.disabled = true;",
+        );
+        check(
+            &mut page,
+            &[("t.disabled", "true"), (color, "rgb(0, 0, 0)")],
+        );
+        js::run_clean(&mut page, "t.disabled = false;");
+        check(
+            &mut page,
+            &[("t.disabled", "false"), (color, "rgb(0, 128, 0)")],
+        );
+        assert!(js::errors(&page).is_empty(), "{:?}", js::errors(&page));
+    });
+}
+
 // ----------------------------------------------------------------------
 // With the `Document`, `Node` and `Element` bindings.
 // ----------------------------------------------------------------------

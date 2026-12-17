@@ -371,6 +371,30 @@ fn aspect_ratio_transfers_definite_sizes() {
     assert_eq!(l.rect("a"), r(0.0, 0.0, 80.0, 40.0));
 }
 
+/// Grid 2 §6.2: `normal` sizes a non-replaced box with a preferred aspect
+/// ratio as a block-level box: an `auto` height leaves the width stretched
+/// over the area (the height follows from the ratio), a definite height
+/// gives the width through the ratio.
+#[test]
+fn normal_alignment_of_aspect_ratio_items_is_block_level_sizing() {
+    let html = |w: u32, item: &str| {
+        format!(
+            "<style>#g {{ display: grid; grid-template-columns: 1fr 1fr; width: {w}px }}
+                    #a {{ aspect-ratio: 1.5; {item} }}</style>
+             <div id=g><div id=a></div><div id=s></div></div>"
+        )
+    };
+    for w in [200, 150] {
+        let l = grid(&html(w, ""));
+        let col = w as f32 / 2.0;
+        approx(l.rect("a"), r(0.0, 0.0, col, col / 1.5));
+        // The sibling fills its column and the row the item made.
+        approx(l.rect("s"), r(col, 0.0, col, col / 1.5));
+    }
+    let l = grid(&html(200, "height: 20px"));
+    approx(l.rect("a"), r(0.0, 0.0, 30.0, 20.0));
+}
+
 #[test]
 fn flexible_rows_of_an_auto_height_grid_rerun_against_its_height() {
     let l = grid(
@@ -594,4 +618,143 @@ fn dump() {
     if let Some(root) = &l.frags().root {
         walk(&Fragment::Box(root.clone()), 0, (0.0, 0.0), &l);
     }
+}
+
+/// The used track lists (Grid 2 §7.2.6) of the latest layout, found by the
+/// content box of the container's fragment.
+#[test]
+fn used_track_lists_are_recorded_per_layout() {
+    let l = grid(
+        "<style>#g { display: grid; width: 100px; grid-template-columns: repeat(auto-fit, 30px);
+                     grid-template-rows: 10px; grid-auto-rows: 20px }
+                #a { grid-row: -3 } #b { grid-column: 2 }</style>
+         <div id=g><div id=a></div><div id=b></div></div>",
+    );
+    let g = l.rect("g");
+    let t = l
+        .tree
+        .grid_tracks(l.id("g"), g.size)
+        .expect("a grid container records its tracks");
+    // Three repetitions fit; the empty ones collapse (`auto-fit`).
+    assert_eq!(t.columns.sizes, [30.0, 30.0, 0.0]);
+    assert_eq!(t.columns.auto_repeats, Some(3));
+    assert_eq!(t.columns.leading_implicit, 0);
+    // `grid-row: -3` made an implicit row before the explicit one.
+    assert_eq!(t.rows.sizes, [20.0, 10.0]);
+    assert_eq!(t.rows.leading_implicit, 1);
+    assert_eq!(t.rows.auto_repeats, None);
+    assert!(t.rows.subgrid_lines.is_none());
+    // A content box no layout had gives no record, and neither does a
+    // box that is no grid container.
+    assert!(
+        l.tree
+            .grid_tracks(l.id("g"), ferrite_gfx::Size::new(1.0, 1.0))
+            .is_none()
+    );
+    assert!(l.tree.grid_tracks(l.id("a"), l.rect("a").size).is_none());
+}
+
+#[test]
+fn subgrid_axes_record_the_names_of_their_lines() {
+    let l = grid(
+        "<style>#g { display: grid; grid-template-columns: [p] 10px 10px 10px }
+                #s { display: grid; grid-column: 2 / span 2;
+                     grid-template-columns: subgrid [x] [] [y] }</style>
+         <div id=g><div id=s></div></div>",
+    );
+    let s = l.rect("s");
+    let t = l.tree.grid_tracks(l.id("s"), s.size).unwrap();
+    let lines = t.columns.subgrid_lines.as_ref().unwrap();
+    let names: Vec<Vec<&str>> = lines
+        .iter()
+        .map(|n| n.iter().map(|n| &**n).collect())
+        .collect();
+    // Two tracks, three lines; the parent's names are not the subgrid's.
+    assert_eq!(names, [vec!["x"], vec![], vec!["y"]]);
+    assert_eq!(t.columns.sizes.len(), 2);
+    assert!(t.rows.subgrid_lines.is_none());
+}
+
+#[test]
+fn used_tracks_stay_recorded_as_long_as_the_flex_item_layouts_they_belong_to() {
+    // A grid that is a flex item has its layouts cached by the flex
+    // container; a cache hit runs no grid layout. Each container width
+    // makes a measuring and a stretched layout, so the records of the
+    // first width must outlive the layouts of two more widths.
+    let mut l = grid(
+        "<style>#c { display: flex } #g { display: grid; flex: 1; grid-template-columns: 1fr 1fr }
+                #h { height: 30px }</style>
+         <div id=c><div id=g>x</div><div id=h></div></div>",
+    );
+    let c = l.id("c");
+    let set_width = |l: &mut Laid, w: f32| {
+        let mut s = (**l.styles.get(c).unwrap()).clone();
+        width(&mut s, w);
+        l.styles.set(c, Arc::new(s));
+        l.doc.mark_dirty(c, ferrite_dom::NodeFlags::LAYOUT_DIRTY);
+        l.relayout();
+    };
+    for w in [300.0, 400.0, 500.0, 300.0] {
+        set_width(&mut l, w);
+        let g = l.rect("g");
+        let t = l
+            .tree
+            .grid_tracks(l.id("g"), g.size)
+            .unwrap_or_else(|| panic!("no tracks for the grid at container width {w}"));
+        assert_eq!(t.columns.sizes.len(), 2);
+        assert!((t.columns.sizes[0] - t.columns.sizes[1]).abs() < 0.01);
+    }
+}
+
+/// Grid 2 §7.2.6, §8.5: the tracks of a grid are its explicit tracks and
+/// the implicit ones its items make, so a container without items has no
+/// track in an axis without an explicit one (its resolved value is `none`),
+/// whatever the other axis has.
+#[test]
+fn a_grid_without_items_has_no_used_track_in_an_axis_without_explicit_tracks() {
+    let sizes = |css: &str| {
+        let l = grid(&format!(
+            "<style>#g {{ display: grid; width: 100px; {css} }}</style><div id=g></div>"
+        ));
+        let t = l
+            .tree
+            .grid_tracks(l.id("g"), l.rect("g").size)
+            .expect("a grid container records its tracks");
+        (t.columns.sizes.clone(), t.rows.sizes.clone())
+    };
+    let none: Vec<f32> = Vec::new();
+    assert_eq!(sizes(""), (none.clone(), none.clone()));
+    assert_eq!(
+        sizes("grid-template-columns: none; grid-template-rows: none"),
+        (none.clone(), none.clone())
+    );
+    // Only one axis has tracks: the other stays empty.
+    assert_eq!(
+        sizes("grid-template-columns: 10px"),
+        (vec![10.0], none.clone())
+    );
+    assert_eq!(
+        sizes("grid-template-rows: 10px"),
+        (none.clone(), vec![10.0])
+    );
+    assert_eq!(
+        sizes("grid-template-columns: 10px; grid-template-rows: 20px"),
+        (vec![10.0], vec![20.0])
+    );
+    // `auto-fill` makes at least one track from an explicit template.
+    assert_eq!(
+        sizes("grid-template-columns: repeat(auto-fill, 30px)"),
+        (vec![30.0, 30.0, 30.0], none)
+    );
+}
+
+#[test]
+fn a_grid_with_an_item_records_a_track_in_both_axes() {
+    let l = grid(
+        "<style>#g { display: grid; width: 100px }</style>
+         <div id=g><div id=a style='height: 20px'></div></div>",
+    );
+    let t = l.tree.grid_tracks(l.id("g"), l.rect("g").size).unwrap();
+    assert_eq!(t.columns.sizes, [100.0]);
+    assert_eq!(t.rows.sizes, [20.0]);
 }

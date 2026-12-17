@@ -613,7 +613,12 @@ pub(crate) struct ScriptRuntime {
 
 impl ScriptRuntime {
     pub(crate) fn new(engine: &dyn ScriptEngine, page: PageRef) -> Self {
-        let mut realm = engine.new_realm(&RealmOptions::default());
+        let mut realm = engine.new_realm(&RealmOptions {
+            limits: ferrite_script::Limits {
+                native_stack: crate::TAB_STACK_SIZE / 2,
+                ..ferrite_script::Limits::default()
+            },
+        });
         let host = Rc::new(ScriptHost::new(page));
         realm.set_embedder_data(host.clone());
         // A backend that cannot define the interfaces still runs scripts

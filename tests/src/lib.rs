@@ -1,4 +1,4 @@
-//! Reftest harness and WPT runner.
+//! Reftest and testharness.js harness and WPT runner.
 //!
 //! A reftest renders a test document and one or more reference documents
 //! and compares the pixels (WPT "Reftests",
@@ -18,17 +18,21 @@
 //!   blank-engine canary.
 //! - [`compare`], [`fuzzy`]: pixel differences and the fuzzy rule.
 //! - [`runner`]: one test → PASS / FAIL / CRASH (+ failure images).
+//! - [`testharness`]: testharness.js tests (report script, `.any.js`
+//!   wrappers, driving the page on its virtual clock, subtests).
 //! - [`pool`]: many tests in worker processes (TIMEOUT, CRASH isolation)
 //!   or in-process threads (`cargo test`).
 //! - [`report`]: per-directory counts, the PASS baseline
 //!   (`tests/baselines/wpt-reftests.txt`), the results file and the
-//!   generated section of `TESTING.md`.
+//!   generated section of `TESTING.md`; [`harness_report`] the same for
+//!   testharness.js tests (subtest baseline `wpt-testharness.txt`).
 //!
 //! The `wpt` binary (`src/bin/wpt.rs`) is the command-line front end; see
 //! `tests/README.md`.
 
 pub mod compare;
 pub mod fuzzy;
+pub mod harness_report;
 pub mod manifest;
 pub mod paths;
 pub mod pool;
@@ -36,3 +40,4 @@ pub mod render;
 pub mod report;
 pub mod runner;
 pub mod source;
+pub mod testharness;

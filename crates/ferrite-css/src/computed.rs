@@ -541,6 +541,10 @@ pub struct ComputedStyle {
     pub content: Arc<ContentGroup>,
     /// Which pseudo-element this style is for (`None` for elements).
     pub pseudo: Option<PseudoElement>,
+    /// A non-inherited property took the parent's value through `inherit`
+    /// (Cascade 4 §7.3.1), so this style must be recomputed when the
+    /// parent's non-inherited values change. Not a computed value.
+    pub inherits_reset: bool,
 }
 
 static INITIAL: LazyLock<ComputedStyle> = LazyLock::new(|| ComputedStyle {
@@ -555,6 +559,7 @@ static INITIAL: LazyLock<ComputedStyle> = LazyLock::new(|| ComputedStyle {
     flex_grid: Arc::new(FlexGridGroup::default()),
     content: Arc::new(ContentGroup::default()),
     pseudo: None,
+    inherits_reset: false,
 });
 
 impl Default for ComputedStyle {
@@ -590,6 +595,7 @@ impl ComputedStyle {
             flex_grid: Arc::clone(&init.flex_grid),
             content: Arc::clone(&init.content),
             pseudo: None,
+            inherits_reset: false,
         }
     }
 

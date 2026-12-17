@@ -19,7 +19,7 @@ members = [
     "crates/ferrite-blocker",
     "tests",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "vendor"]
 default-members = ["crates/ferrite"]
 
 [workspace.package]
@@ -122,6 +122,11 @@ unimplemented = "deny"
 async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
 calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
+# Boa 0.22.0 with Ferrite's patch against native stack overflows and
+# allocations of script-chosen size (see vendor/README.md).
+boa_engine = { path = "vendor/boa_engine" }
+boa_string = { path = "vendor/boa_string" }
+regress = { path = "vendor/regress" }
 
 [profile.dev]
 incremental = true

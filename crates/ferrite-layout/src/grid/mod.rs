@@ -59,6 +59,7 @@ mod ratio;
 mod sizing;
 mod subgrid;
 mod template;
+mod used;
 
 use std::sync::Arc;
 
@@ -81,6 +82,8 @@ use crate::style::{
     pb_v, to_content,
 };
 
+pub use used::{GridAxisTracks, GridTracks};
+
 use placement::{Area, PlaceInput, Placement};
 use sizing::{Constraint, Contribution, MaxFn, MinFn, Params, Track};
 use template::{AxisTemplate, RepeatSpace};
@@ -92,6 +95,16 @@ pub(crate) struct ItemCache {
     entries: Vec<(ItemKey, BoxOutput)>,
     /// The parent's tracks when the item is a subgrid (§9).
     subgrid: Option<subgrid::SubgridInput>,
+    /// The tracks the box made when it was laid out as a grid container.
+    used: used::Records,
+}
+
+impl ItemCache {
+    /// The used track lists of the grid container whose last layout had a
+    /// content box of `content` (width, height), see [`used`].
+    pub(crate) fn tracks(&self, content: (f32, f32)) -> Option<Arc<GridTracks>> {
+        self.used.get(content)
+    }
 }
 
 type ItemKey = (u32, u64, (u8, u32), u64);
@@ -304,12 +317,23 @@ fn resolve_self(
     }
 }
 
-/// Does `normal` self-alignment behave as `start` for this item (replaced
-/// elements and boxes with a preferred aspect ratio, Box Alignment 3
-/// §6.1)?
-fn normal_is_start(l: &Layouter<'_>, id: BoxId) -> bool {
+/// Does `normal` self-alignment behave as `start` for this item, in the
+/// inline and in the block axis (Grid 2 §6.2 "Grid Item Sizing", Box
+/// Alignment 3 §6.1)? Replaced elements: in both. A non-replaced box with
+/// a preferred aspect ratio is sized as a block-level box (CSS Sizing 4
+/// §5.1): with an `auto` height it fills its area in the inline axis (an
+/// `auto` width is stretch-fit, so an empty box is not zero wide) and its
+/// height follows from the ratio; with a definite height its width follows
+/// from the ratio (`start`). Its height is never stretched over the ratio.
+fn normal_is_start(l: &Layouter<'_>, id: BoxId) -> (bool, bool) {
     let b = l.b(id);
-    matches!(b.kind, BoxKind::Replaced(_)) || b.style.box_.aspect_ratio.is_some()
+    if matches!(b.kind, BoxKind::Replaced(_)) {
+        (true, true)
+    } else if b.style.box_.aspect_ratio.is_some() {
+        (matches!(b.style.box_.height, Size::Length(_)), true)
+    } else {
+        (false, false)
+    }
 }
 
 fn build_grid(
@@ -429,7 +453,7 @@ fn build_grid(
         .zip(&placement.areas)
         .map(|(&(_, _, c), &area)| {
             let cs = l.b(c).style.clone();
-            let start = normal_is_start(l, c);
+            let (start_inline, start_block) = normal_is_start(l, c);
             let item_rtl = cs.inherited.direction == Direction::Rtl;
             let (justify_safe, align_safe) = safe_flags(&cs, fg);
             Item {
@@ -443,7 +467,7 @@ fn build_grid(
                     true,
                     rtl,
                     item_rtl,
-                    start,
+                    start_inline,
                 ),
                 align: resolve_self(
                     cs.flex_grid.align_self,
@@ -451,7 +475,7 @@ fn build_grid(
                     false,
                     rtl,
                     item_rtl,
-                    start,
+                    start_block,
                 ),
                 style: cs,
                 area,
@@ -1099,6 +1123,10 @@ pub(crate) fn layout_grid_container(
         .as_ref()
         .and_then(|i| i.rows.clone())
         .filter(|_| sub_r);
+    let sub_counts = (
+        sub_cols.as_ref().map(|a| a.count),
+        sub_rows.as_ref().map(|a| a.count),
+    );
     let col_gap = match &sub_cols {
         Some(a) => subgrid::effective_gap(&fg.column_gap, a.parent_gap, Some(content_w)),
         None => gap(&fg.column_gap, Some(content_w)),
@@ -1555,6 +1583,38 @@ pub(crate) fn layout_grid_container(
         None if b.outer == Outer::Inline => BoxFragmentKind::AtomicInline,
         None => BoxFragmentKind::Block,
     };
+    let axis_used = |layout: &AxisLayout,
+                     origin: i32,
+                     t: &AxisTemplate,
+                     template: &GridTemplate,
+                     sub_count: Option<usize>| {
+        let lines = sub_count.map(|n| {
+            used::group_by_line(&subgrid::own_line_names(template, n), n.saturating_add(1))
+        });
+        let has_tracks = t.count() > 0 || sub_count.is_some() || !items.is_empty();
+        used::axis_tracks(layout, origin, t.auto_repeats(), lines, has_tracks)
+    };
+    let tracks = GridTracks {
+        columns: axis_used(
+            &col_layout,
+            pl.col_origin,
+            &col_t,
+            &fg.grid_template_columns,
+            sub_counts.0,
+        ),
+        rows: axis_used(
+            &row_layout,
+            pl.row_origin,
+            &row_t,
+            &fg.grid_template_rows,
+            sub_counts.1,
+        ),
+    };
+    l.cache(id)
+        .grid_item
+        .get_or_insert_with(Default::default)
+        .used
+        .record((content_w, content_h), tracks);
     let frag = BoxFragment {
         node: b.node,
         pseudo: b.pseudo,

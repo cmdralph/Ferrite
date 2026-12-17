@@ -8,7 +8,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{
-    eval, eval_bool, eval_err, eval_err_message, eval_str, on_tab_thread, realm, realm_with_limits,
+    TAB_NATIVE_STACK, eval, eval_bool, eval_err, eval_err_message, eval_str, on_tab_thread, realm,
+    realm_with_limits,
 };
 use ferrite_script::{CallArgs, Limits, Microtask, Realm, ScriptOrigin, Throw, Value};
 
@@ -328,6 +329,7 @@ fn small_limits() -> Limits {
         loop_iterations: 100_000,
         recursion: 512,
         stack_size: 1 << 16,
+        native_stack: TAB_NATIVE_STACK,
     }
 }
 
@@ -345,7 +347,7 @@ fn install_call_back(realm: &mut dyn Realm) {
 }
 
 #[test]
-fn runaway_scripts_end_with_uncatchable_errors() {
+fn runaway_scripts_end_with_errors() {
     on_tab_thread(|| {
         let mut realm = realm_with_limits(small_limits());
         install_call_back(realm.as_mut());
@@ -359,10 +361,22 @@ fn runaway_scripts_end_with_uncatchable_errors() {
             "for (;;) { try { callBack(function () { while (true) {} }); } catch (e) {} }",
         );
         assert!(eval_err_message(r, "function f() { f(); } f()").starts_with("RangeError"));
-        eval_err(r, "function g() { try { g(); } catch (e) {} } g()");
+        // Too much recursion can be caught, as in browsers.
+        let caught = "e instanceof RangeError && e.message === 'Maximum call stack size exceeded'";
+        assert!(eval_bool(
+            r,
+            &format!(
+                "function g() {{ try {{ return g(); }} catch (e) {{ return {caught}; }} }} g()"
+            )
+        ));
         // Recursion through natives.
         assert!(eval_err_message(r, "function h() { callBack(h); } h()").starts_with("RangeError"));
-        eval_err(r, "function k() { try { callBack(k); } catch (e) {} } k()");
+        assert!(eval_bool(
+            r,
+            &format!(
+                "function k() {{ try {{ return callBack(k); }} catch (e) {{ return {caught}; }} }} k()"
+            )
+        ));
         // A getter recursing through the engine's own host calls.
         eval_err(r, "var o = { get x() { return this.x; } }; o.x");
         assert!(start.elapsed() < Duration::from_secs(60));

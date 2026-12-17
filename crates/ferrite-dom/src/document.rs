@@ -30,6 +30,12 @@ use crate::node::{
 /// them (each comparison costs a walk to their common ancestor).
 const MAX_ID_CANDIDATES: usize = 8;
 
+/// The length in bytes that a Text node can reach by text that is added to
+/// it: a string that scripts can read (2^29 - 24 UTF-16 code units, of which
+/// UTF-8 needs at least as many bytes). One allocation stays bounded by it,
+/// however often a page writes (`document.write`).
+pub const MAX_TEXT_BYTES: usize = (1 << 29) - 24;
+
 /// A document and every node it owns (including detached nodes, `<template>`
 /// contents and fragments). Nodes are never freed individually; dropping the
 /// document frees them all.
@@ -478,6 +484,16 @@ impl Document {
         })
     }
 
+    /// First child of the document element that is an HTML `body` element:
+    /// unlike [`Document::body`] a `frameset` does not count. The element
+    /// whose overflow and background CSS may propagate to the viewport
+    /// (CSS Overflow 3 §3.3, CSS Backgrounds 3 §2.11.2).
+    pub fn body_child(&self) -> Option<NodeId> {
+        let html = self.document_element()?;
+        self.element_children(html)
+            .find(|&c| self.is_html_element(c, &atoms::BODY))
+    }
+
     pub fn head(&self) -> Option<NodeId> {
         let html = self.document_element()?;
         self.element_children(html)
@@ -810,11 +826,27 @@ impl Document {
     /// Insert text at a position, merging into an adjacent Text node when the
     /// node immediately before the insertion point is Text (HTML §13.2.6.1
     /// "insert a character"). Returns the Text node that received the data.
+    ///
+    /// A Text node that would grow beyond [`MAX_TEXT_BYTES`] is left as it
+    /// is, and `text` becomes a Text node after it. HTML ("Conformance
+    /// classes") allows such limits "to prevent denial of service attacks,
+    /// to guard against running out of memory". Nothing is lost, and the
+    /// parser goes on as with any other Text node.
     pub fn insert_text_before(
         &mut self,
         parent: NodeId,
         text: &str,
         reference: Option<NodeId>,
+    ) -> Result<NodeId, HierarchyError> {
+        self.insert_text_up_to(parent, text, reference, MAX_TEXT_BYTES)
+    }
+
+    fn insert_text_up_to(
+        &mut self,
+        parent: NodeId,
+        text: &str,
+        reference: Option<NodeId>,
+        max_bytes: usize,
     ) -> Result<NodeId, HierarchyError> {
         let before = match reference {
             Some(r) => {
@@ -826,7 +858,8 @@ impl Document {
             None => self.last_child(parent),
         };
         if let Some(prev) = before
-            && matches!(self.nodes[prev.index()].data, NodeData::Text(_))
+            && let NodeData::Text(t) = &self.nodes[prev.index()].data
+            && t.len().saturating_add(text.len()) <= max_bytes
         {
             self.record_character_data(prev, false);
             if let NodeData::Text(t) = &mut self.nodes[prev.index()].data {
@@ -1126,6 +1159,33 @@ impl Iterator for Descendants<'_> {
 mod tests {
     use super::*;
 
+    /// HTML §13.2.6.1 "insert a character", with a limit for the node.
+    #[test]
+    fn long_text_goes_on_in_another_node() {
+        let mut d = Document::new();
+        let root = d.root();
+        let p = d.create_html_element("p", &[]);
+        d.append_child(root, p).unwrap();
+        let first = d.insert_text_up_to(p, "abc", None, 5).unwrap();
+        assert_eq!(d.insert_text_up_to(p, "de", None, 5), Ok(first));
+        let second = d.insert_text_up_to(p, "f", None, 5).unwrap();
+        assert_ne!(second, first);
+        // The same in front of a node, where only the last one can grow.
+        let b = d.create_html_element("b", &[]);
+        d.append_child(p, b).unwrap();
+        assert_eq!(
+            d.insert_text_up_to(p, "\u{e9}\u{e9}", Some(b), 5),
+            Ok(second)
+        );
+        let third = d
+            .insert_text_up_to(p, "longer than five", Some(b), 5)
+            .unwrap();
+        assert_eq!(d.next_sibling(second), Some(third));
+        assert_eq!(d.next_sibling(third), Some(b));
+        assert_eq!(d.text(first), Some("abcde"));
+        assert_eq!(d.text_content(p), "abcdef\u{e9}\u{e9}longer than five");
+    }
+
     #[test]
     fn insert_detach_and_iterate() {
         let mut d = Document::new();
@@ -1138,6 +1198,12 @@ mod tests {
         assert_eq!(t1, t2, "adjacent text merges");
         assert_eq!(d.text_content(html), "hello world");
         assert_eq!(d.body(), Some(body));
+        assert_eq!(d.body_child(), Some(body));
+        let frameset = d.create_html_element("frameset", &[]);
+        d.insert_before(html, frameset, Some(body)).unwrap();
+        assert_eq!(d.body(), Some(frameset), "document.body takes a frameset");
+        assert_eq!(d.body_child(), Some(body), "CSS looks for a body only");
+        d.detach(frameset);
         assert!(d.element(body).unwrap().has_class(&Atom::from("b")));
         let div = d.create_html_element("div", &[]);
         d.insert_before(body, div, Some(t1)).unwrap();

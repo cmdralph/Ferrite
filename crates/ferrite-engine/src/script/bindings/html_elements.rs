@@ -666,11 +666,14 @@ pub(crate) fn legacy_hooks(local: &Atom) -> Option<&'static LegacyHooks> {
     }
 }
 
-/// Settle the `HTMLImageElement.decode()` promises whose image became
-/// available (resolve) or broken, or whose source changed (reject with an
-/// `EncodingError`). The engine calls this after image loads finish.
-/// Returns whether any promise was settled (its reactions are queued).
+/// Queue the `load` and `error` events of `<img>` elements whose requests
+/// finished, then settle the `HTMLImageElement.decode()` promises whose
+/// image became available (resolve) or broken, or whose source changed
+/// (reject with an `EncodingError`). The engine calls this after image
+/// loads finish. Returns whether any promise was settled (its reactions
+/// are queued).
 pub(crate) fn settle_image_decodes(realm: &mut dyn Realm) -> Result<bool, Throw> {
+    embedded::queue_image_events(realm)?;
     embedded::settle_decodes(realm)
 }
 

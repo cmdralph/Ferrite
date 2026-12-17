@@ -152,6 +152,8 @@ pub(crate) struct Shared {
     positions: RefCell<VecDeque<(JsValue, Position)>>,
     limit_errors: RefCell<VecDeque<(JsObject, RuntimeLimitError)>>,
     slots: RefCell<SlotRegistry>,
+    /// The bounds on the nesting of source text ([`nesting`]).
+    source_bounds: Cell<nesting::Bounds>,
     /// Nesting depth of native calls (see [`super::interfaces`]).
     native_depth: Cell<usize>,
     /// The handler and link symbol of legacy platform objects (see
@@ -251,6 +253,17 @@ impl Shared {
                 drop(data);
             }
         }
+    }
+
+    // ----- source text -----
+
+    /// The bounds [`nesting::check`] takes for this realm.
+    pub(crate) fn source_bounds(&self) -> nesting::Bounds {
+        self.source_bounds.get()
+    }
+
+    pub(crate) fn set_source_bounds(&self, bounds: nesting::Bounds) {
+        self.source_bounds.set(bounds);
     }
 
     // ----- microtasks -----
@@ -516,34 +529,49 @@ impl HostHooks for Shared {
 
     /// HostEnsureCanCompileStrings (ECMA-262 §19.2.1.2): `eval` and the
     /// `Function` constructors parse source text at run time, so they get
-    /// the same nesting bound as scripts ([`nesting`]). The text checked is
-    /// the source CreateDynamicFunction (§20.2.1.1.1) assembles.
+    /// the same nesting bound as scripts ([`nesting`]).
+    ///
+    /// CreateDynamicFunction (§20.2.1.1.1) parses the parameters and the
+    /// body as two texts, so they are scanned as two: in one text, a
+    /// comment or template that the parameters leave open would hide the
+    /// body. (Boa does not reject such parameters: it stops at a `)` without
+    /// looking at what follows.) Each text is scanned as Boa parses it, after
+    /// the tokens that put the scan where it stands in a function.
     fn ensure_can_compile_strings(
         &self,
         _realm: BoaRealmRecord,
         parameters: &[JsString],
         body: &JsString,
         _direct: bool,
-        _context: &mut Context,
+        context: &mut Context,
     ) -> JsResult<()> {
-        let mut text: Vec<u16> = Vec::with_capacity(body.len() + 16);
-        if !parameters.is_empty() {
-            text.push(u16::from(b'('));
-            for (i, parameter) in parameters.iter().enumerate() {
-                if i > 0 {
-                    text.push(u16::from(b','));
-                }
-                text.extend(parameter.iter());
+        let bounds = shared(context).source_bounds();
+        let check = |text: &[u16]| {
+            nesting::check(text, bounds).map_err(|_| {
+                boa_engine::JsError::from(
+                    JsNativeError::syntax().with_message(nesting::too_deep_message()),
+                )
+            })
+        };
+        if parameters.is_empty() {
+            // `eval`, or a body without parameters. Boa puts a line break
+            // before the latter, which makes no difference: a `#!`, which
+            // would then not start a comment, is a SyntaxError.
+            return check(&body.to_vec());
+        }
+        let mut text = vec![u16::from(b'(')];
+        for (i, parameter) in parameters.iter().enumerate() {
+            if i > 0 {
+                text.push(u16::from(b','));
             }
-            text.extend("\n){\n".encode_utf16());
+            text.extend(parameter.iter());
         }
+        check(&text)?;
+        text.clear();
+        text.extend("(){\n".encode_utf16());
         text.extend(body.iter());
-        match nesting::check(&text) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(JsNativeError::syntax()
-                .with_message(nesting::too_deep_message())
-                .into()),
-        }
+        text.push(u16::from(b'\n'));
+        check(&text)
     }
 
     fn max_buffer_size(&self, _context: &mut Context) -> u64 {

@@ -8,11 +8,40 @@
 //! WebIDL §3.7.6 "overload resolution" plus the per-type conversions
 //! require.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use ferrite_script::{CallArgs, ErrorKind, Object, OwnProperty, Realm, Throw, Value};
+use ferrite_script::{
+    CallArgs, ErrorKind, MAX_STRING_LENGTH, Object, OwnProperty, Realm, Throw, Value,
+};
 
 use super::body::has_enumerable_symbol;
+
+/// The RangeError for a string beyond [`MAX_STRING_LENGTH`].
+pub(crate) fn string_too_long(realm: &mut dyn Realm) -> Throw {
+    realm.new_error(ErrorKind::RangeError, "Invalid string length")
+}
+
+/// Whether a string can hold `parts` one after the other.
+pub(crate) fn fits_string<'a>(parts: impl Iterator<Item = &'a str> + Clone) -> bool {
+    // UTF-16 never has more units than UTF-8 has bytes: the units are
+    // counted near the limit only.
+    parts.clone().map(str::len).sum::<usize>() <= MAX_STRING_LENGTH
+        || parts.map(|s| s.encode_utf16().count()).sum::<usize>() <= MAX_STRING_LENGTH
+}
+
+/// `text` for script, where it is not the result of a native: the RangeError
+/// if it is longer than a string can be.
+pub(crate) fn script_string<'a>(
+    realm: &mut dyn Realm,
+    text: impl Into<Cow<'a, str>>,
+) -> Result<Value, Throw> {
+    let text = text.into();
+    if !fits_string(std::iter::once(&*text)) {
+        return Err(string_too_long(realm));
+    }
+    Ok(Value::String(text.into_owned()))
+}
 
 /// `DOMString` (WebIDL §3.2.10): ToString. Lone surrogates are already
 /// replaced by the backend, so this is also the `USVString` conversion.

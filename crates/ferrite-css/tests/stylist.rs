@@ -788,3 +788,90 @@ fn hostile_document_shapes() {
         1 + 50_000 + 1 + 1 + 20_000
     );
 }
+
+/// A non-inherited value copied with `inherit` follows its source down a
+/// chain of elements, though only the chain's first element was
+/// invalidated (Cascade 4 §7.3.1).
+#[test]
+fn inherit_of_a_reset_property_follows_the_parent_down_a_chain() {
+    let html = "<div id=a><div id=b><div id=c><i id=d></i></div></div><div id=e></div></div>";
+    let mut p = Page::new(
+        html,
+        "#a { position: relative } #b, #c { position: relative; top: inherit } .on { top: 20px }",
+    );
+    let top = |p: &Page, id: &str| p.styles.get(p.id(id)).unwrap().box_.inset[0].clone();
+    let before = top(&p, "c");
+    p.set_class("a", "on");
+    p.restyle();
+    assert_ne!(top(&p, "b"), before);
+    assert_eq!(top(&p, "c"), top(&p, "a"));
+    assert!(p.styles.get(p.id("c")).unwrap().inherits_reset);
+    assert!(!p.styles.get(p.id("e")).unwrap().inherits_reset);
+}
+
+/// `::first-letter`, `::first-line` and `::placeholder` styles shape the
+/// boxes layout builds, so their appearing or disappearing rebuilds the
+/// element's children (CSS Pseudo 4 §3, §4).
+#[test]
+fn first_letter_and_first_line_appearing_or_disappearing_mark_children_dirty() {
+    let css = ".on p::first-letter { color: red } .on p::first-line { color: blue }";
+    let mut p = Page::new(PAGE, css);
+    let p1 = p.id("p1");
+    clear_layout_bits(&mut p);
+    p.set_class("main", "content on");
+    p.restyle();
+    let flags = p.doc.node(p1).flags;
+    assert!(
+        flags.contains(NodeFlags::LAYOUT_DIRTY | NodeFlags::CHILDREN_DIRTY),
+        "{flags:?}"
+    );
+    clear_layout_bits(&mut p);
+    p.set_class("main", "content");
+    p.restyle();
+    let flags = p.doc.node(p1).flags;
+    assert!(
+        flags.contains(NodeFlags::LAYOUT_DIRTY | NodeFlags::CHILDREN_DIRTY),
+        "{flags:?}"
+    );
+}
+
+/// An `auto` `align-self`/`justify-self` takes the parent's
+/// `align-items`/`justify-items` (Box Alignment 3 §6.1, §6.2), so a change
+/// of the parent's value restyles its children: both when they hold a
+/// copy of the old value and when the parent's value was `normal` and
+/// nothing was copied. Children with their own value, and children of a
+/// parent whose other properties change, are not restyled.
+#[test]
+fn items_changes_reach_children_with_auto_self_alignment() {
+    use ferrite_css::values::Align;
+    let html = "<div id=p class=f><div id=a></div><div id=b class=own></div></div>";
+    let css = ".f { display: flex } .own { align-self: start; justify-self: end } \
+              .c { align-items: center; justify-items: center } \
+              .e { align-items: flex-end; justify-items: start } \
+              .bg { background: red }";
+    let mut p = Page::new(html, css);
+    let fg = |p: &Page, id: &str| p.styles.get(p.id(id)).unwrap().flex_grid.clone();
+    // Normal to another value: nothing was copied before.
+    assert_eq!(fg(&p, "a").align_self, Align::Auto);
+    p.set_class("p", "f c");
+    p.restyle();
+    assert_eq!(fg(&p, "a").align_self, Align::Center);
+    assert_eq!(fg(&p, "a").justify_self, Align::Center);
+    // One value to another: the copy is replaced.
+    p.set_class("p", "f e");
+    p.restyle();
+    assert_eq!(fg(&p, "a").align_self, Align::FlexEnd);
+    assert_eq!(fg(&p, "a").justify_self, Align::Start);
+    // Back to `normal`.
+    p.set_class("p", "f");
+    p.restyle();
+    assert_eq!(fg(&p, "a").align_self, Align::Auto);
+    assert_eq!(fg(&p, "a").justify_self, Align::Auto);
+    // The child with its own values keeps them throughout.
+    assert_eq!(fg(&p, "b").align_self, Align::Start);
+    assert_eq!(fg(&p, "b").justify_self, Align::End);
+    // A parent change that is not the items does not restyle children.
+    p.set_class("p", "f bg");
+    let stats = p.restyle();
+    assert_eq!(stats.elements_styled + stats.elements_reused, 1);
+}

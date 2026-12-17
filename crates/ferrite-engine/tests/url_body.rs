@@ -1169,3 +1169,53 @@ fn hostile_sizes_throw_instead_of_aborting() {
         ),
     ]);
 }
+
+/// A text that reaches script through a promise or an iterator is no longer
+/// than the strings of the language.
+#[test]
+fn texts_have_the_length_limit_of_strings() {
+    check(&[
+        ("var s = 'x'.repeat(2 ** 28), result; s.length", "268435456"),
+        (
+            "try { [...new Headers([['a', s], ['a', s]])] } catch (e) { String(e) }",
+            "RangeError: Invalid string length",
+        ),
+        (
+            "new Response(new Blob([s, s])).text()
+                 .then(v => result = v.length, e => result = String(e)); 1",
+            "1",
+        ),
+        ("result", "RangeError: Invalid string length"),
+        (
+            "new Response(new Blob(['\"', s, s, '\"'])).json()
+                 .then(v => result = v.length, e => result = 'JSON ' + e); 1",
+            "1",
+        ),
+        ("result", "JSON RangeError: Invalid string length"),
+    ]);
+}
+
+/// Values that grow by one call after the other, without a way through
+/// script, have the same limit.
+#[test]
+fn joined_values_have_the_length_limit_of_strings() {
+    check(&[
+        ("var s = 'x'.repeat(2 ** 28); s.length", "268435456"),
+        (
+            "var x = new XMLHttpRequest(); x.open('GET', 'http://a.test/');
+             x.setRequestHeader('a', s);
+             try { x.setRequestHeader('A', s) } catch (e) { String(e) }",
+            "RangeError: Invalid string length",
+        ),
+        (
+            "var c = document.createElement('p').classList; c.add(s);
+             try { c.add('a', 'b' + s) } catch (e) { String(e) }",
+            "RangeError: Invalid string length",
+        ),
+        // Present tokens add nothing.
+        (
+            "c.add(s, s, 'a'); [c.length, c.toggle(s), c.value]",
+            "2,false,a",
+        ),
+    ]);
+}

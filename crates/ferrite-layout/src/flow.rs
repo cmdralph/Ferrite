@@ -417,6 +417,10 @@ pub(crate) struct BoxCache {
     pub in_flow: Option<Box<(InFlowKey, InFlowCached)>>,
     /// Border-box intrinsic widths of the box (without margins).
     pub intrinsic: Option<IntrinsicSizes>,
+    /// The layout pass `intrinsic` was computed in when it depends on an
+    /// ancestor's height ([`Layouter::note_height_dependence`]), else 0:
+    /// such an entry is only valid within its pass.
+    pub intrinsic_pass: u64,
     pub ifc: Option<Arc<PreparedIfc>>,
     /// A table cell's placed fragment (crate::table), reused while its
     /// layout and placement are unchanged.
@@ -499,11 +503,19 @@ pub(crate) struct Layouter<'a> {
     /// Buffers for preparing inline content (crate::inline::prepare).
     pub(crate) prepare_bufs: Option<Box<inline::prepare::PrepareBufs>>,
     depth: usize,
+    /// Identifies this layout pass (never 0).
+    pass: u64,
+    /// Whether the intrinsic sizes being computed read an ancestor's
+    /// height ([`Layouter::note_height_dependence`]).
+    height_dependent: bool,
 }
+
+/// The next layout pass number (see `Layouter::pass`).
+static NEXT_PASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Recursion cap for layout (box depth is already capped by the builder;
 /// this protects against pathological anonymous nesting).
-const MAX_LAYOUT_DEPTH: usize = 1100;
+pub(crate) const MAX_LAYOUT_DEPTH: usize = 1100;
 
 impl<'a> Layouter<'a> {
     pub(crate) fn new(
@@ -528,7 +540,48 @@ impl<'a> Layouter<'a> {
             inline_bufs: None,
             prepare_bufs: None,
             depth: 0,
+            pass: NEXT_PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            height_dependent: false,
         }
+    }
+
+    /// Record that the intrinsic sizes being computed depend on the
+    /// height of an ancestor (a percentage height or a stretched height
+    /// resolved from styles, CSS Sizing 3 §5.1). Those heights change
+    /// without clearing the caches of the boxes below the ancestor, so
+    /// every intrinsic size built on them (the box's and its ancestors')
+    /// is only kept for the current pass.
+    pub(crate) fn note_height_dependence(&mut self) {
+        self.height_dependent = true;
+    }
+
+    /// Whether a cache entry stamped `pass` (see `BoxCache::intrinsic_pass`)
+    /// is still valid: it does not depend on an ancestor's height, or it
+    /// was made in this pass, in which case the value the caller builds on
+    /// it depends on that height too.
+    pub(crate) fn pass_is_current(&mut self, pass: u64) -> bool {
+        if pass == 0 {
+            true
+        } else if pass == self.pass {
+            self.height_dependent = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Run `f`, returning its result and the pass number to stamp it with:
+    /// this pass if it noted a dependence on an ancestor's height, else 0.
+    /// The dependence stays noted for the caller's own bookkeeping.
+    pub(crate) fn track_height_dependence<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, u64) {
+        let outer = std::mem::replace(&mut self.height_dependent, false);
+        let r = f(self);
+        let dep = self.height_dependent;
+        self.height_dependent = outer || dep;
+        (r, if dep { self.pass } else { 0 })
     }
 
     #[inline]
@@ -1693,6 +1746,9 @@ impl<'a> Layouter<'a> {
         // inside this box (CSS 2.1 §8.3.1).
         let collapse_bottom = g.height.is_none() && no_bottom_edge && !seq.clearance_through;
         let mut pinned = false;
+        // Where this box itself resolved the margins before it, after its
+        // watcher was popped: a replay must tell the enclosing blocks.
+        let mut own_res = None;
         let (top, used_h) = match resolved_top {
             Some(t) => {
                 let content_top = t + g.border.top + g.padding.top;
@@ -1770,6 +1826,7 @@ impl<'a> Layouter<'a> {
                     (t, 0.0)
                 } else {
                     let t = seq.resolve();
+                    own_res = Some(t);
                     seq.cursor = t + used + pbv;
                     seq.pending = CollapsedMargin::new(mb);
                     (t, used)
@@ -1800,7 +1857,7 @@ impl<'a> Layouter<'a> {
                 border_top_off: top - c0,
                 cursor_end_off: seq.cursor - c0,
                 pending_end: seq.pending,
-                first_res_off: first_res.map(|r| r - c0),
+                first_res_off: first_res.or(own_res).map(|r| r - c0),
                 last_baseline,
                 pinned,
             };
@@ -1908,8 +1965,16 @@ impl<'a> Layouter<'a> {
         let first_baseline = kids.first_baseline.map(|v| v - origin.y);
         let last_baseline = kids.last_baseline.map(|v| v - origin.y);
         let mut lines: Vec<LineFragment> = Vec::new();
-        if let Some(t) = kids.ifc_top {
-            let dy = t - origin.y;
+        // Without a resolved top the lines are the zero-height ones that
+        // keep positioned inline boxes of an otherwise empty block (CSS 2.1
+        // §10.1, `inline::layout`): at the block's content top, which the
+        // collapsed margins do not move.
+        let dy = match kids.ifc_top {
+            Some(t) => Some(t - origin.y),
+            None if !kids.lines.is_empty() => Some(content_top),
+            None => None,
+        };
+        if let Some(dy) = dy {
             lines.reserve(kids.lines.len());
             for mut l in kids.lines {
                 l.rect.origin.x += content_left;
@@ -2148,20 +2213,25 @@ impl<'a> Layouter<'a> {
 
     /// Border-box min-content and max-content widths of `id`, cached.
     pub(crate) fn intrinsic(&mut self, id: BoxId) -> IntrinsicSizes {
-        if let Some(i) = self.cache(id).intrinsic {
+        let c = self.cache(id);
+        if let (Some(i), pass) = (c.intrinsic, c.intrinsic_pass)
+            && self.pass_is_current(pass)
+        {
             return i;
         }
         if self.depth > MAX_LAYOUT_DEPTH {
             return IntrinsicSizes::default();
         }
         self.depth += 1;
-        let i = self.compute_intrinsic(id);
+        let (i, pass) = self.track_height_dependence(|l| l.compute_intrinsic(id));
         self.depth -= 1;
         let i = IntrinsicSizes {
             min: non_neg(i.min),
             max: non_neg(i.max.max(i.min)),
         };
-        self.cache(id).intrinsic = Some(i);
+        let c = self.cache(id);
+        c.intrinsic = Some(i);
+        c.intrinsic_pass = pass;
         i
     }
 

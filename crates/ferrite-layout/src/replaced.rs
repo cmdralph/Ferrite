@@ -4,15 +4,20 @@
 
 use std::sync::Arc;
 
-use ferrite_css::values::{ObjectFit, Size};
+use ferrite_css::values::{
+    DisplayInside, GridLine, LengthPercentage, MaxSize, ObjectFit, Position, Size,
+};
 use ferrite_dom::atoms;
 use ferrite_gfx::{Point, Rect};
 
-use crate::box_tree::{BoxId, Replaced};
-use crate::flow::{BoxOutput, Cb, IntrinsicSizes, Layouter, WidthMode, relative_offset};
+use crate::box_tree::{BoxId, BoxKind, Outer, Replaced};
+use crate::flow::{
+    BoxOutput, Cb, IntrinsicSizes, Layouter, WidthMode, inner_display, relative_offset,
+};
 use crate::fragment::{BoxFragment, BoxFragmentKind, ReplacedContent};
 use crate::style::{
-    border, clamp_len, lp, lp_opt, margins_zero_auto, non_neg, padding, pb_h, pb_v, to_content,
+    border, clamp_len, clamp_min_max, lp, lp_opt, margins_zero_auto, non_neg, padding, pb_h, pb_v,
+    to_content,
 };
 
 /// The preferred aspect ratio (width / height): `aspect-ratio` wins unless
@@ -156,6 +161,13 @@ pub(crate) fn intrinsic_width(
 ) -> IntrinsicSizes {
     let st = layouter.b(id).style.clone();
     let pbh = pb_h(&padding(&st, 0.0), &border(&st));
+    if [&st.box_.height, &st.box_.min_height]
+        .iter()
+        .any(|s| matches!(s, Size::Length(l) if l.has_percentage()))
+        || matches!(&st.box_.max_height, ferrite_css::values::MaxSize::Length(l) if l.has_percentage())
+    {
+        layouter.note_height_dependence();
+    }
     // A percentage height still resolves against a definite containing
     // block height, which the intrinsic size then follows through the
     // ratio (WPT normal-flow/intrinsic-size-with-anonymous-block).
@@ -182,11 +194,25 @@ pub(crate) fn intrinsic_width(
     }
 }
 
+/// Nested percentage heights followed by [`definite_cb_height`].
+const MAX_PERCENT_CHAIN: u32 = 16;
+
 /// The height of the containing block of `id` when it is definite from
-/// styles alone: the nearest non-anonymous ancestor's fixed `height`
-/// (anonymous block boxes are skipped for percentages, CSS 2.1 §9.2.1.1),
-/// or its stretched height as a flex item (crate::flex).
-fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
+/// styles alone: the nearest non-anonymous ancestor's fixed `height`, or
+/// a percentage one that resolves against a definite height in turn
+/// (anonymous block boxes are skipped for percentages, CSS 2.1 §9.2.1.1;
+/// CSS 2.1 §10.5), or its stretched height as a flex item (crate::flex).
+/// An absolutely positioned box resolves against its real containing
+/// block instead, the padding box of its nearest positioned ancestor or
+/// the initial containing block (CSS 2.1 §10.1; see [`abspos_cb_height`]).
+pub(crate) fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
+    resolve_cb_height(layouter, id, 0)
+}
+
+fn resolve_cb_height(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f32> {
+    if matches!(layouter.b(id).outer, Outer::Abspos) {
+        return abspos_cb_height(layouter, id, chain);
+    }
     let mut p = layouter.b(id).parent;
     for _ in 0..64 {
         let pid = p?;
@@ -195,16 +221,119 @@ fn definite_cb_height(layouter: &Layouter<'_>, id: BoxId) -> Option<f32> {
             p = pb.parent;
             continue;
         }
-        let st = &pb.style;
-        return match &st.box_.height {
-            Size::Length(l) if !l.has_percentage() => {
-                let pbv = pb_v(&padding(st, 0.0), &border(st));
-                Some(to_content(st, l.resolve(0.0), pbv))
-            }
-            // Added for the Milestone 3 integration round (flex §9.8,
-            // WPT css-flexbox/aspect-ratio-intrinsic-size-001).
-            _ => crate::flex::stretched_item_height(layouter, pid),
+        return content_height(layouter, pid, chain);
+    }
+    None
+}
+
+/// The definite content-box height of `pid`, which a percentage height of
+/// its children resolves against.
+fn content_height(layouter: &Layouter<'_>, pid: BoxId, chain: u32) -> Option<f32> {
+    let pb = layouter.b(pid);
+    let st = &pb.style;
+    let pbv = pb_v(&padding(st, 0.0), &border(st));
+    match &st.box_.height {
+        Size::Length(l) if !l.has_percentage() => Some(to_content(st, l.resolve(0.0), pbv)),
+        Size::Length(l) if chain < MAX_PERCENT_CHAIN => {
+            let basis = resolve_cb_height(layouter, pid, chain + 1);
+            crate::style::lp_opt(l, basis).map(|v| to_content(st, v, pbv))
+        }
+        // An absolutely positioned box with both `top` and `bottom` has a
+        // definite height (CSS 2.1 §10.6.4, CSS Sizing 3 §5.2.1).
+        Size::Auto if pb.outer == Outer::Abspos && chain < MAX_PERCENT_CHAIN => {
+            inset_height(layouter, pid, chain)
+        }
+        // Added for the Milestone 3 integration round (flex §9.8,
+        // WPT css-flexbox/aspect-ratio-intrinsic-size-001).
+        _ => crate::flex::stretched_item_height(layouter, pid),
+    }
+}
+
+/// The content height of the absolutely positioned box `id` whose `height`
+/// is `auto` and whose `top` and `bottom` are both set: the containing
+/// block's height less the insets, margins, padding and border (CSS 2.1
+/// §10.6.4; `auto` margins are 0), within a fixed `min-height` and
+/// `max-height`. `None` when that needs a percentage of the containing
+/// block's width, or the containing block's height or one of the limits is
+/// not definite.
+fn inset_height(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f32> {
+    let st = &layouter.b(id).style;
+    let sp = &st.spacing;
+    let pct_margin = |i: usize| matches!(sp.margin.get(i), Some(ferrite_css::values::LengthPercentageOrAuto::Length(l)) if l.has_percentage());
+    if [0, 2]
+        .iter()
+        .any(|&i| pct_margin(i) || sp.padding.get(i).is_some_and(|l| l.has_percentage()))
+    {
+        return None;
+    }
+    let pbv = pb_v(&padding(st, 0.0), &border(st));
+    let fixed =
+        |l: &LengthPercentage| (!l.has_percentage()).then(|| to_content(st, l.resolve(0.0), pbv));
+    let min = match &st.box_.min_height {
+        Size::Auto => 0.0,
+        Size::Length(l) => fixed(l)?,
+        _ => return None,
+    };
+    let max = match &st.box_.max_height {
+        MaxSize::None => None,
+        MaxSize::Length(l) => Some(fixed(l)?),
+        _ => return None,
+    };
+    let cbh = resolve_cb_height(layouter, id, chain + 1)?;
+    let top = crate::style::inset(st, 0, cbh)?;
+    let bottom = crate::style::inset(st, 2, cbh)?;
+    let m = crate::style::margins_zero_auto(st, 0.0);
+    let h = non_neg(cbh - top - bottom - m.top - m.bottom - pbv);
+    Some(clamp_min_max(h, min, max))
+}
+
+/// The padding-box height of the containing block of the absolutely
+/// positioned box `id` when it is definite from styles alone: the nearest
+/// ancestor that establishes the containing block (a positioned one, or
+/// for `fixed` a transformed, filtered or contained one:
+/// [`crate::positioned`]), or the initial containing block, whose height
+/// is the viewport's (CSS 2.1 §10.1). `None` when that ancestor is an
+/// inline box or a table part, or its height is not definite, or its
+/// vertical padding is a percentage of a width not known here, or it is a
+/// grid container and the box is placed in some of its rows: the
+/// containing block is then that grid area (CSS Grid 2 §10.1), whose
+/// height only the grid's layout knows.
+fn abspos_cb_height(layouter: &Layouter<'_>, id: BoxId, chain: u32) -> Option<f32> {
+    let fixed = layouter.b(id).style.position() == Position::Fixed;
+    let mut p = layouter.b(id).parent;
+    for _ in 0..crate::flow::MAX_LAYOUT_DEPTH {
+        let Some(pid) = p else {
+            return Some(non_neg(layouter.ctx.viewport.height));
         };
+        let pb = layouter.b(pid);
+        let is_root = pb.parent.is_none();
+        let establishes = if fixed {
+            crate::positioned::establishes_fixed_cb(&pb.style, is_root)
+        } else {
+            crate::positioned::establishes_abspos_cb(&pb.style, is_root)
+        };
+        if !establishes {
+            p = pb.parent;
+            continue;
+        }
+        if !matches!(pb.kind, BoxKind::Block { .. }) || pb.outer == Outer::TableInternal {
+            return None;
+        }
+        let placed = &layouter.b(id).style.flex_grid;
+        if inner_display(&pb.style) == Some(DisplayInside::Grid)
+            && (placed.grid_row_start != GridLine::Auto || placed.grid_row_end != GridLine::Auto)
+        {
+            return None;
+        }
+        let pad = &pb.style.spacing.padding;
+        if [0, 2]
+            .iter()
+            .any(|&i| pad.get(i).is_some_and(|l| l.has_percentage()))
+        {
+            return None;
+        }
+        let pd = padding(&pb.style, 0.0);
+        return content_height(layouter, pid, chain).map(|h| h + pd.top + pd.bottom);
     }
     None
 }

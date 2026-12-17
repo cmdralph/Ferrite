@@ -60,6 +60,15 @@
 //! the `while` of `do … while`, `catch`, `finally`): `if (a); else if (b);
 //! else …` nests ever deeper.
 //!
+//! # The stack that is there
+//!
+//! Scripts may use part of the tab thread's stack and the rest is kept for
+//! host work ([`crate::Limits::native_stack`]): 16 MiB each. `eval` checks
+//! that limit before it parses, so however deep the script that calls it
+//! is, the 16 MiB the bounds here are measured on are still there. Realms
+//! made for threads with less stack get proportionally less of every bound
+//! ([`Bounds`]).
+//!
 //! # Lexing like Boa
 //!
 //! The scanner tokenizes as Boa's lexer does (ECMA-262 §12, with the Annex B
@@ -131,7 +140,10 @@
 //! block, a body or an object literal (the scanner follows `function` and
 //! `class` keywords to their bodies), so that a `/` after any other `}`
 //! forks. Legitimate scripts are rejected only by genuinely extreme
-//! nesting (about 250 open brackets).
+//! nesting (about 250 open brackets), or by a line with more than 2^23 code
+//! units between a `/` that may divide or begin a literal and the next one,
+//! since Boa's lexer may read that far as a literal (none of 114 scripts of
+//! more than a megabyte, 14 with a line as long, has more than 2^16 there).
 //!
 //! # Not covered
 //!
@@ -141,21 +153,24 @@
 //! take is bounded only one literal at a time, and only where it is out of
 //! proportion to the literal's length (see [`MAX_REGEX_WORK`]): each literal
 //! may take 0.1 to 0.2 s as it is lexed, over and above time linear in its
-//! length (0.02 s per megabyte of plain characters, up to 3 s of
-//! case-insensitive classes), and as much again as it is compiled, every
-//! time it is evaluated. It may take up to about 100 bytes of memory per
-//! character as it is lexed and 200 as it is compiled. A source may hold
-//! many such literals. That is left to the watchdog for hung scripts, which
-//! cannot interrupt Boa within one literal. The time a regular expression
-//! takes to match is not bounded here at all.
+//! length (0.02 s per megabyte of plain characters, up to 8 s of
+//! case-insensitive classes such as `[\S]`, so about a minute for the
+//! longest), and as much again as it is compiled, every time it is
+//! evaluated. It may take up to about 100 bytes of memory per
+//! character as it is lexed and 200 as it is compiled, for at most
+//! [`MAX_REGEX_LENGTH`] characters (our patched Boa compiles at most 2^20).
+//! A source may hold many such literals. That is left to the watchdog for
+//! hung scripts, which cannot interrupt Boa within one literal. The time a
+//! regular expression takes to match is not bounded here at all.
 //!
 //! Regular expressions built from strings at run time (`new RegExp(s)`,
 //! `s.match(p)`, `s.search(p)`, …) are not source text, so they are not
-//! scanned. regress bounds the nesting of their groups, but not their
-//! alternations (see [`MAX_REGEX_ALTERNATIONS`]): a pattern string of about
-//! 110,000 alternatives overflows the stack. This is a known issue
-//! (PROGRESS.md), like the other natives that recurse over structures
-//! built at run time.
+//! scanned. regress bounds the nesting of their groups, and our patched Boa
+//! their length and alternations (vendor/README.md,
+//! [`runtime_alternations`]). The time they take is not bounded; our patched
+//! regress bounds the memory to match them. Nor is JSON text scanned here,
+//! though Boa parses it as a script: Boa bounds its nesting
+//! ([`json_nesting`]).
 
 use std::hash::{BuildHasher, RandomState};
 
@@ -169,9 +184,26 @@ const LIGHT: u32 = 3;
 /// Points of a left-associative operator or comma in a statement at the top
 /// level, which Boa does not copy (outside a `var` declaration).
 const TOP_LIGHT: u32 = 1;
-/// The points a source may reach: 6–11 MiB of Boa's stack in a release
-/// build, depending on the construct (see the module documentation).
+/// The points a source may reach with [`REFERENCE_STACK`]: 6–11 MiB of
+/// Boa's stack in a release build, depending on the construct (see the
+/// module documentation).
 const BUDGET: u32 = 10_000;
+/// The native stack the bounds on recursion are measured on.
+const REFERENCE_STACK: usize = 16 << 20;
+/// The stack to keep for one alternative of a pattern that regress compiles:
+/// 3.5 times the 291 bytes measured in a dev build (with the `i`, `v` and no
+/// flags, in groups and with a group in each; 96 in a lookbehind).
+const ALTERNATIVE_STACK: usize = 1 << 10;
+/// The stack to keep for one level of nesting in a JSON text, which Boa
+/// parses as a script: 2.2 times the 30 KiB measured in a dev build (for
+/// arrays, objects and both, with and without a reviver).
+const JSON_LEVEL_STACK: usize = 64 << 10;
+/// The longest body of a regular expression literal, in code units. It
+/// bounds the memory that Boa's lexer takes to validate one. Our patched Boa
+/// compiles only patterns of up to 2^20 units; the limit here is higher
+/// because what looks like a literal may be the text between two divisions
+/// (`f(t/2, "…".length/2)`), and bundles hold strings of megabytes.
+const MAX_REGEX_LENGTH: usize = 1 << 23;
 /// The most groups a regular expression literal may nest. regress, which
 /// validates the literals for Boa, rejects deeper nesting (its limit of 256
 /// disjunctions counts the outermost one), but only after a pass over the
@@ -307,10 +339,56 @@ impl TooDeep {
     }
 }
 
-/// Check that `src` stays within the recursion budget.
-pub(crate) fn check(src: &[u16]) -> Result<(), TooDeep> {
+/// The bounds on recursion for a given native stack.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bounds {
+    /// The points a source may reach.
+    points: u32,
+    /// The `|`s a regular expression literal may hold.
+    alternations: u32,
+}
+
+impl Bounds {
+    /// The bounds for source that is parsed with `stack` bytes of native
+    /// stack left: the measured ones, or less in proportion. More stack
+    /// does not raise them, as the bounds are far above what real scripts
+    /// need.
+    pub(crate) fn for_stack(stack: usize) -> Self {
+        let share = |bound: u32| {
+            let scaled = u128::from(bound) * stack as u128 / REFERENCE_STACK as u128;
+            u32::try_from(scaled).map_or(bound, |scaled| scaled.min(bound))
+        };
+        Self {
+            points: share(BUDGET),
+            alternations: share(MAX_REGEX_ALTERNATIONS),
+        }
+    }
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self::for_stack(crate::Limits::default().native_stack)
+    }
+}
+
+/// The most `|`s a pattern compiled at run time (`new RegExp(s)`) may hold
+/// with `stack` bytes of native stack left ([`ALTERNATIVE_STACK`]).
+pub(crate) fn runtime_alternations(stack: usize) -> usize {
+    stack / ALTERNATIVE_STACK
+}
+
+/// The most levels the arrays and objects of a JSON text may nest with
+/// `stack` bytes of native stack left ([`JSON_LEVEL_STACK`]). On a tab's
+/// thread `serde_json`, which Boa validates the text with, refuses less (more
+/// than 127 levels).
+pub(crate) fn json_nesting(stack: usize) -> usize {
+    stack / JSON_LEVEL_STACK
+}
+
+/// Check that `src` stays within `bounds`.
+pub(crate) fn check(src: &[u16], bounds: Bounds) -> Result<(), TooDeep> {
     let keys = RandomState::new();
-    let mut first = Track::new(src, &keys);
+    let mut first = Track::new(src, &keys, bounds);
     // §12.5 Hashbang comment.
     if first.starts_with("#!") {
         first.skip_line();
@@ -765,6 +843,7 @@ struct Track<'a> {
     /// The keys of [`Level::outer_shape`], shared by all tracks of a scan
     /// (and random, so that a source cannot pick stacks that collide).
     keys: &'a RandomState,
+    bounds: Bounds,
     pos: usize,
     /// Never empty: the bottom level is [`Kind::Top`].
     levels: Vec<Level>,
@@ -848,10 +927,11 @@ const KEYWORDS: &[&str] = &[
 ];
 
 impl<'a> Track<'a> {
-    fn new(src: &'a [u16], keys: &'a RandomState) -> Self {
+    fn new(src: &'a [u16], keys: &'a RandomState, bounds: Bounds) -> Self {
         Self {
             src,
             keys,
+            bounds,
             pos: 0,
             levels: vec![Level::new(Kind::Top, false, Close::Statement, 0, 0)],
             context: Context {
@@ -934,7 +1014,7 @@ impl<'a> Track<'a> {
     }
 
     fn within_budget(&self) -> Result<(), TooDeep> {
-        if self.total() > BUDGET {
+        if self.total() > self.bounds.points {
             Err(TooDeep { offset: self.pos })
         } else {
             Ok(())
@@ -1334,6 +1414,7 @@ impl<'a> Track<'a> {
         let mut next = Self {
             src: self.src,
             keys: self.keys,
+            bounds: self.bounds,
             pos: end,
             levels: Vec::new(),
             context: Context::after(Prev::Value),
@@ -1859,10 +1940,11 @@ impl<'a> Track<'a> {
     /// rejected here if its groups nest deeper than [`MAX_REGEX_NESTING`],
     /// or if it holds more than [`MAX_REGEX_ALTERNATIONS`] `|`s,
     /// [`MAX_REGEX_GROUPS`] groups or [`MAX_REGEX_NAMED_GROUPS`] named
-    /// groups (at the first offending character), or if its named back
-    /// references would take more memory than [`MAX_REGEX_NAMED_REFERENCES`]
-    /// allows or regress more work than [`MAX_REGEX_WORK`]. (Escaped
-    /// characters, and those in classes, are no groups or alternations.)
+    /// groups (at the first offending character), or if it is longer than
+    /// [`MAX_REGEX_LENGTH`], or if its named back references would take more
+    /// memory than [`MAX_REGEX_NAMED_REFERENCES`] allows or regress more work
+    /// than [`MAX_REGEX_WORK`]. (Escaped characters, and those in classes,
+    /// are no groups or alternations.)
     fn scan_regex(&self) -> Result<(usize, bool), TooDeep> {
         let at = |i: usize| self.src.get(i).copied();
         let start = self.pos + 1;
@@ -1970,7 +2052,7 @@ impl<'a> Track<'a> {
                 open_groups = open_groups.saturating_sub(1);
             } else if c == ascii(b'|') && built {
                 alternations = alternations.saturating_add(1);
-                if alternations > MAX_REGEX_ALTERNATIONS && too_deep.is_none() {
+                if alternations > self.bounds.alternations && too_deep.is_none() {
                     too_deep = Some(TooDeep { offset });
                 }
             } else if c == ascii(b'{') && built {
@@ -2008,7 +2090,10 @@ impl<'a> Track<'a> {
             work += WORK_SET_PAIR * units * units;
         }
         let named_references = u64::from(references) * u64::from(named);
-        if work > MAX_REGEX_WORK || named_references > MAX_REGEX_NAMED_REFERENCES {
+        if end - start > MAX_REGEX_LENGTH
+            || work > MAX_REGEX_WORK
+            || named_references > MAX_REGEX_NAMED_REFERENCES
+        {
             // These depend on all of the literal.
             too_deep = too_deep.or(Some(TooDeep { offset: self.pos }));
         }
@@ -2053,9 +2138,34 @@ mod tests {
 
     use super::*;
 
+    /// [`check`] as a tab does it.
+    fn check_tab(src: &[u16]) -> Result<(), TooDeep> {
+        check(src, Bounds::for_stack(REFERENCE_STACK))
+    }
+
+    #[test]
+    fn bounds_follow_the_stack() {
+        let at = |stack| {
+            let bounds = Bounds::for_stack(stack);
+            (bounds.points, bounds.alternations)
+        };
+        assert_eq!(at(REFERENCE_STACK), (BUDGET, MAX_REGEX_ALTERNATIONS));
+        assert_eq!(at(usize::MAX), (BUDGET, MAX_REGEX_ALTERNATIONS));
+        assert_eq!(
+            at(REFERENCE_STACK / 8),
+            (BUDGET / 8, MAX_REGEX_ALTERNATIONS / 8)
+        );
+        assert_eq!(at(0), (0, 0));
+        // Literals are compiled by the same function as patterns from
+        // strings, so its bound must not be the lower one.
+        assert!(runtime_alternations(REFERENCE_STACK) > MAX_REGEX_ALTERNATIONS as usize);
+        assert_eq!(json_nesting(REFERENCE_STACK), 256);
+        assert_eq!(json_nesting(1 << 20), 16);
+    }
+
     fn ok(src: &str) -> bool {
         let units: Vec<u16> = src.encode_utf16().collect();
-        check(&units).is_ok()
+        check_tab(&units).is_ok()
     }
 
     fn nested(open: &str, close: &str, n: usize) -> String {
@@ -2374,7 +2484,7 @@ mod tests {
         let scan = |unit: &str| {
             let source: Vec<u16> = unit.repeat(2_000_000 / unit.len()).encode_utf16().collect();
             let start = Instant::now();
-            let result = check(&source);
+            let result = check_tab(&source);
             assert!(start.elapsed() < Duration::from_secs(2), "{unit}");
             result.is_ok()
         };
@@ -2756,7 +2866,7 @@ mod tests {
         (0..runs)
             .map(|_| {
                 let start = std::time::Instant::now();
-                let _ = check(src);
+                let _ = check_tab(src);
                 start.elapsed()
             })
             .min()
@@ -2783,7 +2893,7 @@ mod tests {
         };
         for inner in [true, false] {
             let (shallow, deep) = (source(0, inner), source(240, inner));
-            assert!(check(&deep).is_ok(), "inner {inner}");
+            assert!(check_tab(&deep).is_ok(), "inner {inner}");
             let mut last = Default::default();
             // The best of several runs, retried with more: the machine may
             // be busy.
@@ -2990,12 +3100,12 @@ mod tests {
                 for c in samples {
                     let source = format!("{a}{b}{c}");
                     let units: Vec<u16> = source.encode_utf16().collect();
-                    let _ = check(&units);
+                    let _ = check_tab(&units);
                 }
             }
         }
         // Lone surrogates.
-        let _ = check(&[0xD800, ascii(b'/'), 0xDFFF, ascii(b'`')]);
+        let _ = check_tab(&[0xD800, ascii(b'/'), 0xDFFF, ascii(b'`')]);
     }
 
     #[test]
@@ -3009,7 +3119,7 @@ mod tests {
         for (repeated, close) in [("of /'/;", "'"), ("of /`/;", "`"), ("of /'/*/;", "*/")] {
             let source = format!("{repeated}{}{close}", repeated.repeat(1000)).repeat(200);
             let units: Vec<u16> = source.encode_utf16().collect();
-            let _ = check(&units);
+            let _ = check_tab(&units);
         }
         // Undecided `/`s that end soon read little.
         assert!(ok(&"for (const m of /x/g.exec(s)) f(m);".repeat(50_000)));
@@ -3022,7 +3132,7 @@ mod tests {
         let src: Vec<u16> = format!("a\nbb\n  {}", "(".repeat(1001))
             .encode_utf16()
             .collect();
-        let err = check(&src).unwrap_err();
+        let err = check_tab(&src).unwrap_err();
         let (line, column) = err.line_column(&src);
         assert_eq!(line, 3);
         assert!(column > 200 && column < 300, "column {column}");

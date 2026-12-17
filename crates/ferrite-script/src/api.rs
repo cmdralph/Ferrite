@@ -269,6 +269,11 @@ impl ViewKind {
 /// same.
 pub const SNAPSHOT_ITEM_BYTES: usize = 32;
 
+/// The longest string that script can have, in UTF-16 code units (V8's
+/// limit). Values that natives return are checked; a host that passes a
+/// text it has put together in another way checks it itself.
+pub const MAX_STRING_LENGTH: usize = (1 << 29) - 24;
+
 /// What an object is, by its internal slots (ECMA-262 §10.4, §20–§25):
 /// the answer of [`Realm::builtin`], with the shallow data a host needs
 /// to copy the object (structured cloning, HTML §2.7).
@@ -567,17 +572,31 @@ pub enum Microtask {
     Host(HostMicrotask),
 }
 
-/// Bounds on runaway scripts. Exceeding one throws an error that scripts
-/// cannot catch, so a hostile `while(true){}` ends with an error report
-/// instead of hanging the tab.
+/// Bounds on runaway scripts. Exceeding `loop_iterations` or `stack_size`
+/// throws an error that scripts cannot catch, so a hostile `while(true){}`
+/// ends with an error report instead of hanging the tab. Exceeding
+/// `recursion` or `native_stack` throws a RangeError ("Maximum call stack
+/// size exceeded") that they can catch, as in browsers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Iterations of any single loop.
+    /// Loop iterations in one function call, all its loops together.
     pub loop_iterations: u64,
     /// Nested calls.
     pub recursion: usize,
     /// Value stack slots.
     pub stack_size: usize,
+    /// Bytes of the thread's native stack scripts may use, counted from
+    /// the shallowest point at which the thread has created a realm (as
+    /// this one is created).
+    ///
+    /// The thread must have at least as much again below that: it is for
+    /// what a script can start at any depth and nothing interrupts there
+    /// (parsing and compiling source text, regular expressions, garbage
+    /// collection, the host's own functions). The nesting of source text is
+    /// bounded in proportion.
+    ///
+    /// The default is for threads of 2 MiB, Rust's default.
+    pub native_stack: usize,
 }
 
 impl Default for Limits {
@@ -586,6 +605,7 @@ impl Default for Limits {
             loop_iterations: 1 << 28,
             recursion: 2048,
             stack_size: 1 << 20,
+            native_stack: 1 << 20,
         }
     }
 }

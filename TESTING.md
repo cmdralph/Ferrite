@@ -4,7 +4,7 @@ Pass rates per suite, updated after every milestone. A number here may only
 go down with an explanation in the same commit: suites with a floor
 (`PASS_FLOOR`, reftest baselines) fail `cargo test` on a silent regression.
 
-**Last updated:** 2026-12-14 (Milestone 4 pass 3)
+**Last updated:** 2026-12-17 (Milestone 4 pass 4)
 **Host:** macOS arm64, Rust 1.99.1. Windows is type-checked only (see
 `docs/BUILDING-WINDOWS.md`).
 
@@ -42,21 +42,21 @@ fragment scrolls the page as Acid2 instructs).
 
 ## Reftests (WPT and Ferrite)
 
-Last full run: 2026-12-14 (UTC) at `34adfa6d`, release build, 9 workers, 9135 tests in 4 s. Every font is Ahem; 800×600 viewport; software compositor.
+Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 9135 tests in 11 s. Every font is Ahem; 800×600 viewport; software compositor.
 
-Engine canary: paints. 24 PASS rest on blank-vs-blank equality (legitimate for "no red" references; sanity-check with `wpt show`).
+Engine canary: paints. 25 PASS rest on blank-vs-blank equality (legitimate for "no red" references; sanity-check with `wpt show`).
 
 | Directory | Tests | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | all blank | PASS / run |
 |---|---|---|---|---|---|---|---|---|
 | acid | 1 | **0** | 0 | 0 | 0 | 1 | 0 | - |
-| css/CSS2 | 6257 | **5730** | 202 | 0 | 0 | 325 | 1 | 96.6% |
-| css/css-flexbox | 1029 | **780** | 175 | 0 | 0 | 74 | 15 | 81.7% |
-| css/css-grid | 1799 | **712** | 924 | 0 | 0 | 163 | 8 | 43.5% |
+| css/CSS2 | 6257 | **6032** | 210 | 0 | 0 | 15 | 1 | 96.6% |
+| css/css-flexbox | 1029 | **831** | 192 | 0 | 0 | 6 | 15 | 81.2% |
+| css/css-grid | 1799 | **812** | 964 | 0 | 0 | 23 | 9 | 45.7% |
 | css/reference | 3 | **2** | 1 | 0 | 0 | 0 | 0 | 66.7% |
-| dom | 5 | **0** | 0 | 0 | 0 | 5 | 0 | - |
+| dom | 5 | **0** | 3 | 0 | 0 | 2 | 0 | 0.0% |
 | ferrite | 19 | **19** | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| html/syntax | 22 | **12** | 8 | 0 | 0 | 2 | 0 | 60.0% |
-| **Total** | 9135 | **7255** | 1310 | 0 | 0 | 570 | 24 | 84.7% |
+| html/syntax | 22 | **12** | 10 | 0 | 0 | 0 | 0 | 54.5% |
+| **Total** | 9135 | **7708** | 1380 | 0 | 0 | 47 | 25 | 84.8% |
 
 <details><summary>Per subdirectory</summary>
 
@@ -64,64 +64,64 @@ Engine canary: paints. 24 PASS rest on blank-vs-blank equality (legitimate for "
 |---|---|---|---|---|---|---|---|---|
 | acid/acid2 | 1 | **0** | 0 | 0 | 0 | 1 | 0 | - |
 | css/CSS2 | 13 | **9** | 4 | 0 | 0 | 0 | 0 | 69.2% |
-| css/CSS2/abspos | 29 | **25** | 0 | 0 | 0 | 4 | 0 | 100.0% |
-| css/CSS2/backgrounds | 339 | **323** | 10 | 0 | 0 | 6 | 0 | 97.0% |
+| css/CSS2/abspos | 29 | **29** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| css/CSS2/backgrounds | 339 | **326** | 10 | 0 | 0 | 3 | 0 | 97.0% |
 | css/CSS2/bidi-text | 105 | **103** | 2 | 0 | 0 | 0 | 0 | 98.1% |
-| css/CSS2/borders | 506 | **502** | 2 | 0 | 0 | 2 | 0 | 99.6% |
+| css/CSS2/borders | 506 | **504** | 2 | 0 | 0 | 0 | 0 | 99.6% |
 | css/CSS2/box | 17 | **16** | 1 | 0 | 0 | 0 | 0 | 94.1% |
-| css/CSS2/box-display | 120 | **83** | 3 | 0 | 0 | 34 | 0 | 96.5% |
+| css/CSS2/box-display | 120 | **117** | 3 | 0 | 0 | 0 | 0 | 97.5% |
 | css/CSS2/cascade | 32 | **30** | 1 | 0 | 0 | 1 | 0 | 96.8% |
-| css/CSS2/cascade-import | 8 | **1** | 0 | 0 | 0 | 7 | 0 | 100.0% |
+| css/CSS2/cascade-import | 8 | **6** | 2 | 0 | 0 | 0 | 0 | 75.0% |
 | css/CSS2/colors | 19 | **19** | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | css/CSS2/css1 | 164 | **149** | 15 | 0 | 0 | 0 | 0 | 90.9% |
 | css/CSS2/css21-errata | 9 | **6** | 3 | 0 | 0 | 0 | 0 | 66.7% |
 | css/CSS2/csswg-issues | 3 | **3** | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| css/CSS2/floats | 127 | **115** | 3 | 0 | 0 | 9 | 0 | 97.5% |
-| css/CSS2/floats-clear | 214 | **199** | 12 | 0 | 0 | 3 | 0 | 94.3% |
-| css/CSS2/fonts | 160 | **150** | 9 | 0 | 0 | 1 | 0 | 94.3% |
-| css/CSS2/generated-content | 226 | **199** | 6 | 0 | 0 | 21 | 0 | 97.1% |
+| css/CSS2/floats | 127 | **121** | 6 | 0 | 0 | 0 | 0 | 95.3% |
+| css/CSS2/floats-clear | 214 | **202** | 12 | 0 | 0 | 0 | 0 | 94.4% |
+| css/CSS2/fonts | 160 | **151** | 9 | 0 | 0 | 0 | 0 | 94.4% |
+| css/CSS2/generated-content | 226 | **220** | 6 | 0 | 0 | 0 | 0 | 97.3% |
 | css/CSS2/linebox | 191 | **186** | 5 | 0 | 0 | 0 | 0 | 97.4% |
 | css/CSS2/lists | 156 | **155** | 0 | 0 | 0 | 1 | 0 | 100.0% |
 | css/CSS2/margin-padding-clear | 683 | **671** | 12 | 0 | 0 | 0 | 0 | 98.2% |
 | css/CSS2/media | 17 | **17** | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| css/CSS2/normal-flow | 792 | **716** | 22 | 0 | 0 | 54 | 0 | 97.0% |
+| css/CSS2/normal-flow | 792 | **767** | 23 | 0 | 0 | 2 | 0 | 97.1% |
 | css/CSS2/other-formats | 1 | **1** | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| css/CSS2/positioning | 520 | **471** | 42 | 0 | 0 | 7 | 0 | 91.8% |
+| css/CSS2/positioning | 520 | **478** | 42 | 0 | 0 | 0 | 0 | 91.9% |
 | css/CSS2/sec5 | 23 | **22** | 1 | 0 | 0 | 0 | 0 | 95.7% |
-| css/CSS2/selectors | 479 | **464** | 4 | 0 | 0 | 11 | 1 | 99.1% |
+| css/CSS2/selectors | 479 | **475** | 4 | 0 | 0 | 0 | 1 | 99.2% |
 | css/CSS2/stacking-context | 7 | **3** | 0 | 0 | 0 | 4 | 0 | 100.0% |
 | css/CSS2/syntax | 275 | **258** | 17 | 0 | 0 | 0 | 0 | 93.8% |
-| css/CSS2/tables | 373 | **242** | 8 | 0 | 0 | 123 | 0 | 96.8% |
-| css/CSS2/text | 410 | **384** | 4 | 0 | 0 | 22 | 0 | 99.0% |
+| css/CSS2/tables | 373 | **360** | 10 | 0 | 0 | 3 | 0 | 97.3% |
+| css/CSS2/text | 410 | **406** | 4 | 0 | 0 | 0 | 0 | 99.0% |
 | css/CSS2/ui | 52 | **52** | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | css/CSS2/values | 25 | **25** | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| css/CSS2/visudet | 38 | **21** | 16 | 0 | 0 | 1 | 0 | 56.8% |
-| css/CSS2/visufx | 53 | **49** | 0 | 0 | 0 | 4 | 0 | 100.0% |
-| css/CSS2/visuren | 39 | **31** | 0 | 0 | 0 | 8 | 0 | 100.0% |
-| css/CSS2/zindex | 31 | **29** | 0 | 0 | 0 | 2 | 0 | 100.0% |
+| css/CSS2/visudet | 38 | **22** | 16 | 0 | 0 | 0 | 0 | 57.9% |
+| css/CSS2/visufx | 53 | **53** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| css/CSS2/visuren | 39 | **39** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| css/CSS2/zindex | 31 | **30** | 0 | 0 | 0 | 1 | 0 | 100.0% |
 | css/CSS2/zorder | 1 | **1** | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| css/css-flexbox | 913 | **710** | 140 | 0 | 0 | 63 | 14 | 83.5% |
-| css/css-flexbox/abspos | 32 | **28** | 2 | 0 | 0 | 2 | 1 | 93.3% |
+| css/css-flexbox | 913 | **757** | 150 | 0 | 0 | 6 | 14 | 83.5% |
+| css/css-flexbox/abspos | 32 | **29** | 3 | 0 | 0 | 0 | 1 | 90.6% |
 | css/css-flexbox/alignment | 8 | **6** | 2 | 0 | 0 | 0 | 0 | 75.0% |
-| css/css-flexbox/balance | 40 | **4** | 29 | 0 | 0 | 7 | 0 | 12.1% |
+| css/css-flexbox/balance | 40 | **5** | 35 | 0 | 0 | 0 | 0 | 12.5% |
 | css/css-flexbox/flex-lines | 4 | **4** | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| css/css-flexbox/intrinsic-size | 28 | **25** | 1 | 0 | 0 | 2 | 0 | 96.2% |
+| css/css-flexbox/intrinsic-size | 28 | **27** | 1 | 0 | 0 | 0 | 0 | 96.4% |
 | css/css-flexbox/order | 4 | **3** | 1 | 0 | 0 | 0 | 0 | 75.0% |
-| css/css-grid | 63 | **37** | 8 | 0 | 0 | 18 | 0 | 82.2% |
-| css/css-grid/abspos | 153 | **123** | 20 | 0 | 0 | 10 | 0 | 86.0% |
-| css/css-grid/alignment | 169 | **108** | 50 | 0 | 0 | 11 | 0 | 68.4% |
-| css/css-grid/animation | 2 | **0** | 0 | 0 | 0 | 2 | 0 | - |
-| css/css-grid/grid-definition | 42 | **34** | 3 | 0 | 0 | 5 | 0 | 91.9% |
-| css/css-grid/grid-items | 195 | **140** | 19 | 0 | 0 | 36 | 0 | 88.1% |
-| css/css-grid/grid-lanes | 953 | **104** | 790 | 0 | 0 | 59 | 8 | 11.6% |
-| css/css-grid/grid-model | 55 | **48** | 3 | 0 | 0 | 4 | 0 | 94.1% |
-| css/css-grid/implicit-grids | 3 | **2** | 0 | 0 | 0 | 1 | 0 | 100.0% |
-| css/css-grid/layout-algorithm | 45 | **37** | 6 | 0 | 0 | 2 | 0 | 86.0% |
-| css/css-grid/placement | 17 | **16** | 0 | 0 | 0 | 1 | 0 | 100.0% |
-| css/css-grid/subgrid | 102 | **63** | 25 | 0 | 0 | 14 | 0 | 71.6% |
+| css/css-grid | 63 | **50** | 10 | 0 | 0 | 3 | 0 | 83.3% |
+| css/css-grid/abspos | 153 | **133** | 20 | 0 | 0 | 0 | 0 | 86.9% |
+| css/css-grid/alignment | 169 | **116** | 53 | 0 | 0 | 0 | 0 | 68.6% |
+| css/css-grid/animation | 2 | **0** | 2 | 0 | 0 | 0 | 0 | 0.0% |
+| css/css-grid/grid-definition | 42 | **37** | 5 | 0 | 0 | 0 | 0 | 88.1% |
+| css/css-grid/grid-items | 195 | **173** | 22 | 0 | 0 | 0 | 0 | 88.7% |
+| css/css-grid/grid-lanes | 953 | **120** | 815 | 0 | 0 | 18 | 9 | 12.8% |
+| css/css-grid/grid-model | 55 | **48** | 5 | 0 | 0 | 2 | 0 | 90.6% |
+| css/css-grid/implicit-grids | 3 | **3** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| css/css-grid/layout-algorithm | 45 | **39** | 6 | 0 | 0 | 0 | 0 | 86.7% |
+| css/css-grid/placement | 17 | **17** | 0 | 0 | 0 | 0 | 0 | 100.0% |
+| css/css-grid/subgrid | 102 | **76** | 26 | 0 | 0 | 0 | 0 | 74.5% |
 | css/reference | 3 | **2** | 1 | 0 | 0 | 0 | 0 | 66.7% |
-| dom | 1 | **0** | 0 | 0 | 0 | 1 | 0 | - |
-| dom/nodes | 4 | **0** | 0 | 0 | 0 | 4 | 0 | - |
+| dom | 1 | **0** | 1 | 0 | 0 | 0 | 0 | 0.0% |
+| dom/nodes | 4 | **0** | 2 | 0 | 0 | 2 | 0 | 0.0% |
 | ferrite/acid | 1 | **1** | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | ferrite/backgrounds | 1 | **1** | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | ferrite/block | 2 | **2** | 0 | 0 | 0 | 0 | 0 | 100.0% |
@@ -133,15 +133,15 @@ Engine canary: paints. 24 PASS rest on blank-vs-blank equality (legitimate for "
 | ferrite/navigation | 2 | **2** | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | ferrite/replaced | 1 | **1** | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | ferrite/text | 3 | **3** | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| html/syntax/charset | 22 | **12** | 8 | 0 | 0 | 2 | 0 | 60.0% |
+| html/syntax/charset | 22 | **12** | 10 | 0 | 0 | 0 | 0 | 54.5% |
 
 </details>
 
-NOTRUN reasons: script (457), reftest-wait (needs script) (89), missing reference (14), print reftest (4), flag interact (3), flag animated (1), flag userstyle (1), needs wptserve (.sub.) (1).
+NOTRUN reasons: missing script /common/reftest-wait.js (20), missing reference (14), print reftest (4), flag interact (3), missing script /resources/testdriver.js (2), flag animated (1), flag userstyle (1), missing script /common/rendering-utils.js (1), needs wptserve (.sub.) (1).
 
-Most frequent `ferrite://compat` reports in non-passing tests: `css: value of display` (790), `css: property fit-tolerance` (305), `css: vertical writing modes` (256), `css: property grid-lanes-direction` (130), `layout: grid in a vertical writing mode` (110), `css: property grid-lanes-pack` (92), `css: text-orientation` (65), `layout: flex container in a vertical writing mode (laid out as a block container)` (57), `css: safe alignment` (55), `layout: inline <svg> (placeholder box)` (50).
+Most frequent `ferrite://compat` reports in non-passing tests: `css: value of display` (815), `css: property fit-tolerance` (311), `css: vertical writing modes` (272), `css: property grid-lanes-direction` (134), `layout: grid in a vertical writing mode` (116), `css: property grid-lanes-pack` (92), `css: text-orientation` (65), `layout: flex container in a vertical writing mode (laid out as a block container)` (64), `css: safe alignment` (55), `layout: inline <svg> (placeholder box)` (51).
 
-Baseline: `tests/baselines/wpt-reftests.txt` (7255 PASS). `wpt run` exits non-zero when one of them does not pass.
+Baseline: `tests/baselines/wpt-reftests.txt` (7708 PASS). `wpt run` exits non-zero when one of them does not pass.
 
 How to run (release build recommended; see `tests/README.md`):
 
@@ -155,6 +155,96 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenera
 
 <!-- END wpt-reftests -->
 
+<!-- BEGIN wpt-testharness: generated by `wpt update-testing-md`; do not edit by hand -->
+
+## testharness.js tests (WPT)
+
+Last full run: 2026-12-17 (UTC) at `ce5dfc93`, release build, 9 workers, 2428 tests in 66 s. Every font is Ahem; the page runs on a virtual clock; results come from `tests/resources/testharnessreport.js`. A test PASSes when its harness status is OK and every subtest passed.
+
+| Directory | Tests run | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | PASS / run | Subtests passed / total | subtest % |
+|---|---|---|---|---|---|---|---|---|---|
+| css/CSS2 | 58 | **38** | 20 | 0 | 0 | 18 | 65.5% | **1859** / 2469 | 75.3% |
+| css/css-flexbox | 156 | **116** | 40 | 0 | 0 | 235 | 74.4% | **631** / 1387 | 45.5% |
+| css/css-grid | 203 | **66** | 136 | 1 | 0 | 574 | 32.5% | **3078** / 6442 | 47.8% |
+| dom | 633 | **309** | 254 | 70 | 0 | 144 | 48.8% | **5357** / 8652 | 61.9% |
+| html/syntax | 258 | **37** | 203 | 18 | 0 | 149 | 14.3% | **2643** / 2941 | 89.9% |
+| **Total** | 1308 | **566** | 653 | 89 | 0 | 1120 | 43.3% | **13568** / 21891 | 62.0% |
+
+<details><summary>Per subdirectory</summary>
+
+| Directory | Tests run | PASS | FAIL | TIMEOUT | CRASH | NOTRUN | PASS / run | Subtests passed / total | subtest % |
+|---|---|---|---|---|---|---|---|---|---|
+| css/CSS2/abspos | 4 | **2** | 2 | 0 | 0 | 0 | 50.0% | **3** / 6 | 50.0% |
+| css/CSS2/borders | 1 | **0** | 1 | 0 | 0 | 0 | 0.0% | **100** / 168 | 59.5% |
+| css/CSS2/floats | 15 | **12** | 3 | 0 | 0 | 4 | 80.0% | **57** / 92 | 62.0% |
+| css/CSS2/floats-clear | 1 | **0** | 1 | 0 | 0 | 0 | 0.0% | **25** / 42 | 59.5% |
+| css/CSS2/linebox | 5 | **3** | 2 | 0 | 0 | 1 | 60.0% | **251** / 631 | 39.8% |
+| css/CSS2/normal-flow | 19 | **12** | 7 | 0 | 0 | 12 | 63.2% | **99** / 105 | 94.3% |
+| css/CSS2/positioning | 8 | **7** | 1 | 0 | 0 | 1 | 87.5% | **10** / 12 | 83.3% |
+| css/CSS2/syntax | 1 | **1** | 0 | 0 | 0 | 0 | 100.0% | **1192** / 1192 | 100.0% |
+| css/CSS2/tables | 2 | **0** | 2 | 0 | 0 | 0 | 0.0% | **50** / 84 | 59.5% |
+| css/CSS2/visudet | 1 | **1** | 0 | 0 | 0 | 0 | 100.0% | **3** / 3 | 100.0% |
+| css/CSS2/visufx | 1 | **0** | 1 | 0 | 0 | 0 | 0.0% | **69** / 134 | 51.5% |
+| css/css-flexbox | 34 | **22** | 12 | 0 | 0 | 151 | 64.7% | **97** / 117 | 82.9% |
+| css/css-flexbox/abspos | 1 | **1** | 0 | 0 | 0 | 37 | 100.0% | **1** / 1 | 100.0% |
+| css/css-flexbox/alignment | 0 | **0** | 0 | 0 | 0 | 31 | - | **0** / 0 | - |
+| css/css-flexbox/animation | 6 | **0** | 6 | 0 | 0 | 0 | 0.0% | **147** / 786 | 18.7% |
+| css/css-flexbox/balance | 9 | **3** | 6 | 0 | 0 | 1 | 33.3% | **30** / 64 | 46.9% |
+| css/css-flexbox/getcomputedstyle | 75 | **65** | 10 | 0 | 0 | 0 | 86.7% | **66** / 78 | 84.6% |
+| css/css-flexbox/intrinsic-size | 1 | **0** | 1 | 0 | 0 | 15 | 0.0% | **0** / 6 | 0.0% |
+| css/css-flexbox/parsing | 30 | **25** | 5 | 0 | 0 | 0 | 83.3% | **290** / 335 | 86.6% |
+| css/css-grid | 10 | **4** | 5 | 1 | 0 | 2 | 40.0% | **31** / 37 | 83.8% |
+| css/css-grid/abspos | 0 | **0** | 0 | 0 | 0 | 58 | - | **0** / 0 | - |
+| css/css-grid/alignment | 5 | **4** | 1 | 0 | 0 | 282 | 80.0% | **33** / 33 | 100.0% |
+| css/css-grid/animation | 13 | **0** | 13 | 0 | 0 | 0 | 0.0% | **722** / 2092 | 34.5% |
+| css/css-grid/grid-definition | 22 | **6** | 16 | 0 | 0 | 30 | 27.3% | **139** / 145 | 95.9% |
+| css/css-grid/grid-items | 4 | **2** | 2 | 0 | 0 | 48 | 50.0% | **9** / 12 | 75.0% |
+| css/css-grid/grid-lanes | 65 | **5** | 60 | 0 | 0 | 39 | 7.7% | **583** / 2254 | 25.9% |
+| css/css-grid/grid-model | 3 | **3** | 0 | 0 | 0 | 19 | 100.0% | **13** / 13 | 100.0% |
+| css/css-grid/implicit-grids | 0 | **0** | 0 | 0 | 0 | 6 | - | **0** / 0 | - |
+| css/css-grid/layout-algorithm | 13 | **10** | 3 | 0 | 0 | 48 | 76.9% | **210** / 210 | 100.0% |
+| css/css-grid/parsing | 60 | **28** | 32 | 0 | 0 | 0 | 46.7% | **1255** / 1518 | 82.7% |
+| css/css-grid/placement | 0 | **0** | 0 | 0 | 0 | 24 | - | **0** / 0 | - |
+| css/css-grid/subgrid | 8 | **4** | 4 | 0 | 0 | 18 | 50.0% | **83** / 128 | 64.8% |
+| dom | 8 | **4** | 4 | 0 | 0 | 5 | 50.0% | **115** / 141 | 81.6% |
+| dom/abort | 6 | **4** | 2 | 0 | 0 | 0 | 66.7% | **35** / 37 | 94.6% |
+| dom/collections | 11 | **11** | 0 | 0 | 0 | 1 | 100.0% | **55** / 55 | 100.0% |
+| dom/events | 100 | **63** | 24 | 13 | 0 | 107 | 63.0% | **467** / 680 | 68.7% |
+| dom/lists | 5 | **4** | 1 | 0 | 0 | 0 | 80.0% | **187** / 189 | 98.9% |
+| dom/nodes | 394 | **223** | 119 | 52 | 0 | 24 | 56.6% | **4496** / 6963 | 64.6% |
+| dom/observable | 26 | **0** | 22 | 4 | 0 | 3 | 0.0% | **0** / 241 | 0.0% |
+| dom/ranges | 65 | **0** | 65 | 0 | 0 | 4 | 0.0% | **1** / 290 | 0.3% |
+| dom/traversal | 18 | **0** | 17 | 1 | 0 | 0 | 0.0% | **1** / 56 | 1.8% |
+| html/syntax/charset | 12 | **1** | 9 | 2 | 0 | 1 | 8.3% | **1** / 55 | 1.8% |
+| html/syntax/parsing | 217 | **19** | 182 | 16 | 0 | 20 | 8.8% | **2358** / 2587 | 91.1% |
+| html/syntax/parsing-html-fragments | 16 | **12** | 4 | 0 | 0 | 0 | 75.0% | **24** / 29 | 82.8% |
+| html/syntax/parsing-xml-fragments | 1 | **1** | 0 | 0 | 0 | 0 | 100.0% | **5** / 5 | 100.0% |
+| html/syntax/serializing-html-fragments | 8 | **4** | 4 | 0 | 0 | 0 | 50.0% | **255** / 264 | 96.6% |
+| html/syntax/serializing-xml-fragments | 1 | **0** | 1 | 0 | 0 | 0 | 0.0% | **0** / 1 | 0.0% |
+| html/syntax/speculative-charset | 0 | **0** | 0 | 0 | 0 | 1 | - | **0** / 0 | - |
+| html/syntax/speculative-parsing | 0 | **0** | 0 | 0 | 0 | 127 | - | **0** / 0 | - |
+| html/syntax/xmldecl | 3 | **0** | 3 | 0 | 0 | 0 | 0.0% | **0** / 0 | - |
+
+</details>
+
+NOTRUN reasons: missing script /resources/check-layout-th.js (827), missing script /resources/testdriver.js (111), needs wptserve (.sub.) (67), missing script /common/utils.js (65), missing script /html/resources/common.js (20), SVG document (13), missing script /common/get-host-info.sub.js (6), needs a worker global (4), missing script /resources/WebIDLParser.js (3), needs wptserve (.https.) (2), missing script /common/gc.js (1), missing script /common/rendering-utils.js (1).
+
+Most frequent causes of failing subtests: `assert_equals: expected "…" but got "…"` (2695), `assert_true: Web Animations should be supported expected true got false` (1044), `(NOTRUN without a message)` (732), `not a callable function` (677), `cannot convert '…' or '…' to object` (641), `DOMParser is not defined` (493), `assert_true: '…' value should be supported expected true got false` (264), `Failed to fetch` (173), `assert_throws_dom: function "…"` (147), `Observable is not defined` (134).
+
+Baseline: `tests/baselines/wpt-testharness.txt` (1308 tests, with every failing subtest). `wpt run` exits non-zero when a test regresses: it is now NOTRUN, crashes or times out, its harness status stops being OK, fewer subtests pass, a subtest fails that the baseline does not list, or (for a test whose harness was not OK) a listed passing subtest stops passing; and when a baselined test is not found any more.
+
+How to run (release build recommended; see `tests/README.md`):
+
+```sh
+cargo run --release -p ferrite-tests --bin wpt -- run --type testharness
+cargo run --release -p ferrite-tests --bin wpt -- run --type testharness dom/nodes -j 3
+cargo run --release -p ferrite-tests --bin wpt -- show dom/abort/event.any.html
+cargo run --release -p ferrite-tests --bin wpt -- update-baselines --type testharness --last-run
+cargo run --release -p ferrite-tests --bin wpt -- update-testing-md --type testharness
+```
+
+<!-- END wpt-testharness -->
+
 ## Robustness
 
 | Check | Result |
@@ -165,6 +255,10 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md   # regenera
 | Network: TLS (h2 via ALPN, TLS 1.2-only servers, wrong name, untrusted CA, plain text on https, SNI for IP hosts) | 9 / 9 (`tls.rs`, local CA fixtures) |
 | Compositor robustness (hostile f32 values, unbalanced push/pop, missing images) | all pass (`crates/ferrite-compositor/tests/robustness.rs`) |
 | Layout hostile input, whole pipeline (Milestone 3): `repeat(1000000, 1px)` tracks, `span 100000` and line numbers in the millions, 100,000 grid items (also spanning and `dense`), 100,000 flex items (wrapping with `order`, and a column), 200-level nested flex / grid / subgrid / mixed containers, huge gaps and percentages, NaN-producing `calc()`, huge `border-image` slices, 1,000,000-point `clip-path` polygons, 2,000 huge-blur shadows, 200-level isolation/blend/clip-path/sticky nesting, 100,000 positioned boxes out of tree order, 100,000-deep XML and nested entity expansion | 19 / 19 within the 10 s budget (release; most under 100 ms, the 100,000-item documents 1–3 s on a loaded machine), no panics, finite geometry, balanced display lists (`tests/tests/hostile_layout.rs`). Clamps: grid lines at ±10,000 (CSS Grid 2 §5.4 "Limiting Large Grids": "UAs may clamp the possible size of the implicit grid to be within a UA-defined limit"; areas placed beyond it are clamped into it), `polygon()` at 65,536 points (larger ones are invalid and reported to the compat log), box-shadow σ at 400 device px |
+| Scripts against the native stack (Milestone 4 pass 4): endless recursion through calls, getters, proxies, iterators, generators, `toJSON`, sort comparators and event dispatch; structures nested 10^5 to 10^6 deep in `JSON`, `structuredClone`, garbage collection and the DOM; nested source text; host work started at the deepest point | no overflow, the script gets a RangeError it can catch, the page lives on; debug and release (`hostile_stack.rs` in `ferrite-script` and `ferrite-engine`, `boa_nesting.rs`) |
+| Scripts asking for absurd allocations: array lengths, `repeat`, `JSON.stringify`, BigInt shifts and products, regular expression backtracking, strings fed back into themselves, `document.write` | RangeError (for `repeat` also the loop limit), or the text is split (same tests). One call that stays below the limits can still take several GB |
+| Every function of the standard library, called with arguments that change the receiver | no panic (`no_builtin_panics` in `crates/ferrite-script/tests/boa_patches.rs`; it found 84 functions in Boa 0.22.0 that panicked or raised an engine error, all fixed) |
+| Iterators, `finally` blocks and generators in the patched Boa | 1,674 combinations with the order ECMA-262 gives (`boa_patches.rs`). Once, not in the repository: 26,000 random programs compared with node 24 and JavaScriptCore; Boa never differed from both, and where those two differ (165) it agreed with one |
 
 ## Fuzzing
 
@@ -275,8 +369,8 @@ Thresholds are measured only on macOS at scale 2.
 
 ## Unit and integration tests
 
-`cargo test --workspace`: **2651 passed, 0 failed, 36 ignored**
-(Milestone 4 pass 3; 1522 / 36 at the end of Milestone 3; the ignored
+`cargo test --workspace`: **2782 passed, 0 failed, 37 ignored**
+(Milestone 4 pass 4; 1522 / 36 at the end of Milestone 3; the ignored
 tests are benchmarks or timing probes, or need the network or a local
 page). Wall-clock checks:
 `hostile_inputs_scale_linearly` in ferrite-html and ferrite-xml retries

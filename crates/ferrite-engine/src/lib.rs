@@ -59,9 +59,17 @@ pub use web_storage::WebStorage;
 /// layout crate's 1000-level cap (the HTML parser caps the DOM at 512
 /// levels, but anonymous boxes and script-built trees go deeper); every
 /// other pass over the document is iterative or bounded. Measured: a
-/// 1000-level box tree needs well under this (see the `deep_documents`
-/// tests).
-pub const TAB_STACK_SIZE: usize = 16 << 20;
+/// 1000-level box tree needs well under half of this (see the
+/// `deep_documents` tests).
+///
+/// Scripts may use the first half of it
+/// ([`ferrite_script::Limits::native_stack`]): the engine throws a
+/// RangeError at the next call beyond. The other half is always there for
+/// what a script starts at any depth: layout (a read of `offsetWidth`),
+/// HTML parsing, the JavaScript parser and compiler, regular expressions,
+/// garbage collection. `tests/hostile_stack.rs` runs each of them from the
+/// deepest point a script can reach.
+pub const TAB_STACK_SIZE: usize = 32 << 20;
 
 use loader::Msg;
 

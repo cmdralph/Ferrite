@@ -4,12 +4,16 @@
 //! implemented, so `play()` and friends are absent), `track`, `map`, and
 //! `canvas` (its dimensions; rendering contexts are absent).
 
+use ferrite_dom::events::EventTarget;
 use ferrite_dom::{NodeId, atoms};
+use ferrite_gfx::compat::{CompatArea, report};
 use ferrite_script::{CallArgs, ConstantDef, InterfaceDef, Realm, Throw, Value};
 
 use super::super::collections::{self, Filter};
 use super::super::dom_exception::dom_exception;
-use super::super::{host, webidl, with_doc, with_page, wrap};
+use super::super::events::{EventInit, Flags};
+use super::super::interaction::fire_event;
+use super::super::{Task, host, webidl, with_doc, with_page, wrap};
 use super::reflect::{
     self, CROSS_ORIGIN, Enumerated, FETCH_PRIORITY, LOADING, REFERRER_POLICY, SANDBOX_SUPPORTED,
     this_element,
@@ -17,6 +21,7 @@ use super::reflect::{
 use super::text::null_frame_get;
 use super::{Factory, PendingDecode, factory, forms, interface, interface_with_constants};
 use crate::page::Page;
+use crate::script::event_loop::TaskSource;
 
 const IMG: &str = "HTMLImageElement";
 
@@ -419,7 +424,15 @@ fn image_state(page: &mut Page, image: NodeId) -> ImageState {
     if srcset.is_none() && src.is_none_or(str::is_empty) {
         return ImageState::Empty;
     }
-    if let Some(loaded) = page.resources().by_node.get(&image) {
+    // An element outside the document takes no part in layout, but its
+    // request goes on and its image is just as available.
+    if let Some(loaded) = page
+        .resources()
+        .by_node
+        .get(&image)
+        .copied()
+        .or_else(|| page.img_loaded(image))
+    {
         return ImageState::Available {
             width: loaded.width,
             height: loaded.height,
@@ -595,6 +608,50 @@ fn decode(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
         }
     }
     Ok(promise)
+}
+
+/// HTML §4.8.4.3 "update the image data": queue an element task on the DOM
+/// manipulation task source to fire `load` at each `<img>` whose current
+/// request finished, or `error` at each whose request failed. The image
+/// delays the document's load event until its task has run
+/// ([`Page::img_event_fired`]); a task the queue refuses does not.
+pub(crate) fn queue_image_events(realm: &mut dyn Realm) -> Result<(), Throw> {
+    let host = host(realm)?;
+    let mut queued = 0;
+    for (node, ok) in with_page(realm, Page::take_img_events)? {
+        let type_ = if ok { "load" } else { "error" };
+        let task: Task = Box::new(move |realm, host| {
+            fire_event(
+                realm,
+                host,
+                EventTarget::Node(node),
+                type_,
+                Flags::default(),
+                EventInit::Plain,
+            );
+            if let Some(mut page) = host.page().try_borrow_mut() {
+                // The handler's own changes (a new `src`) start their
+                // requests before this one stops delaying the load event.
+                page.apply_mutations();
+                page.img_event_fired();
+            }
+        });
+        let accepted = host
+            .bindings
+            .event_loop
+            .borrow_mut()
+            .queue_task(TaskSource::DomManipulation, task);
+        if accepted {
+            queued += 1;
+        } else {
+            report(
+                CompatArea::Script,
+                "task queue full (img load/error event dropped)",
+                "",
+            );
+        }
+    }
+    with_page(realm, |page| page.img_event_tasks_queued(queued))
 }
 
 /// Settle pending `decode()` promises (see

@@ -39,9 +39,10 @@ use ferrite_dom::{Document, NodeData, NodeFlags, NodeId, atoms};
 
 use crate::ImageResources;
 use crate::box_tree::build::{Builder, MAX_DEPTH};
-use crate::box_tree::{BoxId, BoxKind, BoxTree};
+use crate::box_tree::{BoxId, BoxKind, BoxTree, LayoutBox};
 use crate::flow::BoxCache;
 use crate::fxhash::FxHashMap;
+use crate::inline::prepare::{has_first_line_child, is_first_line_candidate, passes_first_line_up};
 
 pub(crate) enum UpdateResult {
     Done { built: u32 },
@@ -59,6 +60,126 @@ fn clear_cache_upwards(tree: &BoxTree, caches: &mut [BoxCache], from: BoxId) {
         guard += 1;
         if guard > 100_000 {
             break;
+        }
+    }
+}
+
+/// The first in-flow child of `b` that can hold its first formatted line.
+fn first_line_child(tree: &BoxTree, b: &LayoutBox) -> Option<BoxId> {
+    b.children
+        .iter()
+        .copied()
+        .find(|&c| tree.get(c).is_some_and(is_first_line_candidate))
+}
+
+/// `root` and the boxes below it whose first formatted line is `root`'s:
+/// the chain of first in-flow block children (at most [`FIRST_LINE_DEPTH`]
+/// boxes), appended to `chain` after clearing it.
+fn first_line_chain(tree: &BoxTree, root: BoxId, chain: &mut Vec<BoxId>) {
+    chain.clear();
+    let mut cur = Some(root);
+    while let Some(c) = cur
+        && chain.len() < FIRST_LINE_DEPTH
+    {
+        chain.push(c);
+        cur = tree.get(c).and_then(|x| {
+            if !has_first_line_child(x) {
+                return None;
+            }
+            first_line_child(tree, x).filter(|&k| tree.get(k).is_some_and(passes_first_line_up))
+        });
+    }
+}
+
+/// Do `::first-line` / `::first-letter` styles reach the inline content
+/// of the box `b` (or those below it that pass their first line up) from
+/// `b` itself or an ancestor whose first formatted line is in `b`
+/// (`inline::prepare::originating_pseudo`)? `first` memoizes the first
+/// in-flow child of each parent, so that siblings do not rescan it.
+fn first_line_styled(
+    tree: &BoxTree,
+    styles: &StyleMap,
+    b: BoxId,
+    first: &mut FxHashMap<BoxId, Option<BoxId>>,
+) -> bool {
+    let mut cur = b;
+    for _ in 0..FIRST_LINE_DEPTH {
+        let Some(x) = tree.get(cur) else {
+            return false;
+        };
+        if let Some(n) = x.node
+            && x.pseudo.is_none()
+            && (styles.pseudo(n, PseudoElement::FirstLine).is_some()
+                || styles.pseudo(n, PseudoElement::FirstLetter).is_some())
+        {
+            return true;
+        }
+        if !passes_first_line_up(x) {
+            return false;
+        }
+        let Some(parent) = x.parent else {
+            return false;
+        };
+        let Some(pb) = tree.get(parent) else {
+            return false;
+        };
+        if !has_first_line_child(pb) {
+            return false;
+        }
+        let f = *first
+            .entry(parent)
+            .or_insert_with(|| first_line_child(tree, pb));
+        if f != Some(cur) {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Levels of first-in-flow-child chains followed for `::first-line` and
+/// `::first-letter` (`inline::prepare::originating_pseudo`).
+const FIRST_LINE_DEPTH: usize = 64;
+
+/// Clear the caches of the boxes whose inline content was or is shaped by
+/// a `::first-line` / `::first-letter` style of `roots` or their ancestors:
+/// the chain of first in-flow block children below each root. A reused
+/// child block keeps its cached inline content and fragments, which embed
+/// the pseudo style of the ancestor they were made under (CSS Pseudo 4
+/// §3.1, §3.2), so when that style appears, goes or changes, or the child
+/// stops or starts being the ancestor's first in-flow child, the child's
+/// cache is stale although its box is clean. The roots are the rebuilt
+/// boxes (their chains from before the rebuild too: a child that stopped
+/// being the first one keeps a first line it no longer has) and those of
+/// elements with `LAYOUT_DIRTY` (which the stylist sets when a
+/// pseudo-element style changes); the work is bounded by
+/// [`FIRST_LINE_DEPTH`] per root.
+fn clear_first_line_scopes(
+    tree: &BoxTree,
+    caches: &mut [BoxCache],
+    styles: &StyleMap,
+    roots: &[BoxId],
+) {
+    let mut first: FxHashMap<BoxId, Option<BoxId>> = FxHashMap::default();
+    let mut chain: Vec<BoxId> = Vec::new();
+    // Decided before anything is cleared: clearing a chain erases the
+    // marks the chains above it are judged by.
+    let mut stale: Vec<BoxId> = Vec::new();
+    for &root in roots {
+        first_line_chain(tree, root, &mut chain);
+        let used = chain.iter().any(|&c| {
+            caches
+                .get(c.idx())
+                .and_then(|k| k.ifc.as_ref())
+                .is_some_and(|p| p.pseudo_origin)
+        });
+        if used || first_line_styled(tree, styles, root, &mut first) {
+            stale.extend_from_slice(&chain);
+        }
+    }
+    for c in stale {
+        if let Some(k) = caches.get_mut(c.idx()) {
+            *k = BoxCache::default();
         }
     }
 }
@@ -150,20 +271,29 @@ pub(crate) fn update(
                 let mut stale = false;
                 match (pb, style) {
                     (Some(b), Some(s)) => {
-                        if let Some(x) = tree.get(b)
-                            && !Arc::ptr_eq(&x.style, s)
-                        {
-                            let keep = if flags.intersects(RESTYLE_MARKS) || !same.eq(&x.style, s) {
-                                None
-                            } else {
-                                pseudo_boxes_unchanged(tree, b, styles, n, &mut same)
-                            };
-                            match keep {
-                                Some(pseudos) => {
-                                    adopt.push((b, s.clone()));
-                                    adopt.extend(pseudos);
+                        if let Some(x) = tree.get(b) {
+                            if !Arc::ptr_eq(&x.style, s) {
+                                let keep =
+                                    if flags.intersects(RESTYLE_MARKS) || !same.eq(&x.style, s) {
+                                        None
+                                    } else {
+                                        pseudo_boxes_unchanged(tree, b, styles, n, &mut same)
+                                    };
+                                match keep {
+                                    Some(pseudos) => {
+                                        adopt.push((b, s.clone()));
+                                        adopt.extend(pseudos);
+                                    }
+                                    None => stale = true,
                                 }
-                                None => stale = true,
+                            } else if flags.contains(NodeFlags::LAYOUT_DIRTY) {
+                                // The element's style is the same `Arc`; its
+                                // pseudo-element styles may not be (the
+                                // stylist marks only the element then).
+                                match pseudo_boxes_unchanged(tree, b, styles, n, &mut same) {
+                                    Some(pseudos) => adopt.extend(pseudos),
+                                    None => stale = true,
+                                }
                             }
                         }
                         if flags.contains(NodeFlags::LAYOUT_DIRTY) {
@@ -226,9 +356,10 @@ pub(crate) fn update(
         }
     }
     if targets.is_empty() {
-        for b in invalidate {
+        for &b in &invalidate {
             clear_cache_upwards(tree, caches, b);
         }
+        clear_first_line_scopes(tree, caches, styles, &invalidate);
         return UpdateResult::Done { built: 0 };
     }
     // Map stale nodes to rebuild targets: the node itself when it keeps
@@ -259,10 +390,15 @@ pub(crate) fn update(
         .filter(|&t| !doc.ancestors(t).skip(1).any(|a| set.contains(&a)))
         .collect();
     let mut built = 0u32;
+    let mut scopes: Vec<BoxId> = invalidate.clone();
+    let mut chain: Vec<BoxId> = Vec::new();
     for t in rebuild {
         let Some(b) = rebuildable(tree, t) else {
             return UpdateResult::NeedFull;
         };
+        first_line_chain(tree, b, &mut chain);
+        // The old chain below `b` (its box is a root anyway) as one root.
+        scopes.extend(chain.get(1).copied());
         let depth = doc.ancestors(t).count();
         let mut builder = Builder::new(doc, styles, images, tree);
         builder.text = Some(text);
@@ -274,10 +410,12 @@ pub(crate) fn update(
             caches.resize(tree.boxes.len(), BoxCache::default());
         }
         clear_cache_upwards(tree, caches, b);
+        scopes.push(b);
     }
     for b in invalidate {
         clear_cache_upwards(tree, caches, b);
     }
+    clear_first_line_scopes(tree, caches, styles, &scopes);
     UpdateResult::Done { built }
 }
 
@@ -409,6 +547,8 @@ impl StyleEq {
             flex_grid,
             content,
             pseudo,
+            // Not a computed value: it only schedules restyles.
+            inherits_reset: _,
         } = a;
         *pseudo == b.pseudo
             && self.group(0, font, &b.font)

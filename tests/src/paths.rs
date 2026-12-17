@@ -14,6 +14,13 @@
 //!   document (HTML §7.4.6.4) before it is rendered. Ferrite's own
 //!   manifest uses this for Acid2 (`test.html#top`); WPT ids never carry
 //!   one. The fragment is not part of the file path.
+//! - A testharness.js test with *variants* (`<meta name=variant content="?file=x">`,
+//!   `// META: variant=?mode=open`) has one test per variant, and its id is
+//!   the file's followed by the variant: `html/x.html?file=x`,
+//!   `dom/y.window.html?include=Node` (WPT's manifest does the same). The
+//!   document is loaded from its URL with that query, so `location.search`
+//!   shows it to the page. The query is not part of the file path either;
+//!   the order in an id is path, `?query`, `#fragment`.
 //!
 //! # URL mapping
 //!
@@ -38,6 +45,11 @@
 //!   document goes through `HeadlessPage::load_url`, so the engine's own
 //!   byte decoding, encoding sniffing and parser choice are exercised.
 //!
+//! One root-relative path is mapped elsewhere: `/resources/testharnessreport.js`
+//! (WPT's vendor hook for testharness.js tests) is served from
+//! `tests/resources/testharnessreport.js`, our own report script; the files
+//! under `tests/data/wpt` are never modified.
+//!
 //! `/fonts/…` references alone do not trigger preprocessing: every font is
 //! the Ahem test font in reftests ([`ferrite_gfx::test_font::AhemFont`]), so
 //! `/fonts/ahem.css` cannot change a rendering.
@@ -53,9 +65,20 @@ use url::Url;
 /// Prefix of the ids of Ferrite's own reftests.
 pub const FERRITE_PREFIX: &str = "ferrite/";
 
+/// The root-relative path (without the leading `/`) of WPT's
+/// testharness.js report script, which [`Locations::map_root_relative`]
+/// serves from `tests/resources` instead of the vendored stub.
+pub const REPORT_SCRIPT_PATH: &str = "resources/testharnessreport.js";
+
 /// The id (and URL) of the empty document, a valid reference
 /// (`<link rel=match href=about:blank>`).
 pub const ABOUT_BLANK: &str = "about:blank";
+
+/// What the vendored WPT root, Ferrite's reftests and the harness's own
+/// resources are called in anything stored or compared ([`Locations::neutralize`]).
+const NEUTRAL_WPT: &str = "file:///wpt/";
+const NEUTRAL_REFTESTS: &str = "file:///ferrite/";
+const NEUTRAL_RESOURCES: &str = "file:///ferrite-resources/";
 
 /// The harness's directories.
 #[derive(Clone, Debug)]
@@ -68,12 +91,18 @@ pub struct Locations {
     pub reftests_dir: PathBuf,
     /// Failure images and run results (`tests/output`, gitignored).
     pub output_dir: PathBuf,
-    /// The baseline of passing tests.
+    /// The baseline of passing reftests.
     pub baseline_file: PathBuf,
+    /// The baseline of testharness.js results (`tests/baselines/wpt-testharness.txt`).
+    pub harness_baseline_file: PathBuf,
+    /// Files the harness serves in place of WPT's own (`tests/resources`).
+    pub resources_dir: PathBuf,
     /// `TESTING.md` at the repository root.
     pub testing_md: PathBuf,
     /// `file:` URL of `wpt_root`, ending in `/`.
     wpt_root_url: Url,
+    /// What [`Self::neutralize`] replaces, in order.
+    neutral: Vec<(String, &'static str)>,
 }
 
 impl Locations {
@@ -97,15 +126,52 @@ impl Locations {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        // The URL form first: the path form is part of it.
+        let mut neutral = Vec::new();
+        for (dir, stable) in [
+            (wpt_root.clone(), NEUTRAL_WPT),
+            (tests_dir.join("reftests"), NEUTRAL_REFTESTS),
+            (tests_dir.join("resources"), NEUTRAL_RESOURCES),
+        ] {
+            neutral.push((dir_url(&dir)?.to_string(), stable));
+        }
+        for (dir, stable) in [
+            (wpt_root.clone(), NEUTRAL_WPT),
+            (tests_dir.join("reftests"), NEUTRAL_REFTESTS),
+            (tests_dir.join("resources"), NEUTRAL_RESOURCES),
+        ] {
+            neutral.push((format!("{}/", dir.display()), stable));
+        }
         Ok(Self {
+            neutral,
             reftests_dir: tests_dir.join("reftests"),
             output_dir: tests_dir.join("output"),
             baseline_file: tests_dir.join("baselines").join("wpt-reftests.txt"),
+            harness_baseline_file: tests_dir.join("baselines").join("wpt-testharness.txt"),
+            resources_dir: tests_dir.join("resources"),
             testing_md: repo_root.join("TESTING.md"),
             wpt_root,
             wpt_root_url,
             tests_dir,
         })
+    }
+
+    /// `text` with the location of this checkout replaced by a stable name:
+    /// the URL (`file:///…/tests/data/wpt/`) and the plain path
+    /// (`/…/tests/data/wpt/`) of the WPT root become `file:///wpt/`, those of
+    /// `tests/reftests` become `file:///ferrite/` and those of
+    /// `tests/resources` `file:///ferrite-resources/`. Names and messages a
+    /// page produces can show where the page was loaded from; they are stored
+    /// and compared, so they must not depend on the checkout (nor show a
+    /// home directory).
+    pub fn neutralize(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (from, to) in &self.neutral {
+            if out.contains(from.as_str()) {
+                out = out.replace(from.as_str(), to);
+            }
+        }
+        out
     }
 
     /// The `file:` URL of the WPT root (ends in `/`).
@@ -114,10 +180,11 @@ impl Locations {
     }
 
     /// The file of a test or reference id, if the id is well formed
-    /// (relative, no `..`, no empty components). A `#fragment` suffix is
-    /// not part of the path.
+    /// (relative, no `..`, no empty components). A `?query` and a
+    /// `#fragment` suffix are not part of the path.
     pub fn path_for_id(&self, id: &str) -> Option<PathBuf> {
         let (id, _) = split_fragment(id);
+        let (id, _) = split_query(id);
         let (base, rest) = match id.strip_prefix(FERRITE_PREFIX) {
             Some(rest) => (&self.reftests_dir, rest),
             None => (&self.wpt_root, id),
@@ -149,20 +216,54 @@ impl Locations {
     }
 
     /// The URL a document id is loaded from (`file:`, or `about:blank`),
-    /// with the id's `#fragment` if it has one.
+    /// with the id's `?query` and `#fragment` if it has them.
     pub fn url_for_id(&self, id: &str) -> Option<Url> {
         if id == ABOUT_BLANK {
             return Url::parse(ABOUT_BLANK).ok();
         }
         let mut url = Url::from_file_path(self.path_for_id(id)?).ok()?;
-        if let (_, Some(fragment)) = split_fragment(id) {
+        let (without_fragment, fragment) = split_fragment(id);
+        if let (_, Some(query)) = split_query(without_fragment) {
+            url.set_query(Some(query));
+        }
+        if let Some(fragment) = fragment {
             url.set_fragment(Some(fragment));
         }
         Some(url)
     }
 
-    /// The id of a `file:` URL inside the WPT root or `tests/reftests`
-    /// (query and fragment ignored).
+    /// The id of the variant `variant` of the test file `file_id`: the
+    /// file's id followed by the variant as a URL resolves it (`?a=b c` is
+    /// `?a=b%20c`, so that an id never holds a space). A variant is empty
+    /// (the file itself) or starts with `?` or `#`, as WPT's lint requires;
+    /// `None` for anything else.
+    pub fn variant_id(&self, file_id: &str, variant: &str) -> Option<String> {
+        let variant = variant.trim();
+        if variant.is_empty() {
+            return Some(file_id.to_string());
+        }
+        if !variant.starts_with(['?', '#']) {
+            return None;
+        }
+        let base = self.url_for_id(file_id)?;
+        let joined = base.join(variant).ok()?;
+        if joined.path() != base.path() {
+            return None;
+        }
+        let mut id = file_id.to_string();
+        if let Some(query) = joined.query() {
+            id.push('?');
+            id.push_str(query);
+        }
+        if let Some(fragment) = joined.fragment() {
+            id.push('#');
+            id.push_str(fragment);
+        }
+        Some(id)
+    }
+
+    /// The id of the file a `file:` URL inside the WPT root or
+    /// `tests/reftests` names (query and fragment ignored).
     pub fn id_for_url(&self, url: &Url) -> Option<String> {
         if url.as_str() == ABOUT_BLANK {
             return Some(ABOUT_BLANK.to_string());
@@ -182,6 +283,11 @@ impl Locations {
         let rest = r.strip_prefix('/')?;
         if rest.starts_with('/') || rest.starts_with('\\') {
             return None;
+        }
+        if rest == REPORT_SCRIPT_PATH {
+            // WPT's `testharnessreport.js` is a stub for vendors to fill in;
+            // ours reports the results to the runner (`tests/resources`).
+            return Url::from_file_path(self.resources_dir.join("testharnessreport.js")).ok();
         }
         self.wpt_root_url.join(rest).ok()
     }
@@ -213,6 +319,20 @@ pub fn split_fragment(id: &str) -> (&str, Option<&str>) {
         Some((doc, fragment)) => (doc, Some(fragment)),
         None => (id, None),
     }
+}
+
+/// A document id without its `?query` (the part after the first `?`; the
+/// id must not have a fragment any more, see [`split_fragment`]).
+pub fn split_query(id: &str) -> (&str, Option<&str>) {
+    match id.split_once('?') {
+        Some((doc, query)) => (doc, Some(query)),
+        None => (id, None),
+    }
+}
+
+/// The file part of a document id: without `?query` and `#fragment`.
+pub fn file_part(id: &str) -> &str {
+    split_query(split_fragment(id).0).0
 }
 
 fn dir_url(dir: &Path) -> Result<Url, String> {
@@ -298,6 +418,73 @@ mod tests {
         );
     }
 
+    /// A variant's query is part of the URL, not of the path; the fragment
+    /// comes after it.
+    #[test]
+    fn queries_are_part_of_the_url_not_the_path() {
+        let l = locations();
+        let id = "html/syntax/parsing/html5lib_url.html?file=adoption01";
+        assert_eq!(
+            l.path_for_id(id),
+            l.path_for_id("html/syntax/parsing/html5lib_url.html")
+        );
+        let url = l.url_for_id(id).unwrap();
+        assert_eq!(url.query(), Some("file=adoption01"));
+        assert_eq!(url.fragment(), None);
+        assert_eq!(
+            l.id_for_url(&url).as_deref(),
+            Some("html/syntax/parsing/html5lib_url.html")
+        );
+        let both = l.url_for_id("dom/a.html?x=1&y=2#frag").unwrap();
+        assert_eq!(
+            (both.query(), both.fragment()),
+            (Some("x=1&y=2"), Some("frag"))
+        );
+        assert_eq!(file_part("dom/a.html?x=1#frag"), "dom/a.html");
+        assert_eq!(file_part("dom/a.html#frag?not-a-query"), "dom/a.html");
+        // Variants: empty, a query, a fragment, both; encoded; never another path.
+        let v = |variant: &str| l.variant_id("dom/a.html", variant);
+        assert_eq!(v("").as_deref(), Some("dom/a.html"));
+        assert_eq!(v("?mode=open").as_deref(), Some("dom/a.html?mode=open"));
+        assert_eq!(v("#top").as_deref(), Some("dom/a.html#top"));
+        assert_eq!(v("?a=b c#d").as_deref(), Some("dom/a.html?a=b%20c#d"));
+        assert_eq!(v("other.html"), None);
+        assert_eq!(v("/x/y.html?z"), None);
+        assert_eq!(v("//host/x?y"), None);
+        assert_eq!(
+            l.variant_id("dom/a.window.html", "?include=Node")
+                .as_deref(),
+            Some("dom/a.window.html?include=Node")
+        );
+    }
+
+    /// The checkout's location never shows in names and messages: URL and
+    /// plain path of the WPT root alike, whatever the checkout.
+    #[test]
+    fn the_checkout_location_is_neutralized() {
+        let l = locations();
+        let root_url = l.wpt_root_url().to_string();
+        let root = format!("{}/", l.wpt_root.display());
+        assert!(root_url.starts_with("file:///") && root_url.len() > "file:///wpt/".len());
+        let n = |t: &str| l.neutralize(t);
+        assert_eq!(
+            n(&format!("Check {root_url}html/syntax/charset/a.html")),
+            "Check file:///wpt/html/syntax/charset/a.html"
+        );
+        assert_eq!(
+            n(&format!("x: {root}html/a.html:3:4 and {root_url}b.html")),
+            "x: file:///wpt/html/a.html:3:4 and file:///wpt/b.html"
+        );
+        let reftests = format!("{}/ferrite/a.html", l.reftests_dir.display());
+        assert_eq!(n(&reftests), "file:///ferrite/ferrite/a.html");
+        let script = dir_url(&l.resources_dir).unwrap().join("x.js").unwrap();
+        assert_eq!(n(script.as_str()), "file:///ferrite-resources/x.js");
+        // Other text is untouched, also a similar prefix.
+        assert_eq!(n("no path here"), "no path here");
+        let sibling = format!("{}x/a.html", root.trim_end_matches('/'));
+        assert_eq!(n(&sibling), sibling);
+    }
+
     #[test]
     fn hostile_ids_are_rejected() {
         let l = locations();
@@ -320,6 +507,20 @@ mod tests {
         let l = locations();
         let mapped = l.map_root_relative("/fonts/ahem.css").unwrap();
         assert_eq!(l.id_for_url(&mapped).as_deref(), Some("fonts/ahem.css"));
+        // The report script of testharness.js is ours, not the vendored stub.
+        let report = l
+            .map_root_relative("/resources/testharnessreport.js")
+            .unwrap();
+        assert_eq!(
+            report.to_file_path().unwrap(),
+            l.resources_dir.join("testharnessreport.js")
+        );
+        assert!(l.resources_dir.join("testharnessreport.js").is_file());
+        let harness = l.map_root_relative("/resources/testharness.js").unwrap();
+        assert_eq!(
+            l.id_for_url(&harness).as_deref(),
+            Some("resources/testharness.js")
+        );
         assert!(l.map_root_relative("//example.com/x").is_none());
         assert!(l.map_root_relative("support/x.png").is_none());
         assert!(l.map_root_relative("http://a/b").is_none());
