@@ -13,7 +13,9 @@ use common::{
     TAB_NATIVE_STACK, eval, eval_err_message, eval_num, eval_str, on_tab_thread, realm,
     realm_with_limits,
 };
-use ferrite_script::{CallArgs, ErrorKind, Limits, Realm, ScriptOrigin, Throw, Value};
+use ferrite_script::{
+    CallArgs, ErrorKind, Limits, MAX_STRING_LENGTH, Realm, ScriptOrigin, Throw, Value,
+};
 
 /// How a script ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -696,6 +698,16 @@ fn strings_from_native_functions() {
             assert_alive(r, call);
         }
         assert_eq!(eval_str(r, "twice('ab')"), "abab");
+        // The constant for hosts is the engine's limit.
+        eval_str(r, "var half = 'x'.repeat(2 ** 28); ''");
+        let max = MAX_STRING_LENGTH;
+        let rest = max - (1 << 28);
+        assert_eq!(
+            eval_str(r, &format!("String((half + half.slice(0, {rest})).length)")),
+            max.to_string()
+        );
+        let longer = format!("try {{ half + half.slice(0, {rest} + 1) }} catch (e) {{ e.name }}");
+        assert_eq!(eval_str(r, &longer), "RangeError");
     });
 }
 
@@ -733,10 +745,7 @@ fn results_below_the_limits() {
                 "/(a)*b/.exec('a'.repeat(2 ** 20) + 'b')[0].length + /(?=(a)*b)(?!(a)*c)/.exec('a'.repeat(1e6) + 'b')[1]",
                 "1048577a",
             ),
-            (
-                "/[^]*a(?:b|c)$/.test('a'.repeat(2 ** 25) + 'b')",
-                "true",
-            ),
+            ("/[^]*a(?:b|c)$/.test('a'.repeat(2 ** 25) + 'b')", "true"),
             (
                 "RegExp.escape('a-1 /\\n\\u2028\\ud800\\u{1f600}é')",
                 "\\x61\\x2d1\\x20\\/\\n\\u2028\\ud800\u{1f600}é",

@@ -1169,3 +1169,22 @@ fn hostile_sizes_throw_instead_of_aborting() {
         ),
     ]);
 }
+
+/// A text that reaches script through a promise or an iterator is no longer
+/// than the strings of the language.
+#[test]
+fn texts_have_the_length_limit_of_strings() {
+    check(&[
+        ("var s = 'x'.repeat(2 ** 28), result; s.length", "268435456"),
+        (
+            "try { [...new Headers([['a', s], ['a', s]])] } catch (e) { String(e) }",
+            "RangeError: Invalid string length",
+        ),
+        (
+            "new Response(new Blob([s, s])).text()
+                 .then(v => result = v.length, e => result = String(e)); 1",
+            "1",
+        ),
+        ("result", "RangeError: Invalid string length"),
+    ]);
+}

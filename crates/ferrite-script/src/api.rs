@@ -269,6 +269,11 @@ impl ViewKind {
 /// same.
 pub const SNAPSHOT_ITEM_BYTES: usize = 32;
 
+/// The longest string that script can have, in UTF-16 code units (V8's
+/// limit). Values that natives return are checked; a host that passes a
+/// text it has put together in another way checks it itself.
+pub const MAX_STRING_LENGTH: usize = (1 << 29) - 24;
+
 /// What an object is, by its internal slots (ECMA-262 §10.4, §20–§25):
 /// the answer of [`Realm::builtin`], with the shallow data a host needs
 /// to copy the object (structured cloning, HTML §2.7).

@@ -13,7 +13,7 @@ use ferrite_script::{ErrorKind, Object, Realm, ScriptOrigin, Throw, Value};
 use super::blob::{blob_data, new_blob};
 use super::form_data::{self, encode_multipart, entries_of};
 use super::url::{search_params_of, serialize};
-use super::webidl::dom_string;
+use super::webidl::{dom_string, script_string};
 use super::{blob, encoding, host, url};
 
 /// This area's per-realm state ([`super::State`]).
@@ -180,7 +180,8 @@ pub(crate) enum BodyKind {
 
 /// Fetch §5.2 "package data": `bytes` as `kind`, for a body whose MIME
 /// type is `mime`, which `Blob` (its `type`) and `FormData` (the
-/// boundary) need. JSON that does not parse throws its SyntaxError;
+/// boundary) need. JSON that does not parse throws its SyntaxError, a text
+/// that is too long for a string a RangeError;
 /// `FormData` of a body that is not form data throws a TypeError.
 pub(crate) fn package(
     realm: &mut dyn Realm,
@@ -197,7 +198,7 @@ pub(crate) fn package(
         BodyKind::Bytes => Ok(realm.new_uint8_array(bytes.to_vec())?.into()),
         BodyKind::FormData => Ok(form_data::parse_body(realm, bytes, mime)?.into()),
         BodyKind::Json => realm.json_parse(&utf8_decode(bytes)),
-        BodyKind::Text => Ok(utf8_decode(bytes).into_owned().into()),
+        BodyKind::Text => script_string(realm, utf8_decode(bytes)),
     }
 }
 

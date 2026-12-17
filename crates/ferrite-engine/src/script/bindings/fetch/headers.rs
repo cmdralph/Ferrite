@@ -22,7 +22,9 @@ use ferrite_script::{
 };
 
 use super::super::iterable::{PairIterable, define_pair_iterable};
-use super::super::webidl::{RecordErrors, dom_string, record, require_args, sequence, this_data};
+use super::super::webidl::{
+    RecordErrors, dom_string, record, require_args, script_string, sequence, this_data,
+};
 use super::{is_iterable, latin1, latin1_bytes, new_object, type_error};
 
 /// Most entries in one header list. [`HeaderMap`] panics beyond 24,576
@@ -682,14 +684,17 @@ static ITERABLE: PairIterable = PairIterable {
     interface: "Headers",
     iterator_tag: "Headers Iterator",
     implements: |data| data.is::<HeadersData>(),
-    pair: |_, data, index| {
+    pair: |realm, data, index| {
         let Some(headers) = data.downcast_ref::<HeadersData>() else {
             return Ok(None);
         };
-        Ok(headers
-            .sorted()
-            .get(index)
-            .map(|(name, value)| (name.as_str().into(), value.as_str().into())))
+        let sorted = headers.sorted();
+        let Some((name, value)) = sorted.get(index) else {
+            return Ok(None);
+        };
+        // Combined values can be longer than any that script has passed.
+        let value = script_string(realm, value.as_str())?;
+        Ok(Some((name.as_str().into(), value)))
     },
 };
 

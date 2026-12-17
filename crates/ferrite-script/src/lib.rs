@@ -13,8 +13,8 @@ mod boa;
 pub use api::{
     AttributeDef, Builtin, CallArgs, ConstantDef, Deferred, ErrorKind, ErrorMessage, ErrorReport,
     Handle, HostData, HostMicrotask, IndexCount, IndexedGetter, IndexedSetter, InterfaceDef,
-    LegacyHooks, Limits, MethodDef, Microtask, NamedDeleter, NamedGetter, NamedSetter, NativeFn,
-    Object, Opaque, OwnProperty, PropertyDef, PropertyNames, Realm, RealmOptions,
-    SNAPSHOT_ITEM_BYTES, ScriptEngine, ScriptOrigin, Throw, Value, ViewKind,
+    LegacyHooks, Limits, MAX_STRING_LENGTH, MethodDef, Microtask, NamedDeleter, NamedGetter,
+    NamedSetter, NativeFn, Object, Opaque, OwnProperty, PropertyDef, PropertyNames, Realm,
+    RealmOptions, SNAPSHOT_ITEM_BYTES, ScriptEngine, ScriptOrigin, Throw, Value, ViewKind,
 };
 pub use boa::BoaEngine;

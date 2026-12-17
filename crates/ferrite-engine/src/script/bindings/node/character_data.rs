@@ -7,12 +7,12 @@
 //! no CDATA section nodes (`createCDATASection()` reports that).
 
 use ferrite_dom::{Document, NodeData, NodeId};
-use ferrite_script::{CallArgs, ErrorKind, InterfaceDef, Realm, Throw, Value};
+use ferrite_script::{CallArgs, ErrorKind, InterfaceDef, MAX_STRING_LENGTH, Realm, Throw, Value};
 
 use super::base::{attributes, character_data, character_data_changed, methods};
 use crate::script::bindings::dom_exception::throw_dom_error;
 use crate::script::bindings::webidl::{
-    dom_string, dom_string_null_empty, require_args, unsigned_long,
+    dom_string, dom_string_null_empty, require_args, string_too_long, unsigned_long,
 };
 use crate::script::bindings::with_doc;
 use crate::script::bindings::wrap::{construct_node_object, node_value, this_node};
@@ -197,6 +197,32 @@ fn change_data(
     Ok(Value::Undefined)
 }
 
+/// [`change_data`] for "replace data" (DOM §4.10) of `count` code units at
+/// `offset` with `data`: a RangeError if the node's data would be longer
+/// than a string can be. Without it, data could double with every call.
+fn splice_data(
+    realm: &mut dyn Realm,
+    node: NodeId,
+    (offset, count): (usize, usize),
+    data: &str,
+    f: impl FnOnce(&mut Document) -> Result<(), ferrite_dom::error::DomError>,
+) -> Result<Value, Throw> {
+    let fits = with_doc(realm, |doc| {
+        // UTF-16 never has more units than UTF-8 has bytes: the units are
+        // counted near the limit only.
+        let old = character_data(doc, node).unwrap_or_default();
+        old.len().saturating_add(data.len()) <= MAX_STRING_LENGTH || {
+            let length = doc.length_utf16(node);
+            let removed = count.min(length.saturating_sub(offset));
+            length - removed + data.encode_utf16().count() <= MAX_STRING_LENGTH
+        }
+    })?;
+    if !fits {
+        return Err(string_too_long(realm));
+    }
+    change_data(realm, node, f)
+}
+
 fn data_get(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let node = this_character_data(realm, args)?;
     let data = with_doc(realm, |doc| {
@@ -238,7 +264,9 @@ fn append_data(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
     let node = this_character_data(realm, args)?;
     require_args(realm, args, 1, "CharacterData.appendData")?;
     let data = dom_string(realm, args.arg(0))?;
-    change_data(realm, node, |doc| doc.append_data(node, &data))
+    splice_data(realm, node, (0, 0), &data, |doc| {
+        doc.append_data(node, &data)
+    })
 }
 
 fn insert_data(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -246,7 +274,9 @@ fn insert_data(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thro
     require_args(realm, args, 2, "CharacterData.insertData")?;
     let offset = offset_arg(realm, args, 0)?;
     let data = dom_string(realm, args.arg(1))?;
-    change_data(realm, node, |doc| doc.insert_data(node, offset, &data))
+    splice_data(realm, node, (offset, 0), &data, |doc| {
+        doc.insert_data(node, offset, &data)
+    })
 }
 
 fn delete_data(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
@@ -263,7 +293,7 @@ fn replace_data(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Thr
     let offset = offset_arg(realm, args, 0)?;
     let count = offset_arg(realm, args, 1)?;
     let data = dom_string(realm, args.arg(2))?;
-    change_data(realm, node, |doc| {
+    splice_data(realm, node, (offset, count), &data, |doc| {
         doc.replace_data(node, offset, count, &data)
     })
 }
