@@ -395,6 +395,37 @@ fn deep_clips_max_items(fills: usize) -> DisplayList {
     )
 }
 
+/// Nested rounded clips around text: few items, millions of glyphs, which
+/// every level would hash.
+fn deep_clips_glyphs(glyphs: usize) -> DisplayList {
+    let mut dl = DisplayList::new(VIEW.size, Color::WHITE);
+    for i in 0..2_000 {
+        dl.push(DisplayItem::PushClip {
+            rect: inset(i),
+            radii: CornerRadii::uniform(24.0),
+        });
+    }
+    for run in 0..100usize {
+        dl.push(DisplayItem::Text(GlyphRun {
+            font: AHEM_FONT_ID,
+            size: 16.0,
+            color: Color::BLACK,
+            is_color: false,
+            glyphs: (0..glyphs / 100)
+                .map(|g| Glyph {
+                    id: GlyphId(36),
+                    origin: Point::new((g % 1_200) as f32, 20.0 + (run * 7) as f32),
+                })
+                .collect(),
+            bounds: VIEW,
+        }));
+    }
+    for _ in 0..2_000 {
+        dl.push(DisplayItem::PopClip);
+    }
+    dl
+}
+
 fn deep_blend_max_items(fills: usize) -> DisplayList {
     deep_with_many_fills(
         fills,
@@ -887,6 +918,7 @@ fn scenarios() -> Vec<Scenario> {
             MAX_ITEMS - 4002,
             deep_clips_max_items,
         ),
+        s("deep_clips_glyphs", 6_000_000, deep_clips_glyphs),
         s(
             "deep_blend_max_items",
             MAX_ITEMS - 4002,
