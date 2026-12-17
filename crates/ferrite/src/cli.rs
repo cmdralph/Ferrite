@@ -45,6 +45,10 @@ Options:
   --scroll-y <PX>           --screenshot only: start PX CSS pixels down
                             (default: where the page scrolled itself, e.g.
                             to the element its URL's #fragment names).
+  --no-javascript           Run no scripts, in every mode (the browser window,
+                            --screenshot and --compare-backends). Scripts are
+                            on by default; pages written for them show their
+                            <noscript> content instead.
   --demo                    Browser window only: use the built-in demo engine
                             (every navigation shows the demo page; nothing is
                             fetched). A development and testing aid.
@@ -104,6 +108,8 @@ pub struct Options {
     pub frames: u32,
     /// `--capture`: CSS px to scroll the active tab by before each frame.
     pub scroll_by: Option<f32>,
+    /// Scripts run (off with `--no-javascript`).
+    pub scripting: bool,
 }
 
 impl Default for Options {
@@ -115,6 +121,7 @@ impl Default for Options {
             demo: false,
             frames: DEFAULT_CAPTURE_FRAMES,
             scroll_by: None,
+            scripting: true,
         }
     }
 }
@@ -134,6 +141,8 @@ pub struct ScreenshotOptions {
     pub scroll_y: Option<f32>,
     /// Viewport height = page height.
     pub full_page: bool,
+    /// Scripts run (off with `--no-javascript`).
+    pub scripting: bool,
 }
 
 /// Options for `--compare-backends`.
@@ -146,6 +155,8 @@ pub struct CompareOptions {
     pub url: Option<String>,
     /// Most viewports to compare, from the top (`None`: the whole page).
     pub viewports: Option<u32>,
+    /// Scripts run (off with `--no-javascript`).
+    pub scripting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -228,6 +239,7 @@ struct Flags {
     scroll_y: Option<f32>,
     urls: Vec<String>,
     demo: bool,
+    no_javascript: bool,
     frames: Option<u32>,
     viewports: Option<u32>,
     scroll_by: Option<f32>,
@@ -283,6 +295,7 @@ impl Flags {
                 scale: self.scale.unwrap_or(1.0),
                 scroll_y: self.scroll_y,
                 full_page: self.full_page,
+                scripting: !self.no_javascript,
             }));
         }
         only("--scale", "--screenshot", self.scale.is_some())?;
@@ -306,6 +319,7 @@ impl Flags {
                 size: self.size.unwrap_or(DEFAULT_COMPARE_SIZE),
                 url,
                 viewports,
+                scripting: !self.no_javascript,
             }));
         }
         if self.capture.is_none() {
@@ -323,6 +337,7 @@ impl Flags {
             demo: self.demo,
             frames: self.frames.unwrap_or(DEFAULT_CAPTURE_FRAMES),
             scroll_by: self.scroll_by,
+            scripting: !self.no_javascript,
         }))
     }
 }
@@ -422,6 +437,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, CliErr
                 no_value("--demo")?;
                 flags.demo = true;
             }
+            "--no-javascript" => {
+                no_value("--no-javascript")?;
+                flags.no_javascript = true;
+            }
             "--frames" => {
                 let v = value("--frames")?;
                 let n = v.parse::<u32>().ok().filter(|n| *n <= MAX_FRAMES).ok_or(
@@ -499,6 +518,7 @@ mod tests {
             demo: true,
             frames: 60,
             scroll_by: Some(40.0),
+            scripting: true,
         };
         assert_eq!(
             run(&[
@@ -538,6 +558,7 @@ mod tests {
                 scale: 1.0,
                 scroll_y: None,
                 full_page: false,
+                scripting: true,
             }))
         );
         assert_eq!(
@@ -559,6 +580,7 @@ mod tests {
                 scale: 2.0,
                 scroll_y: Some(10.0),
                 full_page: true,
+                scripting: true,
             }))
         );
         assert!(matches!(
@@ -583,6 +605,7 @@ mod tests {
                 size: DEFAULT_COMPARE_SIZE,
                 url: None,
                 viewports: None,
+                scripting: true,
             }))
         );
         assert_eq!(
@@ -592,6 +615,7 @@ mod tests {
                 size: (640.0, 480.0),
                 url: None,
                 viewports: None,
+                scripting: true,
             }))
         );
         // A real page: a few viewports from the top by default.
@@ -602,6 +626,7 @@ mod tests {
                 size: DEFAULT_COMPARE_SIZE,
                 url: Some("https://a.test/".into()),
                 viewports: Some(DEFAULT_URL_VIEWPORTS),
+                scripting: true,
             }))
         );
         assert!(matches!(
@@ -628,6 +653,39 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn scripting_is_on_in_every_mode_until_told_otherwise() {
+        let url = "https://a.test/";
+        let scripting = |args: &[&str]| match run(args) {
+            Ok(Command::Run(o)) => Some(o.scripting),
+            Ok(Command::Screenshot(o)) => Some(o.scripting),
+            Ok(Command::CompareBackends(o)) => Some(o.scripting),
+            _ => None,
+        };
+        for mode in [
+            &[][..],
+            &["--screenshot", "s.png"],
+            &["--compare-backends", "d"],
+        ] {
+            let mut on: Vec<&str> = mode.to_vec();
+            on.push(url);
+            assert_eq!(scripting(&on), Some(true), "{mode:?}");
+            on.push("--no-javascript");
+            assert_eq!(scripting(&on), Some(false), "{mode:?}");
+        }
+        assert_eq!(scripting(&["--no-javascript", "--demo"]), Some(false));
+        assert!(matches!(
+            run(&["--no-javascript=1"]),
+            Err(CliError::InvalidValue {
+                flag: "--no-javascript",
+                ..
+            })
+        ));
+        // The renderer mode is not a command-line mode: main handles it first.
+        assert!(matches!(run(&["--renderer"]), Err(CliError::Unknown(_))));
+        assert!(!USAGE.contains("--renderer"));
     }
 
     #[test]

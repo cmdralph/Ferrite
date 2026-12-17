@@ -10,8 +10,9 @@
 //!   the frame that replaces them.
 //! - [`EngineFactory`] / [`TabEngine`] abstract how a tab's engine is
 //!   started and addressed, so the chrome runs unchanged against the real
-//!   engine ([`RealEngine`], i.e. [`ferrite_engine::spawn_tab`]) and against
-//!   test doubles such as [`crate::demo_engine::DemoEngine`].
+//!   engine ([`RealEngine`], i.e. [`ferrite_engine::spawn_tab`]; or
+//!   [`ProcessEngine`], one renderer process per tab) and against test
+//!   doubles such as [`crate::demo_engine::DemoEngine`].
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -21,7 +22,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use ferrite_engine::{
-    EngineCommand, EngineConfig, EngineEvent, EventSink, Frame, TabHandle, TabId,
+    EngineCommand, EngineConfig, EngineEvent, EventSink, Frame, ProcessConfig, ProcessTab,
+    TabHandle, TabId, spawn_tab_process,
 };
 use ferrite_gfx::Size;
 use futures::StreamExt;
@@ -103,6 +105,78 @@ impl EngineFactory for RealEngine {
         }
         let handle = ferrite_engine::spawn_tab(request.id, config, request.initial, events)?;
         Ok(Box::new(handle))
+    }
+}
+
+/// The browser's engine: every tab in a renderer process of its own
+/// ([`ferrite_engine::spawn_tab_process`]), sharing one [`ProcessConfig`]
+/// (the program, network service, text system, compat log, scripting).
+///
+/// Starting a tab returns at once: the process starts on a thread of its
+/// own. One that cannot start (the program is missing, the system is out of
+/// processes) reaches the window as [`EngineEvent::Crashed`], which shows the
+/// crash page with Reload; there is no fallback to an engine thread. An error
+/// here means that not even a thread could be started, which the window
+/// shows the same way.
+#[derive(Clone)]
+pub struct ProcessEngine {
+    config: ProcessConfig,
+}
+
+impl ProcessEngine {
+    pub fn new(config: ProcessConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &ProcessConfig {
+        &self.config
+    }
+}
+
+/// The viewport of a tab whose request carries none that makes sense (the
+/// window reports a real one at once).
+const FALLBACK_VIEWPORT: Size = Size {
+    width: 1280.0,
+    height: 800.0,
+};
+
+impl EngineFactory for ProcessEngine {
+    fn spawn(
+        &self,
+        request: SpawnRequest,
+        events: Arc<dyn EventSink>,
+    ) -> std::io::Result<Box<dyn TabEngine>> {
+        let viewport = if valid_size(request.viewport) {
+            request.viewport
+        } else {
+            FALLBACK_VIEWPORT
+        };
+        let dpr = if request.device_pixel_ratio.is_finite() && request.device_pixel_ratio > 0.0 {
+            request.device_pixel_ratio
+        } else {
+            1.0
+        };
+        let tab = spawn_tab_process(
+            request.id,
+            &self.config,
+            viewport,
+            dpr,
+            request.initial,
+            events,
+        )?;
+        Ok(Box::new(tab))
+    }
+}
+
+impl TabEngine for ProcessTab {
+    fn send(&self, command: EngineCommand) -> bool {
+        ProcessTab::send(self, command)
+    }
+
+    /// Ends the process now, hung or not. Nothing reaches the window's sink
+    /// afterwards; the process is collected in the background.
+    fn kill(&self) {
+        ProcessTab::kill(self);
     }
 }
 
