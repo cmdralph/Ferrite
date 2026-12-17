@@ -302,6 +302,11 @@ impl Core {
                     wake = wake.min(until(sent + entry.rules.unresponsive_after));
                 }
                 Some(_) => {}
+                // A tab that is not pinged (hidden, nothing waits for it)
+                // has a ping "due" for as long as it stays hidden: waking
+                // for that would be a busy loop. It is looked at on every
+                // tick, so a ping goes out soon after it is wanted.
+                None if entry.killed || !entry.target.wants_ping() => {}
                 None => wake = wake.min(until(entry.next_ping)),
             }
         }
@@ -740,6 +745,25 @@ mod tests {
         rig.core
             .command(Command::Reap(Box::new(|| false)), rig.base);
         assert!(rig.core.next_wake() <= REAP_TICK);
+    }
+
+    /// A hidden tab has a ping that is due and never sent: the thread must
+    /// not wake at once, again and again, to find that out (measured on
+    /// 2026-12-17: 0.5 to 0.8 % of a core in a window with three tabs).
+    #[test]
+    fn a_hidden_tab_does_not_make_the_thread_spin() {
+        let mut rig = Rig::new();
+        let hidden = Fake::visible(1);
+        hidden.wants.store(false, Ordering::SeqCst);
+        rig.add(&hidden);
+        rig.run(5);
+        assert!(hidden.pings().is_empty());
+        let wake = rig.core.next_wake();
+        assert!(wake >= Duration::from_millis(100), "woke after {wake:?}");
+        // When something waits for the tab, the next round pings it.
+        hidden.wants.store(true, Ordering::SeqCst);
+        rig.run(1);
+        assert_eq!(hidden.pings(), vec![1]);
     }
 
     #[test]

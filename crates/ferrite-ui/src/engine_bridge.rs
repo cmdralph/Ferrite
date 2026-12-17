@@ -496,6 +496,48 @@ mod tests {
         assert!(newest.values().all(|&e| e == 99));
     }
 
+    /// What a window shows for a tab whose process cannot start: a crash,
+    /// not a panic and not a thread in its place.
+    #[test]
+    fn a_process_that_cannot_start_is_a_crashed_tab() {
+        use ferrite_engine::{ProcessLimits, RendererCommand, WebStorage};
+        use ferrite_gfx::CompatLog;
+        use ferrite_gfx::test_font::AhemFont;
+        use ferrite_net::{NetConfig, NetService};
+
+        let config = ProcessConfig {
+            command: RendererCommand::new("/definitely/not/a/ferrite/renderer"),
+            net: NetService::new(NetConfig::default()).unwrap(),
+            text: Arc::new(AhemFont),
+            search_url: "https://search.example/?q=%s".into(),
+            compat: CompatLog::new(),
+            storage: WebStorage::in_memory(),
+            scripting: true,
+            limits: ProcessLimits::default(),
+        };
+        let (sink, mut rx) = event_channel();
+        let request = SpawnRequest {
+            id: TabId(9),
+            initial: Some("https://example.test/".into()),
+            // A window that has no size yet: the engine takes its own.
+            viewport: Size::new(f32::NAN, 0.0),
+            device_pixel_ratio: f32::INFINITY,
+        };
+        let tab = ProcessEngine::new(config)
+            .spawn(request, sink.clone())
+            .unwrap();
+        let batch = block_on(rx.next_batch()).unwrap_or_default();
+        assert!(
+            matches!(batch.as_slice(), [(TabId(9), EngineEvent::Crashed { reason })]
+                if reason.contains("could not be started")),
+            "{}",
+            describe(&batch).join(" | ")
+        );
+        // The tab is over: commands find nobody.
+        assert!(!tab.send(EngineCommand::Stop));
+        tab.kill();
+    }
+
     #[test]
     fn tab_ids_are_unique() {
         let a = next_tab_id();

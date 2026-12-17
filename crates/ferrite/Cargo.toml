@@ -82,5 +82,11 @@ harness = false
 name = "renderer_processes"
 harness = false
 
+# What a process per tab costs (start-up, memory, CPU, frame latency);
+# prints a report, and skips unless run with `-- --measure`.
+[[test]]
+name = "renderer_measure"
+harness = false
+
 [lints]
 workspace = true
