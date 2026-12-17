@@ -27,7 +27,7 @@ use std::sync::Arc;
 use ferrite::cli::{self, Command, Options};
 use ferrite::{EXIT_ERROR, EXIT_USAGE, SEARCH_URL};
 use ferrite_compositor::gpui_backend::GpuiTextSystem;
-use ferrite_engine::{ProcessConfig, ProcessLimits, RendererCommand, WebStorage};
+use ferrite_engine::{ProcessConfig, ProcessLimits, RendererCommand, WebStorage, end_renderers};
 use ferrite_gfx::{CompatLog, TextMeasurer};
 use ferrite_net::{NetConfig, NetService};
 use ferrite_ui::{BrowserWindowOptions, DemoEngine, EngineFactory, ProcessEngine};
@@ -147,6 +147,13 @@ fn run(options: Options) -> ExitCode {
         .with_assets(ferrite_ui::Assets)
         .run(move |cx: &mut App| {
             ferrite_ui::init(cx);
+            // Quitting gives every tab's process the grace period of a closed
+            // tab (its storage writes and keepalive requests still count),
+            // and none outlives the browser. The windows are gone by then
+            // (GPUI drops them before it runs this); this waits for the
+            // processes for QUIT_GRACE at most, less when they all end.
+            cx.on_app_quit(|_| async { end_renderers(QUIT_GRACE) })
+                .detach();
             // Closing the last window quits (on every platform: there is no
             // way to open a new window from the dock or a menu yet).
             cx.on_window_closed(|cx, _| {
@@ -181,8 +188,15 @@ fn run(options: Options) -> ExitCode {
             #[cfg(not(feature = "gpui-capture"))]
             let _ = window;
         });
+    // Not reached when the platform ends the process itself on quitting (the
+    // quit handler above has run by then); a no-op when it has run.
+    end_renderers(QUIT_GRACE);
     ExitCode::SUCCESS
 }
+
+/// How long quitting waits for the tabs' processes to finish what they were
+/// doing, at most: the grace period of a closed tab.
+const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `--capture`: wait until every tab has loaded and painted, render
 /// `frames` more frames (re-rendering the whole window each time, to measure

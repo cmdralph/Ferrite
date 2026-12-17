@@ -13,12 +13,14 @@
 //!   supersedes the waiting one, and goes to the end, behind everything
 //!   queued so far.
 //! - The queue is bounded in bytes ([`Outbox::push`] says when it is full),
-//!   and body data of fetches waits for room instead ([`Outbox::push_body`]),
-//!   so a download is paced by the pipe.
+//!   and body data of fetches is paced by the pipe: its producer asks
+//!   [`Outbox::poll_room`] before it makes more, and waits (as a task, not as
+//!   a thread) while too much body data waits. Nothing here blocks a thread
+//!   for room.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::task::{Context, Poll, Waker};
 
 /// Kinds of message of which only the newest one waits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,9 +82,24 @@ struct Inner<T, F> {
     waiting: usize,
     bytes: usize,
     body_bytes: usize,
+    /// Tasks that wait for [`Outbox::poll_room`], by the id they gave: one
+    /// each, however often it is polled.
+    room_wakers: HashMap<u64, Waker>,
     closed: bool,
     /// No more messages will come: end when the queue is empty.
     finishing: bool,
+}
+
+/// Wakes tasks when it is dropped: held in a variable declared before a lock
+/// guard, it wakes after the lock was let go.
+struct WakeOnDrop(Vec<Waker>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        for waker in self.0.drain(..) {
+            waker.wake();
+        }
+    }
 }
 
 /// See the module docs.
@@ -90,12 +107,14 @@ pub(crate) struct Outbox<T, F = ()> {
     inner: Mutex<Inner<T, F>>,
     /// Something to write, or the end.
     ready: Condvar,
-    /// The writer took something: body data may wait for room.
-    room: Condvar,
     /// Waiting bytes at which [`Outbox::push`] reports [`Push::Full`].
     limit: usize,
-    /// Waiting body bytes at which [`Outbox::push_body`] waits.
+    /// Waiting body bytes at which [`Outbox::poll_room`] says to wait.
     body_high: usize,
+    /// Waiting body bytes under which the tasks that wait are woken: half of
+    /// `body_high`, so that one wake buys room for many pieces and the
+    /// tasks are not woken for every piece the writer takes.
+    body_low: usize,
 }
 
 impl<T, F> Outbox<T, F> {
@@ -110,13 +129,14 @@ impl<T, F> Outbox<T, F> {
                 waiting: 0,
                 bytes: 0,
                 body_bytes: 0,
+                room_wakers: HashMap::new(),
                 closed: false,
                 finishing: false,
             }),
             ready: Condvar::new(),
-            room: Condvar::new(),
             limit,
             body_high,
+            body_low: body_high / 2,
         }
     }
 
@@ -130,21 +150,30 @@ impl<T, F> Outbox<T, F> {
         self.push_locked(&mut inner, item, cost, kind, false)
     }
 
-    /// Queue body data: wait first while too much of it waits. Gives
-    /// [`Push::Closed`] if the outbox is closed meanwhile.
+    /// Queue body data. It does not wait: whoever makes body data asks
+    /// [`poll_room`](Self::poll_room) first, so the most that can exceed the
+    /// room is what a few producers made in the same moment.
     pub(crate) fn push_body(&self, item: T, cost: usize) -> Push {
         let mut inner = self.lock();
-        while inner.body_bytes >= self.body_high && !inner.closed {
-            inner = self
-                .room
-                .wait_timeout(inner, Duration::from_millis(250))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
         self.push_locked(&mut inner, item, cost, Kind::Plain, true)
     }
 
-    /// Whether [`push_body`](Self::push_body) would wait now.
+    /// Ready when body data may be queued (there is room, or the outbox is
+    /// closed and the data would only be dropped); otherwise the task `id` is
+    /// woken when the writer has taken enough to leave room for much more.
+    /// A task is registered once, however often it is polled.
+    pub(crate) fn poll_room(&self, id: u64, cx: &mut Context<'_>) -> Poll<()> {
+        let mut inner = self.lock();
+        if inner.body_bytes < self.body_high || inner.closed {
+            inner.room_wakers.remove(&id);
+            return Poll::Ready(());
+        }
+        inner.room_wakers.insert(id, cx.waker().clone());
+        Poll::Pending
+    }
+
+    /// Whether [`poll_room`](Self::poll_room) would wait now.
+    #[cfg(test)]
     pub(crate) fn body_congested(&self) -> bool {
         let inner = self.lock();
         inner.body_bytes >= self.body_high && !inner.closed
@@ -215,6 +244,9 @@ impl<T, F> Outbox<T, F> {
     /// The next thing to write, in order; waits for it. `None` when the
     /// outbox is closed, or finished and empty.
     pub(crate) fn next(&self) -> Option<Taken<T, F>> {
+        // Declared first, so that it is dropped (and wakes) after the lock
+        // is let go.
+        let mut woken = WakeOnDrop(Vec::new());
         let mut inner = self.lock();
         loop {
             if inner.closed {
@@ -243,7 +275,9 @@ impl<T, F> Outbox<T, F> {
                 inner.bytes = inner.bytes.saturating_sub(entry.cost);
                 if entry.body {
                     inner.body_bytes = inner.body_bytes.saturating_sub(entry.cost);
-                    self.room.notify_all();
+                    if inner.body_bytes < self.body_low && !inner.room_wakers.is_empty() {
+                        woken.0.extend(inner.room_wakers.drain().map(|(_, w)| w));
+                    }
                 }
                 if let Some(slot) = entry.slot
                     && inner.slots[slot as usize] == Some(position)
@@ -285,17 +319,21 @@ impl<T, F> Outbox<T, F> {
 
     /// Drop what waits, refuse more, and wake everyone.
     pub(crate) fn close(&self) {
-        let (queue, frame) = {
+        let (queue, frame, wakers) = {
             let mut inner = self.lock();
             inner.closed = true;
             inner.waiting = 0;
             inner.bytes = 0;
             inner.body_bytes = 0;
             inner.slots = [None; SLOTS];
-            (std::mem::take(&mut inner.queue), inner.frame.take())
+            (
+                std::mem::take(&mut inner.queue),
+                inner.frame.take(),
+                WakeOnDrop(inner.room_wakers.drain().map(|(_, w)| w).collect()),
+            )
         };
         self.ready.notify_all();
-        self.room.notify_all();
+        drop(wakers);
         // What was queued is dropped outside the lock (a storage notice
         // gives its room back when it goes).
         drop(queue);
@@ -312,7 +350,7 @@ impl<T, F> Outbox<T, F> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::Duration;
 
     use super::*;
 
@@ -401,31 +439,80 @@ mod tests {
         assert!(q.is_closed());
     }
 
-    #[test]
-    fn body_data_waits_for_the_writer_and_gives_up_when_closed() {
-        let q = Arc::new(Q::new(1 << 30, 100));
-        assert_eq!(q.push_body("d1", 100), Push::Queued);
-        let pusher = {
-            let q = q.clone();
-            std::thread::spawn(move || {
-                let start = Instant::now();
-                let result = q.push_body("d2", 100);
-                (result, start.elapsed())
-            })
-        };
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!pusher.is_finished(), "waits while the room is taken");
-        assert!(matches!(q.next(), Some(Taken::Message("d1"))));
-        let (result, _) = pusher.join().unwrap();
-        assert_eq!(result, Push::Queued);
+    /// Counts how often it was woken.
+    struct Counter(std::sync::atomic::AtomicUsize);
 
-        let waiting = {
-            let q = q.clone();
-            std::thread::spawn(move || q.push_body("d3", 100))
-        };
-        std::thread::sleep(Duration::from_millis(100));
+    impl std::task::Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn body_data_asks_for_room_without_blocking_a_thread() {
+        let q = Q::new(1 << 30, 200);
+        let counter = Arc::new(Counter(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        let woken = || counter.0.load(std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(q.poll_room(1, &mut cx), Poll::Ready(()));
+        assert_eq!(q.push_body("d1", 100), Push::Queued);
+        assert_eq!(q.push_body("d2", 100), Push::Queued);
+        assert!(q.body_congested());
+        // The same task asking again is registered once.
+        for _ in 0..1000 {
+            assert_eq!(q.poll_room(1, &mut cx), Poll::Pending);
+        }
+        assert_eq!(q.lock().room_wakers.len(), 1);
+        // Body data that was made in the same moment is not refused (the
+        // producers ask first; the most that exceeds the room is a few
+        // chunks).
+        assert_eq!(q.push_body("d3", 100), Push::Queued);
+        // Taking some is not enough: the task is woken only when the room is
+        // worth a wake (half of the high-water mark).
+        assert!(matches!(q.next(), Some(Taken::Message("d1"))));
+        assert!(matches!(q.next(), Some(Taken::Message("d2"))));
+        assert_eq!(woken(), 0);
+        assert_eq!(q.poll_room(1, &mut cx), Poll::Ready(()), "there is room");
+        assert_eq!(q.push_body("d4", 100), Push::Queued);
+        assert_eq!(q.push_body("d5", 100), Push::Queued);
+        assert_eq!(q.poll_room(1, &mut cx), Poll::Pending);
+        assert!(matches!(q.next(), Some(Taken::Message("d3"))));
+        assert!(matches!(q.next(), Some(Taken::Message("d4"))));
+        assert_eq!(woken(), 0);
+        assert!(matches!(q.next(), Some(Taken::Message("d5"))));
+        assert_eq!(woken(), 1, "woken once, after the lock was let go");
+        assert_eq!(q.poll_room(1, &mut cx), Poll::Ready(()));
+
+        // A closed outbox wakes whoever waits, and nobody waits for it.
+        assert_eq!(q.push_body("d6", 200), Push::Queued);
+        assert_eq!(q.poll_room(2, &mut cx), Poll::Pending);
         q.close();
-        assert_eq!(waiting.join().unwrap(), Push::Closed);
+        assert_eq!(woken(), 2);
+        assert_eq!(q.poll_room(2, &mut cx), Poll::Ready(()));
+        assert_eq!(q.push_body("d7", 100), Push::Closed);
+    }
+
+    /// Thousands of tasks that wait cost a constant amount per wake and
+    /// nothing per poll of a task that already waits.
+    #[test]
+    fn thousands_of_waiting_tasks_are_one_entry_each_and_woken_together() {
+        let q = Q::new(1 << 40, 1000);
+        assert_eq!(q.push_body("big", 1000), Push::Queued);
+        let counter = Arc::new(Counter(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        let start = std::time::Instant::now();
+        for _ in 0..3 {
+            for id in 0..16_384 {
+                assert_eq!(q.poll_room(id, &mut cx), Poll::Pending);
+            }
+        }
+        assert_eq!(q.lock().room_wakers.len(), 16_384);
+        assert!(matches!(q.next(), Some(Taken::Message("big"))));
+        assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 16_384);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

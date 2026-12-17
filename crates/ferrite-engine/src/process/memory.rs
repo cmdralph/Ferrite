@@ -34,6 +34,10 @@
 //!   a sample every few seconds, and the API needs `unsafe` calls into the
 //!   system.
 //!
+//! Every tool is started under the browser's one spawn lock (`host.rs`), so
+//! that its pipe is not inherited by a renderer that starts at the same
+//! time, nor theirs by it.
+//!
 //! Every tool is run by its absolute path (`PATH` is somebody else's: a
 //! browser must not run a program that someone put there), with a deadline,
 //! as a tool that waits for a thrashing machine would stop the watchdog,
@@ -266,11 +270,14 @@ fn footprint_batch(pids: &[u32], cursor: &AtomicUsize) -> Vec<u32> {
 fn run_tool(mut command: Command, deadline: Duration) -> io::Result<String> {
     use std::sync::mpsc::channel;
 
-    let mut child = command
+    // Under the browser's one spawn lock (`host.rs`): the tool's pipe must
+    // not be inherited by a renderer that starts at the same time, nor the
+    // renderers' by the tool.
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    let mut child = super::host::spawn_command(&mut command)?;
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();

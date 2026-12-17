@@ -322,7 +322,13 @@ fn interleave(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 async fn connect_one(address: SocketAddr) -> io::Result<(TcpStream, SocketAddr)> {
-    TcpStream::connect(address).await.map(|s| (s, address))
+    // The socket is created while no child process starts (see
+    // `crate::creating_socket`: a renderer must not inherit it).
+    let socket = crate::creating_socket(|| match address {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+    })?;
+    socket.connect(address).await.map(|s| (s, address))
 }
 
 /// Happy Eyeballs (RFC 8305 §5): start an attempt, start the next one when
