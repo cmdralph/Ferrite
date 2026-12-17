@@ -199,6 +199,10 @@ impl FallbackRasterizer for SoftwareRasterizer {
         self.compositor.work_spent()
     }
 
+    fn work_refused(&self) -> bool {
+        self.compositor.work_refused()
+    }
+
     /// Pixel (0,0) of the result is `bounds.origin`; the layer spans exactly
     /// `bounds` (its pixel size is `bounds.size × scale` rounded up, reduced
     /// uniformly if it would exceed the surface limits — `RasterLayer::scale`

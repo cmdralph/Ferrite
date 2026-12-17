@@ -223,7 +223,8 @@ pub trait FallbackRasterizer {
 
     /// What each following [`rasterize`](Self::rasterize) call may spend, in
     /// [`software::work`](crate::software::work) units: past it effects are
-    /// drawn in a simpler way, and past twice that not at all. Rasterizers
+    /// drawn in a simpler way, and past one and a quarter times that not at
+    /// all. Rasterizers
     /// that do not count ignore it.
     fn set_work_cap(&mut self, cap: u64) {
         let _ = cap;
@@ -234,5 +235,12 @@ pub trait FallbackRasterizer {
     /// do not count return 0.
     fn work_done(&self) -> u64 {
         0
+    }
+
+    /// Whether the last [`rasterize`](Self::rasterize) call left something
+    /// out or drew it more simply because it ran into its cap: when it did
+    /// not, the layer is what any larger cap would give too.
+    fn work_refused(&self) -> bool {
+        false
     }
 }

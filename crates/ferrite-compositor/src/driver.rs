@@ -116,6 +116,9 @@ struct CachedLayer {
     last_used: u64,
     /// What rasterizing it cost, in work units.
     work: u64,
+    /// The cap it was rasterized under, and whether it ran into it.
+    cap: u64,
+    refused: bool,
 }
 
 /// Fallback-layer cache. Entries unused for `max_idle_frames` are evicted.
@@ -2072,11 +2075,18 @@ impl Driver {
             ],
         );
         let frame = self.cache.frame;
+        // What this layer may spend: what is left of the frame (never more
+        // than one layer's cap). A layer that did not run into its own cap
+        // is the same under any cap it fits; one that did is only reused
+        // under the cap it was made with.
+        let cap = meter.left.min(LAYER_CAP);
         let reuse = self
             .cache
             .entries
             .get_mut(&layer_id)
-            .filter(|e| e.content_hash == content_hash)
+            .filter(|e| {
+                e.content_hash == content_hash && (e.cap == cap || (!e.refused && e.work <= cap))
+            })
             .map(|e| {
                 e.last_used = frame;
                 (e.layer.clone(), e.work)
@@ -2087,13 +2097,14 @@ impl Driver {
                 (l, spent)
             }
             None => {
-                fallback.set_work_cap(LAYER_CAP);
+                fallback.set_work_cap(cap);
                 let Some(mut l) =
                     fallback.rasterize(range, images, &Transform2D::IDENTITY, bounds, layer_scale)
                 else {
                     return;
                 };
                 let spent = fallback.work_done();
+                let refused = fallback.work_refused();
                 l.content_hash = content_hash;
                 stats.layers_rasterized += 1;
                 self.cache.entries.insert(
@@ -2103,6 +2114,8 @@ impl Driver {
                         layer: l.clone(),
                         last_used: frame,
                         work: spent,
+                        cap,
+                        refused,
                     },
                 );
                 (l, spent)
@@ -3251,6 +3264,11 @@ mod tests {
         layers: u32,
         work_per_layer: u64,
         last: u64,
+        /// The cap of the last layer, and every cap seen.
+        cap: u64,
+        caps: Vec<u64>,
+        /// Spend what the cap allows (one and a quarter times it).
+        spend_all: bool,
     }
 
     impl Metered {
@@ -3259,6 +3277,9 @@ mod tests {
                 layers: 0,
                 work_per_layer,
                 last: 0,
+                cap: u64::MAX,
+                caps: Vec::new(),
+                spend_all: false,
             }
         }
     }
@@ -3273,7 +3294,12 @@ mod tests {
             scale: f32,
         ) -> Option<RasterLayer> {
             self.layers += 1;
-            self.last = self.work_per_layer;
+            self.caps.push(self.cap);
+            self.last = if self.spend_all {
+                self.cap.saturating_add(self.cap / 4)
+            } else {
+                self.work_per_layer
+            };
             Some(RasterLayer {
                 width: (bounds.width() * scale) as u32,
                 height: (bounds.height() * scale) as u32,
@@ -3282,9 +3308,14 @@ mod tests {
                 content_hash: 0,
             })
         }
-        fn set_work_cap(&mut self, _cap: u64) {}
+        fn set_work_cap(&mut self, cap: u64) {
+            self.cap = cap;
+        }
         fn work_done(&self) -> u64 {
             self.last
+        }
+        fn work_refused(&self) -> bool {
+            self.spend_all
         }
     }
 
@@ -3592,5 +3623,78 @@ mod tests {
         assert_eq!(run(0), run(0));
         // Different real work below the estimate changes nothing.
         assert_eq!(run(0), run(1));
+    }
+
+    /// Layers that look cheap but spend all they are given (a rasterizer
+    /// that ends up doing far more than predicted): the cap each is given is
+    /// what is left, so the frame stays within a quarter over its budget.
+    #[test]
+    fn layers_are_given_what_is_left_of_the_frame() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        for i in 0..6u32 {
+            dl.push(DisplayItem::PushStackingContext(StackingContext {
+                bounds: view(),
+                transform: Transform2D::rotation(0.1 + i as f32 * 0.01),
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                filters: vec![],
+                id: u64::from(i),
+                fixed: false,
+                isolate: false,
+            }));
+            dl.push(fill(view(), 9));
+            dl.push(DisplayItem::PopStackingContext);
+        }
+        let mut raster = Metered::new(0);
+        raster.spend_all = true;
+        let mut driver = Driver::new();
+        let mut rec = Recorder {
+            caps: Some(gpui_like()),
+            ..Default::default()
+        };
+        let log = ferrite_gfx::CompatLog::new();
+        let stats = log.scope(None, || {
+            driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
+        });
+        assert_eq!(raster.caps.first(), Some(&LAYER_CAP.min(FRAME_BUDGET)));
+        assert!(
+            raster.caps.windows(2).all(|w| w[1] <= w[0]),
+            "{:?}",
+            raster.caps
+        );
+        assert!(
+            stats.fallback_work <= FRAME_BUDGET + FRAME_BUDGET / 4,
+            "{stats:?}"
+        );
+        assert!(stats.degraded > 0, "{stats:?}");
+    }
+
+    /// A layer made under a small cap that ran into it is made again when
+    /// more is left; one that did not run into its cap is reused as it is.
+    #[test]
+    fn cached_layers_follow_the_cap_they_were_made_under() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        dl.push(DisplayItem::PushStackingContext(StackingContext {
+            bounds: view(),
+            transform: Transform2D::rotation(0.2),
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            filters: vec![],
+            id: 1,
+            fixed: false,
+            isolate: false,
+        }));
+        dl.push(fill(view(), 9));
+        dl.push(DisplayItem::PopStackingContext);
+        let mut driver = Driver::new();
+        let mut raster = Metered::new(1_000);
+        for _ in 0..3 {
+            let mut rec = Recorder {
+                caps: Some(gpui_like()),
+                ..Default::default()
+            };
+            driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster);
+        }
+        assert_eq!(raster.layers, 1, "cheap layers are made once");
     }
 }

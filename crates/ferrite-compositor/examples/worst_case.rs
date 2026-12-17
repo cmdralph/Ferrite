@@ -143,8 +143,14 @@ impl FallbackRasterizer for Measured {
         self.layer_pixels += u64::from(l.width) * u64::from(l.height);
         Some(l)
     }
+    fn set_work_cap(&mut self, cap: u64) {
+        self.inner.set_work_cap(cap);
+    }
     fn work_done(&self) -> u64 {
         self.inner.work_done()
+    }
+    fn work_refused(&self) -> bool {
+        self.inner.work_refused()
     }
 }
 
@@ -446,6 +452,27 @@ fn fills_in_layer(n: usize) -> DisplayList {
     dl
 }
 
+/// Rotated siblings that each hold thousands of plain fills: every layer is
+/// cheap by its structure and costly by its content, so each one has to be
+/// given only what the frame has left.
+fn fills_two_layers(n: usize) -> DisplayList {
+    let mut dl = list();
+    for k in 0..n.min(16) {
+        dl.push(context(
+            VIEW,
+            rotation_about_center(0.01 + k as f32 * 0.01),
+            1.0,
+            BlendMode::Normal,
+            vec![],
+        ));
+        for i in 0..n {
+            dl.push(fill(VIEW, color((i % 200) as u8, 90, 160)));
+        }
+        dl.push(DisplayItem::PopStackingContext);
+    }
+    dl
+}
+
 fn shadows_in_layer(n: usize) -> DisplayList {
     let mut dl = list();
     dl.push(context(
@@ -700,6 +727,7 @@ fn scenarios() -> Vec<Scenario> {
         s("blur_nest", 2000, blur_nest),
         s("filters_64", 64, filters_64),
         s("rotated_siblings", 4000, rotated_siblings),
+        s("fills_two_layers", 6000, fills_two_layers),
         s("rotated_nest", 2000, rotated_nest),
         s("fills_in_layer", 20000, fills_in_layer),
         s("shadows_in_layer", 2000, shadows_in_layer),
