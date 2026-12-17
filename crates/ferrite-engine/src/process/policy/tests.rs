@@ -81,7 +81,7 @@ impl Tab {
     fn fetch_document(&mut self, mut request: Request, final_url: &str) -> Result<(), NetError> {
         let id = self.id();
         self.policy.authorize(id, &mut request)?;
-        self.policy.response(id, &secure_head(final_url));
+        self.policy.response(id, &mut secure_head(final_url));
         self.policy.finished(id);
         Ok(())
     }
@@ -376,6 +376,64 @@ fn honest_navigations_pass() {
             let sub = t.request("ferrite://compat/style.css", Destination::Style);
             t.authorize(sub).expect("a ferrite document loads its own");
         }),
+        ("a link from a data page to a ferrite page", |t| {
+            let data = "data:text/html,<a>x</a>";
+            t.visit(data, data, data);
+            t.commit("ferrite://compat")
+                .expect("the engine lets a data page open it");
+        }),
+        ("a page that changes its URL all the time, then Back", |t| {
+            t.visit(
+                "https://a.example/",
+                "https://a.example/",
+                "https://a.example/",
+            );
+            t.visit(
+                "https://map.example/",
+                "https://map.example/",
+                "https://map.example/",
+            );
+            for i in 0..2000 {
+                let mut event = EngineEvent::DocumentUrlChanged {
+                    url: format!("https://map.example/@{i},{i}/z"),
+                    security: SecurityState::Insecure,
+                };
+                t.policy.event(&mut event).expect("replaceState");
+            }
+            t.fetch_document(
+                Tab::browser_request("https://a.example/"),
+                "https://a.example/",
+            )
+            .expect("back to the first");
+            t.commit("https://a.example/").expect("commit");
+            // The latest of its own steps are there too.
+            t.fetch_document(
+                Tab::browser_request("https://map.example/@1999,1999/z"),
+                "https://map.example/@1999,1999/z",
+            )
+            .expect("forward");
+        }),
+        (
+            "a crash: a crash page at the current URL, committed by nobody",
+            |t| {
+                t.visit(
+                    "https://a.example/",
+                    "https://a.example/",
+                    "https://a.example/",
+                );
+                let mut event = EngineEvent::Crashed {
+                    reason: "a panic".into(),
+                };
+                t.policy.event(&mut event).expect("crashed");
+                // Its Reload goes on as before.
+                t.fetch_document(
+                    Tab::browser_request("https://a.example/"),
+                    "https://a.example/",
+                )
+                .expect("reload after a crash");
+                t.commit("https://a.example/").expect("commit");
+            },
+        ),
         ("a typed file page loads file subresources", |t| {
             t.visit(
                 "file:///tmp/page.html",
@@ -541,7 +599,8 @@ fn a_redirect_to_a_local_page_is_not_granted() {
     let id = t.id();
     let mut request = Tab::browser_request("https://example.com/");
     t.policy.authorize(id, &mut request).expect("typed");
-    t.policy.response(id, &secure_head("file:///etc/passwd"));
+    t.policy
+        .response(id, &mut secure_head("file:///etc/passwd"));
     t.policy.finished(id);
     assert!(matches!(
         t.commit("file:///etc/passwd"),
@@ -585,14 +644,6 @@ fn hostile_commits_are_refused() {
                     "https://a.example/",
                     "https://a.example/",
                 )
-            },
-            "ferrite://compat",
-        ),
-        (
-            "a ferrite page from a data page",
-            |t| {
-                let data = "data:text/html,x";
-                t.visit(data, data, data);
             },
             "ferrite://compat",
         ),
@@ -872,8 +923,6 @@ fn what_the_renderer_sets_is_corrected() {
     let mut request = t.request("https://cdn.example/x.js", Destination::Script);
     request.top_level_site = Some(Site::from_url(&url("https://bank.example/")));
     request.local_access = true;
-    request.user_activated = true;
-    request.referrer = Referrer::Url(url("https://bank.example/account"));
     request.timeout = Some(Duration::MAX);
     for (name, value) in [
         ("cookie", "session=stolen"),
@@ -897,21 +946,10 @@ fn what_the_renderer_sets_is_corrected() {
     );
     assert_eq!(request.origin, Some(url("https://a.example/").origin()));
     assert!(!request.local_access);
-    assert!(!request.user_activated);
-    assert_eq!(request.referrer, Referrer::NoReferrer);
     assert_eq!(request.timeout, Some(MAX_TIMEOUT));
     let mut kept: Vec<&str> = request.headers.keys().map(HeaderName::as_str).collect();
     kept.sort_unstable();
     assert_eq!(kept, ["authorization", "x-fine"]);
-
-    // A document's own referrer stays.
-    let mut own = t.request("https://cdn.example/x.js", Destination::Script);
-    own.referrer = Referrer::Url(url("https://a.example/deep/page"));
-    let own = t.authorize(own).expect("own referrer");
-    assert_eq!(
-        own.referrer,
-        Referrer::Url(url("https://a.example/deep/page"))
-    );
 }
 
 #[test]
@@ -1088,13 +1126,7 @@ fn storage_is_the_committed_documents() {
         assert!(!t.policy.storage(other), "{other:?}");
     }
     // Opaque documents have none.
-    for page in [
-        "data:text/html,x",
-        "file:///tmp/a.html",
-        "about:blank",
-        // The origin of a blob URL is its creator's, but the document is not.
-        "blob:https://bank.example/uuid",
-    ] {
+    for page in ["data:text/html,x", "file:///tmp/a.html", "about:blank"] {
         t.commit(page)
             .or_else(|_| {
                 t.policy
@@ -1119,14 +1151,64 @@ fn storage_is_the_committed_documents() {
 #[test]
 fn a_blob_document_does_not_take_its_creators_origin() {
     let mut t = Tab::new();
-    t.commit("blob:https://bank.example/uuid")
+    web_page(&mut t);
+    // A link to a blob of the page's own origin: an error page.
+    t.commit("blob:https://a.example/uuid")
         .expect("an error page");
     assert!(!t.policy.doc.origin.is_tuple());
-    assert!(!t.policy.storage("https://bank.example"));
-    let request = t.request("https://bank.example/api", Destination::Fetch);
-    let mut request = request;
-    request.origin = Some(url("https://bank.example/").origin());
+    assert!(!t.policy.storage("https://a.example"));
+    let mut request = Tab::browser_request("https://a.example/");
+    request.origin = Some(url("https://a.example/").origin());
+    request.destination = Destination::Fetch;
     assert!(t.policy.authorize(1, &mut request).is_err());
+    // One of another origin is not something the browser fetched or granted.
+    web_page(&mut t);
+    assert!(matches!(
+        t.commit("blob:https://bank.example/uuid"),
+        Err(PolicyError::NotGranted(_))
+    ));
+    assert!(t.policy.storage("https://a.example"));
+    // Blobs with no origin of their own are error pages like any other.
+    t.commit("blob:null/uuid").expect("opaque");
+}
+
+#[test]
+fn a_set_cookie_header_stays_in_the_browser() {
+    let mut t = Tab::new();
+    t.policy.command(&EngineCommand::Navigate {
+        input: "https://a.example/".into(),
+    });
+    let id = t.id();
+    let mut request = Tab::browser_request("https://a.example/");
+    t.policy.authorize(id, &mut request).expect("typed");
+    let mut head = secure_head("https://a.example/");
+    head.headers
+        .append("set-cookie", HeaderValue::from_static("sid=1; HttpOnly"));
+    head.headers
+        .append("set-cookie", HeaderValue::from_static("b=2"));
+    head.headers
+        .append("set-cookie2", HeaderValue::from_static("old"));
+    head.headers
+        .append("content-type", HeaderValue::from_static("text/html"));
+    head.cors_exposed_headers = vec![
+        HeaderName::from_static("set-cookie"),
+        HeaderName::from_static("x-keep"),
+    ];
+    t.policy.response(id, &mut head);
+    assert!(!head.headers.contains_key("set-cookie"));
+    assert!(!head.headers.contains_key("set-cookie2"));
+    assert_eq!(head.headers.len(), 1);
+    assert_eq!(
+        head.cors_exposed_headers,
+        [HeaderName::from_static("x-keep")]
+    );
+    // Also for a head the policy knows nothing about.
+    let mut other = secure_head("https://a.example/");
+    other
+        .headers
+        .append("set-cookie", HeaderValue::from_static("x=1"));
+    t.policy.response(12345, &mut other);
+    assert!(other.headers.is_empty());
 }
 
 #[test]
@@ -1184,7 +1266,7 @@ fn state_is_bounded() {
         let mut request = t.request(&format!("https://nav{i}.example/"), Destination::Document);
         t.policy.authorize(id, &mut request).expect("a link");
         t.policy
-            .response(id, &secure_head(&format!("https://nav{i}.example/")));
+            .response(id, &mut secure_head(&format!("https://nav{i}.example/")));
         t.policy.finished(id);
     }
     assert_eq!(t.policy.grants.keys.len(), MAX_GRANTS);

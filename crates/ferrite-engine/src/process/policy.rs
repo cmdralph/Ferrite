@@ -61,6 +61,9 @@ pub(crate) const MAX_IN_FLIGHT: usize = 16_384;
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// URLs the user asked for in this tab: typed, or committed, most recent.
 const MAX_ASKED: usize = 1024;
+/// URLs reached by steps within a document (`pushState`, fragments), most
+/// recent: a page that changes its URL all the time forgets only these.
+const MAX_MOVED: usize = 256;
 /// URLs the renderer may commit because it asked for them, most recent.
 const MAX_GRANTS: usize = 256;
 /// Response heads of documents kept for the address bar's security state.
@@ -228,6 +231,9 @@ pub(crate) struct Policy {
     /// Documents the user asked for in this tab (typed, or committed and so
     /// shown): what a browser-initiated request may be for.
     asked: Recent,
+    /// URLs of steps within a document, which Back and Forward may lead
+    /// back to (kept apart, so that they cannot push out `asked`).
+    moved: Recent,
     /// Further URLs the renderer may commit: those it asked for (a page that
     /// fails to load commits its error page at the URL that failed) and the
     /// final URLs of the responses the browser saw.
@@ -246,6 +252,7 @@ impl Policy {
             hasher: RandomState::new(),
             doc: Doc::blank(),
             asked: Recent::new(MAX_ASKED),
+            moved: Recent::new(MAX_MOVED),
             grants: Recent::new(MAX_GRANTS),
             heads: VecDeque::new(),
             fetches: HashMap::new(),
@@ -257,6 +264,12 @@ impl Policy {
         let s = url.as_str();
         let s = url.fragment().map_or(s, |f| &s[..s.len() - f.len() - 1]);
         self.hasher.hash_one(s)
+    }
+
+    /// Whether the user asked for the URL with this key in this tab: typed
+    /// it, or was shown it.
+    fn user_asked(&self, key: u64) -> bool {
+        self.asked.contains(key) || self.moved.contains(key)
     }
 
     /// The user asked for something: what may now be opened. Call it for
@@ -376,13 +389,6 @@ impl Policy {
         request.origin = Some(self.doc.origin.clone());
         request.top_level_site = Some(self.doc.site.clone());
         request.local_access = self.doc.local_access;
-        request.user_activated = false;
-        // A referrer is the document's own, or none.
-        if let Referrer::Url(url) = &request.referrer
-            && !self.doc.same_document(url)
-        {
-            request.referrer = Referrer::NoReferrer;
-        }
         Ok(())
     }
 
@@ -404,7 +410,7 @@ impl Policy {
                 if request.destination != Destination::Document {
                     return Err(blocked("only a page is opened by the browser"));
                 }
-                if !self.asked.contains(key) {
+                if !self.user_asked(key) {
                     return Err(blocked("the user did not ask for this page in this tab"));
                 }
                 if request.method != Method::GET || request.body.is_some() {
@@ -430,8 +436,16 @@ impl Policy {
         }
     }
 
-    /// A response head is about to be delivered.
-    pub fn response(&mut self, id: u64, head: &ResponseHead) {
+    /// A response head is about to be delivered. It is for the renderer
+    /// afterwards: the cookies of the response stay with the browser (the
+    /// cookie jar is the network layer's), so `Set-Cookie` is taken out of
+    /// it, `HttpOnly` ones above all.
+    pub fn response(&mut self, id: u64, head: &mut ResponseHead) {
+        for name in ["set-cookie", "set-cookie2"] {
+            head.headers.remove(name);
+        }
+        head.cors_exposed_headers
+            .retain(|name| !matches!(name.as_str(), "set-cookie" | "set-cookie2"));
         let Some(Fetch::Navigation(requested)) = self.fetches.get(&id).copied() else {
             return;
         };
@@ -463,24 +477,37 @@ impl Policy {
             return Err(PolicyError::UrlTooLong);
         }
         let key = self.key(url);
-        let granted = self.asked.contains(key) || self.grants.contains(key);
+        let granted = self.user_asked(key) || self.grants.contains(key);
         let allowed = match url.scheme() {
             "about" => url.path() == "blank" || granted,
-            // Opened by a local document: no request is made for it.
-            "ferrite" => granted || self.doc.local_access,
+            // Opened by a document that may open them: no request is made.
+            "ferrite" => granted || self.doc.opens_data,
             "file" | "data" | "http" | "https" => granted,
             "javascript" => false,
             // A scheme nothing implements: the renderer shows its error
             // page, with no request made. Such a document has an opaque
-            // origin and no privileges.
-            _ => true,
+            // origin and no privileges. But `blob:https://bank.example/x`
+            // has the bank's origin by the URL Standard: only as the
+            // document's own, or as something the browser granted.
+            _ => {
+                let origin = url.origin();
+                !origin.is_tuple() || origin == self.doc.origin || granted
+            }
         };
         if !allowed {
             return Err(PolicyError::NotGranted(shorten(url.as_str())));
         }
-        // What the browser saw of the response, if it fetched the document;
-        // an error page, or a page the renderer makes up, has no lock.
-        let security = match url.scheme() {
+        let security = self.security_of(url, key);
+        self.asked.touch(key);
+        self.doc = Doc::new(url.clone(), security);
+        Ok(())
+    }
+
+    /// What the address bar shows for a document at `url`: what the browser
+    /// saw of the response, if it fetched the document. An error page, or a
+    /// page the renderer makes up, has no lock.
+    fn security_of(&self, url: &Url, key: u64) -> SecurityState {
+        match url.scheme() {
             "http" | "https" => self
                 .heads
                 .iter()
@@ -488,10 +515,7 @@ impl Policy {
                 .map_or(SecurityState::Internal, |(_, s)| s.clone()),
             "file" | "data" | "ferrite" | "about" => security_for(url, None),
             _ => SecurityState::Internal,
-        };
-        self.asked.touch(key);
-        self.doc = Doc::new(url.clone(), security);
-        Ok(())
+        }
     }
 
     /// Check an event on its way to the UI, and put the security state the
@@ -499,11 +523,17 @@ impl Policy {
     pub fn event(&mut self, event: &mut EngineEvent) -> Result<(), PolicyError> {
         match event {
             EngineEvent::Committed { url, security } => {
-                // A commit the renderer announced is checked again: the
-                // check is the same, and a document committed without being
-                // announced does not escape it.
+                // The commit the renderer announced ([`Policy::commit`]) is
+                // the document; one that was not announced is checked now.
                 let parsed = parse(url)?;
-                self.commit(&parsed)?;
+                if self.doc.url == parsed {
+                    // The same document again (an encoding restart, a
+                    // reload): what the browser saw of it since.
+                    let key = self.key(&parsed);
+                    self.doc.security = self.security_of(&parsed, key);
+                } else {
+                    self.commit(&parsed)?;
+                }
                 *security = self.doc.security.clone();
             }
             EngineEvent::DocumentUrlChanged { url, security } => {
@@ -515,7 +545,7 @@ impl Policy {
                     });
                 }
                 let key = self.key(&parsed);
-                self.asked.touch(key);
+                self.moved.touch(key);
                 *security = self.doc.security.clone();
             }
             EngineEvent::NavigationStarted {
@@ -524,7 +554,7 @@ impl Policy {
             } => {
                 if *browser_initiated {
                     let parsed = parse(url)?;
-                    if !self.asked.contains(self.key(&parsed)) {
+                    if !self.user_asked(self.key(&parsed)) {
                         return Err(PolicyError::NotAskedFor(shorten(url)));
                     }
                 } else {
