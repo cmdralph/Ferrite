@@ -15,6 +15,7 @@
 //! - `script`: the per-document script runtime, the streaming HTML parser
 //!   driver (`script::parse`) and script elements (`script::loading`)
 //! - `web_storage`: `localStorage` and the `storage` events between tabs
+//! - `process`: tabs in their own processes
 //! - `loader`: the single event channel; fetches and off-thread decodes
 //! - [`fixup`]: address-bar input → URL
 //! - `documents`, `internal_pages`: documents built from responses, and
@@ -35,6 +36,7 @@ mod images;
 mod internal_pages;
 mod loader;
 mod page;
+mod process;
 mod script;
 mod srcset;
 mod tab;

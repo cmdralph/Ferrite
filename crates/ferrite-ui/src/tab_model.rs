@@ -461,6 +461,7 @@ impl PageState {
                 changes.crashed = true;
                 changes.chrome = true;
             }
+            EngineEvent::Unresponsive | EngineEvent::Responsive => {}
             EngineEvent::AnimationFrameRequested => {
                 // Nothing to redraw: the window answers at its next frame
                 // (see `animation_frame_requested`).

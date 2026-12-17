@@ -1696,6 +1696,7 @@ dependencies = [
  "ferrite-dom",
  "ferrite-gfx",
  "ferrite-html",
+ "ferrite-ipc",
  "ferrite-layout",
  "ferrite-net",
  "ferrite-paint",

@@ -273,4 +273,10 @@ pub enum EngineEvent {
     /// next frame of the window showing the tab (not while it is hidden).
     /// Sent once per outstanding request. See the module docs.
     AnimationFrameRequested,
+    /// The tab's event loop has not answered for several seconds (a script
+    /// that does not end, or very long work). Sent by the browser side of a
+    /// tab in its own process, never by an engine.
+    Unresponsive,
+    /// The event loop answers again after [`EngineEvent::Unresponsive`].
+    Responsive,
 }

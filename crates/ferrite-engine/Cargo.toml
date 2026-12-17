@@ -15,6 +15,7 @@ ferrite-css.workspace = true
 ferrite-layout.workspace = true
 ferrite-paint.workspace = true
 ferrite-gfx.workspace = true
+ferrite-ipc.workspace = true
 ferrite-net.workspace = true
 ferrite-script.workspace = true
 ferrite-store.workspace = true
