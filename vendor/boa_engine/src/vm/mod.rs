@@ -95,6 +95,11 @@ pub struct Vm {
     /// [`JsObject::construct`](crate::object::JsObject::construct).
     pub(crate) host_call_depth: usize,
 
+    /// FERRITE: the length of what the active calls of `JSON.stringify` and
+    /// `Array.prototype.toLocaleString` have written so far: a script that such a call runs can
+    /// call them again.
+    pub(crate) unfinished_strings: usize,
+
     pub(crate) shadow_stack: ShadowStack,
 
     #[cfg(feature = "trace")]
@@ -239,11 +244,6 @@ impl Stack {
     /// FERRITE: drop the values above the first `len`.
     pub(crate) fn truncate(&mut self, len: usize) {
         self.stack.truncate(len);
-    }
-
-    /// FERRITE: drop the last `count` values, the operands of a call that is refused.
-    pub(crate) fn pop_operands(&mut self, count: usize) {
-        self.truncate(self.len().saturating_sub(count));
     }
 
     /// Push the function arguments according to the calling convention.
@@ -436,6 +436,7 @@ impl Vm {
             runtime_limits: RuntimeLimits::default(),
             native_active_function: None,
             host_call_depth: 0,
+            unfinished_strings: 0,
             shadow_stack: ShadowStack::default(),
             #[cfg(feature = "trace")]
             trace: false,
@@ -667,6 +668,11 @@ impl Vm {
 
         let catch_address = handler.handler();
         let environment_sp = frame.env_fp + handler.environment_count;
+
+        // FERRITE: drop the iterators of the loops and expressions that the exception left. A
+        // handler expects those of the loops and patterns around it, and nothing else.
+        let iterator_count = handler.iterator_count as usize;
+        frame.iterators.truncate(iterator_count);
 
         // Go to handler location.
         frame.pc = u32::from(catch_address);

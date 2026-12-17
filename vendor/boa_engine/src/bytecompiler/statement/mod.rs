@@ -1,4 +1,4 @@
-use super::jump_control::{JumpRecord, JumpRecordAction, JumpRecordKind};
+use super::jump_control::{JumpRecord, JumpRecordKind};
 use crate::{
     bytecompiler::{ByteCompiler, Register},
     vm::CallFrame,
@@ -114,7 +114,7 @@ impl ByteCompiler<'_> {
             self.pop_into_register(value);
         }
 
-        let actions = self.return_jump_record_actions();
+        let actions = self.jump_record_actions(None); // FERRITE
 
         JumpRecord::new(
             JumpRecordKind::Return {
@@ -127,33 +127,5 @@ impl ByteCompiler<'_> {
         if let Some(value) = value {
             self.register_allocator.dealloc(value);
         }
-    }
-
-    fn return_jump_record_actions(&self) -> Vec<JumpRecordAction> {
-        let mut actions = Vec::default();
-        for (i, info) in self.jump_info.iter().enumerate().rev() {
-            let count = self.jump_info_open_environment_count(i);
-            actions.push(JumpRecordAction::PopEnvironments { count });
-
-            if !info.in_finally()
-                && let Some((finally_throw_flag, finally_throw_index)) = info.finally_throw
-            {
-                actions.push(JumpRecordAction::HandleFinally {
-                    index: info.jumps.len() as u32,
-                    finally_throw_flag,
-                    finally_throw_index,
-                });
-                actions.push(JumpRecordAction::Transfer { index: i as u32 });
-            }
-
-            if info.iterator_loop() {
-                actions.push(JumpRecordAction::CloseIterator {
-                    r#async: info.for_await_of_loop(),
-                });
-            }
-        }
-
-        actions.reverse();
-        actions
     }
 }

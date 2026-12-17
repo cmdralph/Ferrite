@@ -178,6 +178,7 @@ impl ByteCompiler<'_> {
         let early_exit = self.jump_if_null_or_undefined(&value);
 
         self.bytecode.emit_create_for_in_iterator(value.variable());
+        self.current_open_iterators_count += 1; // FERRITE
 
         self.register_allocator.dealloc(value);
 
@@ -256,6 +257,7 @@ impl ByteCompiler<'_> {
         self.patch_jump(exit);
         self.pop_loop_control_info();
 
+        self.current_open_iterators_count -= 1; // FERRITE
         self.iterator_close(false);
         self.patch_jump(early_exit);
     }
@@ -276,6 +278,7 @@ impl ByteCompiler<'_> {
         } else {
             self.bytecode.emit_get_iterator(object.variable());
         }
+        self.current_open_iterators_count += 1; // FERRITE
 
         self.register_allocator.dealloc(object);
 
@@ -396,16 +399,9 @@ impl ByteCompiler<'_> {
             let exit = self.jump();
             self.patch_handler(handler_index);
 
-            let error = self.register_allocator.alloc();
-            self.bytecode.emit_exception(error.variable());
-
-            // NOTE: Capture throw of the iterator close and ignore it.
-            let handler_index = self.push_handler();
-            self.iterator_close(for_of_loop.r#await());
-            self.patch_handler(handler_index);
-
-            self.bytecode.emit_throw(error.variable());
-            self.register_allocator.dealloc(error);
+            // FERRITE: shared with the array patterns. (Upstream does not close the iterator
+            // when the `return()` of a generator leaves the loop.)
+            self.close_iterator_and_rethrow(for_of_loop.r#await());
             self.patch_jump(exit);
         }
 
@@ -415,6 +411,7 @@ impl ByteCompiler<'_> {
         self.patch_jump(exit);
         self.pop_loop_control_info();
 
+        self.current_open_iterators_count -= 1; // FERRITE
         self.iterator_close(for_of_loop.r#await());
     }
 

@@ -8,176 +8,89 @@ use boa_ast::{
     statement::{Block, Catch, Finally, Try},
 };
 
-enum TryVariant<'a> {
-    Catch(&'a Catch),
-    Finally((&'a Finally, Register, Register)),
-    CatchFinally((&'a Catch, &'a Finally, Register, Register)),
-}
-
-impl TryVariant<'_> {
-    fn finally_re_throw_register(&self) -> Option<(&Register, &Register)> {
-        match self {
-            TryVariant::Catch(_) => None,
-            TryVariant::Finally((_, f, i)) | TryVariant::CatchFinally((_, _, f, i)) => Some((f, i)),
-        }
-    }
-}
-
 impl ByteCompiler<'_> {
     /// Compile try statement.
+    ///
+    /// FERRITE: one form of `finally` for all. Upstream has three, and the one with a `catch`
+    /// leaves the exception pending while the block runs: the `return()` of a generator that
+    /// waits there throws it, and so does that of any other generator if the block ends with a
+    /// jump, and a `catch` inside the block makes it vanish.
     pub(crate) fn compile_try(&mut self, t: &Try, use_expr: bool) {
-        let variant = match (t.catch(), t.finally()) {
-            (Some(catch), Some(finally)) => {
-                let finally_re_throw = self.register_allocator.alloc();
-                let finally_jump_index = self.register_allocator.alloc();
+        let Some(finally) = t.finally() else {
+            let try_handler = self.push_handler();
+            self.compile_block(t.block(), use_expr);
+            let end = self.jump();
+            self.patch_handler(try_handler);
 
-                self.bytecode.emit_store_true(finally_re_throw.variable());
-                self.bytecode.emit_store_zero(finally_jump_index.variable());
-
-                self.push_try_with_finally_control_info(
-                    &finally_re_throw,
-                    &finally_jump_index,
-                    use_expr,
-                );
-                TryVariant::CatchFinally((catch, finally, finally_re_throw, finally_jump_index))
-            }
-            (Some(catch), None) => TryVariant::Catch(catch),
-            (None, Some(finally)) => {
-                let finally_re_throw = self.register_allocator.alloc();
-                let finally_jump_index = self.register_allocator.alloc();
-
-                self.bytecode.emit_store_true(finally_re_throw.variable());
-                self.bytecode.emit_store_zero(finally_jump_index.variable());
-
-                self.push_try_with_finally_control_info(
-                    &finally_re_throw,
-                    &finally_jump_index,
-                    use_expr,
-                );
-                TryVariant::Finally((finally, finally_re_throw, finally_jump_index))
-            }
-            (None, None) => unreachable!("try statement must have either catch or finally"),
+            let catch = t.catch().expect("try statement must have either catch or finally");
+            let error = self.register_allocator.alloc();
+            self.bytecode.emit_exception(error.variable());
+            self.compile_catch_stmt(catch, &error, use_expr);
+            self.register_allocator.dealloc(error);
+            self.patch_jump(end);
+            return;
         };
 
-        let try_handler = self.push_handler();
+        let finally_re_throw = self.register_allocator.alloc();
+        let finally_jump_index = self.register_allocator.alloc();
 
-        // Compile try block
+        self.bytecode.emit_store_true(finally_re_throw.variable());
+        self.bytecode.emit_store_zero(finally_jump_index.variable());
+
+        self.push_try_with_finally_control_info(&finally_re_throw, &finally_jump_index, use_expr);
+
+        let mut handler = self.push_handler();
         self.compile_block(t.block(), use_expr);
+        self.bytecode.emit_store_false(finally_re_throw.variable());
+        let mut completed = vec![self.jump()];
 
-        if let Some((finally_re_throw, _)) = variant.finally_re_throw_register() {
+        if let Some(catch) = t.catch() {
+            self.patch_handler(handler);
+            handler = self.push_handler();
+            let error = self.register_allocator.alloc();
+            self.bytecode.emit_exception(error.variable());
+            self.compile_catch_stmt(catch, &error, use_expr);
+            self.register_allocator.dealloc(error);
             self.bytecode.emit_store_false(finally_re_throw.variable());
+            completed.push(self.jump());
         }
 
-        let finally = self.jump();
+        // Either an exception to throw again, or the `return()` of a generator, whose value is in
+        // the accumulator.
+        self.patch_handler(handler);
+        let has_exception = self.register_allocator.alloc();
+        let exception = self.register_allocator.alloc();
+        self.bytecode
+            .emit_maybe_exception(has_exception.variable(), exception.variable());
+        self.bytecode.emit_store_true(finally_re_throw.variable());
 
-        self.patch_handler(try_handler);
-
-        match variant {
-            TryVariant::Catch(c) => {
-                let error = self.register_allocator.alloc();
-                self.bytecode.emit_exception(error.variable());
-                self.compile_catch_stmt(c, &error, use_expr);
-                self.register_allocator.dealloc(error);
-                self.patch_jump(finally);
-            }
-            TryVariant::CatchFinally((c, f, finally_re_throw, finally_jump_index)) => {
-                let catch_handler = self.push_handler();
-                let error = self.register_allocator.alloc();
-                self.bytecode.emit_exception(error.variable());
-                self.compile_catch_stmt(c, &error, use_expr);
-                self.bytecode.emit_store_false(finally_re_throw.variable());
-
-                let no_throw = self.jump();
-                self.patch_handler(catch_handler);
-                self.bytecode.emit_store_true(finally_re_throw.variable());
-
-                self.patch_jump(no_throw);
-                self.patch_jump(finally);
-
-                let finally_start = self.next_opcode_location();
-                self.jump_info
-                    .last_mut()
-                    .expect("there should be a try block")
-                    .flags |= JumpControlInfoFlags::IN_FINALLY;
-                self.compile_finally_stmt(f);
-                self.register_allocator.dealloc(error);
-                let do_not_throw_exit = self.jump_if_false(&finally_re_throw);
-                self.bytecode.emit_re_throw();
-                self.patch_jump(do_not_throw_exit);
-                self.pop_try_with_finally_control_info(finally_start);
-                self.register_allocator.dealloc(finally_re_throw);
-                self.register_allocator.dealloc(finally_jump_index);
-            }
-            TryVariant::Finally((f, finally_re_throw, finally_jump_index))
-                if self.is_generator() =>
-            {
-                let catch_handler = self.push_handler();
-                let error = self.register_allocator.alloc();
-                self.bytecode.emit_exception(error.variable());
-                // Is this a generator `return()` empty exception?
-                //
-                // This is false because when the `Exception` opcode is executed,
-                // it rethrows the empty exception, so if we reached this section,
-                // that means it's not an `return()` generator exception.
-                let re_throw_generator = self.register_allocator.alloc();
-                self.bytecode
-                    .emit_store_false(re_throw_generator.variable());
-
-                // Should we rethrow the exception?
-                self.bytecode.emit_store_true(finally_re_throw.variable());
-
-                let no_throw = self.jump();
-                self.patch_handler(catch_handler);
-                self.bytecode.emit_store_true(re_throw_generator.variable());
-
-                self.patch_jump(no_throw);
-                self.patch_jump(finally);
-
-                let finally_start = self.next_opcode_location();
-                self.jump_info
-                    .last_mut()
-                    .expect("there should be a try block")
-                    .flags |= JumpControlInfoFlags::IN_FINALLY;
-                self.compile_finally_stmt(f);
-                let do_not_throw_exit = self.jump_if_false(&finally_re_throw);
-                let is_generator_exit = self.jump_if_true(&re_throw_generator);
-                self.bytecode.emit_throw(error.variable());
-                self.register_allocator.dealloc(error);
-                self.patch_jump(is_generator_exit);
-                self.bytecode.emit_re_throw();
-                self.patch_jump(do_not_throw_exit);
-                self.register_allocator.dealloc(re_throw_generator);
-                self.pop_try_with_finally_control_info(finally_start);
-                self.register_allocator.dealloc(finally_re_throw);
-                self.register_allocator.dealloc(finally_jump_index);
-            }
-            TryVariant::Finally((f, finally_re_throw, finally_jump_index)) => {
-                let catch_handler = self.push_handler();
-                let error = self.register_allocator.alloc();
-                self.bytecode.emit_exception(error.variable());
-                self.bytecode.emit_store_true(finally_re_throw.variable());
-
-                let no_throw = self.jump();
-                self.patch_handler(catch_handler);
-
-                self.patch_jump(no_throw);
-                self.patch_jump(finally);
-
-                let finally_start = self.next_opcode_location();
-                self.jump_info
-                    .last_mut()
-                    .expect("there should be a try block")
-                    .flags |= JumpControlInfoFlags::IN_FINALLY;
-                self.compile_finally_stmt(f);
-                let do_not_throw_exit = self.jump_if_false(&finally_re_throw);
-                self.bytecode.emit_throw(error.variable());
-                self.register_allocator.dealloc(error);
-                self.patch_jump(do_not_throw_exit);
-                self.pop_try_with_finally_control_info(finally_start);
-                self.register_allocator.dealloc(finally_re_throw);
-                self.register_allocator.dealloc(finally_jump_index);
-            }
+        for jump in completed {
+            self.patch_jump(jump);
         }
+
+        let finally_start = self.next_opcode_location();
+        self.jump_info
+            .last_mut()
+            .expect("there should be a try block")
+            .flags |= JumpControlInfoFlags::IN_FINALLY;
+        self.compile_finally_stmt(finally);
+
+        let do_not_throw_exit = self.jump_if_false(&finally_re_throw);
+        let generator_return = self
+            .is_generator()
+            .then(|| self.jump_if_false(&has_exception));
+        self.bytecode.emit_throw(exception.variable());
+        if let Some(generator_return) = generator_return {
+            self.patch_jump(generator_return);
+            self.bytecode.emit_re_throw();
+        }
+        self.patch_jump(do_not_throw_exit);
+        self.register_allocator.dealloc(exception);
+        self.register_allocator.dealloc(has_exception);
+
+        self.pop_try_with_finally_control_info(finally_start);
+        self.register_allocator.dealloc(finally_re_throw);
+        self.register_allocator.dealloc(finally_jump_index);
     }
 
     pub(crate) fn compile_catch_stmt(&mut self, catch: &Catch, error: &Register, use_expr: bool) {
@@ -205,6 +118,10 @@ impl ByteCompiler<'_> {
         let value = self.register_allocator.alloc();
         self.bytecode
             .emit_set_register_from_accumulator(value.variable());
+        // FERRITE: if the block leaves by a jump, it cancels the `return()` of a generator, whose
+        // value would be that of the function otherwise.
+        self.bytecode
+            .emit_set_accumulator(CallFrame::undefined_register().variable());
         self.compile_catch_finally_block(finally.block(), false);
         self.bytecode.emit_set_accumulator(value.variable());
         self.register_allocator.dealloc(value);

@@ -2210,7 +2210,13 @@ impl Array {
         };
 
         // 4. Let R be the empty String.
-        // FERRITE: a script chooses the length.
+        // FERRITE: a script chooses the length; the separators alone may be too many. What the
+        // calls of this function around this one have counts too: the elements of an array can be
+        // arrays, and each level has its own copy of the strings it has seen.
+        let outer = context.vm.unfinished_strings;
+        let separators = len.saturating_sub(1).saturating_mul(separator.len() as u64);
+        let mut length = outer.saturating_add(usize::try_from(separators).unwrap_or(usize::MAX));
+        crate::builtins::String::check_length(length)?;
         let mut r = Vec::with_capacity(crate::vm::initial_capacity(len));
 
         // 5. Let k be 0.
@@ -2219,28 +2225,31 @@ impl Array {
             // a. If k > 0, then
             if k > 0 {
                 // i. Set R to the string-concatenation of R and separator.
-                crate::builtins::String::check_length(r.len().saturating_add(separator.len()))?; // FERRITE
                 r.extend(separator.iter());
             }
 
-            // b. Let nextElement be ? Get(array, ! ToString(k)).
-            let next = array.get(k, context)?;
-
+            // b. Let nextElement be ? Get(array, ! ToString(k)).
             // c. If nextElement is not undefined or null, then
-            if !next.is_null_or_undefined() {
-                // i. Let S be ? ToString(? Invoke(nextElement, "toLocaleString", « locales, options »)).
-                let s = next
-                    .invoke(
-                        js_string!("toLocaleString"),
-                        &[locales.clone(), options.clone()],
-                        context,
-                    )?
-                    .to_string(context)?;
+            //    i. Let S be ? ToString(? Invoke(nextElement, "toLocaleString", « locales, options »)).
+            context.vm.unfinished_strings = length;
+            let s = array.get(k, context).and_then(|next| {
+                if next.is_null_or_undefined() {
+                    return Ok(js_string!());
+                }
+                next.invoke(
+                    js_string!("toLocaleString"),
+                    &[locales.clone(), options.clone()],
+                    context,
+                )?
+                .to_string(context)
+            });
+            context.vm.unfinished_strings = outer;
+            let s = s?;
 
-                // ii. Set R to the string-concatenation of R and S.
-                crate::builtins::String::check_length(r.len().saturating_add(s.len()))?; // FERRITE
-                r.extend(s.iter());
-            }
+            //    ii. Set R to the string-concatenation of R and S.
+            length = length.saturating_add(s.len());
+            crate::builtins::String::check_length(length)?;
+            r.extend(s.iter());
             //     d. Increase k by 1.
         }
         // 7. Return R.

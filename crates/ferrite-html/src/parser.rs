@@ -121,6 +121,17 @@ impl Parser {
         self.tokenizer.insert_input(input);
     }
 
+    /// The bytes of consumed input that are in no node yet because what they
+    /// begin has not ended: a comment, a tag, the text in a table (the
+    /// "pending table character tokens", §13.2.6.4.10)… In constant time.
+    /// Input without an end can make them grow without limit, unlike the
+    /// text of a node (see [`Document::insert_text_before`]).
+    pub fn unfinished_bytes(&self) -> usize {
+        self.tokenizer
+            .unfinished_bytes()
+            .saturating_add(self.tree.pending_table_text_bytes())
+    }
+
     /// The DocumentFragment receiving the nodes of a fragment parse.
     pub fn fragment(&self) -> Option<NodeId> {
         self.fragment

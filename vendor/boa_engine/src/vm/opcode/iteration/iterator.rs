@@ -143,13 +143,21 @@ impl IteratorNext {
             .frame_mut()
             .iterators
             .pop()
-            .expect("iterator stack should have at least an iterator");
+            .js_expect("iterator stack should have at least an iterator")?;
 
-        iterator.step(context)?;
+        // FERRITE: it goes back after an error, too (as done): the handler of a pattern closes
+        // the last iterator, which was that of the loop around the pattern otherwise.
+        // And a pattern does not step an iterator that is done
+        // (<https://tc39.es/ecma262/#sec-runtime-semantics-iteratorbindinginitialization>).
+        let result = if iterator.done() {
+            Ok(true)
+        } else {
+            iterator.step(context)
+        };
 
         context.vm.frame_mut().iterators.push(iterator);
 
-        Ok(())
+        result.map(drop)
     }
 }
 
@@ -249,12 +257,11 @@ impl IteratorValue {
             .frame_mut()
             .iterators
             .pop()
-            .expect("iterator on the call frame must exist");
+            .js_expect("iterator on the call frame must exist")?;
 
-        let iter_value = iterator.value(context)?;
-        context.vm.set_register(value.into(), iter_value);
-
-        context.vm.frame_mut().iterators.push(iterator);
+        let iter_value = iterator.value(context);
+        context.vm.frame_mut().iterators.push(iterator); // FERRITE: as in `IteratorNext`.
+        context.vm.set_register(value.into(), iter_value?);
 
         Ok(())
     }
@@ -362,7 +369,8 @@ impl IteratorToArray {
 
         let mut values = Vec::new();
 
-        loop {
+        // FERRITE: not if it is done, see `IteratorNext`.
+        while !iterator.done() {
             let done = match iterator.step(context) {
                 Ok(done) => done,
                 Err(err) => {

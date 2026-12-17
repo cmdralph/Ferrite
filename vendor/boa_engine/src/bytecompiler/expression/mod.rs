@@ -222,24 +222,20 @@ impl ByteCompiler<'_> {
                 }
                 self.bytecode.emit_jump(start_address);
 
-                self.register_allocator.dealloc(resume_kind);
-                self.register_allocator.dealloc(is_return);
 
+                // FERRITE: a `return()` goes through the handlers, like that of a `yield` (see
+                // `generator_next`), which clear the operands that are pending around this
+                // expression, close the iterators of the loops and patterns around it and run the
+                // `finally` blocks. The delegate's iterator is off the stack here. (Upstream:
+                // closes all iterators of the function, then `self.return(true)`.)
                 self.patch_jump(return_method_undefined);
-                self.patch_jump(resume_return);
-
                 if self.is_async() {
                     self.bytecode.emit_await(dst.variable());
-                    self.bytecode.emit_pop();
-                } else {
-                    self.push_from_register(dst);
+                    self.pop_into_register(&resume_kind);
+                    self.pop_into_register(dst);
+                    self.generator_next(dst, &resume_kind);
                 }
-                self.close_active_iterators();
-
-                // FERRITE: through the handlers, like the `return()` of a `yield` (see
-                // `generator_next`), which clear the operands that are pending around this
-                // expression. (Upstream: `self.return(true)`.)
-                self.pop_into_register(dst);
+                self.patch_jump(resume_return);
                 self.bytecode.emit_set_accumulator(dst.variable());
                 self.bytecode.emit_re_throw();
 
@@ -249,6 +245,8 @@ impl ByteCompiler<'_> {
                 self.emit_type_error("iterator does not have a throw method");
 
                 self.patch_jump(resume_exit);
+                self.register_allocator.dealloc(resume_kind);
+                self.register_allocator.dealloc(is_return);
             }
             Expression::TaggedTemplate(template) => {
                 let this = self.register_allocator.alloc();

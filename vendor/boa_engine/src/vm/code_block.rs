@@ -82,6 +82,8 @@ pub(crate) struct Handler {
     pub(crate) start: Address,
     pub(crate) end: Address,
     pub(crate) environment_count: u32,
+    /// FERRITE: how many iterators of the frame are open where the handler is.
+    pub(crate) iterator_count: u32,
 }
 
 impl Handler {

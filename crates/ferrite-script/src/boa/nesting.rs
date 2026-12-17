@@ -140,7 +140,10 @@
 //! block, a body or an object literal (the scanner follows `function` and
 //! `class` keywords to their bodies), so that a `/` after any other `}`
 //! forks. Legitimate scripts are rejected only by genuinely extreme
-//! nesting (about 250 open brackets).
+//! nesting (about 250 open brackets), or by a line with more than 2^20 code
+//! units between a `/` that may divide or begin a literal and the next one,
+//! since Boa's lexer may read that far as a literal (none of 114 scripts of
+//! more than a megabyte, 14 with a line as long, has more than 2^16 there).
 //!
 //! # Not covered
 //!
@@ -153,16 +156,16 @@
 //! length (0.02 s per megabyte of plain characters, up to 3 s of
 //! case-insensitive classes), and as much again as it is compiled, every
 //! time it is evaluated. It may take up to about 100 bytes of memory per
-//! character as it is lexed and 200 as it is compiled. A source may hold
-//! many such literals. That is left to the watchdog for hung scripts, which
+//! character as it is lexed and 200 as it is compiled, for at most
+//! [`MAX_REGEX_LENGTH`] characters. A source may hold many such literals. That is left to the watchdog for hung scripts, which
 //! cannot interrupt Boa within one literal. The time a regular expression
 //! takes to match is not bounded here at all.
 //!
 //! Regular expressions built from strings at run time (`new RegExp(s)`,
 //! `s.match(p)`, `s.search(p)`, …) are not source text, so they are not
 //! scanned. regress bounds the nesting of their groups, and our patched Boa
-//! their alternations (vendor/README.md, [`runtime_alternations`]). The time
-//! they take, and the memory to compile them, are not bounded; our patched
+//! their length and alternations (vendor/README.md,
+//! [`runtime_alternations`]). The time they take is not bounded; our patched
 //! regress bounds the memory to match them. Nor is JSON text scanned here,
 //! though Boa parses it as a script: Boa bounds its nesting
 //! ([`json_nesting`]).
@@ -193,6 +196,10 @@ const ALTERNATIVE_STACK: usize = 1 << 10;
 /// parses as a script: 2.2 times the 30 KiB measured in a dev build (for
 /// arrays, objects and both, with and without a reviver).
 const JSON_LEVEL_STACK: usize = 64 << 10;
+/// The longest body of a regular expression literal, in code units: the
+/// limit of our patched Boa for the patterns that it compiles. Its lexer has
+/// regress compile a literal before that limit applies.
+const MAX_REGEX_LENGTH: usize = 1 << 20;
 /// The most groups a regular expression literal may nest. regress, which
 /// validates the literals for Boa, rejects deeper nesting (its limit of 256
 /// disjunctions counts the outermost one), but only after a pass over the
@@ -1929,7 +1936,8 @@ impl<'a> Track<'a> {
     /// rejected here if its groups nest deeper than [`MAX_REGEX_NESTING`],
     /// or if it holds more than [`MAX_REGEX_ALTERNATIONS`] `|`s,
     /// [`MAX_REGEX_GROUPS`] groups or [`MAX_REGEX_NAMED_GROUPS`] named
-    /// groups (at the first offending character), or if its named back
+    /// groups (at the first offending character), or if it is longer than
+    /// [`MAX_REGEX_LENGTH`], or if its named back
     /// references would take more memory than [`MAX_REGEX_NAMED_REFERENCES`]
     /// allows or regress more work than [`MAX_REGEX_WORK`]. (Escaped
     /// characters, and those in classes, are no groups or alternations.)
@@ -2078,7 +2086,10 @@ impl<'a> Track<'a> {
             work += WORK_SET_PAIR * units * units;
         }
         let named_references = u64::from(references) * u64::from(named);
-        if work > MAX_REGEX_WORK || named_references > MAX_REGEX_NAMED_REFERENCES {
+        if end - start > MAX_REGEX_LENGTH
+            || work > MAX_REGEX_WORK
+            || named_references > MAX_REGEX_NAMED_REFERENCES
+        {
             // These depend on all of the literal.
             too_deep = too_deep.or(Some(TooDeep { offset: self.pos }));
         }

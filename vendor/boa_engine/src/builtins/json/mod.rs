@@ -629,7 +629,7 @@ impl Json {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         // 1. Let indent be the empty String.
-        let indent = js_string!();
+        // FERRITE: `StateRecord::indent` counts instead.
 
         // 2. Let PropertyList and ReplacerFunction be undefined.
         let mut property_list = None;
@@ -750,17 +750,22 @@ impl Json {
         let mut state = StateRecord {
             replacer_function,
             stack_set: FxHashSet::default(),
-            indent,
+            indent: 0,
             gap,
             property_list,
+            product: Vec::new(),
+            outer: context.vm.unfinished_strings,
         };
 
         // 12. Return ? SerializeJSONProperty(state, the empty String, wrapper).
-        Ok(
-            Self::serialize_json_property(&mut state, js_string!(), &wrapper, context)?
-                .map(Into::into)
-                .unwrap_or_default(),
-        )
+        let has_value =
+            Self::serialize_json_property(&mut state, js_string!(), &wrapper, context);
+        context.vm.unfinished_strings = state.outer; // FERRITE
+        if has_value? {
+            Ok(js_string!(&state.product[..]).into())
+        } else {
+            Ok(JsValue::undefined())
+        }
     }
 
     /// `25.5.2.1 SerializeJSONProperty ( state, key, holder )`
@@ -769,12 +774,18 @@ impl Json {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-serializejsonproperty
+    // FERRITE: appends to `state.product` and returns whether there was a value. (Upstream returns
+    // the string, of which the functions for objects and arrays make longer ones. However short
+    // each is, those of all levels together can fill the memory.)
     fn serialize_json_property(
         state: &mut StateRecord,
         key: JsString,
         holder: &JsObject,
         context: &mut Context,
-    ) -> JsResult<Option<JsString>> {
+    ) -> JsResult<bool> {
+        // FERRITE: for the scripts that are called below.
+        context.vm.unfinished_strings = state.outer.saturating_add(state.product.len());
+
         // 1. Let value be ? Get(holder, key).
         let mut value = holder.get(key.clone(), context)?;
 
@@ -822,43 +833,46 @@ impl Json {
             else if obj.is::<RawJson>() {
                 // i. Return the value of the "rawJSON" property of value.
                 let raw = obj.get(js_string!("rawJSON"), context)?;
-                return Ok(raw.as_string());
+                return match raw.as_string() {
+                    Some(raw) => state.push_string(&raw),
+                    None => Ok(false),
+                };
             }
         }
 
         // 5. If value is null, return "null".
         if value.is_null() {
-            return Ok(Some(js_string!("null")));
+            return state.push_string(&js_string!("null"));
         }
 
         // 6. If value is true, return "true".
         // 7. If value is false, return "false".
         if value.is_boolean() {
-            return Ok(Some(js_string!(if value.to_boolean() {
+            return state.push_string(&js_string!(if value.to_boolean() {
                 "true"
             } else {
                 "false"
-            })));
+            }));
         }
 
         // 8. If Type(value) is String, return QuoteJSONString(value).
         if let Some(s) = value.as_string() {
-            return Ok(Some(Self::quote_json_string(&s)?));
+            Self::quote_json_string(state, &s)?;
+            return Ok(true);
         }
 
         // 9. If Type(value) is Number, then
         if let Some(n) = value.as_number() {
             // a. If value is finite, return ! ToString(value).
             if n.is_finite() {
-                return Ok(Some(
-                    value
-                        .to_string(context)
-                        .js_expect("ToString should never fail here")?,
-                ));
+                let number = value
+                    .to_string(context)
+                    .js_expect("ToString should never fail here")?;
+                return state.push_string(&number);
             }
 
             // b. Return "null".
-            return Ok(Some(js_string!("null")));
+            return state.push_string(&js_string!("null"));
         }
 
         // 10. If Type(value) is BigInt, throw a TypeError exception.
@@ -875,15 +889,16 @@ impl Json {
             // a. Let isArray be ? IsArray(value).
             // b. If isArray is true, return ? SerializeJSONArray(state, value).
             // c. Return ? SerializeJSONObject(state, value).
-            return if obj.is_array_abstract()? {
-                Ok(Some(Self::serialize_json_array(state, &obj, context)?))
+            if obj.is_array_abstract()? {
+                Self::serialize_json_array(state, &obj, context)?;
             } else {
-                Ok(Some(Self::serialize_json_object(state, &obj, context)?))
-            };
+                Self::serialize_json_object(state, &obj, context)?;
+            }
+            return Ok(true);
         }
 
         // 12. Return undefined.
-        Ok(None)
+        Ok(false)
     }
 
     /// `25.5.2.2 QuoteJSONString ( value )`
@@ -892,16 +907,19 @@ impl Json {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-quotejsonstring
-    // FERRITE: fallible; the result can be six times as long.
-    fn quote_json_string(value: &JsString) -> JsResult<JsString> {
+    // FERRITE: appends to `state.product`; fallible, the result can be six times as long.
+    fn quote_json_string(state: &mut StateRecord, value: &JsString) -> JsResult<()> {
         let mut buf = [0; 2];
+        state.check_length(value.len() + 2)?;
+        let outer = state.outer;
+        let product = &mut state.product;
         // 1. Let product be the String value consisting solely of the code unit 0x0022 (QUOTATION MARK).
-        let mut product = Vec::with_capacity(value.len() + 2);
+        product.reserve(value.len() + 2);
         product.push('"' as u16);
 
         // 2. For each code point C of ! StringToCodePoints(value), do
         for code_point in value.code_points() {
-            crate::builtins::String::check_length(product.len())?; // FERRITE
+            crate::builtins::String::check_length(outer.saturating_add(product.len()))?; // FERRITE
             match code_point {
                 // a. If C is listed in the "Code Point" column of Table 73, then
                 // i. Set product to the string-concatenation of product and the
@@ -954,7 +972,7 @@ impl Json {
         product.push('"' as u16);
 
         // 4. Return product.
-        Ok(js_string!(&product[..]))
+        Ok(())
     }
 
     /// `25.5.2.4 SerializeJSONObject ( state, value )`
@@ -967,7 +985,7 @@ impl Json {
         state: &mut StateRecord,
         value: &JsObject,
         context: &mut Context,
-    ) -> JsResult<JsString> {
+    ) -> JsResult<()> {
         // 1. If state.[[Stack]] contains value, throw a TypeError exception because the structure is cyclical.
         if !state.stack_set.insert(value.clone()) {
             return Err(JsNativeError::typ()
@@ -976,10 +994,8 @@ impl Json {
         }
 
         // 3. Let stepback be state.[[Indent]].
-        let stepback = state.indent.clone();
-
         // 4. Set state.[[Indent]] to the string-concatenation of state.[[Indent]] and state.[[Gap]].
-        state.indent = js_string!(&state.indent, &state.gap);
+        state.indent += 1;
 
         // 5. If state.[[PropertyList]] is not undefined, then
         let k = if let Some(p) = &state.property_list {
@@ -1016,18 +1032,32 @@ impl Json {
             }
         };
 
-        // FERRITE: `partial` and `final` are one buffer, whose length is checked as it grows:
-        // upstream makes a list of the members, joins them and copies the result, and a separator
-        // has a line break and the indentation.
+        // FERRITE: `partial` and `final` are the end of `state.product`, whose length is checked
+        // as it grows.
         // 7. Let partial be a new empty List.
-        let indent = state.indent.to_vec();
-        let mut r#final = utf16!("{").to_vec();
+        state.push_units(utf16!("{"))?;
+        let mut empty = true;
 
         // 8. For each element P of K, do
         for p in &k {
+            // i. Let member be QuoteJSONString(P).
+            // ii. Set member to the string-concatenation of member and ":".
+            // iii. If state.[[Gap]] is not the empty String, then
+            //     1. Set member to the string-concatenation of member and the code unit 0x0020 (SPACE).
+            let end = state.product.len();
+            if !empty {
+                state.push_units(utf16!(","))?;
+            }
+            state.push_line_break(state.indent)?;
+            Self::quote_json_string(state, p)?;
+            state.push_units(if state.gap.is_empty() {
+                utf16!(":")
+            } else {
+                utf16!(": ")
+            })?;
+
             // a. Let strP be ? SerializeJSONProperty(state, P, value).
-            let str_p = Self::serialize_json_property(state, p.clone(), value, context);
-            let str_p = match str_p {
+            let has_value = match Self::serialize_json_property(state, p.clone(), value, context) {
                 Ok(v) => v,
                 Err(e) => {
                     let removed = state.stack_set.remove(value);
@@ -1037,32 +1067,12 @@ impl Json {
             };
 
             // b. If strP is not undefined, then
-            if let Some(str_p) = str_p {
-                // i. Let member be QuoteJSONString(P).
-                // ii. Set member to the string-concatenation of member and ":".
-                // iii. If state.[[Gap]] is not the empty String, then
-                //     1. Set member to the string-concatenation of member and the code unit 0x0020 (SPACE).
+            if has_value {
                 // iv. Set member to the string-concatenation of member and strP.
                 // v. Append member to partial.
-                let key = Self::quote_json_string(p)?;
-                crate::builtins::String::check_length(
-                    [indent.len(), key.len(), str_p.len(), 4]
-                        .iter()
-                        .fold(r#final.len(), |sum, len| sum.saturating_add(*len)),
-                )?;
-                if r#final.len() > 1 {
-                    r#final.push(u16::from(b','));
-                }
-                if !state.gap.is_empty() {
-                    r#final.push(u16::from(b'\n'));
-                    r#final.extend_from_slice(&indent);
-                }
-                r#final.extend(key.iter());
-                r#final.push(u16::from(b':'));
-                if !state.gap.is_empty() {
-                    r#final.push(u16::from(b' '));
-                }
-                r#final.extend(str_p.iter());
+                empty = false;
+            } else {
+                state.product.truncate(end);
             }
         }
 
@@ -1074,21 +1084,19 @@ impl Json {
         //    b. Else,
         //       iii. Let final be the string-concatenation of "{", the code unit 0x000A (LINE FEED),
         //            state.[[Indent]], properties, the code unit 0x000A (LINE FEED), stepback, and "}".
-        if r#final.len() > 1 && !state.gap.is_empty() {
-            r#final.push(u16::from(b'\n'));
-            r#final.extend(stepback.iter());
-        }
-        r#final.push(u16::from(b'}'));
-
         // 12. Set state.[[Indent]] to stepback.
-        state.indent = stepback;
+        state.indent -= 1;
+        if !empty {
+            state.push_line_break(state.indent)?;
+        }
+        state.push_units(utf16!("}"))?;
 
         // 11. Remove value from state.[[Stack]].
         let removed = state.stack_set.remove(value);
         debug_assert!(removed);
 
         // 13. Return final.
-        Ok(js_string!(&r#final[..]))
+        Ok(())
     }
 
     /// `25.5.2.5 SerializeJSONArray ( state, value )`
@@ -1101,7 +1109,7 @@ impl Json {
         state: &mut StateRecord,
         value: &JsObject,
         context: &mut Context,
-    ) -> JsResult<JsString> {
+    ) -> JsResult<()> {
         // 1. If state.[[Stack]] contains value, throw a TypeError exception because the structure is cyclical.
         if !state.stack_set.insert(value.clone()) {
             return Err(JsNativeError::typ()
@@ -1110,10 +1118,8 @@ impl Json {
         }
 
         // 3. Let stepback be state.[[Indent]].
-        let stepback = state.indent.clone();
-
         // 4. Set state.[[Indent]] to the string-concatenation of state.[[Indent]] and state.[[Gap]].
-        state.indent = js_string!(&state.indent, &state.gap);
+        state.indent += 1;
 
         // 6. Let len be ? LengthOfArrayLike(value).
         let len = match value.length_of_array_like(context) {
@@ -1128,51 +1134,47 @@ impl Json {
         // FERRITE: see `serialize_json_object` for the buffer. An element takes at least one code
         // unit, so that a length that a script only writes down is refused at once, as in V8.
         // 5. Let partial be a new empty List.
-        let indent = state.indent.to_vec();
-        let separator = if state.gap.is_empty() { 1 } else { indent.len() + 2 };
-        crate::builtins::String::check_length(
+        let separator = if state.gap.is_empty() {
+            1
+        } else {
+            state.indent * state.gap.len() + 2
+        };
+        state.check_length(
             usize::try_from(len)
                 .unwrap_or(usize::MAX)
                 .saturating_mul(separator + 1)
                 .saturating_sub(separator),
         )?;
-        let mut r#final = utf16!("[").to_vec();
+        state.push_units(utf16!("["))?;
 
         // 7. Let index be 0.
         let mut index = 0;
 
         // 8. Repeat, while index < len,
         while index < len {
+            if index > 0 {
+                state.push_units(utf16!(","))?;
+            }
+            state.push_line_break(state.indent)?;
+
             // a. Let strP be ? SerializeJSONProperty(state, ! ToString(𝔽(index)), value).
-            let str_p = Self::serialize_json_property(state, index.into(), value, context);
-            let str_p = match str_p {
-                Ok(v) => v,
-                Err(e) => {
-                    let removed = state.stack_set.remove(value);
-                    debug_assert!(removed);
-                    return Err(e);
-                }
-            };
+            let has_value =
+                match Self::serialize_json_property(state, index.into(), value, context) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let removed = state.stack_set.remove(value);
+                        debug_assert!(removed);
+                        return Err(e);
+                    }
+                };
 
             // b. If strP is undefined, then
             //     i. Append "null" to partial.
             // c. Else,
             //     i. Append strP to partial.
-            let str_p = str_p.unwrap_or_else(|| js_string!("null"));
-            crate::builtins::String::check_length(
-                r#final
-                    .len()
-                    .saturating_add(separator)
-                    .saturating_add(str_p.len()),
-            )?;
-            if index > 0 {
-                r#final.push(u16::from(b','));
+            if !has_value {
+                state.push_units(utf16!("null"))?;
             }
-            if !state.gap.is_empty() {
-                r#final.push(u16::from(b'\n'));
-                r#final.extend_from_slice(&indent);
-            }
-            r#final.extend(str_p.iter());
 
             // d. Set index to index + 1.
             index += 1;
@@ -1186,30 +1188,72 @@ impl Json {
         //    b. Else,
         //       iii. Let final be the string-concatenation of "[", the code unit 0x000A (LINE FEED),
         //            state.[[Indent]], properties, the code unit 0x000A (LINE FEED), stepback, and "]".
-        if len > 0 && !state.gap.is_empty() {
-            r#final.push(u16::from(b'\n'));
-            r#final.extend(stepback.iter());
-        }
-        r#final.push(u16::from(b']'));
-
         // 12. Set state.[[Indent]] to stepback.
-        state.indent = stepback;
+        state.indent -= 1;
+        if len > 0 {
+            state.push_line_break(state.indent)?;
+        }
+        state.push_units(utf16!("]"))?;
 
         // 11. Remove value from state.[[Stack]].
         let removed = state.stack_set.remove(value);
         debug_assert!(removed);
 
         // 13. Return final.
-        Ok(js_string!(&r#final[..]))
+        Ok(())
     }
 }
 
 struct StateRecord {
     replacer_function: Option<JsObject>,
     stack_set: FxHashSet<JsObject>,
-    indent: JsString,
+    /// FERRITE: how many times `gap` is repeated. (Upstream: that string, at every level.)
+    indent: usize,
     gap: JsString,
     property_list: Option<Vec<JsString>>,
+    /// FERRITE: the result so far, of all levels.
+    product: Vec<u16>,
+    /// FERRITE: `Vm::unfinished_strings` at the start.
+    outer: usize,
+}
+
+// FERRITE: what grows the result checks its length.
+impl StateRecord {
+    /// Can the result grow by `more`?
+    fn check_length(&self, more: usize) -> JsResult<()> {
+        crate::builtins::String::check_length(
+            self.outer
+                .saturating_add(self.product.len())
+                .saturating_add(more),
+        )
+    }
+
+    fn push_units(&mut self, units: &[u16]) -> JsResult<()> {
+        self.check_length(units.len())?;
+        self.product.extend_from_slice(units);
+        Ok(())
+    }
+
+    /// Returns `true`: it is a value.
+    fn push_string(&mut self, string: &JsString) -> JsResult<bool> {
+        self.check_length(string.len())?;
+        self.product.extend(string.iter());
+        Ok(true)
+    }
+
+    /// A line break and `indent` gaps, unless the gap is empty.
+    fn push_line_break(&mut self, indent: usize) -> JsResult<()> {
+        if self.gap.is_empty() {
+            return Ok(());
+        }
+        let length = indent.saturating_mul(self.gap.len()).saturating_add(1);
+        self.check_length(length)?;
+        self.product.push(u16::from(b'\n'));
+        for _ in 0..indent {
+            self.product.extend(self.gap.iter());
+        }
+        Ok(())
+    }
 }
 
 /// FERRITE: how deep the arrays and objects of a valid JSON text nest.

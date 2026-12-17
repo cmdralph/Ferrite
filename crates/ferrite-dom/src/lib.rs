@@ -21,6 +21,7 @@ pub mod tree;
 pub use atom::{Atom, atoms};
 pub use document::{
     Ancestors, ChangeStamps, Children, Descendants, Document, DocumentKind, HierarchyError,
+    MAX_TEXT_BYTES,
 };
 pub use mutation::{MAX_JOURNAL, Mutation, Mutations};
 pub use node::{

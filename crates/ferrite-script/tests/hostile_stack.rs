@@ -316,6 +316,34 @@ const ALLOCATIONS: &[(&str, End, &str)] = &[
         Fine,
         "let n = 0; try { JSON.stringify(new Proxy([], { get(t, k) { if (k === 'length') return 2 ** 28 - 12; if (n++ > 10) throw 1; } })); } catch (e) { if (e !== 1) throw e; }",
     ),
+    // The levels around an array or object count, too: no element is visited.
+    (
+        "JSON.stringify of a long array-like in another array",
+        TooLarge,
+        "JSON.stringify([[new Proxy([], { get(t, k) { if (k === 'length') return 2 ** 28 - 12; if (k !== 'toJSON') throw 1; } })]])",
+    ),
+    (
+        "toLocaleString of a long array-like in another one",
+        TooLarge,
+        "let inner = new Proxy([], { get(t, k) { if (k === 'length') return 2 ** 27; if (k === 'toLocaleString') return t[k]; throw 1; } }); Array.prototype.toLocaleString.call({ length: 2 ** 27, 0: inner })",
+    ),
+    // So does what is unfinished when one of them calls a script that calls them again.
+    (
+        "JSON.stringify of a long array-like in toJSON",
+        TooLarge,
+        "JSON.stringify([[{ toJSON() { return JSON.stringify(new Proxy([], { get(t, k) { if (k === 'length') return 2 ** 28 - 12; if (k !== 'toJSON') throw 1; } })); } }]])",
+    ),
+    (
+        "toLocaleString of a long array-like in a getter",
+        TooLarge,
+        "let inner = new Proxy([], { get(t, k) { if (k === 'length') return 2 ** 27; throw 1; } }); Array.prototype.toLocaleString.call({ length: 2 ** 27, get 0() { return Array.prototype.toLocaleString.call(inner); } })",
+    ),
+    (
+        "JSON.stringify and toLocaleString: an error is not unfinished",
+        Fine,
+        "let n = 0; let long = { length: 2 ** 27, get 0() { throw 1; } }, like = new Proxy([], { get(t, k) { if (k === 'length') return 2 ** 28 - 12; if (k !== 'toJSON') throw 1; } });\
+         for (let i = 0; i < 9; i++) { try { Array.prototype.toLocaleString.call(long); } catch (e) { n += e; } try { JSON.stringify(like); } catch (e) { n += e; } } if (n !== 18) throw n;",
+    ),
     // Too long whatever its elements are (V8 also refuses these at once).
     (
         "JSON.stringify of a longer array-like",
@@ -745,6 +773,18 @@ fn results_below_the_limits() {
             (
                 "JSON.stringify({ u: undefined }, null, 2) + JSON.stringify({ b: 1, a: 2, c: 3 }, ['a', 'b'], 1)",
                 "{}{\n \"a\": 2,\n \"b\": 1\n}",
+            ),
+            (
+                "JSON.stringify({ a: [() => 1, { b: undefined, c: { d: undefined } }], e() {}, f: 1n < 2 }, null, ' ')",
+                "{\n \"a\": [\n  null,\n  {\n   \"c\": {}\n  }\n ],\n \"f\": true\n}",
+            ),
+            (
+                "typeof JSON.stringify(() => 1) + JSON.stringify('\\ud83d\\ude00\\ud800\"\\n') + JSON.stringify(-0) + JSON.stringify([NaN, null, new String('s')])",
+                "undefined\"\u{1f600}\\ud800\\\"\\n\"0[null,null,\"s\"]",
+            ),
+            (
+                "[1, [2, [], [3, null, 4]], , 'x'].toLocaleString() + (() => { try { [{ toLocaleString() { throw 1; } }].toLocaleString(); } catch { return '|' + [1, 2].toLocaleString(); } })()",
+                "1, 2, , 3, , 4, , x|1, 2",
             ),
             (
                 "/(a)*b/.exec('a'.repeat(2 ** 20) + 'b')[0].length + /(?=(a)*b)(?!(a)*c)/.exec('a'.repeat(1e6) + 'b')[1]",

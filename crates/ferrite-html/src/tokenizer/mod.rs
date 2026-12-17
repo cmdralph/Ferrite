@@ -142,6 +142,8 @@ pub struct Tokenizer {
     tag_name: String,
     tag_self_closing: bool,
     tag_attrs: Vec<TagAttribute>,
+    /// Bytes in `tag_attrs` without the value of the last one, which may grow.
+    tag_attrs_bytes: usize,
     /// Name of the attribute currently in the attribute name state.
     attr_name: String,
     /// The current attribute was a duplicate and has been removed from the
@@ -202,6 +204,7 @@ impl Tokenizer {
             tag_name: String::new(),
             tag_self_closing: false,
             tag_attrs: Vec::new(),
+            tag_attrs_bytes: 0,
             attr_name: String::new(),
             attr_dropped: false,
             attr_scratch: String::new(),
@@ -298,6 +301,40 @@ impl Tokenizer {
         }
     }
 
+    /// The bytes held for the token that the input so far has begun and not
+    /// ended (a comment, a tag…), in constant time. Text is no such token:
+    /// [`Tokenizer::next_token`] returns what there is of it.
+    pub fn unfinished_bytes(&self) -> usize {
+        if matches!(
+            self.state,
+            TokState::Data
+                | TokState::Rcdata
+                | TokState::Rawtext
+                | TokState::ScriptData
+                | TokState::Plaintext
+                | TokState::CdataSection
+        ) {
+            return 0;
+        }
+        let doctype = &self.doctype;
+        [&doctype.name, &doctype.public_id, &doctype.system_id]
+            .into_iter()
+            .flatten()
+            .chain([
+                &self.tag_name,
+                &self.attr_name,
+                &self.attr_scratch,
+                &self.comment,
+                &self.pi_target,
+                &self.pi_data,
+                &self.temp,
+            ])
+            .chain(self.tag_attrs.last().map(|a| &a.value))
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(self.tag_attrs_bytes)
+    }
+
     /// Takes the parse errors reported so far, in input order (at most
     /// [`MAX_RECORDED_ERRORS`] since the last call).
     pub fn take_errors(&mut self) -> Vec<ParseError> {
@@ -361,6 +398,7 @@ impl Tokenizer {
         self.tag_name.clear();
         self.tag_self_closing = false;
         self.tag_attrs.clear();
+        self.tag_attrs_bytes = 0;
         self.reset_attr_set();
         self.attr_dropped = false;
     }
@@ -371,6 +409,11 @@ impl Tokenizer {
             self_closing: self.tag_self_closing,
             attrs: std::mem::take(&mut self.tag_attrs),
         };
+        // Nothing of it counts in `unfinished_bytes` any more.
+        self.tag_name.clear();
+        self.attr_name.clear();
+        self.attr_scratch.clear();
+        self.tag_attrs_bytes = 0;
         self.reset_attr_set();
         match self.tag_kind {
             TagKind::Start => {
@@ -438,6 +481,8 @@ impl Tokenizer {
         if !self.attr_set.is_empty() {
             self.attr_set.insert(name.clone());
         }
+        let last_value = self.tag_attrs.last().map_or(0, |a| a.value.len());
+        self.tag_attrs_bytes += last_value + self.attr_name.len();
         self.tag_attrs.push(TagAttribute {
             name,
             value: String::new(),

@@ -238,6 +238,7 @@ impl ByteCompiler<'_> {
                 self.bytecode
                     .emit_value_not_null_or_undefined(object.variable());
                 self.bytecode.emit_get_iterator(object.variable());
+                self.current_open_iterators_count += 1; // FERRITE
 
                 let handler_index = self.push_handler();
                 for element in pattern.bindings() {
@@ -247,26 +248,11 @@ impl ByteCompiler<'_> {
                 let no_exception_thrown = self.jump();
                 self.patch_handler(handler_index);
 
-                let has_exception = self.register_allocator.alloc();
-                let exception = self.register_allocator.alloc();
-                self.bytecode
-                    .emit_maybe_exception(has_exception.variable(), exception.variable());
-
-                let iterator_close_handler = self.push_handler();
-                self.iterator_close(false);
-                self.patch_handler(iterator_close_handler);
-
-                let jump = self.jump_if_false(&has_exception);
-                self.register_allocator.dealloc(has_exception);
-
-                self.bytecode.emit_throw(exception.variable());
-                self.register_allocator.dealloc(exception);
-
-                self.patch_jump(jump);
-                self.bytecode.emit_re_throw();
+                self.close_iterator_and_rethrow(false); // FERRITE: moved there
 
                 self.patch_jump(no_exception_thrown);
 
+                self.current_open_iterators_count -= 1; // FERRITE
                 self.iterator_close(false);
             }
         }
