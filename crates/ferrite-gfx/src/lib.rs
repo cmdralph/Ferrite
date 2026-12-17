@@ -14,7 +14,7 @@ pub use compat::{CompatArea, CompatEntry, CompatLog};
 pub use geometry::{CornerRadii, Point, Rect, SideOffsets, Size, Transform2D};
 pub use image::{ImageData, ImageKey};
 pub use text::{
-    FamilyName, FontDescriptor, FontError, FontId, FontMetrics, FontStretch, FontStyle, FontWeight,
-    GenericFamily, GlyphBitmap, GlyphId, GlyphRasterRequest, GlyphRasterizer, ShapedGlyph,
-    ShapedText, TextMeasurer,
+    FamilyName, FontAnnouncement, FontDescriptor, FontError, FontId, FontMetrics, FontRecipe,
+    FontStretch, FontStyle, FontWeight, GenericFamily, GlyphBitmap, GlyphId, GlyphRasterRequest,
+    GlyphRasterizer, ShapedGlyph, ShapedText, TextMeasurer, find_announced,
 };
