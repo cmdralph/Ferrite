@@ -440,18 +440,25 @@ fn pages_that_navigate_while_they_load_or_unload_and_encoding_restarts() {
                  addEventListener('pagehide',()=>{location.href='/b'})</script>",
             ),
             "/b" => page("B", "b"),
+            // The declaration comes after the first 1,024 bytes: the page
+            // is parsed again with the encoding it names (the same URL is
+            // committed twice).
             "/latin" => Resp::new(
                 200,
                 "text/html",
-                b"<!DOCTYPE html><title>l</title><body>caf\xe9</body><meta charset=windows-1252>"
-                    .to_vec(),
+                [
+                    b"<!DOCTYPE html><title>l</title>".to_vec(),
+                    vec![b' '; 1500],
+                    b"<meta charset=windows-1252><body>caf\xe9".to_vec(),
+                ]
+                .concat(),
             ),
             "/sjis" => Resp::new(
                 200,
                 "text/html",
                 [
                     b"<!DOCTYPE html><title>s</title>".to_vec(),
-                    vec![b' '; 100],
+                    vec![b' '; 1500],
                     b"<meta charset=shift_jis><p>\x82\xa0".to_vec(),
                 ]
                 .concat(),
@@ -459,7 +466,7 @@ fn pages_that_navigate_while_they_load_or_unload_and_encoding_restarts() {
             _ => Resp::not_found(),
         }
     }
-    walk(
+    let report = walk(
         "pages that navigate",
         handler,
         &[
@@ -474,6 +481,15 @@ fn pages_that_navigate_while_they_load_or_unload_and_encoding_restarts() {
             step(Act::Forward),
         ],
     );
+    // The encoding restart is the engine's own: the page is parsed again
+    // and commits once, so that the bar sees one document.
+    for step in [5, 6] {
+        let commits = report[step]
+            .iter()
+            .filter(|l| l.starts_with("Committed"))
+            .count();
+        assert_eq!(commits, 1, "{:#?}", report[step]);
+    }
 }
 
 #[test]
@@ -537,6 +553,9 @@ fn a_tab_that_showed_a_thousand_documents_goes_back_through_them() {
     }
 }
 
+/// The panic trigger is process-wide: the tests that set it take turns.
+static PANIC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn titled(sink: &FakeSink, title: &str) -> Vec<EngineEvent> {
     sink.wait_for(title, |e| {
         e.iter()
@@ -547,6 +566,7 @@ fn titled(sink: &FakeSink, title: &str) -> Vec<EngineEvent> {
 #[test]
 fn a_page_that_panics_shows_the_crash_page_and_the_tab_goes_on() {
     // Process-wide, but only for URLs with this in them.
+    let _lock = PANIC.lock().unwrap_or_else(|e| e.into_inner());
     ferrite_engine::testing::set_panic_trigger(Some("panic-me"));
     let server = Server::start(|req| match req.path.as_str() {
         "/a" => page("A", "a"),
@@ -681,13 +701,51 @@ fn a_nearly_full_area_of_cjk_text_is_overwritten_and_thousands_of_writes_are_not
         input: server.url("/many")
     }));
     let start_time = Instant::now();
-    sink.wait_for_within(Duration::from_secs(120), "25,000 writes", |e| {
+    sink.wait_for_within(Duration::from_secs(60), "25,000 writes", |e| {
         e.iter()
             .any(|e| matches!(e, EngineEvent::TitleChanged(t) if t.starts_with("many")))
     });
-    eprintln!("25,000 writes took {:?}", start_time.elapsed());
+    // At the old cost of a write (one event and one notice, 1.1 tokens at
+    // 2,000 a second after a burst of 4,000) 25,000 writes took 10 s and
+    // more; now a call is a tenth of an event and the engine's own pace.
+    assert!(
+        start_time.elapsed() < Duration::from_secs(5),
+        "25,000 writes took {:?}",
+        start_time.elapsed()
+    );
     assert_eq!(
         sink.titles().last().map(String::as_str),
         Some("many 51 v24999")
+    );
+}
+
+#[test]
+fn a_crash_page_in_the_process_differs_from_the_threads_by_one_committed() {
+    // The engine commits its crash page without telling the UI (the thread
+    // engine's bar keeps the last document); the browser tells the UI of
+    // every commit it accepts, so over the pipe the UI is told of the crash
+    // page's document as well (`Internal`, so no lock). Both show `Crashed`.
+    let _lock = PANIC.lock().unwrap_or_else(|e| e.into_inner());
+    ferrite_engine::testing::set_panic_trigger(Some("panic-me-too"));
+    let steps = [typed("http://$/a"), typed("http://$/panic-me-too")];
+    let handler = |req: &common::Req| match req.path.as_str() {
+        "/a" => page("A", "a"),
+        "/panic-me-too" => page("panics", "x"),
+        _ => Resp::not_found(),
+    };
+    let (ts, ps) = (Server::start(handler), Server::start(handler));
+    let thread = run(false, &ts, &steps);
+    let process = run(true, &ps, &steps);
+    ferrite_engine::testing::set_panic_trigger(None);
+    assert_eq!(thread[0], process[0]);
+    assert!(thread[1].iter().any(|l| l.starts_with("Crashed")));
+    assert!(process[1].iter().any(|l| l.starts_with("Crashed")));
+    // The one difference: after `Crashed` the process UI is told that the
+    // tab is at the document it recovered with (the one before, with the
+    // lock the browser saw for it). The crash overlay stays.
+    assert_eq!(process[1].len(), thread[1].len() + 1, "{process:#?}");
+    assert_eq!(
+        process[1].last().map(String::as_str),
+        Some("Committed $/a Insecure")
     );
 }

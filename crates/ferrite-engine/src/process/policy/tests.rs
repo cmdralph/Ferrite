@@ -1932,3 +1932,113 @@ fn back_reaches_the_entries_a_burst_of_push_states_made_without_the_browser_hear
     };
     t.policy.event(&mut second).expect("the second step");
 }
+
+#[test]
+fn a_step_of_the_history_buys_one_fetch_of_an_unheard_of_page() {
+    // A taken-over renderer that was given one Back must not make any
+    // number of requests as the user's own navigations.
+    let mut t = Tab::new();
+    web_page(&mut t);
+    let mut moved = EngineEvent::DocumentUrlChanged {
+        url: "https://a.example/route/9".into(),
+        security: SecurityState::Insecure,
+    };
+    t.policy.event(&mut moved).expect("pushState");
+    t.visit(
+        "https://b.example/",
+        "https://b.example/",
+        "https://b.example/",
+    );
+    // No step, no fetch.
+    blocked(
+        t.policy
+            .authorize(80, &mut Tab::browser_request("https://a.example/x")),
+    );
+    t.policy.command(&EngineCommand::GoBack);
+    t.policy
+        .authorize(81, &mut Tab::browser_request("https://a.example/route/3"))
+        .expect("the step leads to an entry nobody told the browser of");
+    // The same page again is the same step; others are not.
+    t.policy
+        .authorize(82, &mut Tab::browser_request("https://a.example/route/3"))
+        .expect("the same page");
+    for (id, other) in [
+        (83, "https://a.example/route/4"),
+        (84, "https://b.example/admin"),
+        (85, "https://bank.example/"),
+    ] {
+        blocked(t.policy.authorize(id, &mut Tab::browser_request(other)));
+    }
+    t.policy.finished(81);
+    t.policy.finished(82);
+    t.commit("https://a.example/route/3").expect("the page");
+    // The commit ended the step: nothing is left of it.
+    blocked(
+        t.policy
+            .authorize(86, &mut Tab::browser_request("https://a.example/route/5")),
+    );
+    // Two steps buy two pages, and no third.
+    t.policy.command(&EngineCommand::GoBack);
+    t.policy.command(&EngineCommand::GoBack);
+    t.policy
+        .authorize(87, &mut Tab::browser_request("https://a.example/route/2"))
+        .expect("first");
+    t.policy
+        .authorize(88, &mut Tab::browser_request("https://a.example/route/1"))
+        .expect("second");
+    blocked(
+        t.policy
+            .authorize(89, &mut Tab::browser_request("https://a.example/route/0")),
+    );
+    t.policy.finished(87);
+    t.commit("https://a.example/route/2").expect("first commit");
+    t.policy.finished(88);
+    t.commit("https://a.example/route/1")
+        .expect("second commit");
+    blocked(
+        t.policy
+            .authorize(90, &mut Tab::browser_request("https://a.example/route/0")),
+    );
+}
+
+#[test]
+fn two_quick_steps_back_through_local_pages_both_work() {
+    // The credit of a local page is used once, by the fetch, and the commit
+    // does not spend it again.
+    let mut t = Tab::new();
+    let (a, b) = ("file:///tmp/a.html", "file:///tmp/b.html");
+    t.visit(a, a, a);
+    t.visit(b, b, b);
+    web_page(&mut t);
+    t.policy.command(&EngineCommand::GoBack);
+    t.policy.command(&EngineCommand::GoBack);
+    t.fetch_document(Tab::browser_request(b), b).expect("first");
+    t.commit(b).expect("commit first");
+    t.fetch_document(Tab::browser_request(a), a)
+        .expect("second");
+    t.commit(a).expect("commit second");
+    // And no more.
+    let mut again = Tab::browser_request(b);
+    blocked(t.policy.authorize(99, &mut again));
+}
+
+#[test]
+fn a_typed_host_without_a_scheme_may_fall_back_to_http() {
+    // `example.org` is tried as https first and as http if that fails: both
+    // are what the user typed.
+    let mut t = Tab::new();
+    t.policy.command(&EngineCommand::Navigate {
+        input: "example.org/path".into(),
+    });
+    for target in ["https://example.org/path", "http://example.org/path"] {
+        t.policy
+            .authorize(1, &mut Tab::browser_request(target))
+            .unwrap_or_else(|e| panic!("{target}: {e:?}"));
+        t.policy.finished(1);
+    }
+    blocked(
+        t.policy
+            .authorize(2, &mut Tab::browser_request("http://example.org/other")),
+    );
+    t.commit("http://example.org/path").expect("the fallback");
+}

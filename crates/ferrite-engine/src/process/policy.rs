@@ -20,7 +20,10 @@
 //! - A step of the history may lead to a web page of the origin of a
 //!   document this tab showed even if the browser never heard of its URL:
 //!   a document that pushes a burst of URLs reports only the last one, and
-//!   the entries before it are known to the renderer's history alone.
+//!   the entries before it are known to the renderer's history alone. Each
+//!   step buys one such fetch (the credit is spent by the commit that ends
+//!   it), so a renderer that was given one Back cannot make any number of
+//!   requests as the user's own navigations.
 //! - A request carries the committed document's origin and top-level site,
 //!   and the document's right to local schemes; the browser sets them, and a
 //!   wrong origin is refused. A document of an opaque origin (`data:`,
@@ -335,6 +338,13 @@ pub(crate) struct Policy {
     /// Steps of the history (Back, Forward, Reload) the user asked for and
     /// that have not led anywhere local yet.
     steps: usize,
+    /// How many of those credits fetches were allowed under (one fetch
+    /// each, spent by the commit that ends the step).
+    used: usize,
+    /// The URL the browser let through under a credit though it had never
+    /// heard of it (see [`Policy::step_to`]): fetching it again is the same
+    /// step.
+    leading: Option<u64>,
     /// Resources the committed document loaded: what its requests may name
     /// as their referrer, besides the document itself.
     loaded: Recent,
@@ -359,6 +369,8 @@ impl Policy {
             fetches: HashMap::new(),
             typed: VecDeque::new(),
             steps: 0,
+            used: 0,
+            leading: None,
             loaded: Recent::new(MAX_LOADED),
             visited: Recent::new(MAX_VISITED),
         }
@@ -377,27 +389,44 @@ impl Policy {
         self.asked.contains(key) || self.moved.contains(key)
     }
 
-    /// Whether a step of the history (which the user asked for and which
-    /// has not led anywhere yet) may lead to this web page: a document that
-    /// pushed a burst of URLs reports only the last of them, and the
-    /// entries before it are known only to the renderer's history, but they
-    /// are of the origin of a document this tab showed.
+    /// Whether a step of the history that no fetch was allowed for yet may
+    /// lead to this web page: a document that pushes a burst of URLs
+    /// reports only the last of them, and the entries before it are known
+    /// to the renderer's history alone, but they are of the origin of a
+    /// document this tab showed.
     fn step_to(&self, url: &Url) -> bool {
-        self.steps > 0
+        self.used < self.steps
             && matches!(url.scheme(), "http" | "https")
             && self.visited.contains(self.hasher.hash_one(url.origin()))
     }
 
-    /// Whether the user asked for this URL (see [`Policy::user_asked`]) or
-    /// it is where a step of the history may lead.
-    fn user_asked_url(&self, url: &Url, key: u64) -> bool {
-        self.user_asked(key) || self.step_to(url)
+    /// Whether the browser may fetch this page for the user: the user asked
+    /// for it in this tab, or a step of the history leads to it, which
+    /// buys one such fetch (and the same page again) and no more.
+    fn may_open(&mut self, url: &Url, key: u64) -> bool {
+        if self.user_asked(key) || self.leading == Some(key) {
+            return true;
+        }
+        if self.step_to(url) {
+            self.used += 1;
+            self.leading = Some(key);
+            return true;
+        }
+        false
     }
 
-    /// A commit or a step within a document spends at most one credit: the
-    /// others are for the steps that follow.
+    /// A commit ends the step that led to it: its credit, and the fetch
+    /// that was allowed under it, are spent.
     fn spend_step(&mut self) {
         self.steps = self.steps.saturating_sub(1);
+        self.used = self.used.saturating_sub(1);
+    }
+
+    /// A step within a document (Back or Forward to an entry of the same
+    /// document) ends a step as well, but fetches nothing.
+    fn spend_step_within(&mut self) {
+        self.steps = self.steps.saturating_sub(1);
+        self.used = self.used.min(self.steps);
     }
 
     /// Spend the credit of a user command that leads to the local page with
@@ -408,8 +437,8 @@ impl Policy {
             self.typed.remove(i);
             return true;
         }
-        if self.steps > 0 && self.user_asked(key) {
-            self.steps -= 1;
+        if self.used < self.steps && self.user_asked(key) {
+            self.used += 1;
             return true;
         }
         false
@@ -596,7 +625,8 @@ impl Policy {
                 if request.destination != Destination::Document {
                     return Err(blocked("only a page is opened by the browser"));
                 }
-                if !self.user_asked_url(&request.url, key) {
+                let url = request.url.clone();
+                if !self.may_open(&url, key) {
                     return Err(blocked("the user did not ask for this page in this tab"));
                 }
                 if request.method != Method::GET || request.body.is_some() {
@@ -689,7 +719,7 @@ impl Policy {
             // Fetched: by a user command or a local document, which the
             // browser let through.
             "file" | "data" => same || self.grants.contains(key),
-            "http" | "https" => self.user_asked_url(url, key) || self.grants.contains(key),
+            "http" | "https" => self.user_asked(key) || self.grants.contains(key),
             "javascript" => false,
             // A scheme nothing implements: the renderer shows its error
             // page, with no request made. Such a document has an opaque
@@ -711,6 +741,7 @@ impl Policy {
         // before this document is spent: only navigations still in flight
         // keep theirs, and the step that led here has its credit used.
         self.spend_step();
+        self.leading = None;
         self.loaded.clear();
         self.grants.clear();
         let live: Vec<u64> = self
@@ -762,7 +793,7 @@ impl Policy {
                 }
                 let key = self.key(&parsed);
                 self.moved.touch(key);
-                self.spend_step();
+                self.spend_step_within();
                 self.doc.current = parsed;
                 *security = self.doc.security.clone();
             }
@@ -772,7 +803,9 @@ impl Policy {
             } => {
                 if *browser_initiated {
                     let parsed = parse(url)?;
-                    if !self.user_asked_url(&parsed, self.key(&parsed)) {
+                    let key = self.key(&parsed);
+                    if !(self.user_asked(key) || self.leading == Some(key) || self.step_to(&parsed))
+                    {
                         return Err(PolicyError::NotAskedFor(shorten(url)));
                     }
                 } else {
