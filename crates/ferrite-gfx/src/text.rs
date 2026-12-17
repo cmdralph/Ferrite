@@ -159,6 +159,123 @@ pub trait TextMeasurer: Send + Sync {
     fn register_font_data(&self, _data: Vec<u8>) -> Result<Vec<String>, FontError> {
         Err(FontError::Unsupported)
     }
+
+    /// How another text system on the same machine finds `font` again, and
+    /// what it must look like when found (see [`find_announced`]). `None`
+    /// when no recipe is known or the recipe no longer leads back to `font`
+    /// (a face that came from [`TextMeasurer::register_font_data`], a
+    /// fallback face that only shows up in some contexts). Not a hot path:
+    /// it may shape and resolve fonts.
+    fn announce(&self, _font: FontId) -> Option<FontAnnouncement> {
+        None
+    }
+}
+
+/// Longest `FontRecipe::Fallback` text, in bytes of UTF-8.
+pub const MAX_RECIPE_TEXT: usize = 64;
+/// Longest family name in a `FontRecipe::Descriptor` that
+/// [`find_announced`] follows.
+pub const MAX_RECIPE_FAMILY_NAME: usize = 256;
+/// Most glyph ids in a [`FontAnnouncement::sample`].
+pub const MAX_SAMPLE_GLYPHS: usize = 256;
+/// The size (CSS px) at which recipes are shaped and compared.
+pub const RECIPE_SIZE: f32 = 16.0;
+/// The size (CSS px) of [`FontAnnouncement::metrics`].
+pub const METRICS_SIZE: f32 = 1000.0;
+/// What the sample of a [`FontRecipe::Descriptor`] shapes.
+pub const SAMPLE_TEXT: &str = "Hxg0\u{e9}";
+
+/// How another process on the same machine finds a face again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FontRecipe {
+    /// What `resolve_font` returns for this descriptor.
+    Descriptor(FontDescriptor),
+    /// The face the platform falls back to for `text` shaped in `base`
+    /// (an id of the same text system, with a recipe of its own).
+    Fallback { base: FontId, text: String },
+}
+
+/// A face and what it must look like, so that the other process can tell
+/// whether its recipe led to the same one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FontAnnouncement {
+    pub font: FontId,
+    pub recipe: FontRecipe,
+    /// At [`METRICS_SIZE`] px.
+    pub metrics: FontMetrics,
+    /// Glyph ids of a short sample (see [`sample_glyphs`]).
+    pub sample: Vec<GlyphId>,
+}
+
+/// The glyph ids that `font` contributes when `recipe` is shaped: for a
+/// descriptor, [`SAMPLE_TEXT`] shaped in `font`; for a fallback, its text
+/// shaped in its base. At most [`MAX_SAMPLE_GLYPHS`]. This is the sample of
+/// a [`FontAnnouncement`]; implementations of [`TextMeasurer::announce`] and
+/// [`find_announced`] must agree on it, so both call this.
+pub fn sample_glyphs(text: &dyn TextMeasurer, recipe: &FontRecipe, font: FontId) -> Vec<GlyphId> {
+    let shaped = match recipe {
+        FontRecipe::Descriptor(_) => text.shape(SAMPLE_TEXT, font, RECIPE_SIZE),
+        FontRecipe::Fallback { base, text: piece } => text.shape(piece, *base, RECIPE_SIZE),
+    };
+    shaped
+        .glyphs
+        .iter()
+        .filter(|g| g.font == font)
+        .map(|g| g.id)
+        .take(MAX_SAMPLE_GLYPHS)
+        .collect()
+}
+
+/// Follow `a.recipe` in `text` (whose base ids, in a fallback recipe, must
+/// already be ids of `text`) and return the face it leads to, if that face
+/// matches the announced metrics and sample. Hostile announcements cost a
+/// bounded amount of work: one descriptor with one family, or one shaping of
+/// at most [`MAX_RECIPE_TEXT`] bytes with a few candidates compared.
+///
+/// A face is returned only if it contributed glyphs to the shaped sample, so
+/// an id that `text` never issued (an "unresolvable" marker) cannot match.
+pub fn find_announced(text: &dyn TextMeasurer, a: &FontAnnouncement) -> Option<FontId> {
+    /// Faces compared for one fallback recipe.
+    const MAX_CANDIDATES: usize = 8;
+    if a.sample.is_empty() || a.sample.len() > MAX_SAMPLE_GLYPHS {
+        return None;
+    }
+    let matches = |id: FontId| {
+        text.metrics(id, METRICS_SIZE) == a.metrics
+            && sample_glyphs(text, &a.recipe, id) == a.sample
+    };
+    match &a.recipe {
+        FontRecipe::Descriptor(desc) => {
+            let [family] = desc.families.as_slice() else {
+                return None;
+            };
+            if matches!(family, FamilyName::Named(name) if name.len() > MAX_RECIPE_FAMILY_NAME) {
+                return None;
+            }
+            let id = text.resolve_font(desc);
+            matches(id).then_some(id)
+        }
+        FontRecipe::Fallback { base, text: piece } => {
+            if piece.is_empty() || piece.len() > MAX_RECIPE_TEXT {
+                return None;
+            }
+            let shaped = text.shape(piece, *base, RECIPE_SIZE);
+            let mut tried: Vec<FontId> = Vec::new();
+            for glyph in &shaped.glyphs {
+                if glyph.font == *base || tried.contains(&glyph.font) {
+                    continue;
+                }
+                if tried.len() == MAX_CANDIDATES {
+                    break;
+                }
+                tried.push(glyph.font);
+                if matches(glyph.font) {
+                    return Some(glyph.font);
+                }
+            }
+            None
+        }
+    }
 }
 
 /// A glyph rasterization request in *device* pixels.

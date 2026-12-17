@@ -403,6 +403,179 @@ impl DisplayItem {
     }
 }
 
+fn color_is_finite(c: &Color) -> bool {
+    c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite()
+}
+
+fn point_is_finite(p: &Point) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
+
+fn size_is_finite(s: &ferrite_gfx::Size) -> bool {
+    s.width.is_finite() && s.height.is_finite()
+}
+
+fn radii_are_finite(r: &CornerRadii) -> bool {
+    [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+        .iter()
+        .all(size_is_finite)
+}
+
+fn stops_are_finite(stops: &[GradientStop]) -> bool {
+    stops
+        .iter()
+        .all(|s| s.offset.is_finite() && color_is_finite(&s.color))
+}
+
+fn run_is_finite(run: &GlyphRun) -> bool {
+    run.size.is_finite()
+        && color_is_finite(&run.color)
+        && run.bounds.is_finite()
+        && run.glyphs.iter().all(|g| point_is_finite(&g.origin))
+}
+
+fn filter_is_finite(filter: &Filter) -> bool {
+    match filter {
+        Filter::Blur(v)
+        | Filter::Brightness(v)
+        | Filter::Contrast(v)
+        | Filter::Grayscale(v)
+        | Filter::HueRotate(v)
+        | Filter::Invert(v)
+        | Filter::Opacity(v)
+        | Filter::Saturate(v)
+        | Filter::Sepia(v) => v.is_finite(),
+        Filter::DropShadow {
+            offset,
+            blur,
+            color,
+        } => point_is_finite(offset) && blur.is_finite() && color_is_finite(color),
+    }
+}
+
+fn verb_is_finite(verb: &PathVerb) -> bool {
+    match verb {
+        PathVerb::MoveTo(a) | PathVerb::LineTo(a) => point_is_finite(a),
+        PathVerb::QuadTo(a, b) => point_is_finite(a) && point_is_finite(b),
+        PathVerb::CubicTo(a, b, c) => {
+            point_is_finite(a) && point_is_finite(b) && point_is_finite(c)
+        }
+        PathVerb::Close => true,
+    }
+}
+
+impl DisplayItem {
+    /// True if every number the item holds is finite.
+    fn is_finite(&self) -> bool {
+        match self {
+            DisplayItem::Rect { rect, radii, color } => {
+                rect.is_finite() && radii_are_finite(radii) && color_is_finite(color)
+            }
+            DisplayItem::Border(b) => {
+                b.rect.is_finite()
+                    && radii_are_finite(&b.radii)
+                    && b.sides()
+                        .iter()
+                        .all(|s| s.width.is_finite() && color_is_finite(&s.color))
+            }
+            DisplayItem::LinearGradient(g) => {
+                g.rect.is_finite()
+                    && radii_are_finite(&g.radii)
+                    && point_is_finite(&g.start)
+                    && point_is_finite(&g.end)
+                    && stops_are_finite(&g.stops)
+            }
+            DisplayItem::RadialGradient(g) => {
+                g.rect.is_finite()
+                    && radii_are_finite(&g.radii)
+                    && point_is_finite(&g.center)
+                    && g.radius_x.is_finite()
+                    && g.radius_y.is_finite()
+                    && stops_are_finite(&g.stops)
+            }
+            DisplayItem::ConicGradient(g) => {
+                g.rect.is_finite()
+                    && radii_are_finite(&g.radii)
+                    && point_is_finite(&g.center)
+                    && g.angle.is_finite()
+                    && stops_are_finite(&g.stops)
+            }
+            DisplayItem::BoxShadow(s) => {
+                s.rect.is_finite()
+                    && radii_are_finite(&s.radii)
+                    && point_is_finite(&s.offset)
+                    && s.blur_radius.is_finite()
+                    && s.spread.is_finite()
+                    && color_is_finite(&s.color)
+            }
+            DisplayItem::Text(run) => run_is_finite(run),
+            DisplayItem::Image {
+                rect, clip, radii, ..
+            } => rect.is_finite() && clip.is_finite() && radii_are_finite(radii),
+            DisplayItem::PushClip { rect, radii } => rect.is_finite() && radii_are_finite(radii),
+            DisplayItem::PushClipPath(path) => {
+                path.bounds.is_finite() && path.verbs.iter().all(verb_is_finite)
+            }
+            DisplayItem::PushTextClip { runs, bounds } => {
+                bounds.is_finite() && runs.iter().all(run_is_finite)
+            }
+            DisplayItem::PushStackingContext(sc) => {
+                let t = &sc.transform;
+                sc.bounds.is_finite()
+                    && [t.a, t.b, t.c, t.d, t.e, t.f].iter().all(|v| v.is_finite())
+                    && sc.opacity.is_finite()
+                    && sc.filters.iter().all(filter_is_finite)
+            }
+            DisplayItem::PushScrollFrame {
+                clip,
+                content_size,
+                offset,
+                ..
+            } => clip.is_finite() && size_is_finite(content_size) && point_is_finite(offset),
+            DisplayItem::PushStickyFrame(sf) => {
+                sf.scrollport.is_none_or(|r| r.is_finite())
+                    && sf.sticky_rect.is_finite()
+                    && sf.containing_rect.is_finite()
+                    && sf.insets.iter().flatten().all(|v| v.is_finite())
+            }
+            DisplayItem::PopClip
+            | DisplayItem::PopStackingContext
+            | DisplayItem::PopScrollFrame
+            | DisplayItem::PopStickyFrame => true,
+        }
+    }
+
+    /// The name of a list the item holds that is longer than the receiver
+    /// of a list from another process accepts.
+    fn too_long(&self) -> Option<&'static str> {
+        match self {
+            DisplayItem::LinearGradient(g) => {
+                (g.stops.len() > MAX_STOPS).then_some("gradient stops")
+            }
+            DisplayItem::RadialGradient(g) => {
+                (g.stops.len() > MAX_STOPS).then_some("gradient stops")
+            }
+            DisplayItem::ConicGradient(g) => {
+                (g.stops.len() > MAX_STOPS).then_some("gradient stops")
+            }
+            DisplayItem::PushClipPath(path) => {
+                (path.verbs.len() > MAX_PATH_VERBS).then_some("clip path verbs")
+            }
+            DisplayItem::PushTextClip { runs, .. } => {
+                let glyphs = runs
+                    .iter()
+                    .fold(0usize, |n, r| n.saturating_add(r.glyphs.len()));
+                (runs.len() > MAX_TEXT_CLIP_GLYPHS || glyphs > MAX_TEXT_CLIP_GLYPHS)
+                    .then_some("text clip glyphs")
+            }
+            DisplayItem::PushStackingContext(sc) => {
+                (sc.filters.len() > MAX_FILTERS).then_some("filters")
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A complete frame's worth of paint commands for one document.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DisplayList {
@@ -427,7 +600,37 @@ pub enum ValidationError {
     MissingImage(ImageKey, usize),
     #[error("non-finite geometry at item {0}")]
     NonFinite(usize),
+    #[error("items nest deeper than {MAX_NESTING} levels at item {0}")]
+    TooDeep(usize),
+    #[error("{0} at item {1} is longer than the limit")]
+    TooLong(&'static str, usize),
 }
+
+/// How deep a display list received from another process may nest clips,
+/// stacking contexts, scroll frames and sticky frames
+/// ([`DisplayList::validate_untrusted`]).
+///
+/// The compositor driver keeps its open items on explicit stacks: it uses no
+/// stack per level (measured in a debug build, 32,000 levels with every kind
+/// of item ran on a 48 KiB stack, through the software compositor and
+/// through GPUI's capabilities with the software fallback). What a level
+/// costs is time and memory in the compositors, so the limit sits above what
+/// the engine itself can emit and not far above: painting nodes nest 128
+/// deep, clip chains 256, and the deepest list measured (every effect on
+/// every box of a 1,000-level document) is 638 levels deep.
+///
+pub const MAX_NESTING: usize = 2048;
+/// Gradient stops one gradient may hold.
+pub const MAX_STOPS: usize = 1 << 16;
+/// Filters one stacking context may hold (`filter` is capped at 64
+/// functions when it is computed).
+pub const MAX_FILTERS: usize = 64;
+/// Verbs one clip path may hold (the CSS parser caps path commands at
+/// 65,536; arcs are expanded into the verbs).
+pub const MAX_PATH_VERBS: usize = 1 << 17;
+/// Glyphs (and runs) of one text clip (`background-clip: text` stops at
+/// 65,536 glyphs).
+pub const MAX_TEXT_CLIP_GLYPHS: usize = 1 << 17;
 
 impl DisplayList {
     pub fn new(canvas_size: ferrite_gfx::Size, canvas_color: Color) -> Self {
@@ -498,6 +701,85 @@ impl DisplayList {
         } else {
             Err(ValidationError::Unclosed(stack.len()))
         }
+    }
+
+    /// Call `f` for the font of every glyph run, text clips included.
+    pub fn for_each_font(&self, mut f: impl FnMut(FontId)) {
+        for item in &self.items {
+            match item {
+                DisplayItem::Text(run) => f(run.font),
+                DisplayItem::PushTextClip { runs, .. } => runs.iter().for_each(|r| f(r.font)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Replace the font of every glyph run (text clips included) with
+    /// `f(font)`, and remove the runs for which it returns `None`. A text
+    /// clip whose runs all go stays: it then clips everything away, as a
+    /// clip without glyphs does, and the list stays balanced.
+    pub fn retain_map_fonts(&mut self, mut f: impl FnMut(FontId) -> Option<FontId>) {
+        let mut map = |run: &mut GlyphRun| match f(run.font) {
+            Some(font) => {
+                run.font = font;
+                true
+            }
+            None => false,
+        };
+        self.items.retain_mut(|item| match item {
+            DisplayItem::Text(run) => map(run),
+            DisplayItem::PushTextClip { runs, .. } => {
+                runs.retain_mut(&mut map);
+                true
+            }
+            _ => true,
+        });
+    }
+
+    /// [`DisplayList::validate`] for a list that another process sent: it
+    /// also bounds the nesting ([`MAX_NESTING`]; the compositors keep their
+    /// open clips, contexts and frames on the heap, but each level costs
+    /// memory and time), the length of every list an item holds
+    /// ([`MAX_STOPS`], [`MAX_FILTERS`], [`MAX_PATH_VERBS`],
+    /// [`MAX_TEXT_CLIP_GLYPHS`]), and requires every number to be finite.
+    /// Fonts and images are not checked here: the receiver maps fonts
+    /// ([`DisplayList::retain_map_fonts`]) and fills the image table first.
+    pub fn validate_untrusted(&self) -> Result<(), ValidationError> {
+        self.validate()?;
+        let finite_list = self.canvas_size.width.is_finite()
+            && self.canvas_size.height.is_finite()
+            && color_is_finite(&self.canvas_color);
+        if !finite_list {
+            return Err(ValidationError::NonFinite(self.items.len()));
+        }
+        let mut depth = 0usize;
+        for (i, item) in self.items.iter().enumerate() {
+            match item {
+                DisplayItem::PushClip { .. }
+                | DisplayItem::PushClipPath(_)
+                | DisplayItem::PushTextClip { .. }
+                | DisplayItem::PushStackingContext(_)
+                | DisplayItem::PushScrollFrame { .. }
+                | DisplayItem::PushStickyFrame(_) => {
+                    depth += 1;
+                    if depth > MAX_NESTING {
+                        return Err(ValidationError::TooDeep(i));
+                    }
+                }
+                DisplayItem::PopClip
+                | DisplayItem::PopStackingContext
+                | DisplayItem::PopScrollFrame
+                | DisplayItem::PopStickyFrame => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if let Some(what) = item.too_long() {
+                return Err(ValidationError::TooLong(what, i));
+            }
+            if !item.is_finite() {
+                return Err(ValidationError::NonFinite(i));
+            }
+        }
+        Ok(())
     }
 
     /// Conservative damage between two lists: the union of root-space bounds
@@ -582,6 +864,406 @@ mod tests {
         assert!(matches!(
             dl.validate(),
             Err(ValidationError::Unbalanced("PopClip", 3))
+        ));
+    }
+
+    fn text_item(font: u32) -> DisplayItem {
+        DisplayItem::Text(GlyphRun {
+            font: FontId(font),
+            size: 12.0,
+            color: Color::BLACK,
+            glyphs: vec![Glyph {
+                id: GlyphId(1),
+                origin: Point::new(0.0, 10.0),
+            }],
+            bounds: Rect::new(0.0, 0.0, 10.0, 12.0),
+            is_color: false,
+        })
+    }
+
+    fn clip() -> DisplayItem {
+        DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 50.0, 50.0),
+            radii: CornerRadii::ZERO,
+        }
+    }
+
+    #[test]
+    fn retain_map_fonts_renumbers_and_drops() {
+        let mut dl = DisplayList::new(ferrite_gfx::Size::new(100.0, 100.0), Color::WHITE);
+        let DisplayItem::Text(run) = text_item(1) else {
+            unreachable!()
+        };
+        let other = GlyphRun {
+            font: FontId(2),
+            ..run.clone()
+        };
+        dl.push(text_item(1));
+        dl.push(text_item(2));
+        dl.push(DisplayItem::PushTextClip {
+            runs: vec![run.clone(), other.clone(), run],
+            bounds: Rect::new(0.0, 0.0, 10.0, 12.0),
+        });
+        dl.push(DisplayItem::PopClip);
+        dl.push(text_item(3));
+        let mut asked = Vec::new();
+        dl.retain_map_fonts(|f| {
+            asked.push(f.0);
+            (f.0 != 2).then_some(FontId(f.0 + 100))
+        });
+        let mut fonts = Vec::new();
+        dl.for_each_font(|f| fonts.push(f.0));
+        assert_eq!(fonts, [101, 101, 101, 103]);
+        assert_eq!(dl.items.len(), 4, "the clip stays, with its mapped runs");
+        assert_eq!(dl.validate(), Ok(()));
+        // A text clip that loses all its runs stays and stays balanced.
+        dl.retain_map_fonts(|_| None);
+        assert_eq!(dl.items.len(), 2);
+        assert_eq!(dl.validate(), Ok(()));
+    }
+
+    #[test]
+    fn untrusted_lists_are_bounded_in_depth() {
+        let mut dl = DisplayList::new(ferrite_gfx::Size::new(100.0, 100.0), Color::WHITE);
+        for _ in 0..MAX_NESTING {
+            dl.push(clip());
+        }
+        dl.push(rect_item(0.0, Color::BLACK));
+        for _ in 0..MAX_NESTING {
+            dl.push(DisplayItem::PopClip);
+        }
+        assert_eq!(dl.validate_untrusted(), Ok(()));
+        dl.items.insert(0, clip());
+        dl.push(DisplayItem::PopClip);
+        assert!(matches!(
+            dl.validate_untrusted(),
+            Err(ValidationError::TooDeep(_))
+        ));
+        assert_eq!(dl.validate(), Ok(()), "plain validation does not mind");
+    }
+
+    #[test]
+    fn untrusted_lists_hold_only_finite_numbers() {
+        let nan = f32::NAN;
+        let bad_radii = CornerRadii {
+            top_left: ferrite_gfx::Size::new(1.0, nan),
+            ..CornerRadii::ZERO
+        };
+        let stop = |offset| GradientStop {
+            offset,
+            color: Color::BLACK,
+        };
+        let mut sc = StackingContext {
+            bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+            transform: Transform2D::IDENTITY,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            filters: vec![Filter::Blur(1.0)],
+            id: 1,
+            isolate: false,
+            fixed: false,
+        };
+        let mut transform_nan = sc.clone();
+        transform_nan.transform.e = f32::INFINITY;
+        let mut opacity_nan = sc.clone();
+        opacity_nan.opacity = nan;
+        sc.filters = vec![Filter::DropShadow {
+            offset: Point::new(0.0, nan),
+            blur: 1.0,
+            color: Color::BLACK,
+        }];
+        let run = |glyph_x: f32, size: f32, alpha: f32| GlyphRun {
+            font: FontId(0),
+            size,
+            color: Color::new(0.0, 0.0, 0.0, alpha),
+            glyphs: vec![Glyph {
+                id: GlyphId(1),
+                origin: Point::new(glyph_x, 0.0),
+            }],
+            bounds: Rect::new(0.0, 0.0, 1.0, 1.0),
+            is_color: false,
+        };
+        let r = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let sticky = |insets: [Option<f32>; 4], port: Option<Rect>| {
+            DisplayItem::PushStickyFrame(StickyFrame {
+                id: 1,
+                scroll: None,
+                scrollport: port,
+                sticky_rect: r,
+                containing_rect: r,
+                insets,
+            })
+        };
+        let bad: Vec<(&str, DisplayItem)> = vec![
+            (
+                "radii",
+                DisplayItem::Rect {
+                    rect: r,
+                    radii: bad_radii,
+                    color: Color::BLACK,
+                },
+            ),
+            (
+                "color",
+                DisplayItem::Rect {
+                    rect: r,
+                    radii: CornerRadii::ZERO,
+                    color: Color::new(0.0, nan, 0.0, 1.0),
+                },
+            ),
+            (
+                "border width",
+                DisplayItem::Border(Border {
+                    rect: r,
+                    top: BorderSide {
+                        width: f32::INFINITY,
+                        ..BorderSide::default()
+                    },
+                    ..Border::default()
+                }),
+            ),
+            (
+                "gradient stop",
+                DisplayItem::LinearGradient(LinearGradient {
+                    rect: r,
+                    radii: CornerRadii::ZERO,
+                    start: Point::ZERO,
+                    end: Point::new(1.0, 1.0),
+                    stops: vec![stop(0.0), stop(nan)],
+                    extend: ExtendMode::Clamp,
+                }),
+            ),
+            (
+                "radial radius",
+                DisplayItem::RadialGradient(RadialGradient {
+                    rect: r,
+                    radii: CornerRadii::ZERO,
+                    center: Point::ZERO,
+                    radius_x: f32::INFINITY,
+                    radius_y: 1.0,
+                    stops: vec![stop(0.0)],
+                    extend: ExtendMode::Clamp,
+                }),
+            ),
+            (
+                "conic angle",
+                DisplayItem::ConicGradient(ConicGradient {
+                    rect: r,
+                    radii: CornerRadii::ZERO,
+                    center: Point::ZERO,
+                    angle: nan,
+                    stops: vec![stop(0.0)],
+                    extend: ExtendMode::Clamp,
+                }),
+            ),
+            (
+                "shadow blur",
+                DisplayItem::BoxShadow(BoxShadow {
+                    rect: r,
+                    radii: CornerRadii::ZERO,
+                    offset: Point::ZERO,
+                    blur_radius: nan,
+                    spread: 0.0,
+                    color: Color::BLACK,
+                    inset: false,
+                }),
+            ),
+            ("glyph origin", DisplayItem::Text(run(nan, 12.0, 1.0))),
+            ("font size", DisplayItem::Text(run(0.0, f32::INFINITY, 1.0))),
+            ("text color", DisplayItem::Text(run(0.0, 12.0, nan))),
+            (
+                "image radii",
+                DisplayItem::Image {
+                    rect: r,
+                    clip: r,
+                    radii: bad_radii,
+                    image: ImageKey(1),
+                    rendering: ImageRendering::Auto,
+                },
+            ),
+            (
+                "path point",
+                DisplayItem::PushClipPath(ClipPath {
+                    verbs: vec![
+                        PathVerb::MoveTo(Point::ZERO),
+                        PathVerb::CubicTo(Point::ZERO, Point::new(nan, 0.0), Point::ZERO),
+                    ],
+                    fill_rule: FillRule::NonZero,
+                    bounds: r,
+                }),
+            ),
+            (
+                "text clip glyph",
+                DisplayItem::PushTextClip {
+                    runs: vec![run(f32::NEG_INFINITY, 12.0, 1.0)],
+                    bounds: r,
+                },
+            ),
+            ("context filter", DisplayItem::PushStackingContext(sc)),
+            (
+                "context transform",
+                DisplayItem::PushStackingContext(transform_nan),
+            ),
+            (
+                "context opacity",
+                DisplayItem::PushStackingContext(opacity_nan),
+            ),
+            (
+                "scroll offset",
+                DisplayItem::PushScrollFrame {
+                    id: ScrollId(1),
+                    clip: r,
+                    content_size: ferrite_gfx::Size::new(10.0, nan),
+                    offset: Point::ZERO,
+                },
+            ),
+            ("sticky inset", sticky([None, Some(nan), None, None], None)),
+            (
+                "sticky scrollport",
+                sticky([None; 4], Some(Rect::new(nan, 0.0, 1.0, 1.0))),
+            ),
+        ];
+        for (what, item) in bad {
+            let mut dl = DisplayList::new(ferrite_gfx::Size::new(100.0, 100.0), Color::WHITE);
+            let push = matches!(
+                item,
+                DisplayItem::PushClipPath(_)
+                    | DisplayItem::PushTextClip { .. }
+                    | DisplayItem::PushStackingContext(_)
+                    | DisplayItem::PushScrollFrame { .. }
+                    | DisplayItem::PushStickyFrame(_)
+            );
+            dl.images.insert(
+                ImageKey(1),
+                Arc::new(ImageData::new(1, 1, vec![0; 4]).expect("pixel")),
+            );
+            dl.push(item);
+            if push {
+                dl.push(DisplayItem::PopClip);
+                // Balance the right kind of pop.
+                let pop = match dl.items[0] {
+                    DisplayItem::PushStackingContext(_) => DisplayItem::PopStackingContext,
+                    DisplayItem::PushScrollFrame { .. } => DisplayItem::PopScrollFrame,
+                    DisplayItem::PushStickyFrame(_) => DisplayItem::PopStickyFrame,
+                    _ => DisplayItem::PopClip,
+                };
+                dl.items[1] = pop;
+            }
+            assert!(
+                matches!(dl.validate_untrusted(), Err(ValidationError::NonFinite(_))),
+                "{what}: {:?}",
+                dl.validate_untrusted()
+            );
+        }
+        // The canvas too.
+        let mut dl = DisplayList::new(ferrite_gfx::Size::new(nan, 1.0), Color::WHITE);
+        assert!(dl.validate_untrusted().is_err());
+        dl.canvas_size = ferrite_gfx::Size::new(1.0, 1.0);
+        dl.canvas_color = Color::new(f32::INFINITY, 0.0, 0.0, 1.0);
+        assert!(dl.validate_untrusted().is_err());
+    }
+
+    #[test]
+    fn untrusted_lists_are_bounded_in_length() {
+        let r = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let one_item = |item: DisplayItem, pop: Option<DisplayItem>| {
+            let mut dl = DisplayList::new(ferrite_gfx::Size::new(100.0, 100.0), Color::WHITE);
+            dl.push(item);
+            dl.items.extend(pop);
+            dl.validate_untrusted()
+        };
+        let stops = |n: usize| {
+            vec![
+                GradientStop {
+                    offset: 0.5,
+                    color: Color::BLACK
+                };
+                n
+            ]
+        };
+        let gradient = |n| {
+            DisplayItem::LinearGradient(LinearGradient {
+                rect: r,
+                radii: CornerRadii::ZERO,
+                start: Point::ZERO,
+                end: Point::new(1.0, 1.0),
+                stops: stops(n),
+                extend: ExtendMode::Clamp,
+            })
+        };
+        assert_eq!(one_item(gradient(MAX_STOPS), None), Ok(()));
+        assert!(matches!(
+            one_item(gradient(MAX_STOPS + 1), None),
+            Err(ValidationError::TooLong("gradient stops", 0))
+        ));
+        let path = |n: usize| {
+            DisplayItem::PushClipPath(ClipPath {
+                verbs: vec![PathVerb::LineTo(Point::ZERO); n],
+                fill_rule: FillRule::NonZero,
+                bounds: r,
+            })
+        };
+        assert_eq!(
+            one_item(path(MAX_PATH_VERBS), Some(DisplayItem::PopClip)),
+            Ok(())
+        );
+        assert!(matches!(
+            one_item(path(MAX_PATH_VERBS + 1), Some(DisplayItem::PopClip)),
+            Err(ValidationError::TooLong("clip path verbs", 0))
+        ));
+        let context = |filters: usize| {
+            DisplayItem::PushStackingContext(StackingContext {
+                bounds: r,
+                transform: Transform2D::IDENTITY,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                filters: vec![Filter::Blur(1.0); filters],
+                id: 1,
+                isolate: false,
+                fixed: false,
+            })
+        };
+        assert_eq!(
+            one_item(context(MAX_FILTERS), Some(DisplayItem::PopStackingContext)),
+            Ok(())
+        );
+        assert!(matches!(
+            one_item(
+                context(MAX_FILTERS + 1),
+                Some(DisplayItem::PopStackingContext)
+            ),
+            Err(ValidationError::TooLong("filters", 0))
+        ));
+        let clip_with = |glyphs: usize| {
+            let run = GlyphRun {
+                font: FontId(0),
+                size: 10.0,
+                color: Color::BLACK,
+                glyphs: vec![
+                    Glyph {
+                        id: GlyphId(1),
+                        origin: Point::ZERO
+                    };
+                    glyphs
+                ],
+                bounds: r,
+                is_color: false,
+            };
+            DisplayItem::PushTextClip {
+                runs: vec![run],
+                bounds: r,
+            }
+        };
+        assert_eq!(
+            one_item(clip_with(MAX_TEXT_CLIP_GLYPHS), Some(DisplayItem::PopClip)),
+            Ok(())
+        );
+        assert!(matches!(
+            one_item(
+                clip_with(MAX_TEXT_CLIP_GLYPHS + 1),
+                Some(DisplayItem::PopClip)
+            ),
+            Err(ValidationError::TooLong("text clip glyphs", 0))
         ));
     }
 

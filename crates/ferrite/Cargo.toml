@@ -48,6 +48,9 @@ tracing-subscriber.workspace = true
 ferrite = { path = ".", features = ["gpui-capture"] }
 # Decodes the PNGs written by `--capture` in tests/chrome_capture.rs.
 image.workspace = true
+# Sends font announcements through the renderer message format in
+# tests/gpui_text_system.rs.
+ferrite-ipc.workspace = true
 
 # Exercises GpuiTextSystem against the real platform text system. It needs the
 # main thread (macOS creates its platform there), so it has its own `main`.

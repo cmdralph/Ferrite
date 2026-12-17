@@ -116,9 +116,15 @@ pub(crate) fn blend_mode(v: BlendModeValue) -> BlendMode {
 /// Map the `filter` list (Filter Effects 1 §5.1). `url()` references to SVG
 /// filters are not supported and skipped.
 pub(crate) fn filters(style: &ferrite_css::ComputedStyle, rep: &mut Reporter) -> Vec<Filter> {
-    let mut out = Vec::with_capacity(style.box_.filter.len());
+    use crate::display_list::MAX_FILTERS;
+    let mut out = Vec::with_capacity(style.box_.filter.len().min(MAX_FILTERS));
     let amount = |v: f32| finite_or(v, 0.0).clamp(0.0, 1.0e4);
-    for f in style.box_.filter.iter() {
+    // Every function is a pass over the layer; a display list from another
+    // process may hold at most `MAX_FILTERS` of them.
+    if style.box_.filter.len() > MAX_FILTERS {
+        rep.report("filter: more than 64 functions", "the rest are ignored");
+    }
+    for f in style.box_.filter.iter().take(MAX_FILTERS) {
         out.push(match f {
             FilterFunction::Blur(r) => Filter::Blur(amount(*r)),
             FilterFunction::Brightness(v) => Filter::Brightness(amount(*v)),

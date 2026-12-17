@@ -23,8 +23,9 @@
 //! css/CSS2/text/white-space-processing-054).
 
 use crate::text::{
-    FontDescriptor, FontId, FontMetrics, GlyphBitmap, GlyphId, GlyphRasterRequest, GlyphRasterizer,
-    ShapedGlyph, ShapedText, TextMeasurer,
+    FontAnnouncement, FontDescriptor, FontId, FontMetrics, FontRecipe, GlyphBitmap, GlyphId,
+    GlyphRasterRequest, GlyphRasterizer, METRICS_SIZE, ShapedGlyph, ShapedText, TextMeasurer,
+    sample_glyphs,
 };
 
 /// See the module docs.
@@ -94,6 +95,20 @@ impl TextMeasurer for AhemFont {
         }
         ShapedText { glyphs, width: x }
     }
+
+    /// Ahem is the one face there is, found by any descriptor.
+    fn announce(&self, font: FontId) -> Option<FontAnnouncement> {
+        if font != AHEM_FONT_ID {
+            return None;
+        }
+        let recipe = FontRecipe::Descriptor(FontDescriptor::default());
+        Some(FontAnnouncement {
+            font,
+            metrics: self.metrics(font, METRICS_SIZE),
+            sample: sample_glyphs(self, &recipe, font),
+            recipe,
+        })
+    }
 }
 
 impl GlyphRasterizer for AhemFont {
@@ -143,6 +158,34 @@ mod tests {
         assert_eq!(s.width, 40.0);
         assert_eq!(s.glyphs[3].x, 30.0);
         assert_eq!(s.glyphs[3].cluster, 3);
+    }
+
+    #[test]
+    fn ahem_announces_itself_and_nothing_else() {
+        use crate::text::find_announced;
+        let a = AhemFont
+            .announce(AHEM_FONT_ID)
+            .unwrap_or_else(|| panic!("no announcement"));
+        assert_eq!(a.font, AHEM_FONT_ID);
+        assert!(!a.sample.is_empty());
+        assert_eq!(find_announced(&AhemFont, &a), Some(AHEM_FONT_ID));
+        assert!(AhemFont.announce(FontId(1)).is_none());
+        // Other metrics or another sample are not Ahem.
+        let mut wrong = a.clone();
+        wrong.metrics.ascent += 1.0;
+        assert_eq!(find_announced(&AhemFont, &wrong), None);
+        let mut wrong = a.clone();
+        wrong.sample.push(GlyphId(1));
+        assert_eq!(find_announced(&AhemFont, &wrong), None);
+        // A fallback recipe cannot name Ahem: it has no other faces.
+        let fallback = FontAnnouncement {
+            recipe: FontRecipe::Fallback {
+                base: AHEM_FONT_ID,
+                text: "x".into(),
+            },
+            ..a
+        };
+        assert_eq!(find_announced(&AhemFont, &fallback), None);
     }
 
     #[test]
