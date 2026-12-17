@@ -276,6 +276,15 @@ mod unix {
              .card{flex:1;border:1px solid #cbd2d9;border-radius:8px;padding:10px;background:#fff;height:70px}\
              .card:hover{background:#ffe8a3;border-color:#c99a2e}</style>",
         );
+        // A scroller of its own, over the left edge: the one scroll that
+        // crosses the process boundary (the window scrolls the root itself).
+        long.push_str("<div style='position:fixed;left:0;top:0;width:250px;height:400px;overflow:auto;background:#fff;z-index:5'>");
+        for i in 0..400 {
+            long.push_str(&format!(
+                "<p>Line {i} of the nested scroller, with text</p>"
+            ));
+        }
+        long.push_str("</div>");
         for i in 0..600 {
             long.push_str(&format!(
                 "<section><h2>Section {i}</h2><div class=row>\
@@ -453,6 +462,30 @@ mod unix {
                 std::thread::sleep(Duration::from_millis(30));
             }
             println!("  hover to frame: {}", summary(&mut hover));
+            // The wheel over a scroller of the page (a nested one is scrolled
+            // by the engine, the root by the window).
+            let mut wheel = Vec::new();
+            for _ in 0..100 {
+                let before = sink.frames();
+                let sent = Instant::now();
+                tab.send(EngineCommand::Input(InputEvent::Wheel {
+                    position: Point::new(100.0, 100.0),
+                    delta: Point::new(0.0, 40.0),
+                    modifiers: Modifiers::default(),
+                }));
+                if sink.wait(Duration::from_millis(250), |s| s.frames.len() > before) {
+                    wheel.push((sink.lock().frames[before].0 - sent).as_secs_f64() * 1000.0);
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if wheel.is_empty() {
+                println!("  wheel over a nested scroller to frame: no frames");
+            } else {
+                println!(
+                    "  wheel over a nested scroller to frame: {}",
+                    summary(&mut wheel)
+                );
+            }
             // Scroll in steps of 40 px, as the UI does while the user flings.
             let mut scrolled = Vec::new();
             let mut frames_at_all = 0;
@@ -516,7 +549,7 @@ mod unix {
         }
         if wanted("latency") {
             // Alternating, so that the machine's mood does not favour one.
-            for _ in 0..3 {
+            for _ in 0..2 {
                 latency(&setup, &long);
             }
         }

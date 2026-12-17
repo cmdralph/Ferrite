@@ -8,10 +8,14 @@
 //! `GlyphRasterizer`, so the PNG shows the same fonts as the window.
 //!
 //! Scripts run (the Boa engine) unless `--no-javascript` says otherwise.
-//! These pages live and end with the process: a script that never ends is
-//! ended by the engine's own limits (see [`ferrite_script::Limits`]) and the
-//! page's load timeout, not by a watchdog, which only a tab in its own
-//! process has.
+//! These pages live and end with the process, and nothing watches them: an
+//! endless loop is ended by the engine's iteration limit
+//! ([`ferrite_script::Limits::loop_iterations`]; about 4 s in a release
+//! build, then the script gets an error), but a script that never yields
+//! inside a native function (an endless regular expression such as
+//! `/(a+)+$/.test("aaaa...b")`, measured on 2026-12-17) holds a
+//! `--screenshot` or `--compare-backends` process until it is killed. Only a
+//! tab in its own process has a watchdog.
 
 use std::path::Path;
 use std::sync::Arc;

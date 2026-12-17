@@ -535,10 +535,11 @@ with other builds, so the medians move by a few ms between runs):
 |---|---|---|
 | Spawn to the first frame (blank page) / load finished, small page | 0.6 ms / 9 ms | 61-64 ms / 65-68 ms; the first process of a run 310-415 ms |
 | Idle tab, memory charged (`footprint`) | +4.2 MB in the browser | 11.4 MB in the renderer, +0 in the browser (resident size 28-33 MB, which counts shared pages) |
-| 8 idle tabs, CPU over 20 s | 0.00 % | browser 0.10-0.15 % of a core, renderers 0.00-0.01 % |
+| 8 idle tabs, CPU over 20 s | 0.00 % | browser 0.10-0.15 % of a core, renderers 0.00-0.01 % (the `ps` run every 5 s for the memory limit, under 10 ms of CPU each, is not counted) |
 | Window (GUI) with 3 idle tabs, CPU over 20 s | 0.05-0.10 % | 0.15-0.30 % (0.55-0.80 % before the watchdog fix below) |
-| Hover over a 9,590-item frame to the new frame (median over 3 alternating rounds of 100) | 1.3 / 3.3 / 7.9 ms | 2.5 / 3.1 / 10.6 ms |
-| Scrolling a page of 80,000 px (`--capture --frames 240 --scroll-by 40`, frame build) | mean 0.28-0.82 ms, p95 0.40-1.10 | mean 0.13-0.83 ms, p95 0.20-1.12 (no scroll step makes the engine send a frame: the window composites the whole canvas) |
+| Hover over a card of a long page (10,385 display items) to the new frame, median of 100 (two to three alternating rounds, noisy: the machine was shared) | 1.3-7.9 ms | 2.5-16.7 ms; about 4 ms more in the rounds taken together |
+| The wheel over a nested scroller of that page to the new frame, median of 100 (the one scroll that crosses the boundary) | 2.1 / 5.2 ms | 8.5 / 10.6 ms |
+| Scrolling a page of 80,000 px (`--capture --frames 240 --scroll-by 40`, frame build) | mean 0.28-0.82 ms, p95 0.40-1.10 | mean 0.13-0.83 ms, p95 0.20-1.12 (scrolling the root never crosses the boundary: no `ScrollTo` makes the engine send a frame, the window composites the whole canvas; the two columns differ by noise, the process column is the same code path) |
 
 ## Release build
 
