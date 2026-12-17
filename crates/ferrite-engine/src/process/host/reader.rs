@@ -386,6 +386,9 @@ impl Reader {
 }
 
 /// The most body bytes of one fetch, whatever the renderer asks for.
+/// The most body bytes in one message to the renderer.
+const BODY_PIECE: usize = 64 << 10;
+
 const MAX_FETCH_BYTES: u64 = 256 << 20;
 
 /// Where the network's events for one fetch of a renderer go: through the
@@ -409,6 +412,10 @@ impl HostSink {
 }
 
 impl ferrite_net::FetchEventSink for HostSink {
+    fn congested(&self) -> bool {
+        self.host.outbox.body_congested()
+    }
+
     fn deliver(&mut self, event: FetchEvent) -> bool {
         let host = self.host.clone();
         let Some(orphan) = self.fetch_state() else {
@@ -447,10 +454,21 @@ impl ferrite_net::FetchEventSink for HostSink {
                     );
                     return false;
                 }
-                host.push_body(ToRenderer::Fetch {
-                    id: self.id,
-                    event: FetchEvent::Data(bytes),
-                })
+                // Pieces of a size the outbox has room for, whatever the
+                // network layer's chunks are: one chunk larger than the
+                // limit could never wait, and would end an honest download.
+                let piece = (host.limits.outbox_bytes / 8).clamp(1, BODY_PIECE);
+                let mut rest = bytes;
+                while !rest.is_empty() {
+                    let part = rest.split_to(piece.min(rest.len()));
+                    if !host.push_body(ToRenderer::Fetch {
+                        id: self.id,
+                        event: FetchEvent::Data(part),
+                    }) {
+                        return false;
+                    }
+                }
+                true
             }
             FetchEvent::Done(result) => {
                 host.fetch_done(self.id);

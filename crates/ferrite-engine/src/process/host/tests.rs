@@ -144,7 +144,7 @@ fn config(limits: ProcessLimits, storage: Arc<WebStorage>) -> ProcessConfig {
 
 /// The browser's side of one tab, and the test as its renderer.
 struct Rig {
-    _serial: MutexGuard<'static, ()>,
+    _serial: Option<MutexGuard<'static, ()>>,
     tab: Option<ProcessTab>,
     host: Arc<Host>,
     sink: Arc<Recorder>,
@@ -174,6 +174,24 @@ impl Rig {
     ) -> Self {
         let serial = serial();
         let config = config(limits, storage);
+        Self::build(Some(serial), config, capacity, id)
+    }
+
+    /// Another tab on the same network service (and so the same few
+    /// worker threads) as `other`. The test holds `other`, which holds the
+    /// lock of the serial tests.
+    fn sharing(other: &Rig, limits: ProcessLimits, capacity: usize) -> Self {
+        let mut config = config(limits, WebStorage::in_memory());
+        config.net = other.config.net.clone();
+        Self::build(None, config, capacity, TabId(2))
+    }
+
+    fn build(
+        serial: Option<MutexGuard<'static, ()>>,
+        config: ProcessConfig,
+        capacity: usize,
+        id: TabId,
+    ) -> Self {
         let sink = Arc::new(Recorder::default());
         let host = Host::new(
             id,
@@ -224,10 +242,10 @@ impl Rig {
 
     /// The next message the browser sent.
     fn heard(&mut self) -> ToRenderer {
-        assert!(
-            ferrite_ipc::read_message(&mut self.input, &mut self.buffer).unwrap(),
-            "the browser closed the pipe"
-        );
+        if !ferrite_ipc::read_message(&mut self.input, &mut self.buffer).unwrap() {
+            std::thread::sleep(Duration::from_millis(1500));
+            panic!("the browser closed the pipe: {:?}", self.sink.crashes());
+        }
         ferrite_ipc::from_bytes(&self.buffer).unwrap()
     }
 
@@ -712,22 +730,61 @@ fn events_that_lie_about_the_documents_end_the_renderer() {
     }
 }
 
+/// A renderer cannot make the address bar show a lock for a page the
+/// browser did not fetch: its claim is replaced by what the browser saw, and
+/// without a response head that is the neutral `Internal` (the state of the
+/// error pages the engine makes up for a failed load), never `Secure`.
 #[test]
 fn the_renderers_own_security_claim_is_overwritten() {
     let mut rig = Rig::new();
-    rig.say_serialized(&FromRenderer::Event(WireEvent::TitleChanged("x".into())));
-    rig.open(SITE);
-    // `open` claimed `Insecure` for a page the browser never fetched.
+    assert!(
+        rig.tab()
+            .send(EngineCommand::Navigate { input: SITE.into() })
+    );
+    rig.heard();
+    rig.say(&FromRenderer::Commit { url: SITE.into() });
+    rig.say(&FromRenderer::Event(WireEvent::Committed {
+        url: SITE.into(),
+        security: SecurityState::Secure {
+            protocol: "TLSv1.3".into(),
+            cipher: "TLS_AES_256_GCM_SHA384".into(),
+            certificate_subject: Some("a.test".into()),
+        },
+    }));
     let events = rig.sink.wait_for("the commit", |e| {
         e.iter().any(|e| matches!(e, EngineEvent::Committed { .. }))
     });
-    assert!(events.iter().any(|e| matches!(
-        e,
-        EngineEvent::Committed {
+    let seen: Vec<&SecurityState> = events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::Committed { security, .. } => Some(security),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seen, [&SecurityState::Internal]);
+    // The same for a page that is not http(s) at all: what the browser
+    // knows of its scheme, whatever is claimed.
+    rig.say(&FromRenderer::Commit {
+        url: "about:blank".into(),
+    });
+    rig.say(&FromRenderer::Event(WireEvent::Committed {
+        url: "about:blank".into(),
+        security: SecurityState::Local,
+    }));
+    let events = rig.sink.wait_for("the second commit", |e| {
+        e.iter()
+            .filter(|e| matches!(e, EngineEvent::Committed { .. }))
+            .count()
+            == 2
+    });
+    assert!(matches!(
+        events.last(),
+        Some(EngineEvent::Committed {
             security: SecurityState::Internal,
             ..
-        }
-    )));
+        })
+    ));
+    assert!(rig.sink.crashes().is_empty());
 }
 
 #[test]
@@ -1160,15 +1217,39 @@ fn killing_a_tab_ends_it_at_once_and_the_ui_hears_nothing_more() {
 }
 
 #[test]
-fn dropping_a_tab_sends_shutdown_and_kills_after_the_grace_period() {
-    let mut rig = Rig::new();
+fn dropping_a_tab_never_waits_and_sends_shutdown() {
+    // A long grace period: if the drop waited for it, the test would not
+    // end in seconds, however loaded the machine is.
+    let mut rig = Rig::with(
+        ProcessLimits {
+            shutdown_grace: Duration::from_secs(60),
+            ..limits()
+        },
+        1 << 20,
+    );
     rig.open(SITE);
     let tab = rig.tab.take().unwrap();
     let start = Instant::now();
     drop(tab);
-    assert!(start.elapsed() < Duration::from_millis(100), "drop waits");
-    // The renderer gets `Shutdown`, ignores it (it is hung) and is killed
-    // when the grace period (200 ms here) is over.
+    assert!(start.elapsed() < Duration::from_secs(5), "drop waits");
+    let heard = rig.heard_until(|m| matches!(m, ToRenderer::Command(EngineCommand::Shutdown)));
+    assert!(!heard.is_empty());
+    // The renderer does as it is told.
+    rig.child.exited("exit status: 0");
+    drop(std::mem::replace(
+        &mut rig.output,
+        crate::process::pipe::pipe(1).1,
+    ));
+    no_threads();
+    assert!(rig.sink.crashes().is_empty(), "on purpose: no crash");
+}
+
+#[test]
+fn a_renderer_that_ignores_shutdown_is_killed_when_the_grace_is_over() {
+    let mut rig = Rig::new();
+    rig.open(SITE);
+    drop(rig.tab.take());
+    // `Shutdown` is ignored (the page is hung); 200 ms later it is killed.
     let heard = rig.heard_until(|m| matches!(m, ToRenderer::Command(EngineCommand::Shutdown)));
     assert!(!heard.is_empty());
     let start = Instant::now();
@@ -1176,6 +1257,7 @@ fn dropping_a_tab_sends_shutdown_and_kills_after_the_grace_period() {
         assert!(start.elapsed() < Duration::from_secs(30), "never killed");
         std::thread::sleep(Duration::from_millis(5));
     }
+    no_threads();
     assert!(rig.sink.crashes().is_empty(), "on purpose: no crash");
 }
 
@@ -1354,4 +1436,227 @@ fn clicks_and_other_commands_are_sent_in_order_and_reach_the_policy() {
     });
     rig.sync();
     assert!(rig.sink.crashes().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Downloads, and a renderer that stops listening
+// ---------------------------------------------------------------------------
+
+/// A server on a thread: `/big` is `BIG` bytes long, anything else is "ok".
+/// Connections are served on threads of their own.
+const BIG: usize = 6 << 20;
+
+fn serve_big() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => return,
+                    }
+                }
+                let big = head.starts_with(b"GET /big");
+                let length = if big { BIG } else { 2 };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                );
+                if big {
+                    let chunk = vec![b'x'; 64 << 10];
+                    for _ in 0..BIG / chunk.len() {
+                        if stream.write_all(&chunk).is_err() {
+                            return;
+                        }
+                    }
+                } else {
+                    let _ = stream.write_all(b"ok");
+                }
+            });
+        }
+    });
+    port
+}
+
+fn big_fetch(id: u64, port: u16, path: &str) -> FromRenderer {
+    FromRenderer::Fetch(Box::new(FetchRequest {
+        id,
+        request: request(
+            &format!("http://127.0.0.1:{port}{path}"),
+            &format!("http://127.0.0.1:{port}"),
+        ),
+        max_bytes: 64 << 20,
+        keepalive: false,
+    }))
+}
+
+/// A body 24 times what the outbox may hold arrives whole, read slowly, and
+/// does not end the renderer: the download waits for the pipe instead. While
+/// it waits, another renderer on the same one-worker network service gets
+/// its answer.
+#[test]
+fn an_honest_download_over_the_outbox_limit_arrives_whole_and_blocks_no_one_else() {
+    let port = serve_big();
+    let limits = ProcessLimits {
+        outbox_bytes: 256 << 10,
+        ..limits()
+    };
+    let mut slow = Rig::with(limits.clone(), 4 << 10);
+    let mut other = Rig::sharing(&slow, limits, 1 << 20);
+    slow.open(&format!("http://127.0.0.1:{port}/"));
+    other.open(&format!("http://127.0.0.1:{port}/"));
+    slow.say(&big_fetch(1, port, "/big"));
+    // The renderer does not read: the download waits for room.
+    let start = Instant::now();
+    while !slow.host.outbox.body_congested() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no congestion: {} in flight, {} bytes waiting, {:?}",
+            lock(&slow.host.fetches).map.len(),
+            slow.host.outbox.bytes(),
+            slow.sink.events()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The network service has one worker and it is not held by the wait.
+    other.say(&big_fetch(1, port, "/small"));
+    let start = Instant::now();
+    while lock(&other.host.fetches).map.contains_key(&1) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "another tab's fetch is held up by a download that waits"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(slow.host.outbox.body_congested(), "still waiting");
+    // Now the slow renderer reads, a little at a time.
+    let mut total = 0usize;
+    let mut finished = false;
+    let mut messages = 0usize;
+    while !finished {
+        match slow.heard() {
+            ToRenderer::Fetch {
+                id: 1,
+                event: FetchEvent::Data(bytes),
+            } => total += bytes.len(),
+            ToRenderer::Fetch {
+                id: 1,
+                event: FetchEvent::Done(result),
+            } => {
+                result.unwrap();
+                finished = true;
+            }
+            _ => {}
+        }
+        messages += 1;
+        if messages.is_multiple_of(8) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(total, BIG);
+    assert!(slow.sink.crashes().is_empty(), "{:?}", slow.sink.crashes());
+    assert!(other.sink.crashes().is_empty());
+}
+
+/// A renderer that closes its output and stays alive is not waited for.
+#[test]
+fn a_renderer_that_closes_its_output_but_does_not_exit_is_ended_and_killed() {
+    // After a message.
+    let mut rig = Rig::new();
+    rig.open(SITE);
+    drop(std::mem::replace(
+        &mut rig.output,
+        crate::process::pipe::pipe(1).1,
+    ));
+    let reason = rig.sink.wait_crash();
+    assert!(reason.contains("process"), "{reason}");
+    let start = Instant::now();
+    while !rig.child.was_killed() {
+        assert!(start.elapsed() < Duration::from_secs(30), "never killed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    no_threads();
+    assert_eq!(rig.sink.crashes().len(), 1);
+
+    // In the middle of a message.
+    drop(rig);
+    let mut rig = Rig::new();
+    rig.output.write_all(&100u32.to_le_bytes()).unwrap();
+    rig.output.write_all(&[1, 2, 3]).unwrap();
+    drop(std::mem::replace(
+        &mut rig.output,
+        crate::process::pipe::pipe(1).1,
+    ));
+    rig.sink.wait_crash();
+    let start = Instant::now();
+    while !rig.child.was_killed() {
+        assert!(start.elapsed() < Duration::from_secs(30), "never killed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    no_threads();
+    assert_eq!(rig.sink.crashes().len(), 1);
+
+    // Before the handshake.
+    drop(rig);
+    let _serial = serial();
+    let sink = Arc::new(Recorder::default());
+    let config = config(limits(), WebStorage::in_memory());
+    let host = Host::new(
+        TabId(5),
+        &config,
+        Size::new(10.0, 10.0),
+        1.0,
+        None,
+        sink.clone(),
+        Watchdog::new(Arc::new(NoMemory)),
+    );
+    let ends = link(&host, 1 << 16).unwrap();
+    drop(ends.output);
+    sink.wait_crash();
+    let start = Instant::now();
+    while !ends.child.was_killed() {
+        assert!(start.elapsed() < Duration::from_secs(30), "never killed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop((host, ends.input));
+    no_threads();
+    assert_eq!(sink.crashes().len(), 1);
+}
+
+#[test]
+fn what_a_renderer_registered_with_the_storage_goes_with_it() {
+    let storage = WebStorage::in_memory();
+    let mut rig = Rig::with_storage(limits(), 1 << 20, storage.clone(), TabId(1));
+    rig.open(SITE);
+    // A probe takes the tab's place in the registry, as the host's own
+    // registration would be.
+    let hits = Arc::new(Mutex::new(0usize));
+    let seen = hits.clone();
+    storage.register(
+        TabId(1),
+        Box::new(move |_| {
+            *seen.lock().unwrap() += 1;
+            true
+        }),
+    );
+    storage.set_origin(TabId(1), Some(ORIGIN.into()));
+    let notice = || StorageNotice {
+        origin: ORIGIN.into(),
+        key: Some("k".into()),
+        old_value: None,
+        new_value: Some("v".into()),
+        url: SITE.into(),
+    };
+    storage.broadcast(TabId(9), notice());
+    assert_eq!(*hits.lock().unwrap(), 1, "the registry works");
+    // The renderer ends: the tab is taken out of the registry.
+    rig.tab().kill();
+    no_threads();
+    storage.broadcast(TabId(9), notice());
+    assert_eq!(*hits.lock().unwrap(), 1, "nothing is sent to an ended tab");
 }

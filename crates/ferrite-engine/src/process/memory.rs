@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::io;
+#[cfg(any(windows, all(unix, not(target_os = "linux"))))]
 use std::process::Command;
 
 /// Resident memory of processes, in bytes.
@@ -84,6 +85,7 @@ fn sample(_pids: &[u32]) -> io::Result<HashMap<u32, u64>> {
 /// Output of `ps -o pid=,rss= -p ...` (macOS, BSD, Linux procps): one line
 /// per process, the pid and the resident size in KiB. Lines that are not
 /// two numbers (a header, an error message) are skipped.
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
 pub(crate) fn parse_ps(output: &str) -> HashMap<u32, u64> {
     let mut found = HashMap::new();
     for line in output.lines() {

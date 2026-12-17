@@ -48,6 +48,13 @@ pub trait FetchEventSink: Send + 'static {
     fn body_limit(&self) -> Option<u64> {
         None
     }
+
+    /// Whether `deliver` would wait for room now. The network service then
+    /// runs it where waiting does not hold up other fetches. The default is
+    /// no: a sink that never waits.
+    fn congested(&self) -> bool {
+        false
+    }
 }
 
 impl FetchEventSink for Sender<FetchEvent> {
@@ -67,6 +74,10 @@ impl FetchEventSink for Box<dyn FetchEventSink> {
 
     fn body_limit(&self) -> Option<u64> {
         (**self).body_limit()
+    }
+
+    fn congested(&self) -> bool {
+        (**self).congested()
     }
 }
 

@@ -144,6 +144,12 @@ impl<T, F> Outbox<T, F> {
         self.push_locked(&mut inner, item, cost, Kind::Plain, true)
     }
 
+    /// Whether [`push_body`](Self::push_body) would wait now.
+    pub(crate) fn body_congested(&self) -> bool {
+        let inner = self.lock();
+        inner.body_bytes >= self.body_high && !inner.closed
+    }
+
     fn push_locked(
         &self,
         inner: &mut Inner<T, F>,
