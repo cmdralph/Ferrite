@@ -21,7 +21,9 @@ mod protocol;
 mod renderer;
 mod watchdog;
 
-pub use host::{ProcessConfig, ProcessLimits, ProcessTab, RendererCommand, spawn_tab_process};
+pub use host::{
+    ProcessConfig, ProcessLimits, ProcessTab, RendererCommand, end_renderers, spawn_tab_process,
+};
 pub use renderer::{run_renderer, stdio};
 
 pub(crate) use host::{live_threads, unreaped_children};

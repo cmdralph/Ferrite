@@ -15,8 +15,16 @@
 //!   that fills memory stops answering). Above `memory_bytes` the renderer
 //!   is ended: a brake, not a wall, as a page can overshoot between two
 //!   samples.
-//! - **Input that nobody takes.** A renderer whose pipe stays full for
-//!   `write_stall` is ended.
+//! - **Input that nobody takes.** A renderer whose pipe takes less than
+//!   [`MIN_WRITE_RATE`] bytes per second (measured over `write_stall`, while
+//!   something waits to be written) is ended: it is bytes over time, so a
+//!   renderer that reads one small message now and then does not count as
+//!   reading.
+//! - **Processes that ended.** A child that has ended is noticed by asking the
+//!   process (`try_wait`), not only by its pipe closing: a pipe that another
+//!   process holds open never reports it. The connection is closed
+//!   [`DRAIN`] after the process was seen to have ended (the reader gets that
+//!   long to read what is already in the pipe).
 //! - **Jobs and reaping.** [`Watchdog::later`] runs something after a pause
 //!   (the grace period of a tab that is closing, the time keepalive fetches
 //!   may outlive their renderer); [`Watchdog::reap`] polls until a child has
@@ -44,6 +52,12 @@ pub(crate) const MAX_STEP: Duration = Duration::from_secs(1);
 const MAX_TICK: Duration = Duration::from_millis(250);
 /// How often a child that has ended is checked for being collected.
 const REAP_TICK: Duration = Duration::from_millis(20);
+/// How long a reader gets to read what a process that ended left in its pipe,
+/// before the watchdog closes the connection.
+pub(crate) const DRAIN: Duration = Duration::from_millis(250);
+/// The least a renderer must take of what waits for it, in bytes per second,
+/// to count as reading: an honest one takes megabytes.
+pub(crate) const MIN_WRITE_RATE: u64 = 16 << 10;
 /// Why a renderer that used too much memory is ended.
 pub(crate) const MEMORY_REASON: &str = "This page used too much memory.";
 /// Why a renderer that does not read is ended.
@@ -87,11 +101,16 @@ pub(crate) trait Watched: Send + Sync {
     fn answered(&self) -> u64;
     /// The tab stopped answering, or answers again.
     fn set_unresponsive(&self, unresponsive: bool);
-    /// How many messages the writer has written, and whether it has
+    /// How many bytes the pipe has taken so far, and whether the writer has
     /// anything to write or is in the middle of a write.
     fn write_progress(&self) -> (u64, bool);
     /// End the renderer; `reason` is what the UI shows.
     fn kill(&self, reason: &str);
+    /// Whether the process has ended (asked of the system, not of the pipe,
+    /// which another process may hold open).
+    fn process_ended(&self) -> bool;
+    /// The process ended and its connection did not close: close it.
+    fn abandon(&self);
 }
 
 /// What a renderer is held to.
@@ -114,10 +133,12 @@ struct Entry {
     /// Earliest time of the next ping.
     next_ping: Duration,
     unresponsive: bool,
-    /// Writes seen at `write_since`.
+    /// Bytes written at `write_since`.
     write_epoch: u64,
     write_since: Duration,
     killed: bool,
+    /// When the process was first seen to have ended.
+    ended_at: Option<Duration>,
 }
 
 struct Job {
@@ -168,6 +189,7 @@ impl Core {
                 write_epoch: 0,
                 write_since: awake,
                 killed: false,
+                ended_at: None,
             }),
             Command::Later(after, run) => self.jobs.push(Job {
                 due: awake + after,
@@ -201,10 +223,25 @@ impl Core {
     }
 
     fn watch(entry: &mut Entry, awake: Duration) {
+        let target = &entry.target;
+        // Before anything else: a process that ended is not pinged or
+        // measured, and its connection is closed even when its pipe is not.
+        match entry.ended_at {
+            Some(at) => {
+                if awake.saturating_sub(at) >= DRAIN {
+                    target.abandon();
+                }
+                return;
+            }
+            None if target.process_ended() => {
+                entry.ended_at = Some(awake);
+                return;
+            }
+            None => {}
+        }
         if entry.killed {
             return;
         }
-        let target = &entry.target;
         if let Some((n, _)) = entry.outstanding
             && target.answered() >= n
         {
@@ -228,13 +265,21 @@ impl Core {
             entry.unresponsive = true;
             target.set_unresponsive(true);
         }
-        let (epoch, busy) = target.write_progress();
-        if !busy || epoch != entry.write_epoch {
-            entry.write_epoch = epoch;
+        let (bytes, busy) = target.write_progress();
+        if !busy {
+            entry.write_epoch = bytes;
             entry.write_since = awake;
         } else if awake.saturating_sub(entry.write_since) >= entry.rules.write_stall {
-            entry.killed = true;
-            target.kill(STALL_REASON);
+            // Over a whole `write_stall`, something waited all the time:
+            // did the pipe take enough?
+            let needed = (MIN_WRITE_RATE as f64 * entry.rules.write_stall.as_secs_f64()) as u64;
+            if bytes.saturating_sub(entry.write_epoch) < needed {
+                entry.killed = true;
+                target.kill(STALL_REASON);
+            } else {
+                entry.write_epoch = bytes;
+                entry.write_since = awake;
+            }
         }
     }
 
@@ -299,6 +344,10 @@ impl Core {
             wake = wake.min(until(job.due));
         }
         for entry in &self.entries {
+            if let Some(at) = entry.ended_at {
+                wake = wake.min(until(at + DRAIN));
+                continue;
+            }
             match entry.outstanding {
                 Some((_, sent)) if !entry.unresponsive => {
                     wake = wake.min(until(sent + entry.rules.unresponsive_after));
@@ -412,6 +461,8 @@ mod tests {
         epoch: AtomicU64,
         busy: AtomicBool,
         killed: Mutex<Vec<String>>,
+        ended: AtomicBool,
+        abandoned: AtomicU64,
     }
 
     impl Fake {
@@ -463,6 +514,12 @@ mod tests {
         }
         fn kill(&self, reason: &str) {
             self.killed.lock().unwrap().push(reason.to_string());
+        }
+        fn process_ended(&self) -> bool {
+            self.ended.load(Ordering::SeqCst)
+        }
+        fn abandon(&self) {
+            self.abandoned.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -682,7 +739,9 @@ mod tests {
         rig.add(&fake);
         fake.busy.store(true, Ordering::SeqCst);
         for _ in 0..100 {
-            fake.epoch.fetch_add(1, Ordering::SeqCst);
+            // A renderer that reads a megabyte every few seconds is slow,
+            // not stalled.
+            fake.epoch.fetch_add(1 << 20, Ordering::SeqCst);
             rig.run(5);
         }
         assert!(fake.killed().is_empty());
@@ -690,6 +749,56 @@ mod tests {
         fake.busy.store(false, Ordering::SeqCst);
         rig.run(300);
         assert!(fake.killed().is_empty());
+    }
+
+    #[test]
+    fn a_renderer_that_reads_a_message_now_and_then_is_still_stalled() {
+        // The write stall is bytes over time: a small message taken every
+        // few seconds must not keep a full pipe alive for ever.
+        let mut rig = Rig::new();
+        let fake = Fake::visible(1);
+        rig.add(&fake);
+        fake.busy.store(true, Ordering::SeqCst);
+        for _ in 0..8 {
+            fake.epoch.fetch_add(200, Ordering::SeqCst);
+            rig.run(5);
+        }
+        assert_eq!(fake.killed(), [STALL_REASON]);
+    }
+
+    #[test]
+    fn a_process_that_ended_with_its_pipe_open_is_abandoned_after_the_drain() {
+        let mut rig = Rig::new();
+        let fake = Fake::visible(1);
+        rig.add(&fake);
+        rig.run(3);
+        fake.ended.store(true, Ordering::SeqCst);
+        // Seen on the next round; the reader gets the drain to read what is
+        // in the pipe before the connection is closed.
+        rig.run(1);
+        assert_eq!(fake.abandoned.load(Ordering::SeqCst), 0);
+        let seen = rig.base + rig.at;
+        rig.core.step(seen + DRAIN / 2);
+        assert_eq!(fake.abandoned.load(Ordering::SeqCst), 0);
+        rig.core.step(seen + DRAIN + Duration::from_millis(10));
+        assert!(fake.abandoned.load(Ordering::SeqCst) >= 1);
+        rig.at += Duration::from_secs(1);
+        // It is not pinged any more.
+        let pings = fake.pings().len();
+        rig.run(20);
+        assert_eq!(fake.pings().len(), pings);
+    }
+
+    #[test]
+    fn a_process_that_ended_is_not_abandoned_when_its_connection_closed_first() {
+        let mut rig = Rig::new();
+        let fake = Fake::visible(1);
+        rig.add(&fake);
+        fake.ended.store(true, Ordering::SeqCst);
+        rig.run(1);
+        fake.over.store(true, Ordering::SeqCst);
+        rig.run(5);
+        assert_eq!(fake.abandoned.load(Ordering::SeqCst), 0);
     }
 
     #[test]

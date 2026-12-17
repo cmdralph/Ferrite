@@ -52,8 +52,8 @@ pub use headless::{DEFAULT_LOAD_TIMEOUT, HeadlessPage};
 pub use messages::{EngineCommand, EngineEvent, Frame, InputEvent, SecurityState, TabId};
 pub use page::{FailedLoad, PageTimings};
 pub use process::{
-    ProcessConfig, ProcessLimits, ProcessTab, RendererCommand, run_renderer, spawn_tab_process,
-    stdio,
+    ProcessConfig, ProcessLimits, ProcessTab, RendererCommand, end_renderers, run_renderer,
+    spawn_tab_process, stdio,
 };
 pub use script::{
     ConsoleEntry, ConsoleLevel, DocumentReadyState, DocumentWriteError, MAX_CONSOLE_ENTRIES,

@@ -23,14 +23,21 @@
 //! Exactly one of these, once ([`Host::end`]):
 //!
 //! - **on purpose**: [`ProcessTab::kill`], dropping the tab, a `Shutdown`
-//!   command. The UI hears nothing more from the tab, not even a `Crashed`;
+//!   command. The UI hears nothing more from the tab, not even a `Crashed`.
+//!   Dropping the tab (or `Shutdown`) is a *grace period* for the page, not a
+//!   kill: the renderer keeps its pipes, finishes what it was doing, and its
+//!   `localStorage` writes, cookies and `keepalive` fetches still count until
+//!   it exits (the watchdog ends it after `shutdown_grace`). Only
+//!   [`ProcessTab::kill`] discards everything at once;
 //! - **by a cause**: the process died or closed its pipe, said something it
 //!   may not say, did not read, used too much memory, or could not start.
 //!   The UI gets one `Crashed` with a plain reason; if the renderer's own
 //!   engine already sent `Crashed` (it recovered from a panic), that is the
 //!   one.
 //!
-//! Either way the reader thread ends the connection ([`Host::finish`]): the
+//! Either way the reader thread ends the connection ([`Host::finish`]), or, if
+//! the process has ended but its pipe stays open, the watchdog does (see
+//! "What can hold a pipe open" below): the
 //! fetches the renderer had out are cancelled (but a few `keepalive` ones, for
 //! a short while), its storage registration goes, and the process is
 //! collected by the watchdog, so that none is left a zombie. Threads end with
@@ -39,7 +46,38 @@
 //! Nothing here blocks the UI thread: [`ProcessTab::send`], [`kill`] and
 //! `drop` queue, signal and return.
 //!
-//! [`kill`]: ProcessTab::kill
+//! # What can hold a pipe open
+//!
+//! A pipe closes when every process that holds an end has closed it, and the
+//! reader waits for that to see that the renderer is gone. A child that
+//! inherits another tab's pipe end would keep it open (and could read what the
+//! browser writes to that tab). Rust's standard library creates a pipe and
+//! only then marks it close-on-exec, on macOS (`pipe` and `fcntl`) and on
+//! other systems that lack `pipe2`; a spawn on another thread between the two
+//! steps inherits the end. So:
+//!
+//! - every spawn of the browser process takes one lock
+//!   ([`spawn_command`]: the renderers here, the memory tools in
+//!   `memory.rs`), so that no two run at once;
+//! - sockets: tokio and mio create a socket in the same two steps on macOS
+//!   (`socket`, then `fcntl(FD_CLOEXEC)`), so a renderer that started in
+//!   that window held the connection of another tab. Measured: with 12
+//!   renderers started at a time while 4 threads made connections as fast as
+//!   they could, 9 of 360 renderers held a socket. The network layer now
+//!   creates its sockets under the same lock, as a reader of it (`ferrite_net`'s
+//!   `creating_socket` and `starting_process`; the spawn is the writer), and
+//!   the count is 0 (`processes.rs`,
+//!   `renderers_started_during_connections_inherit_no_pipe_or_socket`).
+//!   Descriptors that other code of the browser process creates (the window
+//!   system, the graphics driver) are out of reach of the lock; a renderer
+//!   that should close every descriptor above 2 at its start needs a system
+//!   call (`closefrom`) that this crate does not make (no `unsafe`), so that
+//!   is left to the backstop below;
+//! - whatever still holds a pipe open, the watchdog notices that a watched
+//!   child has ended (`try_wait`) and closes the connection itself
+//!   ([`Watched::abandon`]); the reader, which cannot be woken from its read,
+//!   ends when the last holder closes the pipe, and does nothing else once
+//!   the connection is closed.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -129,8 +167,9 @@ pub struct ProcessLimits {
     /// ends it. Default 256 MiB. (Waiting mouse moves, resizes and pings are
     /// replaced, not added.)
     pub outbox_bytes: usize,
-    /// A renderer that takes nothing for this long while something waits is
-    /// ended. Default 60 s.
+    /// A renderer whose pipe takes less than 16 KiB a second, averaged over
+    /// this long while something waits for it, is ended (bytes over time: one
+    /// small message now and then is not reading). Default 60 s.
     pub write_stall: Duration,
     /// Events a renderer may send per second (more are not dropped but
     /// waited for: the reader sleeps, and the pipe pushes back). Default
@@ -142,6 +181,11 @@ pub struct ProcessLimits {
     /// `keepalive` fetches (Fetch §5.6) of a renderer that ends go on for at
     /// most this long. Default 30 s.
     pub keepalive_grace: Duration,
+    /// Request body bytes that one renderer may have in flight at once (the
+    /// bodies wait in the network layer, in the browser's memory, not the
+    /// renderer's). A fetch over the budget fails as blocked; one request is
+    /// always admitted, up to the policy's size limit. Default 256 MiB.
+    pub request_body_bytes: usize,
 }
 
 impl Default for ProcessLimits {
@@ -157,6 +201,7 @@ impl Default for ProcessLimits {
             events_per_second: 2000,
             event_burst: 4000,
             keepalive_grace: Duration::from_secs(30),
+            request_body_bytes: 256 << 20,
         }
     }
 }
@@ -196,8 +241,11 @@ impl ProcessTab {
         self.host.id
     }
 
-    /// Send a command; never blocks. Returns false if the tab is gone (it
-    /// ended, or was ended).
+    /// Send a command; never blocks. Returns false if the tab is gone as far
+    /// as the UI knows (it was ended on purpose, or its `Crashed` was
+    /// delivered). While a renderer is being ended for a cause and the UI has
+    /// not heard why yet, the command is discarded and this returns true: the
+    /// `Crashed` with the real reason is on its way.
     pub fn send(&self, command: EngineCommand) -> bool {
         self.host.send(command)
     }
@@ -267,6 +315,7 @@ pub fn spawn_tab_process(
         events,
         Watchdog::shared(),
     );
+    registry().add_host(&host);
     let starter = Arc::clone(&host);
     let command = config.command.clone();
     std::thread::Builder::new()
@@ -365,6 +414,46 @@ impl Child for OsChild {
     }
 }
 
+/// `command.spawn()`, while no other spawn of the browser runs and no socket
+/// of the network layer is being created (one lock, in `ferrite_net`: see
+/// "What can hold a pipe open" in the module docs). Pipes are created in
+/// `spawn` and are close-on-exec only a moment later on some systems; under
+/// the lock no child can start in between and inherit them.
+pub(crate) fn spawn_command(command: &mut Command) -> io::Result<std::process::Child> {
+    ferrite_net::starting_process(|| command.spawn())
+}
+
+/// The renderers of the browser, for [`end_renderers`].
+#[derive(Default)]
+struct Registry {
+    hosts: Vec<Weak<Host>>,
+    children: Vec<Weak<OsChild>>,
+}
+
+fn registry() -> &'static Mutex<Registry> {
+    static REGISTRY: std::sync::OnceLock<Mutex<Registry>> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Mutex::default)
+}
+
+trait RegistryExt {
+    fn add_host(&self, host: &Arc<Host>);
+    fn add_child(&self, child: &Arc<OsChild>);
+}
+
+impl RegistryExt for Mutex<Registry> {
+    fn add_host(&self, host: &Arc<Host>) {
+        let mut registry = lock(self);
+        registry.hosts.retain(|h| h.strong_count() > 0);
+        registry.hosts.push(Arc::downgrade(host));
+    }
+
+    fn add_child(&self, child: &Arc<OsChild>) {
+        let mut registry = lock(self);
+        registry.children.retain(|c| c.strong_count() > 0);
+        registry.children.push(Arc::downgrade(child));
+    }
+}
+
 fn start_os_child(
     command: &RendererCommand,
 ) -> io::Result<(
@@ -385,7 +474,7 @@ fn start_os_child(
         // CREATE_NO_WINDOW: no console window for the renderer.
         process.creation_flags(0x0800_0000);
     }
-    let mut child = process.spawn()?;
+    let mut child = spawn_command(&mut process)?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         let _ = child.wait();
@@ -393,15 +482,61 @@ fn start_os_child(
     };
     UNREAPED.fetch_add(1, Ordering::SeqCst);
     let pid = child.id();
-    Ok((
-        Arc::new(OsChild {
-            child: Mutex::new(child),
-            exit: Mutex::new(None),
-            pid,
-        }),
-        stdin,
-        stdout,
-    ))
+    let child = Arc::new(OsChild {
+        child: Mutex::new(child),
+        exit: Mutex::new(None),
+        pid,
+    });
+    registry().add_child(&child);
+    Ok((child, stdin, stdout))
+}
+
+/// The browser is quitting: end every renderer that still runs. Each tab that
+/// was not closed yet is told to shut down (a grace period, as for a closed
+/// tab: its storage writes and `keepalive` requests still count); this waits
+/// until the processes have exited and the `keepalive` requests they left
+/// behind are over, for at most `grace` altogether (they die with the
+/// browser), then kills what is left and collects it, so that none outlives
+/// the browser. Returns when no renderer process is left (or none could be
+/// ended in a moment more).
+pub fn end_renderers(grace: Duration) {
+    let (hosts, children): (Vec<Arc<Host>>, Vec<Arc<OsChild>>) = {
+        let registry = lock(registry());
+        (
+            registry.hosts.iter().filter_map(Weak::upgrade).collect(),
+            registry.children.iter().filter_map(Weak::upgrade).collect(),
+        )
+    };
+    for host in &hosts {
+        host.shutdown();
+    }
+    // Every child is asked (each is collected when it has ended).
+    let all_gone = |children: &[Arc<OsChild>]| {
+        let mut gone = true;
+        for child in children {
+            gone &= child.try_wait().is_some();
+        }
+        gone
+    };
+    let start = Instant::now();
+    while !all_gone(&children) && start.elapsed() < grace {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // What the renderers left out (their keepalive fetches) is the browser's
+    // to finish, and it ends with the browser.
+    while start.elapsed() < grace && hosts.iter().any(|host| !lock(&host.fetches).map.is_empty()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !all_gone(&children) {
+        for child in &children {
+            child.kill();
+        }
+        // A process that was killed is collected at once.
+        let start = Instant::now();
+        while !all_gone(&children) && start.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -466,8 +601,14 @@ pub(crate) enum Out {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum End {
     Running,
-    /// The browser ended it: the UI hears nothing.
+    /// The browser is ending it (the tab was dropped, or `Shutdown`): the UI
+    /// hears nothing, and the renderer has a grace period to finish what it
+    /// was doing. Its storage and cookie calls and its `keepalive` fetches are
+    /// still served.
     OnPurpose,
+    /// The browser killed it: the UI hears nothing, and what it still sends is
+    /// discarded.
+    Killed,
     /// The first cause that ended it: the UI is told.
     Failed(String),
 }
@@ -477,6 +618,9 @@ struct InFlight {
     /// Not known until the network has started the fetch.
     canceller: Option<Canceller>,
     keepalive: bool,
+    /// The request body bytes it holds in the browser (counted in
+    /// [`Fetches::body_bytes`] until it is over).
+    body: usize,
     /// The renderer is gone and the fetch goes on without it.
     orphan: bool,
 }
@@ -486,6 +630,59 @@ pub(crate) struct Fetches {
     map: std::collections::HashMap<u64, InFlight>,
     /// Orphans.
     outliving: usize,
+    /// Request body bytes of the fetches that are out.
+    pub(crate) body_bytes: usize,
+}
+
+impl Fetches {
+    /// Whether the renderer is out (or the id of a fetch is in use).
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        self.map.contains_key(&id)
+    }
+
+    /// Start a fetch of `body` request body bytes if the renderer is within
+    /// `budget` (one is always admitted). False: it is over.
+    pub(crate) fn admit(&mut self, id: u64, keepalive: bool, body: usize, budget: usize) -> bool {
+        if self.body_bytes > 0 && self.body_bytes.saturating_add(body) > budget {
+            return false;
+        }
+        self.body_bytes += body;
+        self.map.insert(
+            id,
+            InFlight {
+                canceller: None,
+                keepalive,
+                body,
+                orphan: false,
+            },
+        );
+        true
+    }
+
+    /// The fetch is over (or cancelled): its body no longer counts.
+    fn remove(&mut self, id: u64) -> Option<InFlight> {
+        let entry = self.map.remove(&id)?;
+        self.body_bytes = self.body_bytes.saturating_sub(entry.body);
+        if entry.orphan {
+            self.outliving = self.outliving.saturating_sub(1);
+        }
+        Some(entry)
+    }
+
+    pub(crate) fn set_canceller(&mut self, id: u64, canceller: Canceller) -> Option<Canceller> {
+        match self.map.get_mut(&id) {
+            Some(entry) => {
+                entry.canceller = Some(canceller);
+                None
+            }
+            None => Some(canceller),
+        }
+    }
+
+    /// Whether the fetch is out, and if so whether it is an orphan.
+    pub(crate) fn orphan(&self, id: u64) -> Option<bool> {
+        self.map.get(&id).map(|fetch| fetch.orphan)
+    }
 }
 
 /// Everything about one renderer, on the browser's side. Shared by the
@@ -511,7 +708,7 @@ pub(crate) struct Host {
     /// Number of the last ping sent, and of the last answered.
     pub(crate) pinged: AtomicU64,
     pub(crate) answered: AtomicU64,
-    /// Messages written, and whether one is being written.
+    /// Bytes the pipe has taken, and whether something is being written.
     written: AtomicU64,
     writing: AtomicBool,
     pid: AtomicU32,
@@ -604,7 +801,7 @@ impl Host {
 
     fn send(&self, command: EngineCommand) -> bool {
         if self.over.load(Ordering::SeqCst) || *lock(&self.end) != End::Running {
-            return false;
+            return self.refused();
         }
         match &command {
             EngineCommand::Shutdown => {
@@ -621,27 +818,49 @@ impl Host {
             EngineCommand::ScrollTo(_) => Kind::Replacing(Slot::ScrollTo),
             _ => Kind::Plain,
         };
-        self.push(Out::Message(ToRenderer::Command(command)), kind)
+        if self.push(Out::Message(ToRenderer::Command(command)), kind) {
+            return true;
+        }
+        // The writer closed the outbox (the process is gone, or stopped
+        // reading) before the reader said why: the UI will be told, and
+        // must not be refused first (it would show its own text).
+        self.refused()
     }
 
-    /// End the process at once, on purpose.
+    /// What `send` answers when the command cannot go: false when the tab is
+    /// gone as far as the UI knows (it ended on purpose, or `Crashed` was
+    /// delivered); true, the command discarded, while the renderer is ending
+    /// for a cause that the UI has not heard yet (its `Crashed` is on the
+    /// way, with the real reason).
+    fn refused(&self) -> bool {
+        if matches!(*lock(&self.end), End::OnPurpose | End::Killed) {
+            return false;
+        }
+        !self.events.crashed.load(Ordering::SeqCst)
+    }
+
+    /// End the process at once, on purpose, and discard what it still says.
     fn kill_on_purpose(&self) {
-        self.end_on_purpose();
+        self.end_on_purpose(true);
+        self.events.silence();
         self.kill_process();
         self.outbox.close();
         self.cancel_fetches();
     }
 
-    /// Ask the process to end, kill it if it does not in time, on purpose.
+    /// Ask the process to end, on purpose: a grace period for the page
+    /// (`shutdown_grace`), then a kill. Its stdin stays open meanwhile, so
+    /// that it can finish what it was doing and still be answered.
     fn shutdown(&self) {
-        if !self.end_on_purpose() {
+        let first = self.end_on_purpose(false);
+        self.events.silence();
+        if !first {
             return;
         }
         self.push(
             Out::Message(ToRenderer::Command(EngineCommand::Shutdown)),
             Kind::Plain,
         );
-        self.outbox.finish();
         self.cancel_fetches();
         if let Some(host) = self.arc() {
             self.watchdog
@@ -649,16 +868,15 @@ impl Host {
         }
     }
 
-    /// Record that the browser ended the renderer, and silence the UI's
-    /// events. False if the renderer had ended already.
-    fn end_on_purpose(&self) -> bool {
+    /// Record that the browser ended the renderer (`kill`: and discards what
+    /// it says). False if the renderer had ended already (for a cause, or
+    /// on purpose before).
+    fn end_on_purpose(&self, kill: bool) -> bool {
         let mut end = lock(&self.end);
         let first = *end == End::Running;
-        if first {
-            *end = End::OnPurpose;
+        if first || (kill && *end == End::OnPurpose) {
+            *end = if kill { End::Killed } else { End::OnPurpose };
         }
-        drop(end);
-        self.events.silence();
         first
     }
 
@@ -668,10 +886,13 @@ impl Host {
     pub(crate) fn fail(&self, reason: impl Into<String>) {
         {
             let mut end = lock(&self.end);
-            if *end != End::Running {
-                return;
+            match *end {
+                End::Running => *end = End::Failed(reason.into()),
+                // Said something it must not while it was closing: the grace
+                // is over, the UI is not told.
+                End::OnPurpose => *end = End::Killed,
+                End::Killed | End::Failed(_) => return,
             }
-            *end = End::Failed(reason.into());
         }
         self.kill_process();
         self.outbox.close();
@@ -683,8 +904,19 @@ impl Host {
         }
     }
 
-    fn ended(&self) -> bool {
+    pub(crate) fn ended(&self) -> bool {
         *lock(&self.end) != End::Running
+    }
+
+    /// What the renderer says is discarded: it was killed or found out.
+    /// (While it is closing on purpose it is still served.)
+    pub(crate) fn discarding(&self) -> bool {
+        matches!(*lock(&self.end), End::Killed | End::Failed(_))
+    }
+
+    /// The connection is closed.
+    pub(crate) fn is_over(&self) -> bool {
+        self.over.load(Ordering::SeqCst)
     }
 
     /// The process failed to start, or could not be served: tell the UI.
@@ -694,10 +926,14 @@ impl Host {
     }
 
     /// Close the connection: release everything the renderer held and tell
-    /// the UI how it ended. Called once, by the reader (or by whoever could
-    /// not start one).
+    /// the UI how it ended. The first caller does it, once: the reader at the
+    /// end of the pipe, the watchdog when the process ended and the pipe did
+    /// not (`Watched::abandon`), or whoever could not start the process.
     pub(crate) fn finish(&self, read_error: Option<String>) {
-        self.over.store(true, Ordering::SeqCst);
+        // The reader and the watchdog may both come here: the first closes.
+        if self.over.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.outbox.close();
         self.release_fetches();
         self.storage.unregister(self.id);
@@ -705,7 +941,7 @@ impl Host {
         let reason = {
             let end = lock(&self.end).clone();
             match end {
-                End::OnPurpose => None,
+                End::OnPurpose | End::Killed => None,
                 End::Failed(reason) => Some(reason),
                 End::Running => Some(match (read_error, &child) {
                     (_, Some(child)) => self.reason_of_exit(child.as_ref()),
@@ -744,12 +980,7 @@ impl Host {
     /// A fetch is over: forget it. Returns its canceller.
     pub(crate) fn fetch_done(&self, id: u64) -> Option<Canceller> {
         lock(&self.policy).finished(id);
-        let mut fetches = lock(&self.fetches);
-        let entry = fetches.map.remove(&id)?;
-        if entry.orphan {
-            fetches.outliving = fetches.outliving.saturating_sub(1);
-        }
-        entry.canceller
+        lock(&self.fetches).remove(id)?.canceller
     }
 
     /// The renderer is ending on purpose or was found out: its fetches are
@@ -773,7 +1004,11 @@ impl Host {
         let mut cancel = Vec::new();
         {
             let mut fetches = lock(&self.fetches);
-            let Fetches { map, outliving } = &mut *fetches;
+            let Fetches {
+                map,
+                outliving,
+                body_bytes,
+            } = &mut *fetches;
             map.retain(|_, fetch| {
                 if fetch.keepalive && *outliving < MAX_OUTLIVING_KEEPALIVE {
                     fetch.orphan = true;
@@ -781,6 +1016,7 @@ impl Host {
                     orphans.extend(fetch.canceller.clone());
                     true
                 } else {
+                    *body_bytes = body_bytes.saturating_sub(fetch.body);
                     cancel.extend(fetch.canceller.take());
                     false
                 }
@@ -809,7 +1045,9 @@ impl Host {
         self.after_push(self.outbox.push(out, cost, kind))
     }
 
-    /// Queue the body data of a fetch, waiting for room first.
+    /// Queue the body data of a fetch. It never waits: the network layer asks
+    /// [`Outbox::poll_room`] first and holds the fetch back (as a task) while
+    /// the pipe is behind.
     pub(crate) fn push_body(&self, message: ToRenderer) -> bool {
         let cost = queued_cost(&message);
         self.after_push(self.outbox.push_body(Out::Message(message), cost))
@@ -884,7 +1122,16 @@ impl Host {
 
     /// Write what the outbox holds, in order, until it ends.
     pub(crate) fn write_loop(&self, output: impl Write) {
-        let mut out = io::BufWriter::with_capacity(64 << 10, output);
+        // What the pipe takes is counted as it goes (the watchdog measures
+        // bytes over time, so that a renderer that reads a message now and
+        // then does not look alive).
+        let mut out = io::BufWriter::with_capacity(
+            64 << 10,
+            Counting {
+                inner: output,
+                bytes: &self.written,
+            },
+        );
         let mut buffer = Vec::new();
         let result = (|| -> io::Result<()> {
             ferrite_ipc::write_handshake(&mut out)?;
@@ -904,7 +1151,6 @@ impl Host {
                 }
                 // The notice gives its room back now.
                 drop(item);
-                self.written.fetch_add(1, Ordering::SeqCst);
                 self.writing.store(false, Ordering::SeqCst);
             }
             out.flush()
@@ -923,6 +1169,24 @@ impl Host {
                 });
             }
         }
+    }
+}
+
+/// A writer that counts the bytes its destination accepts.
+struct Counting<'a, W> {
+    inner: W,
+    bytes: &'a AtomicU64,
+}
+
+impl<W: Write> Write for Counting<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes.fetch_add(n as u64, Ordering::SeqCst);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -974,6 +1238,15 @@ impl Watched for Host {
 
     fn kill(&self, reason: &str) {
         self.fail(reason);
+    }
+
+    fn process_ended(&self) -> bool {
+        let child = lock(&self.child).clone();
+        child.is_some_and(|child| child.try_wait().is_some())
+    }
+
+    fn abandon(&self) {
+        self.finish(None);
     }
 }
 

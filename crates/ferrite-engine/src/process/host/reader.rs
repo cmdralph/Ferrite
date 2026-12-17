@@ -5,6 +5,12 @@
 //! honest renderer sends ([`Violation`]), ends the renderer; one that asks
 //! for what it may not have is refused (a fetch fails as blocked, a
 //! `localStorage` call finds an empty area).
+//!
+//! While the browser is closing the renderer on purpose (a grace period, see
+//! `host.rs`), what the page still has to say that counts is served:
+//! storage and cookie calls, `keepalive` fetches. Frames and other fetches
+//! are dropped. After a kill, or when the renderer was found out, everything
+//! is read and discarded.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -112,9 +118,14 @@ pub(super) fn read_loop(host: &Arc<Host>, mut input: impl Read) -> Option<String
                 return None;
             }
         }
-        if host.ended() {
-            // Ended on purpose or for a cause: read on (the renderer must
-            // not block on a full pipe) and let go.
+        if host.is_over() {
+            // The connection was closed while this thread waited for the
+            // pipe (the watchdog saw the process end): nothing it says counts.
+            return None;
+        }
+        if host.discarding() {
+            // Killed, or found out: read on (the renderer must not block on
+            // a full pipe) and let go.
             continue;
         }
         let message = match ferrite_ipc::from_bytes::<FromRenderer>(&buffer) {
@@ -155,7 +166,7 @@ impl Reader {
             return;
         }
         let mut wait = self.bucket.take(cost, Instant::now());
-        while !wait.is_zero() && !self.host.ended() {
+        while !wait.is_zero() && !self.host.discarding() {
             let slice = wait.min(Duration::from_millis(50));
             std::thread::sleep(slice);
             wait -= slice;
@@ -165,6 +176,8 @@ impl Reader {
     fn handle(&mut self, message: FromRenderer) -> Result<(), Violation> {
         match message {
             FromRenderer::Event(event) => self.event(event),
+            // A renderer that is closing is not drawn any more.
+            FromRenderer::Frame(_) if self.host.ended() => Ok(()),
             FromRenderer::Frame(message) => {
                 let host = self.host.clone();
                 let decoder = &mut self.decoder;
@@ -261,7 +274,7 @@ impl Reader {
             keepalive,
         } = request;
         let host = self.host.clone();
-        if lock(&host.fetches).map.contains_key(&id) {
+        if lock(&host.fetches).contains(id) {
             return Err(Violation::new("the id of a request that is still out"));
         }
         let verdict = lock(&host.policy).authorize(id, &mut request);
@@ -281,18 +294,32 @@ impl Reader {
                 .body
                 .as_ref()
                 .is_none_or(|body| body.len() <= MAX_KEEPALIVE_BODY);
-        if keepalive {
-            let limit = host.limits.keepalive_grace;
-            request.timeout = Some(request.timeout.map_or(limit, |t| t.min(limit)));
+        // (A keepalive fetch has no timeout of its own while its page is
+        // open: it ends at the network's own limit, as in the thread engine.
+        // When the renderer ends, `release_fetches` bounds what outlives it.)
+        if host.ended() && !keepalive {
+            // The page is closing: only what outlives it is made.
+            lock(&host.policy).finished(id);
+            return Ok(());
         }
-        lock(&host.fetches).map.insert(
-            id,
-            super::InFlight {
-                canceller: None,
-                keepalive,
-                orphan: false,
-            },
-        );
+        // The body waits in the network layer, in the browser's memory: it
+        // counts against the renderer's budget until the fetch is over.
+        let body = request.body.as_ref().map_or(0, |body| body.len());
+        let admitted =
+            lock(&host.fetches).admit(id, keepalive, body, host.limits.request_body_bytes);
+        if !admitted {
+            lock(&host.policy).finished(id);
+            host.push(
+                super::Out::Message(ToRenderer::Fetch {
+                    id,
+                    event: FetchEvent::Done(Err(NetError::Blocked {
+                        reason: "too many request bodies are waiting".into(),
+                    })),
+                }),
+                Kind::Plain,
+            );
+            return Ok(());
+        }
         let sink = HostSink {
             host: host.clone(),
             id,
@@ -300,13 +327,9 @@ impl Reader {
             received: 0,
         };
         let canceller = Fetcher::fetch(&*host.net, request, Box::new(sink));
-        let mut fetches = lock(&host.fetches);
-        match fetches.map.get_mut(&id) {
-            Some(entry) => entry.canceller = Some(canceller),
-            None => {
-                drop(fetches);
-                canceller.cancel();
-            }
+        let stale = lock(&host.fetches).set_canceller(id, canceller);
+        if let Some(canceller) = stale {
+            canceller.cancel();
         }
         Ok(())
     }
@@ -393,8 +416,10 @@ const MAX_FETCH_BYTES: u64 = 256 << 20;
 
 /// Where the network's events for one fetch of a renderer go: through the
 /// policy to the renderer's outbox. Runs on a network thread, so it never
-/// waits except for the room that body data needs (the writer makes room as
-/// the renderer reads).
+/// waits: body data that finds no room is held back by the network layer
+/// ([`poll_room`](ferrite_net::FetchEventSink::poll_room): the fetch's task
+/// waits, no thread does) until the writer has made room as the renderer
+/// reads.
 struct HostSink {
     host: Arc<Host>,
     id: u64,
@@ -404,16 +429,13 @@ struct HostSink {
 
 impl HostSink {
     fn fetch_state(&self) -> Option<bool> {
-        lock(&self.host.fetches)
-            .map
-            .get(&self.id)
-            .map(|fetch| fetch.orphan)
+        lock(&self.host.fetches).orphan(self.id)
     }
 }
 
 impl ferrite_net::FetchEventSink for HostSink {
-    fn congested(&self) -> bool {
-        self.host.outbox.body_congested()
+    fn poll_room(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        self.host.outbox.poll_room(self.id, cx)
     }
 
     fn deliver(&mut self, event: FetchEvent) -> bool {
@@ -456,7 +478,7 @@ impl ferrite_net::FetchEventSink for HostSink {
                 }
                 // Pieces of a size the outbox has room for, whatever the
                 // network layer's chunks are: one chunk larger than the
-                // limit could never wait, and would end an honest download.
+                // limit would end an honest download.
                 let piece = (host.limits.outbox_bytes / 8).clamp(1, BODY_PIECE);
                 let mut rest = bytes;
                 while !rest.is_empty() {
