@@ -35,8 +35,8 @@ use super::geom::{
 use super::gradient::{self, Geometry, Ramp, premul, to_u8};
 use super::image_cache::ImageCache;
 use super::target::{ClipShape, Layer, blend_coverage, blend_rgba};
-use super::work::{self, Work};
 use super::text::{CachedGlyph, GlyphCache, quantize_glyph_x, quantize_y};
+use super::work::{self, Work};
 use super::{MAX_SURFACE_EDGE, MAX_SURFACE_PIXELS};
 
 /// Deepest nesting of offscreen groups; deeper groups render without their
@@ -639,17 +639,16 @@ impl SoftwareCompositor {
         // gradient is drawn in one color, its average.
         let per_pixel = match geom {
             // Along a pixel axis one color per row or column is computed.
-            Geometry::Linear { start, end } if linear_along_axis(&ts, start, end) => {
-                work::FILL * 2
-            }
+            Geometry::Linear { start, end } if linear_along_axis(&ts, start, end) => work::FILL * 2,
             Geometry::Linear { .. } => work::LINEAR,
             Geometry::Radial { .. } => work::GRADIENT,
             Geometry::Conic { .. } => work::CONIC,
         } + work::PER_STOP_LEVEL * u64::from(ramp.stop_count().ilog2());
-        if !self.surface.work.effect(
-            area.area().saturating_mul(per_pixel),
-            "gradient",
-        ) {
+        if !self
+            .surface
+            .work
+            .effect(area.area().saturating_mul(per_pixel), "gradient")
+        {
             let avg = ramp.weighted_average();
             let alpha = avg[3];
             if alpha > 0.0
@@ -842,8 +841,7 @@ impl SoftwareCompositor {
         }
         let units = (run.glyphs.len() as u64).saturating_mul(
             work::GLYPH
-                + work::GLYPH_PX
-                    * (f64::from(em) * f64::from(em)).min(clip.area() as f64) as u64,
+                + work::GLYPH_PX * (f64::from(em) * f64::from(em)).min(clip.area() as f64) as u64,
         );
         if !self.surface.work.draw(units, "text") {
             return;
@@ -1036,9 +1034,11 @@ impl SoftwareCompositor {
                         .and_then(|p| p.transform(ts))
                         .and_then(|p| safe_device_path(p, &extent))
                     {
-                        Some(p) => {
-                            ClipShape::Path(p, FillRule::Winding, rounded_interior(&rect, &radii, &ts))
-                        }
+                        Some(p) => ClipShape::Path(
+                            p,
+                            FillRule::Winding,
+                            rounded_interior(&rect, &radii, &ts),
+                        ),
                         None => ClipShape::Nothing,
                     }
                 }
@@ -1122,11 +1122,10 @@ impl SoftwareCompositor {
             return None;
         }
         // Past the work budget the clip is the rectangle around the glyphs.
-        if !self
-            .surface
-            .work
-            .effect(extent.area().saturating_mul(work::TEXT_CLIP), "background-clip: text")
-        {
+        if !self.surface.work.effect(
+            extent.area().saturating_mul(work::TEXT_CLIP),
+            "background-clip: text",
+        ) {
             return Some(ClipShape::Rect(extent));
         }
         let pm = Pixmap::new(extent.width(), extent.height())?;
@@ -1255,7 +1254,14 @@ impl SoftwareCompositor {
         }
         // The work budget: the layer, and what each filter does to it. Past
         // it the filters go first, then the group itself.
-        let layer_units = extent.area().saturating_mul(work::GROUP);
+        let layer_units = extent.area().saturating_mul(
+            work::GROUP
+                + if blend == BlendMode::Normal {
+                    0
+                } else {
+                    work::BLEND
+                },
+        );
         let filter_units = filters
             .iter()
             .map(|f| match f {

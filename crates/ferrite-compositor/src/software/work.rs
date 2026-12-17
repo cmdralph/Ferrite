@@ -15,7 +15,7 @@
 //!   group layer, a filter, a text clip, a gradient) is not built: a clip
 //!   becomes the rectangle that bounds it, a group draws its content without
 //!   its effect, a gradient its average color. [`Work::effect`] says no;
-//! - past `2 * cap` nothing more is drawn at all. [`Work::draw`] says no.
+//! - past `1.5 * cap` nothing more is drawn at all. [`Work::draw`] says no.
 //!
 //! The first refusal of a frame is reported once to the compat log
 //! (`ferrite://compat`), never silently.
@@ -26,9 +26,9 @@ use ferrite_gfx::CompatArea;
 pub const UNITS_PER_MS: u64 = 10_000_000;
 
 /// What one fallback layer (and a frame of the software backend inside a
-/// browser) may spend: 40 ms of the machine the weights come from. Twice
-/// that is the hard stop.
-pub const LAYER_CAP: u64 = 40 * UNITS_PER_MS;
+/// browser) may spend: 90 ms of the machine the weights come from. One and
+/// a half times that is the hard stop.
+pub const LAYER_CAP: u64 = 90 * UNITS_PER_MS;
 
 /// What a frame rendered straight with the software backend (`--screenshot`,
 /// reftests) may spend. Nothing on a user's screen waits for it, so it is
@@ -36,15 +36,21 @@ pub const LAYER_CAP: u64 = 40 * UNITS_PER_MS;
 pub const FRAME_CAP: u64 = 1_000 * UNITS_PER_MS;
 
 /// One pixel of a plain (solid, unmasked) fill.
-pub const FILL: u64 = 1;
+pub const FILL: u64 = 2;
 /// One pixel of a fill that goes through a clip mask.
-pub const MASKED_FILL: u64 = 3;
+pub const MASKED_FILL: u64 = 90;
 /// One pixel of an offscreen group: allocating, clearing, compositing back.
-pub const GROUP: u64 = 40;
+pub const GROUP: u64 = 60;
+/// One pixel of a group that blends with a mode other than normal, on top of
+/// [`GROUP`].
+pub const BLEND: u64 = 100;
+/// One pixel of a fallback layer, whatever is drawn in it: allocating and
+/// clearing it, hashing it, handing it on.
+pub const LAYER_BASE: u64 = 40;
 /// One pixel of a clip mask copied from its parent.
 pub const MASK_COPY: u64 = 6;
 /// One pixel of the bounding box of a shape rasterized into a mask.
-pub const MASK_SHAPE: u64 = 40;
+pub const MASK_SHAPE: u64 = 60;
 /// One pixel of a linear gradient (with two stops).
 pub const LINEAR: u64 = 150;
 /// One pixel of a radial gradient.
@@ -56,19 +62,19 @@ pub const PER_STOP_LEVEL: u64 = 35;
 /// One pixel of a box shadow's mask and blur.
 pub const SHADOW: u64 = 120;
 /// One pixel of a complex border (dashes, dots, double, groove...).
-pub const BORDER: u64 = 100;
+pub const BORDER: u64 = 150;
 /// One pixel under a text clip's coverage bitmap (rasterizing, copying).
 pub const TEXT_CLIP: u64 = 40;
 /// One glyph drawn.
-pub const GLYPH: u64 = 2_000;
+pub const GLYPH: u64 = 3_000;
 /// One pixel of a glyph's em square, per glyph.
-pub const GLYPH_PX: u64 = 32;
+pub const GLYPH_PX: u64 = 4;
 /// One path segment of a clip path.
-pub const VERB: u64 = 2_000;
+pub const VERB: u64 = 3_500;
 /// One pixel of a blur pass (`blur_large` and the box blurs), per filter.
-pub const BLUR: u64 = 150;
+pub const BLUR: u64 = 60;
 /// One pixel of a color filter function.
-pub const COLOR_FILTER: u64 = 25;
+pub const COLOR_FILTER: u64 = 30;
 /// One pixel of a scaled image (sampling), and of the source it is
 /// resampled from the first time.
 pub const IMAGE: u64 = 85;
@@ -116,9 +122,10 @@ impl Work {
     }
 
     /// Charge `units` for drawing. Drawing goes on past the cap (the simple
-    /// forms of everything else still draw) until twice the cap is spent.
+    /// forms of everything else still draw) until one and a half times the
+    /// cap is spent.
     pub fn draw(&mut self, units: u64, what: &str) -> bool {
-        if self.spent.saturating_add(units) <= self.cap.saturating_mul(2) {
+        if self.spent.saturating_add(units) <= self.cap.saturating_add(self.cap / 2) {
             self.spent += units;
             return true;
         }

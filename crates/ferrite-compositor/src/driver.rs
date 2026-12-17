@@ -98,17 +98,17 @@ pub struct CompositeStats {
 }
 
 /// What the fallback layers of one frame may cost together, in
-/// [`software::work`](crate::software::work) units: 80 ms on the machine the
+/// [`software::work`](crate::software::work) units: 90 ms on the machine the
 /// weights come from. A layer's cost is predicted from its size and the
 /// nesting of clips and groups in it ([`Structure::level`]), and what it
 /// really cost is charged when that is more. Past it the remaining ranges
 /// are drawn natively in a simpler form ([`CompositeStats::degraded`]).
-pub const FRAME_BUDGET: u64 = 80 * UNITS_PER_MS;
+pub const FRAME_BUDGET: u64 = 90 * UNITS_PER_MS;
 
 /// Most device pixels of fallback layers one frame may hold together
-/// (reused layers count): 64 Mpx, 256 MiB of RGBA, sixteen layers the size
+/// (reused layers count): 32 Mpx, 128 MiB of RGBA, eight layers the size
 /// of a 1280x800 window at scale 2.
-pub const FRAME_LAYER_PIXELS: u64 = 64 << 20;
+pub const FRAME_LAYER_PIXELS: u64 = 32 << 20;
 
 struct CachedLayer {
     content_hash: u64,
@@ -290,7 +290,7 @@ struct Structure {
 /// drawing through it, or allocating, clearing and compositing the group's
 /// layer, and the filters on it. Nesting adds them up ([`Structure::level`]).
 fn level_weight(item: &DisplayItem) -> u32 {
-    const CLIP: u64 = work::MASK_COPY + work::MASKED_FILL + 6;
+    const CLIP: u64 = work::MASK_COPY + work::MASK_SHAPE;
     const TEXT_CLIP: u64 = work::TEXT_CLIP + CLIP;
     let units = match item {
         DisplayItem::PushClip { radii, .. } if needs_rounded(radii) => CLIP,
@@ -309,7 +309,12 @@ fn level_weight(item: &DisplayItem) -> u32 {
                     _ => work::COLOR_FILTER,
                 })
                 .sum();
-            work::GROUP + filters
+            let blend = if sc.blend_mode == BlendMode::Normal {
+                0
+            } else {
+                work::BLEND
+            };
+            work::GROUP + blend + filters
         }
         _ => 0,
     };
@@ -1077,7 +1082,8 @@ fn predict(per_pixel: u64, extent: &Rect, space: &Space, scale: f32) -> (u64, u6
     };
     let px = |len: f32| (len * layer_scale).ceil().max(1.0) as u64;
     let pixels = px(bounds.width()).saturating_mul(px(bounds.height()));
-    (pixels.saturating_mul(per_pixel.max(work::FILL)), pixels)
+    let per_pixel = per_pixel.max(work::FILL) + work::LAYER_BASE;
+    (pixels.saturating_mul(per_pixel), pixels)
 }
 
 /// Work units per pixel of rasterizing the leaf `item` in a fallback layer
@@ -1461,12 +1467,8 @@ impl Driver {
                                 ..Opened::default()
                             });
                         } else {
-                            let (est, pixels) = predict(
-                                u64::from(structure.level(i)),
-                                &path.bounds,
-                                &space,
-                                scale,
-                            );
+                            let (est, pixels) =
+                                predict(u64::from(structure.level(i)), &path.bounds, &space, scale);
                             if meter.allows(est, pixels) {
                                 self.draw_fallback(
                                     items,
@@ -3240,5 +3242,355 @@ mod tests {
         assert!(s.info(0).sticky);
         assert_eq!(s.info(3), RangeInfo::default());
         assert_eq!(s.info.len(), 2, "{:?}", s.info);
+    }
+
+    // ---- The per-frame budget (counters, never clocks) ----
+
+    /// A raster that allocates nothing and says how much work each layer cost.
+    struct Metered {
+        layers: u32,
+        work_per_layer: u64,
+        last: u64,
+    }
+
+    impl Metered {
+        fn new(work_per_layer: u64) -> Self {
+            Self {
+                layers: 0,
+                work_per_layer,
+                last: 0,
+            }
+        }
+    }
+
+    impl FallbackRasterizer for Metered {
+        fn rasterize(
+            &mut self,
+            _items: &[DisplayItem],
+            _images: &std::collections::BTreeMap<ImageKey, Arc<ImageData>>,
+            _t: &Transform2D,
+            bounds: Rect,
+            scale: f32,
+        ) -> Option<RasterLayer> {
+            self.layers += 1;
+            self.last = self.work_per_layer;
+            Some(RasterLayer {
+                width: (bounds.width() * scale) as u32,
+                height: (bounds.height() * scale) as u32,
+                pixels: Arc::new(Vec::new()),
+                scale,
+                content_hash: 0,
+            })
+        }
+        fn set_work_cap(&mut self, _cap: u64) {}
+        fn work_done(&self) -> u64 {
+            self.last
+        }
+    }
+
+    /// What the GPUI backend declares: no rounded or path or text clips, no
+    /// group opacity, blend modes or filters, no radial or conic gradients,
+    /// no complex borders, no rotation.
+    fn gpui_like() -> Capabilities {
+        Capabilities {
+            rounded_clips: false,
+            non_axis_aligned_transforms: false,
+            group_opacity: false,
+            blend_modes: false,
+            filters: false,
+            radial_gradients: false,
+            conic_gradients: false,
+            complex_borders: false,
+            path_clips: false,
+            text_clips: false,
+            ..Capabilities::ALL
+        }
+    }
+
+    fn big() -> FrameParams {
+        FrameParams {
+            viewport: Rect::new(0.0, 0.0, 1280.0, 800.0),
+            scale: 2.0,
+            clear_color: Color::WHITE,
+        }
+    }
+
+    fn view() -> Rect {
+        Rect::new(0.0, 0.0, 1280.0, 800.0)
+    }
+
+    fn fill(r: Rect, shade: u8) -> DisplayItem {
+        DisplayItem::Rect {
+            rect: r,
+            radii: CornerRadii::ZERO,
+            color: Color::from_rgba8(shade, 90, 160, 255),
+        }
+    }
+
+    /// Composite `dl` twice (cold, then with the layer cache warm) and
+    /// return both frames' stats, the number of layers rasterized, and what
+    /// the compat log holds afterwards.
+    fn two_frames(
+        dl: &DisplayList,
+        caps: Capabilities,
+        work_per_layer: u64,
+    ) -> (
+        CompositeStats,
+        CompositeStats,
+        u32,
+        Vec<ferrite_gfx::CompatEntry>,
+    ) {
+        let log = ferrite_gfx::CompatLog::new();
+        let mut driver = Driver::new();
+        let mut raster = Metered::new(work_per_layer);
+        let (cold, warm) = log.scope(None, || {
+            let mut a = Recorder {
+                caps: Some(caps),
+                ..Default::default()
+            };
+            let cold = driver.composite(dl, &big(), &HashMap::new(), &mut a, &mut raster);
+            let mut b = Recorder {
+                caps: Some(caps),
+                ..Default::default()
+            };
+            let warm = driver.composite(dl, &big(), &HashMap::new(), &mut b, &mut raster);
+            (cold, warm)
+        });
+        (cold, warm, raster.layers, log.entries())
+    }
+
+    fn budget_entries(entries: &[ferrite_gfx::CompatEntry]) -> usize {
+        entries
+            .iter()
+            .filter(|e| &*e.feature == "paint budget exceeded (simplified)")
+            .count()
+    }
+
+    /// The frame is bounded, simplified, reported exactly once, and the same
+    /// whether or not the layers were already cached.
+    fn assert_bounded(dl: &DisplayList, work_per_layer: u64) {
+        let (cold, warm, layers, entries) = two_frames(dl, gpui_like(), work_per_layer);
+        assert!(cold.fallback_work <= FRAME_BUDGET, "{cold:?}");
+        assert!(cold.fallback_pixels <= FRAME_LAYER_PIXELS, "{cold:?}");
+        assert!(cold.degraded > 0, "{cold:?}");
+        assert_eq!(budget_entries(&entries), 1, "{entries:?}");
+        assert_eq!(
+            entries.iter().map(|e| e.count).sum::<u64>(),
+            2,
+            "once a frame"
+        );
+        assert_eq!(cold.fallback_work, warm.fallback_work);
+        assert_eq!(cold.fallback_pixels, warm.fallback_pixels);
+        assert_eq!(cold.degraded, warm.degraded);
+        assert_eq!(warm.layers_rasterized, 0, "second frame reuses the layers");
+        assert!(layers <= 8, "{layers} layers");
+    }
+
+    #[test]
+    fn nested_rounded_clips_are_bounded_and_reported_once() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        for i in 0..300u32 {
+            dl.push(DisplayItem::PushClip {
+                rect: view(),
+                radii: CornerRadii::uniform(24.0),
+            });
+            dl.push(fill(view(), (i % 200) as u8));
+        }
+        for _ in 0..300 {
+            dl.push(DisplayItem::PopClip);
+        }
+        assert_bounded(&dl, 0);
+    }
+
+    #[test]
+    fn nested_clip_paths_are_bounded_and_reported_once() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        for i in 0..300u32 {
+            dl.push(clip_path(
+                vec![
+                    PathVerb::MoveTo(Point::new(0.0, 0.0)),
+                    PathVerb::LineTo(Point::new(1280.0, 0.0)),
+                    PathVerb::LineTo(Point::new(0.0, 800.0)),
+                    PathVerb::Close,
+                ],
+                view(),
+            ));
+            dl.push(fill(view(), (i % 200) as u8));
+        }
+        for _ in 0..300 {
+            dl.push(DisplayItem::PopClip);
+        }
+        assert_bounded(&dl, 0);
+    }
+
+    #[test]
+    fn nested_opacity_groups_are_bounded_and_reported_once() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        for i in 0..300u32 {
+            dl.push(context(view(), false, 0.9, vec![]));
+            dl.push(fill(view(), (i % 200) as u8));
+        }
+        for _ in 0..300 {
+            dl.push(DisplayItem::PopStackingContext);
+        }
+        assert_bounded(&dl, 0);
+    }
+
+    #[test]
+    fn hundreds_of_blurred_boxes_are_bounded_and_reported_once() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        for i in 0..200u32 {
+            dl.push(context(view(), false, 1.0, vec![Filter::Blur(60.0)]));
+            dl.push(fill(view(), (i % 200) as u8));
+            dl.push(DisplayItem::PopStackingContext);
+        }
+        assert_bounded(&dl, 0);
+    }
+
+    #[test]
+    fn rotated_siblings_are_bounded_by_pixels_and_reported_once() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        for i in 0..400u32 {
+            dl.push(DisplayItem::PushStackingContext(StackingContext {
+                bounds: view(),
+                transform: Transform2D::rotation(0.01 + i as f32 * 0.001),
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                filters: vec![],
+                id: u64::from(i),
+                fixed: false,
+                isolate: false,
+            }));
+            dl.push(fill(view(), (i % 200) as u8));
+            dl.push(DisplayItem::PopStackingContext);
+        }
+        assert_bounded(&dl, 0);
+    }
+
+    #[test]
+    fn what_a_layer_really_cost_counts_when_it_is_above_the_estimate() {
+        // One rounded clip with two fills is cheap by the estimate; a layer
+        // that reports a huge cost (a rasterizer that did more than
+        // predicted) uses up the frame, and the next one is simplified.
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        for i in 0..3u32 {
+            dl.push(DisplayItem::PushClip {
+                rect: Rect::new(0.0, i as f32 * 100.0, 1280.0, 90.0),
+                radii: CornerRadii::uniform(10.0),
+            });
+            dl.push(fill(view(), 1));
+            dl.push(fill(view(), 2));
+            dl.push(DisplayItem::PopClip);
+        }
+        let (cold, warm, _, entries) = two_frames(&dl, gpui_like(), FRAME_BUDGET);
+        assert!(cold.fallback_work >= FRAME_BUDGET, "{cold:?}");
+        assert!(cold.degraded > 0, "{cold:?}");
+        assert_eq!(cold.degraded, warm.degraded, "cache state changes nothing");
+        assert_eq!(budget_entries(&entries), 1);
+    }
+
+    #[test]
+    fn honest_pages_are_not_simplified() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        // A card with rounded corners and a shadow-less body, an overlay at
+        // 80% opacity, and a rotated badge: a normal page's worth of effects.
+        dl.push(DisplayItem::PushClip {
+            rect: Rect::new(100.0, 100.0, 600.0, 400.0),
+            radii: CornerRadii::uniform(16.0),
+        });
+        dl.push(fill(Rect::new(100.0, 100.0, 600.0, 200.0), 10));
+        dl.push(fill(Rect::new(100.0, 300.0, 600.0, 200.0), 20));
+        dl.push(DisplayItem::PopClip);
+        dl.push(context(
+            Rect::new(0.0, 0.0, 1280.0, 800.0),
+            false,
+            0.8,
+            vec![],
+        ));
+        dl.push(fill(Rect::new(0.0, 0.0, 1280.0, 800.0), 30));
+        dl.push(DisplayItem::PopStackingContext);
+        dl.push(DisplayItem::PushStackingContext(StackingContext {
+            bounds: Rect::new(900.0, 100.0, 100.0, 40.0),
+            transform: Transform2D::rotation(0.3),
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            filters: vec![],
+            id: 99,
+            fixed: false,
+            isolate: false,
+        }));
+        dl.push(fill(Rect::new(900.0, 100.0, 100.0, 40.0), 40));
+        dl.push(DisplayItem::PopStackingContext);
+        let (cold, warm, layers, entries) = two_frames(&dl, gpui_like(), 0);
+        assert_eq!(cold.degraded, 0, "{cold:?}");
+        assert_eq!(warm.degraded, 0);
+        assert_eq!(budget_entries(&entries), 0, "{entries:?}");
+        assert!(layers >= 3, "the effects are still rasterized: {layers}");
+    }
+
+    #[test]
+    fn budget_degrades_outermost_clips_first() {
+        // Four nested rounded clips with the budget for two: the outer two
+        // are drawn square (natively), the inner two keep their corners.
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        for i in 0..4u32 {
+            dl.push(DisplayItem::PushClip {
+                rect: view(),
+                radii: CornerRadii::uniform(24.0),
+            });
+            dl.push(fill(view(), i as u8 * 40));
+        }
+        for _ in 0..4 {
+            dl.push(DisplayItem::PopClip);
+        }
+        let mut driver = Driver::new();
+        let mut raster = Metered::new(0);
+        let mut rec = Recorder {
+            caps: Some(gpui_like()),
+            ..Default::default()
+        };
+        let log = ferrite_gfx::CompatLog::new();
+        let stats = log.scope(None, || {
+            driver.composite(&dl, &big(), &HashMap::new(), &mut rec, &mut raster)
+        });
+        assert!(stats.degraded >= 1 && stats.degraded <= 3, "{stats:?}");
+        let square = rec
+            .log
+            .iter()
+            .take_while(|l| *l == "clip" || l.starts_with("rect"))
+            .count();
+        assert!(
+            square > 0,
+            "the outer clips are native and square: {:?}",
+            rec.log
+        );
+        assert_eq!(raster.layers, 1, "the inner ones are one layer");
+    }
+
+    #[test]
+    fn the_estimate_is_a_pure_function_of_the_list() {
+        let mut dl = DisplayList::new(Size::new(1280.0, 800.0), Color::WHITE);
+        for _ in 0..50 {
+            dl.push(DisplayItem::PushClip {
+                rect: view(),
+                radii: CornerRadii::uniform(8.0),
+            });
+            dl.push(fill(view(), 5));
+        }
+        for _ in 0..50 {
+            dl.push(DisplayItem::PopClip);
+        }
+        let run = |work| {
+            let (cold, _, layers, _) = two_frames(&dl, gpui_like(), work);
+            (
+                cold.fallback_work,
+                cold.fallback_pixels,
+                cold.degraded,
+                layers,
+            )
+        };
+        assert_eq!(run(0), run(0));
+        // Different real work below the estimate changes nothing.
+        assert_eq!(run(0), run(1));
     }
 }

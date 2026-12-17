@@ -125,7 +125,20 @@ impl FallbackRasterizer for Measured {
         bounds: Rect,
         scale: f32,
     ) -> Option<RasterLayer> {
-        let l = self.inner.rasterize(items, images, transform, bounds, scale)?;
+        let started = Instant::now();
+        let l = self
+            .inner
+            .rasterize(items, images, transform, bounds, scale)?;
+        if std::env::var_os("TRACE").is_some() {
+            eprintln!(
+                "  layer {}x{} items={} work={:.1}ms-eq real={:.1}ms",
+                l.width,
+                l.height,
+                items.len(),
+                self.inner.work_done() as f64 / ferrite_compositor::software::UNITS_PER_MS as f64,
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
         self.layers += 1;
         self.layer_pixels += u64::from(l.width) * u64::from(l.height);
         Some(l)
@@ -271,7 +284,9 @@ fn rounded_clips_same(n: usize) -> DisplayList {
 fn clip_paths(n: usize) -> DisplayList {
     let mut dl = list();
     for i in 0..n {
-        dl.push(DisplayItem::PushClipPath(polygon((i as f32 * 0.25).min(380.0))));
+        dl.push(DisplayItem::PushClipPath(polygon(
+            (i as f32 * 0.25).min(380.0),
+        )));
         dl.push(fill(inset(i), color((i % 200) as u8, 90, 160)));
     }
     for _ in 0..n {
@@ -703,7 +718,10 @@ fn scenarios() -> Vec<Scenario> {
 fn run(sc: &Scenario, size: usize) {
     let dl = Arc::new((sc.build)(size));
     if let Err(e) = dl.validate_untrusted() {
-        println!("{:<20} n={size:<6} REJECTED by validate_untrusted: {e}", sc.name);
+        println!(
+            "{:<20} n={size:<6} REJECTED by validate_untrusted: {e}",
+            sc.name
+        );
         return;
     }
     let params = FrameParams {
@@ -713,6 +731,9 @@ fn run(sc: &Scenario, size: usize) {
     };
     let mut times = Vec::new();
     let mut last = String::new();
+    let t = Instant::now();
+    let _index = ferrite_compositor::ListIndex::new(&dl.items);
+    let index_ms = t.elapsed().as_secs_f64() * 1e3;
     let runs: usize = std::env::var("RUNS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -726,16 +747,13 @@ fn run(sc: &Scenario, size: usize) {
             layer_pixels: 0,
         };
         let started = Instant::now();
-        let stats = driver.composite_shared(
-            &dl,
-            &params,
-            &HashMap::new(),
-            &mut backend,
-            &mut fallback,
-        );
+        let stats =
+            driver.composite_shared(&dl, &params, &HashMap::new(), &mut backend, &mut fallback);
         times.push(started.elapsed().as_secs_f64() * 1e3);
         last = format!(
-            "layers={} Mpx={:.1} cache_MB={:.0} drawn={} calls={}",
+            "work={:.0}ms-eq degraded={} layers={} Mpx={:.1} cache_MB={:.0} drawn={} calls={}",
+            stats.fallback_work as f64 / ferrite_compositor::software::UNITS_PER_MS as f64,
+            stats.degraded,
             fallback.layers,
             fallback.layer_pixels as f64 / 1e6,
             driver.cache.bytes() as f64 / 1e6,
@@ -746,7 +764,7 @@ fn run(sc: &Scenario, size: usize) {
     let min = times.iter().cloned().fold(f64::MAX, f64::min);
     let max = times.iter().cloned().fold(0.0, f64::max);
     println!(
-        "{:<20} n={size:<6} min {min:>9.1} ms  max {max:>9.1} ms  {last}",
+        "{:<20} n={size:<6} min {min:>9.1} ms  max {max:>9.1} ms  (index {index_ms:.1} ms)  {last}",
         sc.name
     );
 }
@@ -770,10 +788,7 @@ fn main() {
                 eprintln!("unknown scenario {name}");
                 return;
             };
-            let size = args
-                .get(1)
-                .and_then(|a| a.parse().ok())
-                .unwrap_or(sc.size);
+            let size = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(sc.size);
             run(sc, size);
         }
     }

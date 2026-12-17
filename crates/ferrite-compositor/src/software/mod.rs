@@ -46,8 +46,8 @@ use crate::backend::{Capabilities, Compositor, FallbackRasterizer, FrameParams, 
 use crate::driver::Driver;
 
 pub use compositor::{MAX_GROUP_DEPTH, SoftwareCompositor};
-pub use work::{FRAME_CAP, LAYER_CAP, UNITS_PER_MS};
 pub use output::{DiffStats, PngError, Rgba8Image, diff_images};
+pub use work::{FRAME_CAP, LAYER_CAP, UNITS_PER_MS};
 
 use compositor::{FrameSetup, fit_surface};
 use geom::{is_usable, to_ts};

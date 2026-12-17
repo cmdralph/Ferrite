@@ -397,7 +397,8 @@ fn multiply_path(mask: &mut Mask, path: &Path, rule: FillRule, area: &IRect, app
             continue;
         }
         let start = y as usize * w + part.x0 as usize;
-        let (Some(row), Some(crow)) = (data.get_mut(start..start + len), crow.get(skip..skip + len))
+        let (Some(row), Some(crow)) =
+            (data.get_mut(start..start + len), crow.get(skip..skip + len))
         else {
             continue;
         };
@@ -596,7 +597,7 @@ mod tests {
 
     fn rrect_path_px(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
         let mut pb = tiny_skia::PathBuilder::new();
-        let k = 0.552_284_75 * r;
+        let k = 0.552_284_8 * r;
         pb.move_to(x + r, y);
         pb.line_to(x + w - r, y);
         pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
@@ -624,7 +625,9 @@ mod tests {
             (11.1, 9.9, 70.0, 66.0, 3.0),
         ] {
             let path = rrect_path_px(x, y, pw, ph, r);
-            let b = IRect::from_ts_rect(&path.bounds()).unwrap().intersect(&extent);
+            let b = IRect::from_ts_rect(&path.bounds())
+                .unwrap()
+                .intersect(&extent);
             // The interior as `rounded_interior` computes it.
             let interior = IRect::new(
                 (x + r + 2.0).ceil() as i32,
@@ -637,8 +640,15 @@ mod tests {
                 base.data_mut().fill(255);
                 // A parent clip with a ragged mask, to see products.
                 let parent = rrect_path_px(2.0, 2.0, 90.0, 70.0, 9.0);
-                base.intersect_path(&parent, FillRule::Winding, true, tiny_skia::Transform::identity());
-                let outer = IRect::from_ts_rect(&parent.bounds()).unwrap().intersect(&extent);
+                base.intersect_path(
+                    &parent,
+                    FillRule::Winding,
+                    true,
+                    tiny_skia::Transform::identity(),
+                );
+                let outer = IRect::from_ts_rect(&parent.bounds())
+                    .unwrap()
+                    .intersect(&extent);
                 let mut want = reference(&base, &path, FillRule::Winding);
                 let mut got = base.clone();
                 apply_shape(
@@ -656,7 +666,10 @@ mod tests {
                     .map(|(i, (a, b))| (i % w as usize, i / w as usize, *a, *b))
                     .take(10)
                     .collect();
-                assert!(diff.is_empty(), "{x} {y} {pw} {ph} {r} {interior:?}: {diff:?}");
+                assert!(
+                    diff.is_empty(),
+                    "{x} {y} {pw} {ph} {r} {interior:?}: {diff:?}"
+                );
                 let _ = &mut want;
             }
         }
