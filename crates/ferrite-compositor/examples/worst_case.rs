@@ -26,12 +26,15 @@ use ferrite_compositor::{
 };
 use ferrite_gfx::test_font::{AHEM_FONT_ID, AhemFont};
 use ferrite_gfx::{Color, CornerRadii, GlyphId, Point, Rect, Size, Transform2D};
-use ferrite_paint::display_list::{ClipPath, FillRule, PathVerb};
+use ferrite_paint::display_list::{ClipPath, FillRule, MAX_ITEMS, PathVerb};
 use ferrite_paint::{
     BlendMode, Border, BorderSide, BorderStyle, BoxShadow, ConicGradient, DisplayItem, DisplayList,
     ExtendMode, Filter, Glyph, GlyphRun, GradientStop, ImageData, ImageKey, ImageRendering,
     LinearGradient, RadialGradient, StackingContext,
 };
+
+#[path = "../tests/common/honest.rs"]
+mod honest;
 
 const VIEW: Rect = Rect::new(0.0, 0.0, 1280.0, 800.0);
 
@@ -452,6 +455,65 @@ fn fills_in_layer(n: usize) -> DisplayList {
     dl
 }
 
+/// As many small fills as a list may hold ([`MAX_ITEMS`]) in one fallback layer:
+/// what hashing, resolving and walking the list costs every frame.
+fn max_items_in_layer(n: usize) -> DisplayList {
+    let mut dl = list();
+    dl.push(context(
+        VIEW,
+        rotation_about_center(0.01),
+        1.0,
+        BlendMode::Normal,
+        vec![],
+    ));
+    for i in 0..n {
+        let x = (i % 1200) as f32;
+        let y = (i / 1200 % 780) as f32;
+        dl.push(fill(
+            Rect::new(x, y, 4.0, 4.0),
+            color((i % 200) as u8, 90, 160),
+        ));
+    }
+    dl.push(DisplayItem::PopStackingContext);
+    dl
+}
+
+/// The same under a group that does not rotate (axis-aligned fills).
+fn max_items_aligned(n: usize) -> DisplayList {
+    let mut dl = list();
+    dl.push(context(
+        VIEW,
+        Transform2D::IDENTITY,
+        0.5,
+        BlendMode::Normal,
+        vec![],
+    ));
+    for i in 0..n {
+        let x = (i % 1200) as f32 + 0.5;
+        let y = (i / 1200 % 780) as f32 + 0.5;
+        dl.push(fill(
+            Rect::new(x, y, 4.0, 4.0),
+            color((i % 200) as u8, 90, 160),
+        ));
+    }
+    dl.push(DisplayItem::PopStackingContext);
+    dl
+}
+
+/// As many small fills as a list may hold, drawn natively (no layer at all).
+fn max_items_native(n: usize) -> DisplayList {
+    let mut dl = list();
+    for i in 0..n {
+        let x = (i % 1200) as f32;
+        let y = (i / 1200 % 780) as f32;
+        dl.push(fill(
+            Rect::new(x, y, 4.0, 4.0),
+            color((i % 200) as u8, 90, 160),
+        ));
+    }
+    dl
+}
+
 /// Rotated siblings that each hold thousands of plain fills: every layer is
 /// cheap by its structure and costly by its content, so each one has to be
 /// given only what the frame has left.
@@ -715,9 +777,42 @@ fn mixed(n: usize) -> DisplayList {
     dl
 }
 
+/// The honest pages of `tests/honest_pages.rs` (size is ignored): what they
+/// really cost, to calibrate the weights against.
+macro_rules! honest_scenarios {
+    ($($fname:ident => $page:expr),* $(,)?) => {
+        $(fn $fname(_: usize) -> DisplayList { $page })*
+    };
+}
+
+honest_scenarios! {
+    honest_radial_8 => honest::single(honest::radial()),
+    honest_conic_8 => honest::single(honest::conic()),
+    honest_linear_8 => honest::single(honest::linear()),
+    honest_radial_over_conic => honest::stacked(honest::conic(), honest::radial()),
+    honest_conic_over_linear => honest::stacked(honest::linear(), honest::conic()),
+    honest_cards => honest::cards(),
+    honest_nested_clips_4 => honest::nested_clips(),
+    honest_opacity_group => honest::opacity_group(),
+    honest_blurred_backdrop => honest::blurred_backdrop(),
+    honest_filtered_image => honest::filtered_image(),
+    honest_kitchen_sink => honest::kitchen_sink(),
+}
+
 fn scenarios() -> Vec<Scenario> {
     let s = |name, size, build| Scenario { name, size, build };
     vec![
+        s("honest_radial_8", 1, honest_radial_8),
+        s("honest_conic_8", 1, honest_conic_8),
+        s("honest_linear_8", 1, honest_linear_8),
+        s("honest_radial_over_conic", 1, honest_radial_over_conic),
+        s("honest_conic_over_linear", 1, honest_conic_over_linear),
+        s("honest_cards", 1, honest_cards),
+        s("honest_nested_clips_4", 1, honest_nested_clips_4),
+        s("honest_opacity_group", 1, honest_opacity_group),
+        s("honest_blurred_backdrop", 1, honest_blurred_backdrop),
+        s("honest_filtered_image", 1, honest_filtered_image),
+        s("honest_kitchen_sink", 1, honest_kitchen_sink),
         s("rounded_clips", 2000, rounded_clips),
         s("rounded_clips_same", 2000, rounded_clips_same),
         s("clip_paths", 2000, clip_paths),
@@ -731,6 +826,9 @@ fn scenarios() -> Vec<Scenario> {
         s("rotated_nest", 2000, rotated_nest),
         s("fills_in_layer", 20000, fills_in_layer),
         s("shadows_in_layer", 2000, shadows_in_layer),
+        s("max_items_in_layer", MAX_ITEMS - 2, max_items_in_layer),
+        s("max_items_aligned", MAX_ITEMS - 2, max_items_aligned),
+        s("max_items_native", MAX_ITEMS - 2, max_items_native),
         s("radial_siblings", 4000, radial_siblings),
         s("conic_siblings", 4000, conic_siblings),
         s("linear_65k_stops", 64, linear_stops),
@@ -797,9 +895,58 @@ fn run(sc: &Scenario, size: usize) {
     );
 }
 
+/// The whole list rasterized as one layer by the software backend with no
+/// cap: what the work really costs in time (min of `RUNS`, default 5) and
+/// what the counter says it costs, in ms-eq, for calibrating the weights.
+fn raw(sc: &Scenario, size: usize) {
+    let dl = (sc.build)(size);
+    let runs: usize = std::env::var("RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let mut best = f64::MAX;
+    let mut work = 0;
+    let mut pixels = 0u64;
+    for _ in 0..runs {
+        let mut raster = SoftwareRasterizer::new(Arc::new(AhemFont));
+        // `CAP` (ms-eq) forces the cheaper forms: 20 for half resolution...
+        let cap = std::env::var("CAP")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(u64::MAX / 8, |ms| {
+                ms * ferrite_compositor::software::UNITS_PER_MS
+            });
+        raster.set_work_cap(cap);
+        let started = Instant::now();
+        let layer = raster.rasterize(&dl.items, &dl.images, &Transform2D::IDENTITY, VIEW, 2.0);
+        best = best.min(started.elapsed().as_secs_f64() * 1e3);
+        work = raster.work_done();
+        pixels = layer
+            .map(|l| u64::from(l.width) * u64::from(l.height))
+            .unwrap_or(0);
+    }
+    let ms_eq = work as f64 / ferrite_compositor::software::UNITS_PER_MS as f64;
+    println!(
+        "{:<26} real min {best:>7.1} ms  counted {ms_eq:>7.1} ms-eq  ({:.1} ns/px real, {:.1} counted)",
+        sc.name,
+        best * 1e6 / pixels.max(1) as f64,
+        ms_eq * 1e6 / pixels.max(1) as f64,
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let all = scenarios();
+    if args.first().map(String::as_str) == Some("raw") {
+        let size = args.get(2).and_then(|a| a.parse().ok());
+        for s in all.iter().filter(|s| {
+            args.get(1)
+                .is_none_or(|n| n == "all" && s.name.starts_with("honest") || *n == s.name)
+        }) {
+            raw(s, size.unwrap_or(s.size));
+        }
+        return;
+    }
     match args.first().map(String::as_str) {
         None | Some("list") => {
             for s in &all {

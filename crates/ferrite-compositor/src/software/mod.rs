@@ -156,11 +156,25 @@ impl Compositor for FixedFrame<'_> {
 /// Cheap 64-bit content hash of layer pixels (change detection only).
 fn pixel_hash(data: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ data.len() as u64;
-    let (words, rest) = data.as_chunks::<8>();
-    for w in words {
-        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(K).rotate_left(29);
+    // Four independent chains (a layer is megabytes: one multiply chain is
+    // latency-bound), then combined.
+    let mut lanes = [
+        0xCBF2_9CE4_8422_2325 ^ data.len() as u64,
+        0x8422_2325_CBF2_9CE4,
+        0x9CE4_8422_2325_CBF2,
+        0x2325_CBF2_9CE4_8422,
+    ];
+    let (blocks, rest) = data.as_chunks::<32>();
+    for block in blocks {
+        for (lane, w) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane = (*lane ^ u64::from_le_bytes(*w))
+                .wrapping_mul(K)
+                .rotate_left(29);
+        }
     }
+    let mut h = lanes
+        .iter()
+        .fold(0u64, |h, l| (h ^ l).wrapping_mul(K).rotate_left(29));
     for &b in rest {
         h = (h ^ u64::from(b)).wrapping_mul(K).rotate_left(29);
     }

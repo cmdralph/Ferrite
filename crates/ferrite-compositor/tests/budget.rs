@@ -185,6 +185,71 @@ fn conic_gradients_past_the_cap_become_their_average_color() {
     assert_eq!(log.entries().len(), 1);
 }
 
+/// Between the cost of a conic gradient at full resolution and at a quarter
+/// of it (the only gradient the weights make cheaper at a lower
+/// resolution: the others cost more to scale up than to make), it is
+/// drawn smoothly at the lower resolution and reported once, not as one
+/// color.
+#[test]
+fn a_conic_gradient_that_does_not_fit_is_drawn_at_a_lower_resolution_first() {
+    let g = ConicGradient {
+        rect: full(),
+        radii: CornerRadii::ZERO,
+        center: ferrite_gfx::Point::new(150.0, 150.0),
+        angle: 0.0,
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: Color::from_rgba8(255, 0, 0, 255),
+            },
+            GradientStop {
+                offset: 0.5,
+                color: Color::from_rgba8(0, 255, 0, 255),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: Color::from_rgba8(0, 0, 255, 255),
+            },
+        ],
+        extend: ExtendMode::Clamp,
+    };
+    let run = |cap: u64| {
+        let log = CompatLog::new();
+        log.scope(None, || {
+            let (mut c, _) = frame(cap);
+            c.draw_conic_gradient(&g);
+            c.end_frame();
+            (
+                c.work_spent(),
+                c.take_pixmap().expect("pixmap"),
+                log.entries().len(),
+            )
+        })
+    };
+    let (full_cost, whole, whole_entries) = run(1_000 * UNITS_PER_MS);
+    assert_eq!(whole_entries, 0);
+    let (spent, pm, entries) = run(full_cost * 85 / 100);
+    assert!(spent < full_cost, "{spent} against {full_cost}");
+    assert_eq!(entries, 1);
+    let first = pm.pixels()[0];
+    assert!(pm.pixels().iter().any(|p| *p != first), "not one color");
+    // Smoothly: the same picture within a few steps, except around the
+    // center and along the seam where the angle wraps.
+    let (a, b) = (whole.pixels(), pm.pixels());
+    let near = a
+        .iter()
+        .zip(b)
+        .filter(|(p, q)| {
+            let d = |x: u8, y: u8| x.abs_diff(y);
+            d(p.red(), q.red())
+                .max(d(p.green(), q.green()))
+                .max(d(p.blue(), q.blue()))
+                <= 24
+        })
+        .count();
+    assert!(near * 100 >= a.len() * 97, "{near} of {}", a.len());
+}
+
 #[test]
 fn a_linear_gradient_along_an_axis_is_cheap() {
     let g = LinearGradient {
