@@ -1,31 +1,27 @@
 # Ferrite progress
 
 **Current milestone:** 4 (JavaScript and DOM APIs), in progress
-**Last updated:** 2026-12-14 (a fresh session starts with HANDOFF.md)
+**Last updated:** 2026-12-17 (a fresh session starts with HANDOFF.md)
 
 ## Resume here
 
-**Status (2026-12-14):** Milestone 4 pass 3 (Web APIs) is done and on `main`.
-Pass 4 (hardening) is next.
+**Status (2026-12-17):** Milestone 4 pass 4 is done: scripted reftests and
+`testharness.js` tests run, and scripts can no longer overflow the native
+stack. Scripting is still off in the shipped binary.
 
-Pass 4 plan (details and traps: HANDOFF.md):
-1. Run the WPT reftests that need script: 457 scripted and 89
-   `reftest-wait`.
-2. Run the vendored `testharness.js` tests; about 1,070 need no further
-   file. More suites and missing helpers are downloads and need the owner's
-   OK.
-3. A watchdog for tabs that hang, and hostile scripts: nesting, memory,
-   endless loops.
-4. Input methods on `HeadlessPage` for testdriver.
-5. Turn scripting on in the shipped binary. This waits for the crash
-   isolation decision below.
-6. Live sites with scripting, release build, GPUI-vs-software comparison,
-   docs.
+Next (details and traps: HANDOFF.md):
+1. Tabs in their own processes, with the hang watchdog (design:
+   ARCHITECTURE.md §3b). The owner chose both protections on 2026-12-16:
+   guards in Boa first (done), then processes. Scripting goes on in the
+   shipped binary after that.
+2. The largest causes of failing `testharness.js` subtests (TESTING.md).
+3. Input methods on `HeadlessPage` for testdriver.
+4. Live sites with scripting, GPUI-vs-software comparison, docs.
 
 Waiting on the owner:
-- **Tab crash isolation** (see Known issues): (A) tabs in their own
-  processes, (B) depth guards patched into Boa, or (C) both. Recommended:
-  C. Until then the browser runs without scripting.
+- Missing WPT helpers are downloads. The most useful: `check-layout-th.js`
+  (827 tests), `testdriver.js` (113), `common/utils.js` (65),
+  `common/reftest-wait.js` (20 reftests).
 - The W3C XML Conformance Test Suite is not vendored (it is a download).
   The runner `crates/ferrite-xml/tests/xmlconf.rs` is ready for it.
 
@@ -36,7 +32,7 @@ Waiting on the owner:
 | 1 | Foundations | **done** (Windows: type-checked only) |
 | 2 | Static CSS rendering | **done** (Windows: type-checked only) |
 | 3 | Full CSS 2.1 and modern layout | **done** (Windows: type-checked only) |
-| 4 | JavaScript and DOM APIs | in progress (pass 3 of 4 done) |
+| 4 | JavaScript and DOM APIs | in progress (pass 4 done; process per tab and live sites remain) |
 | 5 | Forms and interaction | not started |
 | 6 | Browser features | not started |
 | 7 | Customization | not started |
@@ -290,30 +286,54 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
   - **The nesting pre-scan** gained its second round: regex literals that
     Boa reads where the scanner reads a division, back references times
     named groups, and lookahead copies are all bounded.
-- **Pass 4 (hardening):** script-dependent WPT reftests (546 NOTRUN), live
-  sites, hostile-script tests, tab hang handling, docs.
+- **Pass 4 (hardening):**
+  - **Scripted reftests.** The runner runs scripts with a virtual clock and
+    follows WPT's `reftest-wait` protocol. 523 of the 546 tests that need
+    script now run; the others need files that are not vendored.
+  - **`testharness.js` tests** run in the same runner, with variants, their
+    own baseline of failing subtests and their own section in TESTING.md.
+  - **Fresh-layout check.** Every document that ran script is rendered again
+    from scratch; a difference is an incremental style or layout bug. It
+    found seven such tests; all are fixed.
+  - **Engine fixes found by these tests.** `load`/`error` events of `<img>`
+    and their order before the window's `load`; `HTMLStyleElement.disabled`;
+    restyling of children that take a non-inherited value from their parent;
+    rebuilt pseudo-elements; the used track list in `getComputedStyle` of a
+    grid; percentage and stretched heights in intrinsic sizes of flex
+    containers; sizes of grid items with an aspect ratio; definite heights
+    of absolutely positioned boxes.
+  - **Guards in Boa.** Boa 0.22.0 and its regex engine `regress` 0.12.0 are
+    vendored and patched (`vendor/`), so a script that recurses too deeply
+    gets a RangeError instead of ending the process, and no expression can
+    ask for an absurd allocation (ARCHITECTURE.md §6a, "Native stack"). The
+    review also led to fixes of Boa's own bugs: panics in 84 built-ins, and
+    the order of iterator closes and `finally` blocks.
+  - **Two reftests left the baseline** on purpose: `grid-lanes/subgrid/
+    …/row-auto-placed-subgrid-standalone-columns-007` and `-008`. `display:
+    grid-lanes` is unsupported, and they matched only while an empty grid
+    item with an aspect ratio wrongly had no size.
+
+  Results at `c298ec9b`: 2,782 tests pass, 0 fail, 37 ignored; WPT reftests
+  7,708 of 9,088 run pass (7,255 before), `testharness.js` 566 of 1,308 tests
+  and 13,568 of 21,891 subtests; no crash, no regression, no STALE document;
+  fuzz regressions pass; Windows type-checks.
 
 ## Known issues and constraints
 
-- **JavaScript runs inside the browser process, so a native stack overflow
-  in Boa ends every tab.** Boa's parser, compiler and several built-ins
-  (`JSON.stringify` of deeply nested arrays, long prototype or proxy
-  chains, `Array.prototype.flat(Infinity)`) recurse on the native stack.
-  Deep source nesting is rejected by a pre-scan, but runtime structures
-  built in a loop can still overflow the 16 MiB tab stack. So can one
-  `new RegExp(s)` (or `s.match(p)`) whose pattern string has about 110k
-  alternatives: regress builds and walks alternation as a right-nested
-  chain. Scripting stays off in the shipped binary until this is resolved
-  (options under consideration: out-of-process tabs, depth guards in Boa,
-  or both).
-- **Boa's VM operand stack after failed calls.** When a call fails before
-  the callee runs (class constructor, revoked proxy) or hits a runtime
-  limit, Boa 0.22 leaves values on its VM stack. Ferrite runs every
-  host-to-JS entry inside a JS guard frame, so the leftovers are cleared
-  when that frame returns. The one residual case is an entry that Boa
-  refuses at the recursion limit before the guard frame itself runs. The
-  root fix is a few lines in Boa's `JsObject::call`/`construct` and
-  `Script::evaluate`. It belongs to the same decision as patching Boa.
+- **JavaScript runs inside the browser process.** Scripts can no longer
+  overflow the native stack, but Boa has no heap limit, so a page that fills
+  the memory with objects still ends every tab, and a hung script cannot be
+  ended (loop limits are per loop and cover bytecode only). Scripting stays
+  off in the shipped binary until tabs have their own processes
+  (ARCHITECTURE.md §3b).
+- **The vendored Boa must be carried to new versions** by hand
+  (`vendor/README.md` has the steps). Its `experimental` feature must stay
+  off, and a module loader must cap modules per realm first.
+- **The nesting pre-scan can refuse a valid script** with more than 2^23 code
+  units on one line between a `/` that it cannot classify and the next one
+  (`ferrite-script/src/boa/nesting.rs`).
+- **An async generator ended by the loop limit after an `await`** never
+  settles its promises. The script was terminated anyway.
 - **Script bindings (pass 2 residuals):**
   - **Host-held values are never collected in a cycle.** Values held in
     Rust host data stay GC roots for the realm's lifetime because host
@@ -342,7 +362,10 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
     activation.
   - **No source positions in console entries.**
   - **`HeadlessPage` has no input methods yet.** They are needed for WPT
-    testdriver in pass 4.
+    testdriver.
+  - **Images outside the document** (`new Image()` never inserted) start no
+    request and fire no event. Setting `src` to the value it has fires no
+    second `load`.
   - **Lost `on*` attributes on journal overflow.** If one parser chunk
     overflows the mutation journal (more than 2^20 records), its
     parser-made `on*` attributes are not compiled. Other journal
@@ -438,8 +461,15 @@ tiered verification, one review per pass). Design: ARCHITECTURE.md §6a.
 - **Network:** `http://github.com` (port 80) is unreachable from the
   development network. HSTS, certificate revocation and CT, Private Network
   Access, and DNS-cache partitioning are not implemented yet.
-- The 546 reftests that need script (89 of them `reftest-wait`) are NOTRUN
-  until pass 4 of Milestone 4.
+- **WPT runner:** the 173 html5lib variants in `html/syntax/parsing` fail at
+  their first step, because they `fetch()` their data and the engine rightly
+  refuses that for `file:` pages. They need a loopback server in the runner.
+  `dom/nodes/name-validation.html` is close to the 10 s limit and can time out
+  on a busy machine. Six `NodeList-static-length-getter-tampered` tests run
+  into their 60 s limit: indexing a `NodeList` is too slow.
+- **XHTML scripts run after the whole document is parsed,** so
+  `cascade-import-dynamic-001` and `-002` fail. They need a streaming XML
+  parser.
 
 ## Pinned versions
 
@@ -457,7 +487,7 @@ Toolchain: Rust **1.99.1** (`rust-toolchain.toml`).
 | url / encoding_rs | 2.5.9 / 0.8.44 | URL, Encoding |
 | flate2 / brotli | 1.1.11 / 9.1.3 | decompression |
 | image | 0.25.10 (features png, jpeg, gif, webp; ico in ferrite-engine, which also enables bmp) | image decoding |
-| boa_engine / boa_gc | 0.22.0 | JavaScript (behind `ScriptEngine`) |
+| boa_engine / boa_string / boa_gc | 0.22.0 (`boa_engine`, `boa_string` and its regex engine `regress` 0.12.0 vendored and patched in `vendor/`) | JavaScript (behind `ScriptEngine`) |
 | serde / serde_json / toml | 1.0.229 / 1.0.154 / 1.2.3 | serialization (serde_json for tests and devtools) |
 | notify / rusqlite (bundled) / directories | 9.0.0 / 0.43.0 / 6.0.0 | config, storage |
 | tracing / tracing-subscriber | 0.1.44 / 0.3.23 | logging |

@@ -89,7 +89,7 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
 | `ferrite-layout` | Box tree generation and formatting contexts: block, inline, float, positioned, flex, grid and table. Line breaking (UAX #14 via `unicode-linebreak` plus our CSS Text rules), bidi (UAX #9 via `unicode-bidi`), and replaced elements. Incremental relayout. Text goes through `TextMeasurer`. |
 | `ferrite-paint` | Display-list vocabulary plus the builder: walks the fragment tree in CSS 2.1 Appendix E order, emitting stacking contexts, clips, scroll frames and items. |
 | `ferrite-compositor` | The `Compositor` trait (primitive backend interface), the shared `Driver` (culling, native-vs-fallback decision, layer cache), the software backend (tiny-skia), and the GPUI backend (feature `gpui`: a custom `Element` plus the GPUI text adapter). |
-| `ferrite-script` | The engine-neutral scripting contract (`ScriptEngine`, `Realm`, `Value`, WebIDL `InterfaceDef`s, platform objects with host data, microtasks, promises, limits) and the Boa backend behind it. Nothing outside this crate names a Boa type. |
+| `ferrite-script` | The engine-neutral scripting contract (`ScriptEngine`, `Realm`, `Value`, WebIDL `InterfaceDef`s, platform objects with host data, microtasks, promises, limits) and the Boa backend behind it (our patched copies of Boa 0.22 and its regex engine `regress` in `vendor/`, see §6a). Nothing outside this crate names a Boa type. |
 | `ferrite-engine` | `Page`/`Tab`: document lifecycle, navigation, session history, frames, resource loading, scheduling, and the engine thread. Its `script` module holds the per-document script runtime, script loading, the event loop and the DOM/Web API bindings, written against `ferrite-script`'s contract (see §6a). |
 | `ferrite-ui` | All chrome in GPUI. Every user operation is a GPUI action. |
 | `ferrite-config`, `ferrite-store`, `ferrite-blocker` | TOML config with hot reload; SQLite storage (history, bookmarks, sessions, site settings, workspaces); EasyList/EasyPrivacy through Brave's `adblock`. |
@@ -116,18 +116,19 @@ tests/ (ferrite-tests): reftest harness + WPT runner (software compositor only)
 - **Engine → UI.** `EngineEvent`: `Frame { display_list: Arc<DisplayList>,
   damage, epoch }`, title, URL, load progress, security state,
   history-state, cursor, a crash report, and devtools data.
-- **Plain data.** Every message is serde-serializable. Fonts appear only as
-  `FontId`s, and images travel in the display list's image table. Moving a
-  tab into its own process later swaps the channel for IPC (and the image
-  table for shared memory) with no engine rewrite.
+- **Plain data.** Messages hold no handles into the engine. Fonts appear only
+  as `FontId`s, and images travel in the display list's image table. Commands
+  and display lists already derive serde; `EngineEvent`, `Frame` and the image
+  table do not yet (§3b).
 - **The UI thread never blocks on an engine.** Engine→UI messages go over an
   async channel polled by a GPUI foreground task. UI→engine messages go over
   a channel that the engine's event loop waits on with a timeout until its
   next timer.
 - **Crashes.** Each engine thread runs under `catch_unwind`. A panic becomes
-  `EngineEvent::Crashed` and the UI shows a "tab crashed" page. Detecting
-  hung tabs (heartbeat timeouts) is planned for Milestone 4 pass 4. Boa
-  runtime limits bound runaway scripts. True preemption arrives with process isolation.
+  `EngineEvent::Crashed` and the UI shows a "tab crashed" page. That covers
+  panics only: a native stack overflow or a failed allocation aborts the
+  process, so scripts are kept away from both (§6a, "Native stack"). Ending a
+  hung tab and surviving memory exhaustion need a process per tab (§3b).
 - **Text across threads.** The `ferrite` binary creates the GPUI platform
   itself (`gpui_platform::current_platform`). It takes
   `Platform::text_system()`, which is the same `Arc<dyn PlatformTextSystem>`
@@ -150,6 +151,48 @@ Documented in `crates/ferrite-engine/src/messages.rs`:
 - The UI scrolls the root itself (wheel, keyboard) and reports it with
   `ScrollTo`; the engine scrolls nested scroll containers and reports
   fragment navigations with `ScrolledTo`.
+
+## 3b. Tabs in their own processes (design, not built)
+
+Decided 2026-12-16: guards inside Boa first (built, §6a), then a process per
+tab. The guards stop the crashes we know of; the process boundary contains
+the ones we do not, and is the only way to end a hung script or survive a
+page that fills the memory. The shipped browser keeps scripting off until
+this is in.
+
+- **Unit.** One renderer process per tab, started from the same executable
+  with a hidden subcommand. `HeadlessPage` (tests, WPT, `--screenshot`) stays
+  in process. One process per site can follow when frames get documents
+  (Milestone 10); nothing below assumes that a process has only one page.
+- **What stays in the browser process:** window and compositor, network with
+  cookies, HTTP cache and CORS, storage, the compat log. The renderer holds
+  DOM, style, layout, paint and script, and asks for everything else. The
+  browser process treats what it receives as hostile: it validates display
+  lists (`DisplayList::validate`) and sizes before allocating, and takes the
+  document's origin from the navigation it committed, never from a request.
+- **Transport.** Length-prefixed messages over the child's stdin and stdout,
+  with one reader thread per side, so the standard library is enough. Each
+  direction has a byte budget; a renderer that floods its pipe is stopped.
+  `TabHandle` and `EventSink` keep their interfaces, so `ferrite-ui` does not
+  change.
+- **Images** are sent once per `ImageKey` and dropped on a release message.
+  Shared memory would save a copy, but needs `unsafe` or another crate: only
+  if measurements ask for it.
+- **Fonts.** A `FontId` is only meaningful in the process that made it. The
+  renderer announces each font (family, style, face) before the first frame
+  that uses it, and the browser process maps the ids. To try first: whether
+  GPUI's text system can be created in a process without a window.
+- **Watchdog.** The browser process pings; the engine thread answers from its
+  event loop. After a few seconds without an answer the UI offers to wait or
+  to close the page, and closing kills the process. A process that ends
+  becomes `EngineEvent::Crashed`, as a panic does today.
+- **Open with the owner:** a compact binary format for messages (the crates
+  named so far offer only JSON), and an operating system sandbox for the
+  renderer, which needs `unsafe` platform calls.
+
+Order of work: make every message serializable, with round-trip tests; put
+`NetService` and `WebStorage` behind interfaces that a pipe can serve; try
+the text system in a child; transport and child mode; watchdog; scripting on.
 
 ## 4. Data flow
 
@@ -389,10 +432,34 @@ loop. What waits for a tab is bounded in bytes and count. `sessionStorage` belon
 and crash recovery. Until profiles arrive (Milestone 6) `localStorage`
 lives in memory.
 
-**Runaway scripts.** Boa's loop-iteration, recursion and stack limits throw
-uncatchable errors; a source pre-scan rejects nesting deep enough to
-overflow the parser's Rust stack. A hung script can stall only its own tab
-thread; the UI never waits on it.
+**Runaway scripts.** Boa's loop-iteration and value-stack limits throw
+uncatchable errors. A hung script can stall only its own tab thread; the UI
+never waits on it, but nothing can end it yet (§3b).
+
+**Native stack.** A stack overflow aborts the whole process, so scripts must
+never reach the end of the stack. Tab threads have 32 MiB
+(`TAB_STACK_SIZE`). Scripts may use the first 16 (`Limits::native_stack`);
+the rest is always free for what a script can start at any depth and nothing
+interrupts there: parsing and compiling source, regular expressions, garbage
+collection, layout. Three mechanisms keep it that way:
+- The vendored Boa (`vendor/`, patched; `vendor/README.md` lists every
+  change) compares the stack address with the limit on every call, property
+  operation and direct `eval`, and throws the RangeError "Maximum call stack
+  size exceeded", which scripts can catch as in other browsers.
+- Recursion that passes no such check was turned into a loop, or is bounded
+  by a number derived from the same limit: scopes around `eval`, regular
+  expression alternatives, JSON nesting.
+- A pre-scan (`ferrite-script/src/boa/nesting.rs`) rejects source text nested
+  too deeply for Boa's parser and compiler, in proportion to the same limit.
+
+Vectors whose length a script only writes down start small; strings end at
+2^29 - 24 code units, BigInts at 10^9 bits, and a regular expression match
+has a budget for backtracking. So no single expression asks for an absurd
+allocation; the script gets a RangeError. The string limit is checked
+centrally, on every result of a native function, and before that in whatever
+multiplies lengths. Boa has no heap limit: memory filled by many objects still ends
+the process. A module loader must cap modules per realm before it loads the
+first one, because linking recurses along the import graph.
 
 ## 7. Text
 
@@ -421,8 +488,14 @@ thread; the UI never waits on it.
   vendored WPT documents by path (`/css/...`) and with a `#fragment`, which
   navigates and scrolls before rendering; Acid1 and Acid2 run this way.
 - **WPT subset** (`tests/data/wpt`): css/CSS2, css-flexbox, css-grid, dom,
-  html/syntax. Pass rates are tracked in `TESTING.md` and must never
-  silently regress (the runner compares against a checked-in baseline).
+  html/syntax, as reftests and as `testharness.js` tests. Pass rates are
+  tracked in `TESTING.md` and must never silently regress (the runner
+  compares against checked-in baselines; for `testharness.js` they list
+  every subtest that does not pass). All tests run with scripting on and a
+  virtual clock, in worker processes, so a crash or hang costs one test.
+  Every document that ran script is laid out again from scratch, and the
+  runner lists it as STALE if the pixels differ: the check for incremental
+  style and layout.
 - **Fuzzing** (`fuzz/`, its own workspace, nightly + cargo-fuzz): 12
   targets, `html_tokenizer`, `html_tree_builder`, `html_encoding`,
   `net_data_url`, `net_url`, `net_cookies`, `css_parser`,
@@ -540,8 +613,7 @@ is the overview.
 
 ## 9. Planned seams
 
-- **Out-of-process tabs.** The message boundary is already plain data;
-  replace the channels with IPC.
+- **Out-of-process tabs.** See §3b.
 - **GPU backend.** Implement `Compositor` with every capability set.
 - **Custom JS engine.** Implement `ScriptEngine`. Bindings target our trait,
   never Boa directly.

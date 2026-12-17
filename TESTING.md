@@ -4,7 +4,7 @@ Pass rates per suite, updated after every milestone. A number here may only
 go down with an explanation in the same commit: suites with a floor
 (`PASS_FLOOR`, reftest baselines) fail `cargo test` on a silent regression.
 
-**Last updated:** 2026-12-14 (Milestone 4 pass 3)
+**Last updated:** 2026-12-17 (Milestone 4 pass 4)
 **Host:** macOS arm64, Rust 1.99.1. Windows is type-checked only (see
 `docs/BUILDING-WINDOWS.md`).
 
@@ -255,6 +255,10 @@ cargo run --release -p ferrite-tests --bin wpt -- update-testing-md --type testh
 | Network: TLS (h2 via ALPN, TLS 1.2-only servers, wrong name, untrusted CA, plain text on https, SNI for IP hosts) | 9 / 9 (`tls.rs`, local CA fixtures) |
 | Compositor robustness (hostile f32 values, unbalanced push/pop, missing images) | all pass (`crates/ferrite-compositor/tests/robustness.rs`) |
 | Layout hostile input, whole pipeline (Milestone 3): `repeat(1000000, 1px)` tracks, `span 100000` and line numbers in the millions, 100,000 grid items (also spanning and `dense`), 100,000 flex items (wrapping with `order`, and a column), 200-level nested flex / grid / subgrid / mixed containers, huge gaps and percentages, NaN-producing `calc()`, huge `border-image` slices, 1,000,000-point `clip-path` polygons, 2,000 huge-blur shadows, 200-level isolation/blend/clip-path/sticky nesting, 100,000 positioned boxes out of tree order, 100,000-deep XML and nested entity expansion | 19 / 19 within the 10 s budget (release; most under 100 ms, the 100,000-item documents 1–3 s on a loaded machine), no panics, finite geometry, balanced display lists (`tests/tests/hostile_layout.rs`). Clamps: grid lines at ±10,000 (CSS Grid 2 §5.4 "Limiting Large Grids": "UAs may clamp the possible size of the implicit grid to be within a UA-defined limit"; areas placed beyond it are clamped into it), `polygon()` at 65,536 points (larger ones are invalid and reported to the compat log), box-shadow σ at 400 device px |
+| Scripts against the native stack (Milestone 4 pass 4): endless recursion through calls, getters, proxies, iterators, generators, `toJSON`, sort comparators and event dispatch; structures nested 10^5 to 10^6 deep in `JSON`, `structuredClone`, garbage collection and the DOM; nested source text; host work started at the deepest point | no overflow, the script gets a RangeError it can catch, the page lives on; debug and release (`hostile_stack.rs` in `ferrite-script` and `ferrite-engine`, `boa_nesting.rs`) |
+| Scripts asking for absurd allocations: array lengths, `repeat`, `JSON.stringify`, BigInt shifts and products, regular expression backtracking, strings fed back into themselves, `document.write` | RangeError, or the text is split (same tests) |
+| Every function of the standard library, called with arguments that change the receiver | no panic (`no_builtin_panics` in `crates/ferrite-script/tests/boa_patches.rs`; it found 84 functions in Boa 0.22.0 that panicked or raised an engine error, all fixed) |
+| Iterators, `finally` blocks and generators in the patched Boa | 1,674 combinations with the order ECMA-262 gives (`boa_patches.rs`). Once, not in the repository: 26,000 random programs compared with node 24 and JavaScriptCore; Boa never differed from both, and where those two differ (165) it agreed with one |
 
 ## Fuzzing
 
@@ -365,8 +369,8 @@ Thresholds are measured only on macOS at scale 2.
 
 ## Unit and integration tests
 
-`cargo test --workspace`: **2651 passed, 0 failed, 36 ignored**
-(Milestone 4 pass 3; 1522 / 36 at the end of Milestone 3; the ignored
+`cargo test --workspace`: **2782 passed, 0 failed, 37 ignored**
+(Milestone 4 pass 4; 1522 / 36 at the end of Milestone 3; the ignored
 tests are benchmarks or timing probes, or need the network or a local
 page). Wall-clock checks:
 `hostile_inputs_scale_linearly` in ferrite-html and ferrite-xml retries
