@@ -153,9 +153,10 @@
 //! take is bounded only one literal at a time, and only where it is out of
 //! proportion to the literal's length (see [`MAX_REGEX_WORK`]): each literal
 //! may take 0.1 to 0.2 s as it is lexed, over and above time linear in its
-//! length (0.02 s per megabyte of plain characters, up to 3 s of
-//! case-insensitive classes), and as much again as it is compiled, every
-//! time it is evaluated. It may take up to about 100 bytes of memory per
+//! length (0.02 s per megabyte of plain characters, up to 8 s of
+//! case-insensitive classes such as `[\S]`, so about a minute for the
+//! longest), and as much again as it is compiled, every time it is
+//! evaluated. It may take up to about 100 bytes of memory per
 //! character as it is lexed and 200 as it is compiled, for at most
 //! [`MAX_REGEX_LENGTH`] characters (our patched Boa compiles at most 2^20).
 //! A source may hold many such literals. That is left to the watchdog for

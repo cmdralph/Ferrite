@@ -164,6 +164,9 @@ out, as ECMA-262 orders them (§14.7.5.7, §14.15.3, §7.4.11).
   `Array.prototype.toLocaleString` that are active at one time count
   together, so nested arrays, `toJSON` methods and getters cannot have each
   level hold a long string of its own.
+- `builtins/array/mod.rs` (`join`): concatenates its list every 65,536
+  entries. An entry takes 32 bytes and can be a separator of one character,
+  so the longest string took 17.7 GB (now 1.2).
 - `bigint.rs`: shifts and multiplication have the limit that `pow` has; a
   shifted zero is zero, whatever the distance.
 - `vm/shadow_stack.rs`: `Error.stack` cuts the names of functions (1,024
@@ -215,9 +218,10 @@ standard library with arguments that change the receiver.
   and it has calls of `expect` that fail at the native stack limit
   (`Promise.allKeyed`).
 - Constant factors: strings and buffers of the greatest length are still
-  large, and some built-ins take several times as much (the keys of a
-  string object, 16 bytes for each character; a pattern of `RegExp`, about
-  100 for each, 2,700 for `\p{L}`).
+  large, and some built-ins take several times as much, up to several GB in
+  one call near the limit (`encodeURIComponent`: 2.7 GB; the keys of a string
+  object, 16 bytes for each character; a pattern of `RegExp`, about 100 for
+  each, 2,700 for `\p{L}`).
 - Time. A regular expression can take exponential time.
 - The parser and compiler, which recurse over source text. The embedder
   bounds its nesting before Boa sees it

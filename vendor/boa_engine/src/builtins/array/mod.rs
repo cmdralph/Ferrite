@@ -1007,9 +1007,18 @@ impl Array {
         crate::builtins::String::check_length(usize::try_from(separators).unwrap_or(usize::MAX))?;
         let mut length = separators as usize;
         let mut r = Vec::with_capacity(crate::vm::initial_capacity(len));
+        // FERRITE: the list is joined piece by piece, because it takes 32 bytes for an entry (with
+        // the slices that the concatenation collects), which can be a separator of one character:
+        // 17 GB for the longest string.
+        const PIECE: usize = 1 << 16;
+        let mut pieces = Vec::new();
         // 6. Let k be 0.
         // 7. Repeat, while k < len,
         for k in 0..len {
+            if r.len() >= PIECE {
+                pieces.push(js_string!(&r[..]));
+                r.clear();
+            }
             // a. If k > 0, set R to the string-concatenation of R and sep.
             if k > 0 && !separator.is_empty() {
                 r.push(separator.clone());
@@ -1032,7 +1041,11 @@ impl Array {
             // e. Set k to k + 1.
         }
         // 8. Return R.
-        Ok(js_string!(&r[..]).into())
+        if pieces.is_empty() {
+            return Ok(js_string!(&r[..]).into());
+        }
+        pieces.push(js_string!(&r[..]));
+        Ok(js_string!(&pieces[..]).into())
     }
 
     /// `Array.prototype.toString( separator )`

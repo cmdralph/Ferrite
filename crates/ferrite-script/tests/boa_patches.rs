@@ -820,6 +820,27 @@ fn async_generators_go_on_after_the_limit() {
 }
 
 /// Accessors without a setter (Boa's own have no such field).
+/// `join` concatenates long lists piece by piece.
+#[test]
+fn join_of_long_lists() {
+    let mut realm = realm();
+    let src = "\
+        const failed = [];\n\
+        for (const n of [1, 32768, 32769, 65537])\n\
+            for (const sep of [',', '', '\u{20ac}'])\n\
+                for (const at of [-1, 0, n - 1]) {\n\
+                    const list = Array.from({ length: n }, (_, i) =>\n\
+                        i === at ? '\u{1d11e}' : i % 7 ? String(i % 10) : null);\n\
+                    let expected = '';\n\
+                    for (let i = 0; i < n; i++)\n\
+                        expected += (i ? sep : '') + (list[i] ?? '');\n\
+                    if (list.join(sep) !== expected) failed.push([n, sep, at]);\n\
+                }\n\
+        [].join.call({ length: 200001 }, '-') === '-'.repeat(200000) && failed.length === 0\n\
+            ? 'ok' : JSON.stringify(failed)";
+    assert_eq!(eval_str(realm.as_mut(), src), "ok");
+}
+
 #[test]
 fn lookup_of_absent_accessors() {
     let mut realm = realm();

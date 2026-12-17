@@ -579,7 +579,7 @@ pub enum Microtask {
 /// size exceeded") that they can catch, as in browsers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Iterations of any single loop.
+    /// Loop iterations in one function call, all its loops together.
     pub loop_iterations: u64,
     /// Nested calls.
     pub recursion: usize,
