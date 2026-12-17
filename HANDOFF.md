@@ -1,7 +1,7 @@
 # Handoff
 
-Written 2026-12-14, at the end of Milestone 4 pass 3. Facts here were checked
-against the code or a run that day unless marked **(unverified)**. Design
+Written 2026-12-17, at the end of Milestone 4 pass 4. Facts here were checked
+against the code or a run in that pass unless marked **(unverified)**. Design
 lives in `ARCHITECTURE.md`, history and known issues in `PROGRESS.md`, pass
 rates in `TESTING.md`; this file does not repeat them.
 
@@ -9,18 +9,20 @@ rates in `TESTING.md`; this file does not repeat them.
 
 Ferrite is a desktop web browser written from scratch in Rust: its own HTML,
 CSS, layout, paint and DOM/Web API code, GPUI (Zed) for the window, Boa for
-JavaScript. Eleven milestones; 1–3 are done, 4 (JavaScript and DOM APIs) has
-four passes and three are done.
+JavaScript. Eleven milestones; 1–3 are done, 4 (JavaScript and DOM APIs) is in
+progress.
 
-The last session finished pass 3: `fetch`/XHR with CORS, URL/Blob/FormData,
-storage, history and `location`, `MutationObserver`, `element.style`,
-`getComputedStyle`, `matchMedia`, geometry and scrolling, `structuredClone`.
-Everything is merged to `main`. **The shipped browser still runs with
-scripting off** (`script: None` in `engine_config`,
-`crates/ferrite/src/main.rs`), because a page can crash the whole process
-through Boa (section 4, issue 1). Scripts run only where a caller passes an
-engine (`HeadlessPage::set_script_engine`, `EngineConfig::script`); today only
-the engine's tests do. The WPT runner and `ferrite --screenshot` do not.
+Pass 4 did two things:
+- **The WPT runner runs scripts:** reftests that need script, `reftest-wait`,
+  and the `testharness.js` tests, each with a baseline.
+- **Scripts can no longer overflow the native stack,** and the length of every
+  string, buffer, BigInt and backtrack stack is bounded. Boa 0.22.0 (`boa_engine`, `boa_string`) and
+  its regex engine `regress` 0.12.0 are vendored and patched in `vendor/`.
+
+**The shipped browser still runs with scripting off** (`script: None` in
+`engine_config`, `crates/ferrite/src/main.rs`): a page can still hang its tab
+for ever or fill the memory, which ends every tab. That needs a process per
+tab, which the owner has chosen and which comes next.
 
 ## 2. Goals & priorities
 
@@ -28,222 +30,175 @@ Overall goal: the owner's master prompt, saved at
 `.claude/handoff/master-prompt.md` (not in git; section 9). Work through the
 milestones in order, every one usable and measured before the next.
 
-1. **Start here: run the WPT reftests that need script** (pass 4). 546 of the
-   570 NOTRUN tests need it: 457 contain a `<script>`, 89 are
-   `reftest-wait`. 523 of them need no new file. The plan and its traps are
-   below.
-2. **Run the vendored `testharness.js` tests.** About 2,150 such documents
-   are in `tests/data/wpt` and the runner skips them all
-   (`info.testharness` in `tests/src/manifest.rs`). About 1,070 of them,
-   some 570 in `dom/`, need no further file. They test the pass 2 bindings
-   directly and reuse item 1's plumbing. The rest need helpers that are not
-   vendored (`check-layout-th.js`, `common/utils.js`, testdriver).
-3. **Get the owner's choice on crash isolation** (issue 1) at the start,
-   because the watchdog's design depends on it.
-4. **Hang watchdog and hostile scripts** (issue 2).
-5. **Input methods on `HeadlessPage`** (click, keys, pointer), for testdriver
-   tests and our own. Only 2 reftests and about 90 testharness documents
-   need them. Wrap `Engine::handle(Msg::Command(EngineCommand::Input(..)))`
-   in `guarded`, then `wait_until_loaded`; `move_to` in the unit tests of
-   `headless.rs` shows the call. Render first: hit testing needs layout.
-6. **End of Milestone 4:** scripting on, then the release build, live-site
-   report, GPUI-vs-software comparison and docs the master prompt asks for.
-   `--screenshot` and `--compare-backends` build their pages in
-   `crates/ferrite/src/headless.rs` and `compare.rs`, not through
+1. **Start here: tabs in their own processes.** The design, with its order of
+   work, is ARCHITECTURE.md §3b. Two questions go to the owner before the
+   transport is built (section 10).
+   - First step, needs no answer: make every message serializable, with
+     round-trip tests. `EngineCommand` and display lists derive serde already;
+     `EngineEvent`, `Frame` and the image table do not
+     (`crates/ferrite-engine/src/messages.rs`).
+   - Second, also without an answer: put `NetService` and `WebStorage` behind
+     interfaces that a pipe can serve, and try GPUI's text system in a process
+     without a window. If that fails, the design of fonts changes, so try it
+     early.
+2. **Hang watchdog,** part of the same work: ping, offer to wait or close,
+   kill the process.
+3. **Scripting on in the shipped binary,** then what the master prompt asks
+   for at the end of Milestone 4: live-site report, GPUI-vs-software
+   comparison, docs. `--screenshot` and `--compare-backends` build their pages
+   in `crates/ferrite/src/headless.rs` and `compare.rs`, not through
    `engine_config`, so they need the engine too.
+4. **Raise the `testharness.js` pass rate.** By failing subtests: Web
+   Animations (about 1,000), `DOMParser` (about 500), iframes (64 tests time
+   out), `Range`, `TreeWalker`/`NodeFilter`, `createCDATASection`,
+   `document.contentType`. TESTING.md lists the most frequent messages.
+5. **A loopback HTTP server in the WPT runner.** 173 html5lib variants fail
+   because the engine rightly blocks `fetch()` from `file:` pages.
+6. **Input methods on `HeadlessPage`** (click, keys, pointer), for testdriver
+   and our own tests. Wrap
+   `Engine::handle(Msg::Command(EngineCommand::Input(..)))` in `guarded`, then
+   `wait_until_loaded`; `move_to` in the unit tests of `headless.rs` shows the
+   call. Render first: hit testing needs layout.
 
-More WPT suites (fetch, CSSOM, storage) and the missing helpers are downloads
-and need the owner's OK.
-
-### Starting item 1
-
-- **Engine:** set it and virtual time in `EngineRenderer::page()`
-  (`tests/src/render.rs`), before the load. `tests/Cargo.toml` needs
-  `ferrite-script.workspace = true`. Workers get no command-line options, so
-  a switch must travel in the `Job` or the environment.
-- **Stack:** give every thread that runs a test `ferrite_engine::TAB_STACK_SIZE`
-  (16 MiB). `worker_main` (`tests/src/pool.rs`) uses the process's main
-  thread (8 MiB on macOS) and `run_in_process` asks for 8 MiB; the nesting
-  pre-scan is calibrated for 16.
-- **NOTRUN** is decided at discovery from the static source of a test and its
-  references; the first reason wins (`Discoverer::entry`,
-  `tests/src/manifest.rs`). `--run-script-tests` lifts only the `script`
-  reason and turns no engine on; `reftest-wait` has no switch.
-- **Waiting:** `advance_time` runs timers but no `requestAnimationFrame`
-  callbacks; each `render()` runs one frame of them without moving the
-  clock. So loop, with a bound: `render()`, look at the root's class through
-  `page.document()`, `advance_time(16 ms)`; take the display list from a last
-  `render()`. Report a wait that never ends as TIMEOUT.
-- **Timeouts:** `HeadlessPage` waits up to 30 s for a load, the pool kills a
-  worker after 10 s in release. Set `set_load_timeout` below that.
-- **Not finishable as they are:** 21 `reftest-wait` tests load
-  `/common/reftest-wait.js`, which is not vendored, for `takeScreenshot()`;
-  6 (css-grid/grid-lanes/overflow) wait for a `TestRendered` event that the
-  harness must dispatch on the root after the first render; 2 scripted tests
-  need testdriver.
-- **URLs:** the harness maps root-relative URLs only in attributes and CSS. A
-  `/…` URL built inside a script resolves to the file system's root.
-- **Tests that assert today's behaviour** and must be updated, not weakened:
-  `engine_compat_reports_are_collected` (`render.rs`),
-  `discovery_on_a_synthetic_tree` and
-  `representative_reftests_keep_their_baseline` (`tests/tests/smoke.rs`).
-- **Baseline:** it lists passes only, and `wpt run` fails only when one of
-  them stops passing. Newly enabled tests that fail are silent: read the
-  report, then `wpt update-baselines --last-run` and `wpt update-testing-md`.
+Items 4 to 6 are independent of 1 to 3 and of each other, so they can run in
+parallel with them.
 
 ## 3. Progress
 
-Done in pass 3 (bindings under `crates/ferrite-engine/src/script/bindings/`):
+Done in pass 4; PROGRESS.md has the list, TESTING.md the numbers:
 
-| Area | Where | Tests (`crates/ferrite-engine/tests/`) |
-|---|---|---|
-| fetch, XHR, keepalive | `fetch/`; CORS and preflight cache in `ferrite-net` | `fetch.rs` |
-| URL, encoding, Blob, File, FormData | `url.rs`, `encoding.rs`, `blob*`, `form_data*`, `body*` | `url_body.rs` |
-| location, history, popstate | `navigation/`, `engine/navigation.rs`, `history.rs` | `navigation.rs`, `tab.rs` |
-| Web Storage, structured clone | `storage.rs`, `web_storage.rs`, `structured_clone.rs`, `ferrite-script/src/boa/structured.rs` | `storage.rs`, `structured_clone.rs` |
-| MutationObserver | `mutation_observer.rs`, `ferrite-dom/src/document/observers.rs` | `mutation_observer.rs` |
-| style, computed style, matchMedia | `cssom/`, `ferrite-css/src/cssom/` | `cssom.rs` |
-| geometry, scrolling | `geometry/` | `geometry.rs` |
-| APIs working together | | `web_apis.rs` |
+| Area | Where |
+|---|---|
+| Scripted reftests, `reftest-wait`, virtual clock | `tests/src/` (`render.rs`, `runner.rs`, `manifest.rs`, `pool.rs`) |
+| `testharness.js` tests, variants, subtest baseline | same; `tests/baselines/wpt-testharness.txt` |
+| STALE check (incremental result against a fresh layout) | same; TESTING.md |
+| Engine fixes the tests led to | `ferrite-layout`, `ferrite-css`, `ferrite-engine` |
+| Stack guards and limits | `vendor/` (read `vendor/README.md`), `crates/ferrite-script/src/boa/nesting.rs` |
 
-Nothing is half done and nothing is unmerged. Pass 4 has not been started.
+Nothing is half done and nothing is unmerged. Per-tab processes have a design
+but no code.
 
 ## 4. Bugs & open issues
 
-No test fails on a quiet machine. `PROGRESS.md`, "Known issues and
-constraints", has the rest; these matter for what comes next:
+`PROGRESS.md`, "Known issues and constraints", has the full list; these matter
+for what comes next:
 
-1. **A page can abort the whole browser (open, blocks scripting).** Boa
-   recurses on the native stack in its parser, compiler and several built-ins;
-   a stack overflow is not a panic, so `catch_unwind` does not help. Both of
-   these abort the process (run on 2026-12-14): `let a=[];
-   for(let i=0;i<1e6;i++)a=[a]; JSON.stringify(a)` and
-   `new RegExp('a|'.repeat(110000))`. Source nesting
-   is already rejected by the pre-scan (`ferrite-script/src/boa/nesting.rs`);
-   structures built at run time are not. Options put to the owner:
-   - **A** tabs in their own processes: contains every crash and allows
-     killing a hung tab; needs IPC, shared memory for images, and a text
-     system in the child process.
-   - **B** depth guards patched into Boa: small, fixes the known recursions
-     and the operand-stack leftovers, but only what we find; means carrying a
-     fork through `[patch]`.
-   - **C** both (recommended).
-2. **No hang detection (open).** Limits are per loop (`Limits` in
-   `ferrite-script/src/api.rs`: 2^28 iterations, 2,048 calls), so nested
-   loops and loops inside Boa's natives do not end. The pre-scan bounds each
-   regex literal, but compiling one cannot be interrupted and several add
-   up. A hung script stalls only its own tab. Closing that tab only detaches
-   its thread (`TabHandle::drop`), which keeps running: inside one process a
-   watchdog can report a hang, not end it.
-3. **`chrome_capture` stalled once (open, cause unconfirmed).** Symptom: a
-   300 s wait for a frame, three times in one period, then 16 of 16 runs
-   passed with the same binary. Suspected: GPUI stops drawing for a window
-   that is hidden or on a locked screen.
-4. **Wall-clock tests fail under load (accepted).** They pass when rerun on
-   a quiet machine: `hostile_inputs_scale_linearly`,
-   `hostile_sheets_scale_linearly`, ferrite-layout's `perf.rs`/`flex_perf.rs`/
-   `text_perf.rs`, `many_semicolons_in_a_header_cost_linear_time` (100 ms
-   limit, took 105 ms once), `iterating_a_large_select_scales_linearly`,
-   `script_navigations_and_the_back_button_reach_listeners_and_the_ui`.
-5. **Slow appends (open).** An `appendChild` chain to depth 20,000 takes
-   5 s in a debug build; the cost is
-   `Stylist::invalidate_children_change` → `invalidation::apply_unchanged` in
-   `ferrite-css`.
-6. **`Location` navigation** decides "replace because not loaded yet" from
-   the trusted-listener check (`handling_user_input_event`), not from
-   transient activation. Rarely visible.
-7. **Windows was never run**, only type-checked (`docs/BUILDING-WINDOWS.md`),
+1. **A page can fill the memory (open, blocks scripting).** Boa has no heap
+   limit. Single strings, buffers and BigInts are bounded, the sum of many
+   objects is not. One call can still take a few GB near the string limit
+   (2^29 - 24 units; `encodeURIComponent` 2.7 GB, measured). Contained only by a process per tab.
+2. **A hung script cannot be ended (open, blocks scripting).** The limit
+   counts the loop iterations of one function call (2^28) and covers bytecode
+   only: a loop that calls a function with a loop, loops inside Boa's natives
+   (`[].concat` of an array-like of length 2^53 - 1), regular expressions and
+   `try { f() } finally { f() }` recursion run on. Lexing one hostile regex
+   literal can take a minute. It stalls only its own tab.
+3. **An uncatchable limit after an `await` in an async generator** leaves its
+   promises unsettled (`vm/opcode/await/mod.rs` ignores the result). The
+   script was terminated anyway.
+4. **The pre-scan can refuse a valid script:** more than 2^23 code units on
+   one line between a `/` that it cannot classify (`f(t/2, …`) and the next
+   `/`. Documented at the top of `nesting.rs`.
+5. **Slow paths found by the tests:** indexing a `NodeList` (six tests run
+   into their 60 s limit), and `appendChild` chains to depth 20,000 (5 s in a
+   debug build, `invalidation::apply_unchanged` in `ferrite-css`).
+6. **A script that waits for the clock in a loop** never ends under the
+   virtual clock (`Event-timestamp-safe-resolution.html`, TIMEOUT).
+7. **`chrome_capture` stalled once (open, cause unconfirmed):** a 300 s wait
+   for a frame. Suspected: GPUI stops drawing for a hidden window.
+8. **Wall-clock tests fail under load (accepted).** They pass on a quiet
+   machine: names with `_linear*`, ferrite-layout's `perf.rs`/`flex_perf.rs`/
+   `text_perf.rs`, `script_navigations_and_the_back_button_reach_listeners_and_the_ui`;
+   in WPT `dom/nodes/name-validation.html` (close to its 10 s limit).
+9. **Windows was never run**, only type-checked (`docs/BUILDING-WINDOWS.md`),
    although it is the first-priority platform. Needs a Windows machine.
-
-1,310 WPT reftests fail. The largest causes are features that are missing on
-purpose so far: `display` values of CSS Grid Lanes, vertical writing modes,
-`text-orientation`.
 
 ## 5. Fixes made (do not undo)
 
-- **Headless pages stopped waiting with tasks still queued.**
-  `has_runnable_work` (`script/scheduler.rs`) compared "now" for queued tasks
-  with a clock reading taken before it. Read the clock after the wakeup. It
-  showed only as a rare failure of `file_reader_reads_in_all_four_ways`.
-- **`structuredClone` hung on some `Map`s and `Set`s.** Boa's
-  `JsMap::for_each_native`/`JsSet::for_each_native` never return if an entry
-  was deleted under a live iterator. `boa/structured.rs` walks
-  `OrderedMap`/`OrderedSet` instead. Boa's `TryFromJs` for `HashMap` and
-  `BTreeMap` has the same loop: do not use it.
-- **`history.state` leaked to another origin** through redirects and
-  in-flight traversals. History entries have a stable id, and a new document
-  inherits state only from that entry and only without a redirect.
-- **Address-bar spoofing.** A pending URL shows only for navigations started
-  from the browser's UI (`NavigationStarted { browser_initiated }`); every
-  navigation that ends without a document sends `DocumentUrlChanged`.
-- **A page could cancel the user's navigation.** Script may replace it only
-  with transient activation (5 s, HTML §6.4.2). A mouse `pointerup` is not a
-  trigger, and starting a browser navigation clears the activation.
-- **`pushState` reset scroll, title and icon,** because it was announced as
-  `Committed`. Same-document changes have their own event.
-- **One mouse Back click went back twice.** The window acts on the press; the
-  engine only reports the button to the page.
-- **Auto margins of grid items are free space, not content**
-  (`content_block_size` in `ferrite-layout/src/flex/item.rs`); fragments now
-  store used margins, so readers of `BoxFragment::margin` must think about
-  `auto`.
-- **`cssText` did not parse back to the same block.** Covered by the
-  table-driven `ferrite-css/src/cssom/round_trip.rs`; add a row for every new
-  shorthand.
-- **Quadratic or unbounded work on hostile input** was removed from storage
-  notices, observer queues, clone budgets, `scrollIntoView`, fieldsets and
-  header lists. Keep the tests named `*_linear*` and `*_limit*`.
+From this pass:
+- **Caught exceptions left operands on Boa's value stack,** until it was full,
+  which scripts cannot catch. `handle_exception_at` truncates it. This is only
+  right because **no operand may be in use across a handler**; `return`
+  therefore keeps its value in a register while `finally` blocks run.
+- **Each loop and array pattern closes its own iterator,** innermost first,
+  between the `finally` blocks around it. Upstream closed all at once, in the
+  wrong order, and could panic.
+- **`new Function(params, body)` is scanned as two texts,** as Boa parses
+  them. As one text, a comment opened in the parameters hid the body.
+- **String length is checked centrally,** in `native_function_call`, so no
+  native can return a string that grows when fed back. Whatever multiplies
+  lengths also counts while it builds.
+- **`document.write` splits text** into a new node at the string limit.
+- **`wait_until_loaded` waits for images only until the document is
+  complete.** A `src` switched by a late script otherwise held it for 30 s.
+- **An empty grid and an empty `grid-template-*`** are told apart in
+  `getComputedStyle` (`used::axis_tracks`).
+
+From earlier passes:
+- **`has_runnable_work`** (`script/scheduler.rs`) reads the clock after the
+  wakeup; before, headless pages stopped waiting with tasks queued.
+- **Boa's `for_each_native` on maps and sets** never returns if an entry was
+  deleted under a live iterator. Use `OrderedMap`/`OrderedSet`, and not Boa's
+  `TryFromJs` for `HashMap` and `BTreeMap`.
+- **`history.state`** belongs to a history entry with a stable id; it once
+  leaked to another origin.
+- **Address bar:** a pending URL shows only for navigations started from the
+  browser's UI. Script may replace the user's navigation only with transient
+  activation (HTML §6.4.2).
+- **One mouse Back click went back twice:** the window acts on the press, the
+  engine only reports it to the page.
+- **Auto margins of grid items are free space,** not content; readers of
+  `BoxFragment::margin` must think about `auto`.
+- **`cssText` round trips** are covered by the table in
+  `ferrite-css/src/cssom/round_trip.rs`; add a row for every new shorthand.
+- **Quadratic or unbounded work on hostile input:** keep the tests named
+  `*_linear*` and `*_limit*`.
 
 ## 6. Decisions & rationale
 
+- **Both protections, guards first** (owner, 2026-12-16: "C, do both"). Guards
+  stop the crashes we know; the process boundary contains the rest.
+- **The stack check compares addresses** in Boa's calls, property dispatchers
+  and `eval`. Scripts get 16 MiB of the tab thread's 32; the rest is always
+  free for parsing, regexes, garbage collection and layout started at any
+  depth. A depth counter alone is not enough, because frames differ too much
+  in size; Boa's own limit of 2,048 nested calls (`Limits::recursion`) stays
+  on beside it and raises the same RangeError.
+- **`regress` is vendored too,** because only its matcher can bound what
+  backtracking keeps; a limit on the subject does not (`/(?:()){3000000}x/`).
+- **Vendored, not a git fork:** nothing here is pushed, and the diff against
+  the commit of unmodified copies is the patch.
+- **Two reftests left the baseline on purpose** (`grid-lanes/subgrid/…
+  standalone-columns-007` and `-008`): unsupported `grid-lanes`, matched by
+  accident.
 - **Bindings live in `ferrite-engine`, not `ferrite-script`,** because they
-  need the page synchronously. `ferrite-script` is only the contract
-  (`ScriptEngine`, `Realm`) and the Boa backend; no Boa type leaves it, so the
-  planned own JS engine stays a drop-in swap. A new `Realm` method must also
-  be added to the fake realm in `crates/ferrite-engine/tests/scripts.rs`.
+  need the page synchronously. `ferrite-script` is only the contract and the
+  Boa backend; no Boa type leaves it. A new `Realm` method must also be added
+  to the fake realm in `crates/ferrite-engine/tests/scripts.rs`.
 - **Shared page as `Rc<RefCell<Page>>`, never borrowed across a call into
-  JavaScript.** Natives use `try_borrow` and throw, so a re-entrancy bug is a
-  script error, not a panic.
-- **What only the engine can do is recorded and carried out after the
-  script** (`Engine::apply_script_requests`: scrolling, URL and history, then
-  navigation). Rejected: calling the engine from natives (re-entrancy).
-- **Mutation observers are queued at mutation time,** apart from the mutation
-  journal, which merges changes and may overflow.
-- **Structured clones are flat, handle-free tables with byte budgets,** so
-  `history.state` outlives its realm and nothing recurses.
-- **`WebStorage` is shared by all tabs through `EngineConfig`;** events go
-  only to tabs of the same origin.
+  JavaScript.** Natives use `try_borrow` and throw.
+- **What only the engine can do is recorded and carried out after the script**
+  (`Engine::apply_script_requests`).
 - **Removing one longhand of a `var()` shorthand writes
   `<longhand>: revert-layer`** behind it, because no CSS text says "except
-  this one". It is not exact in every writing mode. The exact alternative,
-  having the cascade read the `StyleDeclaration` instead of the attribute
-  text, was too large for the benefit.
+  this one".
 - **Missing features stay undefined** so feature detection works, and are
   reported to the compat log.
 
 ## 7. Research notes
 
-- **Boa 0.22.0** (`~/.cargo/registry/src/*/boa_engine-0.22.0`):
-  - A failed call leaves operands on the VM stack; the root cause is in
-    `JsObject::call`/`construct` and `Script::evaluate`. Our guard frame
-    (`ferrite-script/src/boa/guard.rs`) works around it.
-  - Loop and recursion limits throw uncatchable errors and cover bytecode
-    only, not natives.
-  - `regress` builds and walks alternation as a right-nested chain, hence the
-    stack overflow at about 110,000 alternatives, and copies the rest of a
-    literal at every lookahead.
-  - Where Boa reads `/` as a regex and a scanner reads a division is
-    documented at the top of `boa/nesting.rs`.
-- **GPUI** (Zed `610ea4b`):
-  - macOS reports a swipe as `MouseDown(Navigate(..))` with no release
-    (`gpui_macos/src/events.rs`).
-  - Bubble listeners run in reverse paint order, so the content hears an
-    event before the window root.
-  - No blend modes, and HLSL compiles only on Windows.
-- **Specs** that settled arguments: HTML §6.4.2 (activation), §7.4 (session
-  history), §2.7 (structured clone); CSSOM §6.6–6.7 (declaration blocks); CSS
-  Logical 1 §4 (logical and physical longhands); CSS Cascade 5
-  (`revert-layer`); Fetch §4 (CORS, preflight); DOM §4.3 (observers).
+- **Boa 0.22.0:** `vendor/README.md` says what each change is for, what is not
+  covered, and how to move to a new version. Its `experimental` feature must
+  stay off. A module loader must cap modules per realm before it loads the
+  first one, because linking recurses along the import graph. Where Boa reads
+  `/` as a regex and a scanner reads a division: top of `boa/nesting.rs`.
+- **GPUI** (Zed `610ea4b`): macOS reports a swipe as
+  `MouseDown(Navigate(..))` with no release; bubble listeners run in reverse
+  paint order, so the content hears an event before the window root; no blend
+  modes; HLSL compiles only on Windows.
+- **Specs** that settled arguments: ECMA-262 §14.7.5.7 and §14.15.3 (iterator
+  close and `finally`); HTML §6.4.2 (activation), §7.4 (session history); CSSOM
+  §6.6–6.7 (declaration blocks); CSS Cascade 5 (`revert-layer`); Fetch §4.
 
 ## 8. Structure
 
@@ -255,19 +210,20 @@ crates/ferrite-engine   tab.rs (engine thread) → engine.rs + engine/*.rs
    │                    page.rs + page/ (DOM, style, layout, resources)
    │                    script/ (event loop, parsing, bindings/)
    │                    headless.rs (HeadlessPage: tests, WPT, --screenshot)
-   ├─ ferrite-script    api.rs (contract), boa/ (backend)
+   ├─ ferrite-script    api.rs (contract), boa/ (backend) → vendor/ (patched Boa)
    ├─ ferrite-dom · ferrite-html · ferrite-xml · ferrite-css · ferrite-layout
    ├─ ferrite-paint → ferrite-compositor (software and GPUI backends)
    └─ ferrite-net · ferrite-store
 tests/                  WPT and reftest runner: src/bin/wpt.rs, manifest.rs (discovery),
-                        render.rs, runner.rs, pool.rs (workers), report.rs (baseline)
+                        render.rs, runner.rs, pool.rs (workers), report.rs (baselines)
 ```
 
 Each binding module has a `State`, held in `bindings/mod.rs`, and an
 `install(realm)`. Files that many changes touch: `bindings/mod.rs`,
 `engine.rs`, `bindings/events.rs`, `bindings/window.rs`. Test helpers are in
 `crates/ferrite-engine/tests/js/mod.rs` (`page`, `eval`, `run_clean`,
-`on_tab_thread`) and `common/` beside it.
+`on_tab_thread`) and `common/` beside it. A test that runs script needs a
+thread with `TAB_STACK_SIZE`.
 
 ## 9. How to work here
 
@@ -277,14 +233,15 @@ Rust 1.99.1 came from Homebrew's `rustup` and is not on `PATH`:
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p ferrite-engine --test navigation      # one area
-bash .claude/handoff/tier3.sh                       # everything, 10–20 minutes
+bash .claude/handoff/tier3.sh                       # everything, about 20 minutes
 cargo run -p ferrite -- https://example.com
 cargo run -p ferrite -- --screenshot out.png --url https://example.com
 cargo build --release -p ferrite-tests --bin wpt    # again after every engine change
-target/release/wpt run css/css-grid                 # part of WPT; no path: everything, 5 s
-cargo test --release --manifest-path fuzz/Cargo.toml  # replay fuzz findings (not in tier3.sh)
+target/release/wpt run css/css-grid                 # part of WPT; no path: everything
 target/release/wpt show css/CSS2/borders/border-001.xht
-target/release/wpt update-testing-md                # TESTING.md's section, from the last full run
+target/release/wpt update-baselines --last-run      # after reading the report
+target/release/wpt update-testing-md                # TESTING.md's sections, from the last full run
+cargo test --release --manifest-path fuzz/Cargo.toml  # replay fuzz findings (not in tier3.sh)
 ```
 
 `.claude/handoff/` is local (ignored through `.git/info/exclude`), so it is
@@ -293,6 +250,8 @@ missing from a fresh clone:
 - `worker-rules.md`: rules to name in every worker brief.
 - `tier3.sh`: format, lint, tests, WPT, release build, Windows lint
   (`tier3.sh windows` for the last one only). Logs in `target/tier3/`.
+- `attack.rs`: runs a hostile script file against a page; put it in
+  `crates/ferrite-engine/examples/` to build it, and do not commit it there.
 - `winstub/`: check-only compiler stubs for the Windows lint.
 
 Build `ferrite` and `wpt` with separate cargo commands; combined, only `wpt`
@@ -300,9 +259,11 @@ is built and `target/release/ferrite` goes stale.
 
 Conventions: format and clippy clean at every commit; a commit per meaningful
 step, ending with the co-author line the session's instructions give; cite
-the spec section on non-trivial algorithms; WPT passes never silently regress
-(baseline `tests/baselines/wpt-reftests.txt`, 7,255); update `PROGRESS.md`,
-`TESTING.md` and `ARCHITECTURE.md` in the pass that changes them.
+the spec section on non-trivial algorithms; WPT passes never silently regress;
+update `PROGRESS.md`, `TESTING.md` and `ARCHITECTURE.md` in the pass that
+changes them. Changes in `vendor/` carry `// FERRITE:` and a line in
+`vendor/README.md`; `vendor/` is not a workspace member, so clippy does not
+see it.
 
 The owner's way of working is in the project memory
 (`execution-mode-fast-passes`): an orchestrator, 3–5 `worker` agents on
@@ -316,18 +277,34 @@ From the owner:
   `unwrap` or `unsafe` outside its exceptions, never fake support. Never
   weaken a test.
 - Downloads need their OK. Granted so far: the Rust toolchain and the crates
-  in `Cargo.lock`. Not granted: the W3C XML suite, more WPT suites.
-- Ask before deleting. Waiting for an answer: the crash-isolation choice and
-  the XML suite.
+  in `Cargo.lock`. Not granted: the W3C XML suite, more WPT suites and helpers.
+- Ask before deleting.
+
+Waiting for an answer:
+- **Message format between processes:** a compact binary format needs a crate
+  the master prompt does not name. JSON works without one but is slow for
+  display lists.
+- **An operating system sandbox** for the renderer process needs `unsafe`
+  platform calls.
+- **WPT helpers** (downloads): `check-layout-th.js` (827 tests),
+  `testdriver.js` (113), `common/utils.js` (65), `common/reftest-wait.js` (20).
+- **The W3C XML suite** (download).
+- **Removing this pass's merged worktrees and branches** (section 12).
 
 Traps:
+- Do not `cd` into a worktree: the session's working directory moves there and
+  cannot go back by `cd`. Use `git -C` and absolute paths.
 - `~/.claude/agents/worker.md` points to "Worker rules in CLAUDE.md", which
   does not exist. Put `.claude/handoff/worker-rules.md` in the brief.
 - Never share one `CARGO_TARGET_DIR` between worktrees: cargo silently reuses
   another worktree's build of our crates. Clone the cache with `cp -cR` and
   `touch` the sources, as the worker rules say.
 - 16 GB of memory is the limit, not the 10 cores: `CARGO_BUILD_JOBS=2` per
-  worker.
+  worker. The debug `hostile_stack` test binaries peak at about 6 GB
+  (`ferrite-engine`) and 13 GB (`ferrite-script`): never two at a time, and
+  not beside other builds.
+- A stack overflow in a test aborts the whole test binary, with no `FAILED`
+  line: look for "signal" in the log.
 - macOS 27.0.1 rounds window heights up to odd numbers, so window tests ask
   for 601 or 641.
 - Looks wrong, is deliberate: `css_text()` writing `revert-layer`;
@@ -339,56 +316,68 @@ Traps:
 ## 11. Efficiency notes
 
 Cost time:
-- **Pass 3 was too big** (nine areas, about four times the planned length).
-  Its review rounds found 59 + 9, 14, 5 and 4 real defects. Keep a pass to
-  three to five areas and stop re-reviewing when only low findings are left.
-- `cargo test --workspace` takes about 5.5 minutes. The slow binaries are
-  `fetch` (40 s), `ferrite-dom`'s unit tests (39 s) and `boa_nesting` (23 s).
-  During work, run only the crate and test file you touched.
-- Disk scans (`du` over the worktrees) or parallel builds during a test run
-  make the wall-clock tests fail.
-- zsh does not split `$VAR` into words, so `for f in $FILES` runs once. Use
-  an array. macOS has no `timeout`.
-- Do not wait with `until ! pgrep -f '<command>'`: the loop's own text
-  contains the command, so two such loops wait for each other for ever (two
-  ran for 15 hours). Start the command in the background and use its
-  completion notice. Before ending a session, look for leftover shells.
-- Old worktrees fill the disk: 22 of them held about 70 GB. Remove a pass's
-  worktrees once they are merged (ask first).
+- **The Boa guards took four rounds** (build, 16 findings, 7 more, 2 more).
+  The stack part held from the start; the allocation limits did not, because
+  each was added where someone had thought of it. Look for the one place all
+  results pass first.
+- **A fix in a compiler or VM needs a differential test.** What ended the
+  rounds was 26,000 random programs compared with node and JavaScriptCore, not
+  more reading.
+- `cargo test --workspace` takes about 6 minutes. During work, run only the
+  crate and test file you touched.
+- Disk scans or parallel builds during a test run make the wall-clock tests
+  fail.
+- zsh does not split `$VAR` into words, so `for f in $FILES` runs once. macOS
+  has no `timeout`.
+- Do not wait with `until ! pgrep -f '<command>'`: the loop's own text contains
+  the command. Start the command in the background and use its completion
+  notice.
+- Old worktrees fill the disk. Remove a pass's worktrees once they are merged
+  (ask first).
 - Piped cargo commands hide the exit code: search the log for `FAILED` and
   `error`.
-- A test that fails once and then passes is not always load. Three full runs
-  in a row each lost a different test: one to a wrong test helper, one to
-  load, one to a real event loop bug. Read the assertion before rerunning.
+- A test that fails once and then passes is not always load. Read the
+  assertion before rerunning.
 
 Worked well:
 - One reviewer per area, then a second agent that tries to refute each
-  finding. Nearly everything that survived was real.
+  finding.
+- An attacker agent that writes and runs hostile scripts, beside the reader:
+  each found what the other missed.
 - Running each new test against the old code before trusting it.
-- Settling shared interfaces before starting workers, so branches merged with
-  almost no conflicts.
-- Letting an agent without the conversation check this file against the code:
-  it found 11 wrong or misleading statements.
+- The STALE check: it needs no expected result and found seven incremental
+  layout and style bugs.
 
 ## 12. Current state check
 
-Checked 2026-12-14, macOS arm64, Rust 1.99.1.
+Checked 2026-12-17, macOS arm64, Rust 1.99.1.
 
-- **Branch:** `main`, ahead of `m4-pass3` by docs only. `m4-pass3` and
-  `m4-pass2-integration` are merged leftovers; no worktrees remain. There is
-  no remote; nothing has been pushed.
-- **Last commits:** `34adfa6d` (last code change), `d10aeddb` (docs and
-  `fuzz/Cargo.lock`), `3df6c836` (`PROGRESS.md`), then this file.
-- **Uncommitted changes:** none. No stashes.
-- **Results at `34adfa6d`:**
+- **Branch:** `main` contains `m4-pass4`. There is no remote; nothing has been
+  pushed.
+- **Last commits:** `9cf0154c` (last code change), the docs of the pass, the
+  merge into `main`, then this file.
+- **Uncommitted changes:** none in the main checkout. One worktree
+  (`wf_5abc2eb8-738-3`) holds an uncommitted attack harness,
+  `crates/ferrite-engine/examples/attack.rs`: it runs a script file against a
+  page. A copy is in `.claude/handoff/attack.rs`.
+- **Leftovers, all merged; removal needs the owner's OK:** 12 worktrees in
+  `.claude/worktrees/` (`wf_d8764692-c34-1` to `-4`, `wf_c738e55d-ac8-1` to
+  `-3`, `wf_02e96770-c76-1` to `-3`, `wf_5abc2eb8-738-3`, `wf_feaad779-80b-1`)
+  with their branches, and the branches `m4-pass2-integration`, `m4-pass3`
+  and `m4-pass4`.
+- **Results at `c298ec9b`:**
 
 | Check | Result |
 |---|---|
 | fmt; clippy for the workspace and for `gpui-capture` | clean |
-| `cargo test --workspace`, twice in a row | 2,651 passed, 0 failed, 36 ignored each time |
-| WPT (9,135 tests) | 7,255 pass, 1,310 fail, 570 not run, no crash or timeout; unchanged |
+| `cargo test --workspace` | 2,782 passed, 0 failed, 37 ignored |
+| WPT reftests (9,135) | 7,708 pass, 1,380 fail, 47 not run; no crash, timeout or regression |
+| WPT `testharness.js` (2,428) | 566 pass, 653 fail, 89 time out, 1,120 not run; 13,568 of 21,891 subtests |
 | Fuzz regressions and seeds | pass; no new fuzzing campaign in this pass |
 | Release build of `ferrite` | builds; not started by hand in this check |
 | Windows x64 and ARM64 | type-check only; never run on Windows |
 
-The last four fixes (`48eccbf9`, `34adfa6d`) have tests but no second review.
+The last code change, `9cf0154c` (`Array.prototype.join`), came after this run. On
+it, the whole WPT run gave the same numbers, and clippy and the tests of
+`ferrite-script` (debug; partly release) and the script tests of
+`ferrite-engine` passed; it adds one test. It has had no second review.
