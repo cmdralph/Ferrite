@@ -466,7 +466,7 @@ fn verb_is_finite(verb: &PathVerb) -> bool {
 
 impl DisplayItem {
     /// True if every number the item holds is finite.
-    fn is_finite(&self) -> bool {
+    pub(crate) fn is_finite(&self) -> bool {
         match self {
             DisplayItem::Rect { rect, radii, color } => {
                 rect.is_finite() && radii_are_finite(radii) && color_is_finite(color)
@@ -547,7 +547,7 @@ impl DisplayItem {
 
     /// The name of a list the item holds that is longer than the receiver
     /// of a list from another process accepts.
-    fn too_long(&self) -> Option<&'static str> {
+    pub(crate) fn too_long(&self) -> Option<&'static str> {
         match self {
             DisplayItem::LinearGradient(g) => {
                 (g.stops.len() > MAX_STOPS).then_some("gradient stops")
@@ -622,18 +622,27 @@ pub enum ValidationError {
 /// every box of a 1,000-level document) is 638 levels deep.
 ///
 pub const MAX_NESTING: usize = 2048;
-/// Items one display list received from another process may hold. Every
-/// frame the compositor hashes and walks the whole list, cached layers
-/// included: about 25 to 35 nanoseconds an item (measured with
-/// `examples/worst_case.rs`: 7 ms to walk and 5 ms to index 524,286 native
-/// fills, plus the hash), where the message limit (600 MiB) allows ten
-/// million items and more. The limit is set by that cost, about 20 ms a
-/// frame at most, and not by a page: the engine emits about one item per box
-/// background, border, text line and image, and the 9,135 reftests of the
-/// suite (`tests/README.md`) have a median of 5 items, a 99th percentile of
-/// 239 and a largest of 288,288 (a stress test with a hundred thousand
-/// boxes). Pages with hundreds of thousands of items are not measured here.
-pub const MAX_ITEMS: usize = 1 << 19;
+/// Items one display list received from another process may hold: 5,242,880,
+/// more than four times what the longest honest pages measured paint (a
+/// 15 MB specification-like document: 1,219,283 items; a table of 100,000
+/// rows: 1,100,002; a log of 500,000 lines: 500,000; `examples/long_pages.rs`
+/// in `ferrite-compositor` prints them), so that no honest long page ends
+/// its tab. The painter stops at the limit and reports it to the compat log
+/// (`Emitter` keeps to this and every other limit here, and the list it
+/// ends is balanced and accepted), so a page that is longer is cut off, not
+/// refused.
+///
+/// What the limit costs the UI thread: a frame that walks the list through
+/// its index (`ferrite_compositor::ListIndex`, kept while the same `Arc`
+/// comes back) visits the items near the viewport, about
+/// 0.15 ms for the pages above, and the index is built once per list, about
+/// 8 ns an item (10 ms for 1.2 million items, about 40 ms at the limit),
+/// where `Driver::composite` without the index walks every item, 8 ns each
+/// too. The message limit (600 MiB) allows ten million items and more. The
+/// 9,135 reftests of the suite (`tests/README.md`) have a median of 5 items,
+/// a 99th percentile of 239 and a largest of 288,288 (a stress test with a
+/// hundred thousand boxes).
+pub const MAX_ITEMS: usize = 5 << 20;
 /// Gradient stops one gradient may hold.
 pub const MAX_STOPS: usize = 1 << 16;
 /// Filters one stacking context may hold (`filter` is capped at 64
