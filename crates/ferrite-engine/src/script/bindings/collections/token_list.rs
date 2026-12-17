@@ -13,13 +13,13 @@ use std::rc::Rc;
 use ferrite_dom::tokens::TokenList;
 use ferrite_dom::{Atom, Document, NodeId};
 use ferrite_script::{
-    AttributeDef, CallArgs, ErrorKind, HostData, InterfaceDef, LegacyHooks, MethodDef, Object,
-    Realm, Throw, Value,
+    AttributeDef, CallArgs, ErrorKind, HostData, InterfaceDef, LegacyHooks, MAX_STRING_LENGTH,
+    MethodDef, Object, Realm, Throw, Value,
 };
 
 use crate::script::bindings::dom_exception::throw_dom_error;
 use crate::script::bindings::webidl::{
-    boolean, dom_string, require_args, this_data, unsigned_long,
+    boolean, dom_string, require_args, string_too_long, this_data, unsigned_long,
 };
 use crate::script::bindings::{attribute_changed, with_doc};
 
@@ -144,6 +144,33 @@ pub(super) fn new(
     realm.new_legacy_platform_object("DOMTokenList", data, &HOOKS)
 }
 
+/// [`mutate`] for a change that adds `tokens` to the attribute: a RangeError
+/// if it would be longer than a string can be (counted in bytes).
+fn extend<R>(
+    realm: &mut dyn Realm,
+    data: &TokenListData,
+    tokens: &[&str],
+    f: impl FnOnce(&TokenList, &mut Document) -> Result<R, ferrite_dom::error::DomError>,
+) -> Result<R, Throw> {
+    let fits = with_doc(realm, |doc| {
+        let old = data.list.attr(doc).map_or(0, str::len);
+        let fits = |added: usize| old.saturating_add(added) <= MAX_STRING_LENGTH;
+        // Tokens that the list has already are not added again.
+        fits(tokens.iter().map(|token| token.len() + 1).sum())
+            || fits(
+                tokens
+                    .iter()
+                    .filter(|token| !data.list.contains(doc, token))
+                    .map(|token| token.len() + 1)
+                    .sum(),
+            )
+    })?;
+    if !fits {
+        return Err(string_too_long(realm));
+    }
+    mutate(realm, data, f)
+}
+
 /// Run a change on the token list; afterwards, if the attribute was set,
 /// run the attribute change steps.
 fn mutate<R>(
@@ -208,7 +235,7 @@ fn add(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let data = this_data::<TokenListData>(realm, args)?;
     let tokens = strings_from(realm, args, 0)?;
     let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    mutate(realm, &data, |list, doc| list.add(doc, &refs))?;
+    extend(realm, &data, &refs, |list, doc| list.add(doc, &refs))?;
     Ok(Value::Undefined)
 }
 
@@ -230,7 +257,9 @@ fn toggle(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
         Value::Undefined => None,
         v => Some(boolean(v)),
     };
-    let present = mutate(realm, &data, |list, doc| list.toggle(doc, &token, force))?;
+    let present = extend(realm, &data, &[&token], |list, doc| {
+        list.toggle(doc, &token, force)
+    })?;
     Ok(Value::Bool(present))
 }
 
@@ -239,7 +268,7 @@ fn replace(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     require_args(realm, args, 2, "DOMTokenList.replace")?;
     let token = dom_string(realm, args.arg(0))?;
     let new_token = dom_string(realm, args.arg(1))?;
-    let replaced = mutate(realm, &data, |list, doc| {
+    let replaced = extend(realm, &data, &[&new_token], |list, doc| {
         list.replace(doc, &token, &new_token)
     })?;
     Ok(Value::Bool(replaced))

@@ -22,6 +22,14 @@ pub(crate) fn string_too_long(realm: &mut dyn Realm) -> Throw {
     realm.new_error(ErrorKind::RangeError, "Invalid string length")
 }
 
+/// Whether a string can hold `parts` one after the other.
+pub(crate) fn fits_string<'a>(parts: impl Iterator<Item = &'a str> + Clone) -> bool {
+    // UTF-16 never has more units than UTF-8 has bytes: the units are
+    // counted near the limit only.
+    parts.clone().map(str::len).sum::<usize>() <= MAX_STRING_LENGTH
+        || parts.map(|s| s.encode_utf16().count()).sum::<usize>() <= MAX_STRING_LENGTH
+}
+
 /// `text` for script, where it is not the result of a native: the RangeError
 /// if it is longer than a string can be.
 pub(crate) fn script_string<'a>(
@@ -29,8 +37,7 @@ pub(crate) fn script_string<'a>(
     text: impl Into<Cow<'a, str>>,
 ) -> Result<Value, Throw> {
     let text = text.into();
-    // UTF-16 never has more units than UTF-8 has bytes.
-    if text.len() > MAX_STRING_LENGTH && text.encode_utf16().count() > MAX_STRING_LENGTH {
+    if !fits_string(std::iter::once(&*text)) {
         return Err(string_too_long(realm));
     }
     Ok(Value::String(text.into_owned()))

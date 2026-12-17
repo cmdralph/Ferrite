@@ -89,6 +89,14 @@ impl HeaderList {
         }
     }
 
+    /// The bytes of the first header named `name`, which "combine" extends.
+    pub(crate) fn value_len(&self, name: &str) -> usize {
+        self.entries
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map_or(0, |(_, value)| value.len())
+    }
+
     /// Fetch "set": the first header named `name` gets `value`, the others
     /// go; appended if there is none.
     pub(crate) fn set(&mut self, name: &str, value: &str) {

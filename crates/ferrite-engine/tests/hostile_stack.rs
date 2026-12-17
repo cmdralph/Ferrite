@@ -373,6 +373,18 @@ fn long_strings() {
                 "201326592",
             ),
             ("clean up", "(t.data = euros = '', t.length)", "0"),
+            ("normalize", "p.append(s, s), p.normalize()", TOO_LONG),
+            (
+                "outerText",
+                "p.lastChild.remove(), p.append(document.createElement('b')), p.lastChild.outerText = s",
+                TOO_LONG,
+            ),
+            (
+                "normalize and outerText, shorter",
+                "p.textContent = 'a', p.append('b', document.createElement('i'), '', 'c'), \
+                 p.children[0].outerText = 'x', p.normalize(), p.childNodes.length + p.innerHTML",
+                "1abxc",
+            ),
             (
                 "a getter",
                 "p.textContent = '\\xa0'.repeat(9e7), p.innerHTML",

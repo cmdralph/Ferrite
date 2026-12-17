@@ -907,15 +907,15 @@ impl<C: BorrowMut<Context>> Realm for BoaRealm<C> {
                 context,
             ));
         };
-        let text = js_string(text);
-        if text.len() > MAX_STRING_LENGTH {
+        // UTF-16 never has more units than UTF-8 has bytes.
+        if text.len() > MAX_STRING_LENGTH && text.encode_utf16().count() > MAX_STRING_LENGTH {
             return Err(new_error(
                 ErrorKind::RangeError,
                 "Invalid string length",
                 context,
             ));
         }
-        let text = JsValue::from(text);
+        let text = JsValue::from(js_string(text));
         attempt(context, |cx| parse.call(&JsValue::undefined(), &[text], cx)).map(|v| to_value(&v))
     }
 

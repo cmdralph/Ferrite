@@ -213,8 +213,11 @@ fn splice_data(
         let old = character_data(doc, node).unwrap_or_default();
         old.len().saturating_add(data.len()) <= MAX_STRING_LENGTH || {
             let length = doc.length_utf16(node);
-            let removed = count.min(length.saturating_sub(offset));
-            length - removed + data.encode_utf16().count() <= MAX_STRING_LENGTH
+            // An offset beyond the end is another error.
+            let Some(after) = length.checked_sub(offset) else {
+                return true;
+            };
+            length - count.min(after) + data.encode_utf16().count() <= MAX_STRING_LENGTH
         }
     })?;
     if !fits {

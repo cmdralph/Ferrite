@@ -8,7 +8,7 @@ use ferrite_script::{CallArgs, InterfaceDef, Realm, Throw, Value};
 use super::{document, mark_already_started, scripts};
 use crate::script::bindings::dom_exception::throw_dom_error;
 use crate::script::bindings::webidl::{
-    boolean, dictionary_member, nullable_dom_string, require_args,
+    boolean, dictionary_member, fits_string, nullable_dom_string, require_args, string_too_long,
 };
 use crate::script::bindings::wrap::{node_arg, node_value, nullable_node_arg, this_node};
 use crate::script::bindings::{collections, host, post_insert, with_doc, with_page};
@@ -345,6 +345,20 @@ fn text_content_set(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value,
 
 fn normalize(realm: &mut dyn Realm, args: &CallArgs<'_>) -> Result<Value, Throw> {
     let node = this_node(realm, args)?;
+    // Cloned nodes merged again and again would double without a limit.
+    let fits = with_doc(realm, |doc| {
+        doc.descendants(node).skip(1).all(|first| {
+            let text = |n: &NodeId| doc.text(*n).is_some();
+            if !text(&first) || doc.prev_sibling(first).as_ref().is_some_and(text) {
+                return true;
+            }
+            let run = std::iter::successors(Some(first), |&n| doc.next_sibling(n).filter(text));
+            fits_string(run.filter_map(|n| doc.text(n)))
+        })
+    })?;
+    if !fits {
+        return Err(string_too_long(realm));
+    }
     with_doc(realm, |doc| doc.normalize(node))?;
     Ok(Value::Undefined)
 }
