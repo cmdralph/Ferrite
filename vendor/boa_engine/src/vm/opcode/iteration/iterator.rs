@@ -3,6 +3,7 @@ use crate::{
     builtins::{
         Array,
         iterable::{IteratorRecord, create_iter_result_object},
+        object::for_in_iterator::ForInIterator,
     },
     js_string,
     vm::{
@@ -318,7 +319,10 @@ impl IteratorReturn {
             return Ok(());
         };
 
-        if record.done() {
+        // FERRITE: a for-in loop does not close its iterator (step 6.m.ii of
+        // <https://tc39.es/ecma262/#sec-runtime-semantics-forin-div-ofbodyevaluation-lhs-stmt-iterator-lhskind-labelset>).
+        // Upstream calls an `Object.prototype.return` of the page.
+        if record.done() || record.iterator().is::<ForInIterator>() {
             context.vm.set_register(called.into(), false.into());
             return Ok(());
         }

@@ -583,10 +583,9 @@ fn regular_expression_group_counts_throw() {
     });
 }
 
-/// Regular expression literals at the scanner's bounds compile and run, in
-/// scripts, `eval` and `Function`.
-/// Literals are as long as the patterns of `RegExp` can be, and no longer,
-/// evaluated or not.
+/// Literals compile if they are as long as the patterns of `RegExp` can be,
+/// and no longer. Much longer ones are refused before Boa's lexer validates
+/// them, evaluated or not.
 #[test]
 fn long_regular_expressions_throw() {
     let mut realm = realm();
@@ -600,18 +599,29 @@ fn long_regular_expressions_throw() {
     }
     for source in [
         format!("/{longest}a/"),
-        format!("if (0) x = /{longest}a/gi;"),
-        format!("if (0) x = /{}/;", "\\a".repeat((1 << 19) + 1)),
         format!("(0, eval)('/{longest}a/')"),
-        format!("function unused() {{ return /{longest}[a/]/u; }}"),
+    ] {
+        let outcome = outcome(r, &source);
+        assert!(outcome.contains("expression too large"), "{outcome}");
+    }
+    let refused = "a".repeat(1 << 23);
+    for source in [
+        format!("/{refused}a/"),
+        format!("if (0) x = /{refused}a/gi;"),
+        format!("if (0) x = /{}/;", "\\a".repeat((1 << 22) + 1)),
+        format!("(0, eval)('/{refused}a/')"),
+        format!("function unused() {{ return /{refused}[a/]/u; }}"),
         // A division, but the scanner cannot exclude that Boa peeks at a
         // literal where arrow parameters may stand: valid code is refused.
-        format!("var y = 4; (y /2 + ' {longest}' / 2)"),
+        format!("var y = 4; (y /2 + ' {refused}' / 2)"),
     ] {
         assert_too_deep("a long literal", &outcome(r, &source));
     }
     // No literals, though a `/` begins and ends them.
     for source in [
+        format!("var y = 4; (y /2 + ' {longest}' / 2) + ''"),
+        format!("var y = 4; String(y/2, ' {longest}'.length/2)"),
+        format!("var y = 4; if (y/2 > 1) y = ' {longest}'.length/2; y + ''"),
         format!("x = 1; /* {longest}a */ ''"),
         format!("// {longest}a/\n''"),
         format!("'/{longest}a/'.length + ''"),
@@ -622,6 +632,8 @@ fn long_regular_expressions_throw() {
     }
 }
 
+/// Regular expression literals at the scanner's bounds compile and run, in
+/// scripts, `eval` and `Function`.
 #[test]
 fn regular_expressions_at_the_bounds_run() {
     on_tab_thread(|| {

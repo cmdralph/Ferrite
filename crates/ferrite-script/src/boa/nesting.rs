@@ -140,7 +140,7 @@
 //! block, a body or an object literal (the scanner follows `function` and
 //! `class` keywords to their bodies), so that a `/` after any other `}`
 //! forks. Legitimate scripts are rejected only by genuinely extreme
-//! nesting (about 250 open brackets), or by a line with more than 2^20 code
+//! nesting (about 250 open brackets), or by a line with more than 2^23 code
 //! units between a `/` that may divide or begin a literal and the next one,
 //! since Boa's lexer may read that far as a literal (none of 114 scripts of
 //! more than a megabyte, 14 with a line as long, has more than 2^16 there).
@@ -157,9 +157,10 @@
 //! case-insensitive classes), and as much again as it is compiled, every
 //! time it is evaluated. It may take up to about 100 bytes of memory per
 //! character as it is lexed and 200 as it is compiled, for at most
-//! [`MAX_REGEX_LENGTH`] characters. A source may hold many such literals. That is left to the watchdog for hung scripts, which
-//! cannot interrupt Boa within one literal. The time a regular expression
-//! takes to match is not bounded here at all.
+//! [`MAX_REGEX_LENGTH`] characters (our patched Boa compiles at most 2^20).
+//! A source may hold many such literals. That is left to the watchdog for
+//! hung scripts, which cannot interrupt Boa within one literal. The time a
+//! regular expression takes to match is not bounded here at all.
 //!
 //! Regular expressions built from strings at run time (`new RegExp(s)`,
 //! `s.match(p)`, `s.search(p)`, …) are not source text, so they are not
@@ -196,10 +197,12 @@ const ALTERNATIVE_STACK: usize = 1 << 10;
 /// parses as a script: 2.2 times the 30 KiB measured in a dev build (for
 /// arrays, objects and both, with and without a reviver).
 const JSON_LEVEL_STACK: usize = 64 << 10;
-/// The longest body of a regular expression literal, in code units: the
-/// limit of our patched Boa for the patterns that it compiles. Its lexer has
-/// regress compile a literal before that limit applies.
-const MAX_REGEX_LENGTH: usize = 1 << 20;
+/// The longest body of a regular expression literal, in code units. It
+/// bounds the memory that Boa's lexer takes to validate one. Our patched Boa
+/// compiles only patterns of up to 2^20 units; the limit here is higher
+/// because what looks like a literal may be the text between two divisions
+/// (`f(t/2, "…".length/2)`), and bundles hold strings of megabytes.
+const MAX_REGEX_LENGTH: usize = 1 << 23;
 /// The most groups a regular expression literal may nest. regress, which
 /// validates the literals for Boa, rejects deeper nesting (its limit of 256
 /// disjunctions counts the outermost one), but only after a pass over the
@@ -1937,10 +1940,10 @@ impl<'a> Track<'a> {
     /// or if it holds more than [`MAX_REGEX_ALTERNATIONS`] `|`s,
     /// [`MAX_REGEX_GROUPS`] groups or [`MAX_REGEX_NAMED_GROUPS`] named
     /// groups (at the first offending character), or if it is longer than
-    /// [`MAX_REGEX_LENGTH`], or if its named back
-    /// references would take more memory than [`MAX_REGEX_NAMED_REFERENCES`]
-    /// allows or regress more work than [`MAX_REGEX_WORK`]. (Escaped
-    /// characters, and those in classes, are no groups or alternations.)
+    /// [`MAX_REGEX_LENGTH`], or if its named back references would take more
+    /// memory than [`MAX_REGEX_NAMED_REFERENCES`] allows or regress more work
+    /// than [`MAX_REGEX_WORK`]. (Escaped characters, and those in classes,
+    /// are no groups or alternations.)
     fn scan_regex(&self) -> Result<(usize, bool), TooDeep> {
         let at = |i: usize| self.src.get(i).copied();
         let start = self.pos + 1;

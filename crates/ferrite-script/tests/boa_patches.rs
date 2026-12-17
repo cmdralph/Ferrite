@@ -678,6 +678,11 @@ fn nothing_stays_behind_for_a_later_return_or_loop() {
             "1 2 = undefined",
         ),
         (
+            "for-in closes no iterator",
+            "Object.prototype.return = function () { log('BAD'); return 1; }; try { drive(function () { for (const k in { a: 1 }) break; a: { for (const k in { a: 1 }) break a; } b: for (const x of iter('a', 'z')) for (const k in { a: 1 }) continue b; for (const k in { a: 1 }) return 1; }) + drive(function* () { for (const k in { a: 1 }) yield; }, 'return') } finally { delete Object.prototype.return; }",
+            "= 1= r",
+        ),
+        (
             "next() of a pattern throws",
             "drive(function () { for (const x of [1, 2]) { log(x); try { const [a] = { [Symbol.iterator]: () => ({ next: () => thrower(3) }) }; } catch (e) { log(e); } } })",
             "1 3 2 3 = undefined",

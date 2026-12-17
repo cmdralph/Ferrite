@@ -112,7 +112,8 @@ out, as ECMA-262 orders them (§14.7.5.7, §14.15.3, §7.4.11).
   handlers, as at a `yield`.
 - `vm/opcode/iteration/iterator.rs`: an iterator stays open in the VM if
   `next()` or `value` throws, and one that is done is not stepped again
-  (`const [a, b] = …`, §8.6.2).
+  (`const [a, b] = …`, §8.6.2); a `for`-`in` loop closes
+  none (an `Object.prototype.return` of the page was called).
 
 ### Recursion that does not go through a check
 
@@ -169,8 +170,8 @@ out, as ECMA-262 orders them (§14.7.5.7, §14.15.3, §7.4.11).
   code units) and paths (65,536), which it repeats for every frame.
 - `builtins/regexp/mod.rs`: a pattern that is compiled has at most 2^20 code
   units. This is too late for literals, which Boa's lexer has `regress`
-  compile, too: `crates/ferrite-script/src/boa/nesting.rs` refuses longer
-  ones before Boa sees the source.
+  validate: `crates/ferrite-script/src/boa/nesting.rs` refuses those of more
+  than 2^23 before Boa sees the source.
 - `regress/src/classicalbacktrack.rs`: a match keeps at most 15 million
   entries for backtracking (600 MB), then `Matches::try_next`
   (`regress/src/exec.rs`) is an error, and `builtins/regexp/mod.rs` throws a
